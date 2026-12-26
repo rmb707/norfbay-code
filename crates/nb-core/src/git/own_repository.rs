@@ -201,8 +201,9 @@ pub(crate) fn allow_usual_ways(folder: &Path) -> Result<()> {
     lfs.args(OF_LFS).arg("HEAD:.lfsconfig").current_dir(&top).stdin(Stdio::null());
     let (done, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send((listing.output(), lfs.output())));
-    // A project can name a pipe as one of its settings files, and reading that never ends.
-    let (listed, lfs) = wait.recv_timeout(Duration::from_secs(5))?;
+    // A project can name a pipe as one of its settings files, and reading that never ends. A busy computer takes a while, and
+    // without this answer every fetch would ask first.
+    let (listed, lfs) = wait.recv_timeout(Duration::from_secs(20))?;
     let (all, lfs) = (parse(listed?)?, String::from_utf8_lossy(&lfs?.stdout).into_owned());
     let remotes = all.iter().filter_map(|setting| setting.key.strip_prefix("remote.")?.strip_suffix(".url")).collect::<BTreeSet<_>>();
     let ways = remotes.into_iter().flat_map(|remote| {

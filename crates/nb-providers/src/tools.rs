@@ -450,11 +450,11 @@ pub fn builtin_tool_defs_for(cap: &CapabilitySet, is_subagent: bool) -> Vec<Tool
     if cap.can_web_search || cap.can_desktop_input {
         tools.push(ToolDef {
             name: "post_media".into(),
-            description: "Validate a local image, video, audio, or HTML visual file (size, MIME, optional ffprobe dimensions/duration for video) and return the exact ready-to-paste inline Markdown embed `![Caption](/abs/path)` so NB Code renders it cleanly inline.".into(),
+            description: "Validate a local image, video, audio, HTML or 3D file (self-contained GLB/glTF, OBJ or STL) (size, MIME, optional ffprobe dimensions/duration for video) and return the exact ready-to-paste inline Markdown embed `![Caption](/abs/path)` so NB Code renders it cleanly inline.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute or ~/ path to an existing image/video/audio/HTML file" },
+                    "path": { "type": "string", "description": "Absolute or ~/ path to an existing image/video/audio/HTML/3D file" },
                     "caption": { "type": "string", "description": "Optional short human-readable caption" }
                 },
                 "required": ["path"]
@@ -2545,6 +2545,17 @@ fn format_media_markdown(caption: &str, abs_path: &Path) -> String {
     }
 }
 
+/// Formats the thread viewer can load from one file.
+pub fn model_mime(ext: &str) -> Option<&'static str> {
+    match ext {
+        "glb" => Some("model/gltf-binary"),
+        "gltf" => Some("model/gltf+json"),
+        "stl" => Some("model/stl"),
+        "obj" => Some("model/obj"),
+        _ => None,
+    }
+}
+
 fn media_mime_for_ext(ext: &str) -> Option<&'static str> {
     match ext {
         "png" => Some("image/png"),
@@ -2560,7 +2571,7 @@ fn media_mime_for_ext(ext: &str) -> Option<&'static str> {
         "ogg" | "opus" => Some("audio/ogg"),
         "m4a" => Some("audio/mp4"),
         "html" | "htm" => Some("text/html"),
-        _ => None,
+        _ => model_mime(ext),
     }
 }
 
@@ -2585,7 +2596,7 @@ async fn exec_post_media(args: &Value) -> (String, bool, Option<ApprovalRequest>
     }
 }
 
-/// Checks a picture, video, sound or HTML file and returns the Markdown that shows it in a reply.
+/// Checks a picture, video, sound, HTML file or 3D model and returns the Markdown that shows it in a reply.
 pub async fn describe_media(raw_path: &str, caption: Option<&str>) -> Result<Value, String> {
     let raw = raw_path.trim();
     if raw.is_empty() {
@@ -2607,7 +2618,7 @@ pub async fn describe_media(raw_path: &str, caption: Option<&str>) -> Result<Val
     }
     let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let mime = media_mime_for_ext(&ext).ok_or_else(|| {
-        format!("replies can't show `.{ext}` files. Use png, jpg, webp, gif, svg, mp4, webm, mov, mp3, wav, ogg, opus, m4a or html.")
+        format!("replies can't show `.{ext}` files. Use png, jpg, webp, gif, svg, mp4, webm, mov, mp3, wav, ogg, opus, m4a, html, glb, gltf, obj or stl.")
     })?;
     let mut probe = Value::Null;
     if mime.starts_with("video/") || mime.starts_with("audio/") {
@@ -5893,6 +5904,14 @@ esac; done"#;
         assert_eq!(parsed["mime"], "image/png");
         let md = parsed["markdown"].as_str().unwrap();
         assert!(md.starts_with("![Shot  one](<") && md.ends_with(">)"), "unexpected md: {md}");
+
+        for (ext, mime) in [("GLB", "model/gltf-binary"), ("gltf", "model/gltf+json"), ("obj", "model/obj"), ("stl", "model/stl")] {
+            let model = tmp.join(format!("part one.{ext}"));
+            std::fs::write(&model, b"model").unwrap();
+            let media = describe_media(model.to_str().unwrap(), Some("Part")).await.unwrap();
+            assert_eq!(media["mime"], mime);
+            assert_eq!(media["markdown"], format!("![Part](<{}>)", model.canonicalize().unwrap().display()));
+        }
 
         let txt = tmp.join("notes.txt");
         std::fs::write(&txt, b"hello").unwrap();

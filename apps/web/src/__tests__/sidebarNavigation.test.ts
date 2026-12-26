@@ -1,6 +1,6 @@
 // @ts-ignore Bun provides this module when it runs the tests; the app itself doesn't install Bun's types.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { moveOf } from "../hooks/useListInUse";
+import { hasMoved, moveOf, rowAt } from "../hooks/useListInUse";
 import { focusInList, keepOrder, revealThread } from "../sidebarNavigation";
 
 /** An element that writes down what is done to it. */
@@ -195,4 +195,19 @@ test("a list moves with the rows that kept their order, or with the one that was
   expect(moveOf(before, new Map([["a", 0]]), 90, 200, null)).toBe(0);
   // `c` and `d` went to the top together. They are most of what is on screen, and still not what to follow.
   expect(moveOf(before, new Map([["c", 0], ["d", 30], ["a", 60], ["b", 160]]), 90, 200, null)).toBe(60);
+});
+
+test("the list knows which row was where, and whether one that was on screen moved", () => {
+  const places = new Map([["project", 0], ["a", 34], ["b", 80], ["c", 110]]);
+  expect(["project", "a", "a", "c"]).toEqual([0, 34, 79, 500].map((y) => rowAt(places, y)!));
+  expect(rowAt(places, -5)).toBeNull();
+  const before = { places, top: 0 };
+  expect(hasMoved(before, { places: new Map(places), top: 0 }, 100)).toBe(false);
+  // `c` is below what is on screen.
+  expect(hasMoved(before, { places: new Map([["project", 0], ["a", 34], ["b", 80]]), top: 0 }, 100)).toBe(false);
+  expect(hasMoved(before, { places: new Map([["project", 0], ["b", 34], ["c", 64]]), top: 0 }, 100)).toBe(true);
+  // Everything is 30 further down, and the list was scrolled along with it.
+  const lower = new Map([...places].map(([id, y]) => [id, y + 30]));
+  expect(hasMoved(before, { places: lower, top: 30 }, 100)).toBe(false);
+  expect(hasMoved(before, { places: lower, top: 0 }, 100)).toBe(true);
 });

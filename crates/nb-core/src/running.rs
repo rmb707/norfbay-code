@@ -15,9 +15,36 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 })
 const MOST: u64 = if cfg!(test) { 4 << 20 } else { 256 << 20 };
 
 /// Runs `command` and returns what it printed. One that takes longer than `limit` has ended when this returns.
+///
+/// A sandbox that could not be built is built again: what it shows can go away at that moment, such as the copy of a helper
+/// that has just ended. Nothing ran in it yet.
 pub async fn output(command: &mut Command, limit: Duration) -> Result<Output> {
-    start(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?.output(None, limit).await
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut pauses = [50, 200].into_iter();
+    loop {
+        // In a place of its own: this is part of nearly everything here, and the stack of a thread is small.
+        let done = Box::pin(start(command)?.output(None, limit)).await?;
+        match pauses.next().filter(|_| is_unbuilt_sandbox(command, &done)) {
+            Some(pause) => tokio::time::sleep(Duration::from_millis(pause)).await,
+            None => return Ok(done),
+        }
+    }
 }
+
+/// Whether bubblewrap gave up, or the shell that compares what it mounted, before either started the program.
+fn is_unbuilt_sandbox(command: &Command, done: &Output) -> bool {
+    let is_bubblewrap = std::path::Path::new(command.as_std().get_program()).file_name().is_some_and(|name| name == "bwrap");
+    let said = String::from_utf8_lossy(&done.stderr);
+    let is_its_own = match done.status.code() {
+        Some(1) => said.starts_with("bwrap: Can't ") || said.starts_with("bwrap: Unable to "),
+        Some(125) => said.starts_with(UNBUILT),
+        _ => false,
+    };
+    is_bubblewrap && is_its_own && done.stdout.is_empty() && said.trim_end().lines().count() == 1
+}
+
+/// What that shell says.
+pub const UNBUILT: &str = "The sandbox was not built, because something in the project changed at that moment.";
 
 pub fn start(command: &mut Command) -> Result<Running> {
     Ok(Running(Some(crate::started::start(command.kill_on_drop(false))?)))
@@ -117,6 +144,35 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
+
+    /// Fails `times` times with `said`, and then runs.
+    async fn built_after(times: usize, code: i32, said: &str) -> (bool, usize) {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(crate::new_id("nb-unbuilt"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (program, tries) = (folder.join("bwrap"), folder.join("tries"));
+        let script = "#!/bin/sh\necho >> \"$1\"\n[ $(wc -l < \"$1\") -gt $2 ] && exit 0\necho \"$4\" >&2\nexit $3\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&program);
+        command.arg(&tries).args([times.to_string(), code.to_string(), said.into()]);
+        let done = output(&mut command, Duration::from_secs(60)).await.unwrap();
+        let tried = std::fs::read_to_string(&tries).unwrap().lines().count();
+        std::fs::remove_dir_all(folder).unwrap();
+        (done.status.success(), tried)
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_that_could_not_be_built_is_built_again() {
+        let gone = "bwrap: Can't bind mount /oldroot/a on /newroot/a: Unable to mount source on destination: No such file or directory";
+        assert_eq!(built_after(2, 1, gone).await, (true, 3));
+        assert_eq!(built_after(1, 125, &format!("{UNBUILT} Try again.")).await, (true, 2));
+        assert_eq!(built_after(9, 1, gone).await, (false, 3), "it gives up in the end");
+        // What the program itself says is its answer. It may have done half of its work.
+        assert_eq!(built_after(1, 1, "fatal: not a repository").await, (false, 1));
+        assert_eq!(built_after(1, 128, gone).await, (false, 1));
+        assert_eq!(built_after(1, 1, &format!("{gone}\nfatal: gave up")).await, (false, 1));
+    }
 
     fn folder() -> PathBuf {
         let folder = std::env::temp_dir().join(crate::new_id("nb-running"));

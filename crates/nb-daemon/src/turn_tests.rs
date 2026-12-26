@@ -1032,6 +1032,20 @@ async fn a_database_that_was_only_busy_takes_the_reply_a_moment_later() {
     assert_eq!(app.state.live_threads.read().unwrap().get(&app.thread_id).unwrap().0, "done");
 }
 
+/// The app leaves a thread that is called gone, and shows another one.
+#[tokio::test]
+async fn only_a_thread_that_is_gone_is_called_not_found() {
+    let app = app_on_disk().await;
+    let status = async |id: &str| own_client().get(format!("{}/api/threads/{id}/state", app.base)).send().await.unwrap().status();
+    assert_eq!(status(&app.thread_id).await, StatusCode::OK);
+    let db = rusqlite::Connection::open(app.workspace.join("nb.sqlite")).unwrap();
+    db.execute_batch("PRAGMA legacy_alter_table = ON; ALTER TABLE threads RENAME TO threads_away").unwrap();
+    assert_eq!(status(&app.thread_id).await, StatusCode::INTERNAL_SERVER_ERROR);
+    db.execute_batch("ALTER TABLE threads_away RENAME TO threads").unwrap();
+    assert_eq!(status(&app.thread_id).await, StatusCode::OK);
+    assert_eq!(status("thr_none").await, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn a_helpers_reply_that_cannot_be_saved_stays_with_the_helper() {
     let app = app_on_disk().await;

@@ -20,6 +20,11 @@
           "summary": "After a reply, NB Code compacts a chat that is 80% full. Commands it left running go on. Under Settings, Behavior you turn this off or pick another share."
         },
         {
+          "badge": "NEW",
+          "title": "3D models in your chats",
+          "summary": "A model that an agent shows you, or that you attach, turns and zooms right in the chat: GLB, glTF, OBJ and STL. A model can't load anything from the internet."
+        },
+        {
           "badge": "IMPROVED",
           "title": "Compact whenever you like",
           "summary": "*Compact now* no longer says no while something runs in the background. It waits for its turn, and you can take it back."
@@ -43,6 +48,11 @@
           "badge": "IMPROVED",
           "title": "Your subscriptions at a glance",
           "summary": "The usage panel at the bottom left opens to show each account, what is left and when it starts again."
+        },
+        {
+          "badge": "FIX",
+          "title": "The chat you click is the chat you get",
+          "summary": "The list of chats moved under a resting mouse, and in *Needs you* a chat left the list as soon as you opened it. The next click then opened another chat. Now the rows stay where they are while you use the list."
         },
         {
           "badge": "FIX",

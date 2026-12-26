@@ -1324,7 +1324,7 @@ fn core_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nb_post_media",
-            "description": "Check an image, video, audio or HTML file and return the `markdown` that shows it in an NB Code reply. Give a `path` on NB Code's computer, or from another one send the file itself as `data_base64` with a `filename` (up to 20 MB).",
+            "description": "Check an image, video, audio file, HTML page or 3D model (self-contained GLB/glTF, OBJ or STL) and return the `markdown` that shows it in an NB Code reply. Give a `path` on NB Code's computer, or from another one send the file itself as `data_base64` with a `filename` (up to 20 MB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

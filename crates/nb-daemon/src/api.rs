@@ -2254,19 +2254,29 @@ async fn message_tools_api(State(state): State<Arc<AppState>>, Path(id): Path<St
     }
 }
 
+fn thread_unreadable(error: &anyhow::Error) -> axum::response::Response {
+    tracing::warn!("a thread could not be read: {error:#}");
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "This thread could not be read just now" }))).into_response()
+}
+
 async fn thread_state_api(
     State(state): State<Arc<AppState>>,
     Path(thread_id): Path<String>,
     Query(q): Query<ThreadStateQuery>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    let Ok(Some(mut thread)) = state.store.get_thread(&thread_id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "thread not found" }))).into_response();
+    // "Not found" makes the app leave the thread, so only one that is really gone may be called that.
+    let mut thread = match state.store.get_thread(&thread_id) {
+        Ok(Some(thread)) => thread,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "thread not found" }))).into_response(),
+        Err(error) => return thread_unreadable(&error),
     };
     thread.provider_id = canonical_provider_id(&state, &thread.provider_id);
     thread.model = canonical_model_for(&thread.provider_id, &thread.model);
-    let Ok(Some(mut project)) = state.store.get_project(&thread.project_id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))).into_response();
+    let mut project = match state.store.get_project(&thread.project_id) {
+        Ok(Some(project)) => project,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))).into_response(),
+        Err(error) => return thread_unreadable(&error),
     };
     project.default_provider = canonical_provider_id(&state, &project.default_provider);
     project.default_model = canonical_model_for(&project.default_provider, &project.default_model);
@@ -6682,7 +6692,8 @@ pub(crate) fn mime_for_path(p: &std::path::Path) -> &'static str {
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
         Some("html") | Some("htm") => "text/html; charset=utf-8",
-        _ => "text/plain; charset=utf-8",
+        Some(ext) => nb_providers::tools::model_mime(ext).unwrap_or("text/plain; charset=utf-8"),
+        None => "text/plain; charset=utf-8",
     }
 }
 
@@ -6979,7 +6990,7 @@ async fn fs_attachments_api(Json(req): Json<FsAttachmentReq>) -> impl IntoRespon
             "txt" | "log" => Some("text/plain"),
             "json" => Some("application/json"),
             "csv" => Some("text/csv"),
-            _ => None,
+            _ => nb_providers::tools::model_mime(&e),
         })
         .map(String::from);
 
@@ -7139,7 +7150,7 @@ async fn fs_attach_paths_api(Json(req): Json<FsAttachPathsReq>) -> impl IntoResp
                 "txt" | "log" => "text/plain",
                 "json" => "application/json",
                 "csv" => "text/csv",
-                _ => "application/octet-stream",
+                _ => nb_providers::tools::model_mime(&ext).unwrap_or("application/octet-stream"),
             }
         };
         let is_image = mime.starts_with("image/");

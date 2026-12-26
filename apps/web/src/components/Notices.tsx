@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { WifiOff, X } from "lucide-react";
 
 export interface Toast {
@@ -11,6 +11,9 @@ export interface Toast {
 
 /** A lost connection usually comes back at once, so only a longer one is worth a notice. */
 const OFFLINE_NOTICE_MS = 2_500;
+
+/** A click this soon after a notice took the place of another one under the mouse was meant for that one. */
+const UNREAD_MS = 400;
 
 const PILL =
   "nb-reveal nb-glass-popover pointer-events-auto flex max-w-[min(480px,100%)] items-center gap-2.5 rounded-[18px] border px-3.5 py-1.5 text-xs font-medium text-[var(--fg)]";
@@ -50,6 +53,15 @@ export function Notices({
     };
   }, [offline]);
 
+  const shown = useRef<{ id: number; replacedAt: number } | null>(null);
+  const isOver = useRef(false);
+  useLayoutEffect(() => {
+    if (toast?.id === shown.current?.id) return;
+    if (!toast) isOver.current = false;
+    shown.current = toast && { id: toast.id, replacedAt: isOver.current ? performance.now() : -Infinity };
+  }, [toast]);
+  const isMeant = (e: MouseEvent) => !e.detail || performance.now() - (shown.current?.replacedAt ?? -Infinity) > UNREAD_MS;
+
   return (
     <div className="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+60px)] z-[200] flex flex-col items-center gap-2 px-3">
       <div role="status" className="sr-only">
@@ -65,13 +77,14 @@ export function Notices({
         </div>
       )}
       {toast && (
-        <div key={toast.id} data-hud-toast="true" className={`${PILL} ${BORDER[toast.tone]}`}>
+        <div key={toast.id} data-hud-toast="true" onPointerEnter={() => (isOver.current = true)} onPointerLeave={() => (isOver.current = false)} className={`${PILL} ${BORDER[toast.tone]}`}>
           <span className="line-clamp-4 min-w-0 whitespace-pre-line [overflow-wrap:anywhere]">{toast.message}</span>
           {toast.actionLabel && toast.onAction && (
             <button
               type="button"
               data-toast-action-btn="true"
-              onClick={() => {
+              onClick={(e) => {
+                if (!isMeant(e)) return;
                 onDismiss();
                 toast.onAction?.();
               }}
@@ -83,7 +96,7 @@ export function Notices({
           <button
             type="button"
             aria-label="Dismiss"
-            onClick={onDismiss}
+            onClick={(e) => isMeant(e) && onDismiss()}
             className="shrink-0 rounded-full p-0.5 text-[var(--fg-subtle)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
           >
             <X className="h-3 w-3" />

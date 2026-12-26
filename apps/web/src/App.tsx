@@ -1858,9 +1858,11 @@ export default function App() {
       if (tid && err instanceof ApiError && err.status === 404) {
         notify("That thread no longer exists", { tone: "warning" });
         if (!PANE) {
-          // Fall back to the first thread, as on a fresh start.
-          hasInitializedSelectionRef.current = false;
-          select(null, null);
+          // The start page of its project. Some other thread instead would look like the one that was asked for.
+          const known = treeRef.current.some((node) => node.project.id === pid);
+          // On a fresh start nothing is known yet, and the first thread opens.
+          if (!known) hasInitializedSelectionRef.current = false;
+          select(known ? pid : null, null);
           void refreshAll();
           return;
         }
@@ -3266,9 +3268,10 @@ export default function App() {
   /** Makes a thread the project's Master, or opens the one that the project has or gets. */
   const handleMakeMaster = async (pid: string, thread?: Thread) => {
     const before = treeRef.current.find((n) => n.project.id === pid)?.threads.find((tn) => tn.thread.kind === "master")?.thread;
+    const epoch = selectionEpochRef.current;
     try {
       const { thread: master, leadsOnly } = await promoteProjectMaster(pid, thread?.id);
-      openThread(master);
+      if (selectionEpochRef.current === epoch) openThread(master);
       void refreshAll();
       if (leadsOnly) return notify(`“${master.title}” leads other threads now. Update NB Code to make it the project's Master.`);
       notify(thread ? `“${master.title}” is the Master of this project now` : "This project has a Master now", {

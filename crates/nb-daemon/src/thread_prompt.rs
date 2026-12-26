@@ -287,7 +287,7 @@ pub fn about_app(tools: &Tools) -> String {
         let picture =
             tools.any(&["computer_observe"]).map(|look| format!(" A picture from {look} comes with it already.")).unwrap_or_default();
         lines.push(format!(
-            "To show the user a picture, chart or video, check the file with {post} and paste the `markdown` it returns into your final reply.{picture}"
+            "To show the user a picture, chart, video or 3D model (self-contained GLB/glTF, OBJ or STL), check the file with {post} and paste the `markdown` it returns into your final reply.{picture}"
         ));
     } else {
         lines.push("To show the user a picture or video, put `![Caption](/absolute/path/to/file.png)` into your final reply.".into());

@@ -11,6 +11,7 @@ import { keyed } from "../key";
 import { Coming, FRAME, HEAD, NAME, TOOL, Visual } from "../visuals/Visual";
 import browserPage from "../../../../crates/nb-providers/src/browser_page.js?raw";
 import { CopyButton } from "./CopyButton";
+import { InlineModel, MODEL_EXT_RE } from "./InlineModel";
 import { InlineVideo } from "./InlineVideo";
 
 const LargePicture = lazy(() => import("../files/LargeViews").then((m) => ({ default: m.LargePicture })));
@@ -276,7 +277,7 @@ function Paragraph({ text, defs, live }: { text: string; defs: Definitions; live
   if (only?.kind === "image") return <MediaFigure alt={only.alt} src={only.src} />;
   if (only?.kind === "link") {
     const path = parseLocalTarget(only.href, root)?.path ?? "";
-    if ([IMAGE_EXT_RE, VIDEO_EXT_RE, HTML_EXT_RE].some((kind) => kind.test(path))) {
+    if ([IMAGE_EXT_RE, VIDEO_EXT_RE, HTML_EXT_RE, MODEL_EXT_RE].some((kind) => kind.test(path))) {
       return <MediaFigure alt={inlineText(only.children)} src={only.href} />;
     }
   }
@@ -519,7 +520,7 @@ function TableCard({ block: { header, rows, align }, defs }: { block: Extract<Bl
 const MEDIA_BUTTON =
   "inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-start text-xs text-[var(--fg-muted)] transition hover:border-[var(--accent)]/40 hover:text-[var(--fg)] touch:min-h-11";
 
-function MediaFigure({ alt, src }: { alt: string; src: string }) {
+export function MediaFigure({ alt, src }: { alt: string; src: string }) {
   const root = useContext(WorkspaceRoot);
   const [failed, setFailed] = useState(false);
   const [large, setLarge] = useState(false);
@@ -547,6 +548,9 @@ function MediaFigure({ alt, src }: { alt: string; src: string }) {
         <span className="shrink-0 text-[var(--fg-subtle)]">{file ? "couldn't be shown" : "couldn't be loaded"}</span>
       </button>
     );
+  }
+  if (file && MODEL_EXT_RE.test(target)) {
+    return <InlineModel key={url} name={name} path={target} src={url} onOpen={() => openLocalPreview(file)} />;
   }
   if (file && HTML_EXT_RE.test(target)) {
     return (

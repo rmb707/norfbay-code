@@ -1275,7 +1275,7 @@ mod linux {
         }
     }
 
-    const LOOK_AWK: &str = r#"
+    pub const LOOK_AWK: &str = r#"
 changed() {
   echo "The sandbox was not built, because something in the project changed at that moment. Try again." >&2
   exit 125
@@ -1315,7 +1315,7 @@ shift
 exec "$@"
 "#;
 
-    const LOOK: &str = r#"
+    pub const LOOK: &str = r#"
 IFS=' '
 nl='
 '
@@ -1891,6 +1891,13 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&done.stdout), "mine\n", "{}", String::from_utf8_lossy(&done.stderr));
     }
 
+    /// By these words it is known that nothing ran yet, and that it can be tried again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandbox_that_was_not_built_says_so_in_the_same_words() {
+        assert!([linux::LOOK, linux::LOOK_AWK].iter().all(|script| script.contains(nb_core::running::UNBUILT)));
+    }
+
     /// What still runs of an earlier command can swap a folder for a link at any moment, also between two steps of
     /// bubblewrap. It then mounts another folder there.
     #[cfg(target_os = "linux")]
@@ -2100,6 +2107,11 @@ mod tests {
             let listed = stop(chat, None).await.unwrap();
             let first = listed.lines().nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
             stop(chat, Some(first)).await.unwrap();
+            // It has ended, and the system still lists it until its new parent has taken note.
+            let since = std::time::Instant::now();
+            while runs(*server) && since.elapsed() < Duration::from_secs(20) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             assert!(!runs(*server), "with what it started");
             assert_eq!(stop(chat, None).await.unwrap(), "This chat left nothing running.");
         }

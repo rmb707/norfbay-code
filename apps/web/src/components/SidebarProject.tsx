@@ -47,6 +47,8 @@ export interface SidebarFilter {
   words: string[];
   /** Threads with a turn under way, as the daemon says. */
   openTurns?: string[];
+  /** Threads that stay listed although they no longer belong here, such as the one that was just opened and is read now. */
+  staying?: ReadonlySet<string>;
 }
 
 const has = (text: string, words: string[]) => words.every((word) => text.includes(word));
@@ -69,12 +71,12 @@ export function inTriage(tn: ThreadTreeNode, triage: Triage, openTurns?: string[
 }
 
 /** The threads a project shows under the current filter: the master, then pinned ones, then the rest. */
-export function projectThreads(node: ProjectTreeNode, { triage, words, openTurns }: SidebarFilter): ThreadTreeNode[] {
+export function projectThreads(node: ProjectTreeNode, { triage, words, openTurns, staying }: SidebarFilter): ThreadTreeNode[] {
   const whole = projectMatches(node, words);
   const rank = ({ thread }: ThreadTreeNode) => (thread.kind === "master" ? -Infinity : thread.pinned ?? Infinity);
   const listed = node.threads
     // Also one that was put off until its agent is done.
-    .filter((tn) => (triage === "running" || !isPutAway(tn)) && inTriage(tn, triage, openTurns) && (whole || threadMatches(node, tn, words)));
+    .filter((tn) => (triage === "running" || !isPutAway(tn)) && (staying?.has(tn.thread.id) || inTriage(tn, triage, openTurns)) && (whole || threadMatches(node, tn, words)));
   // Whoever searches or asks what needs them wants the thread itself.
   const under = triage === "all" && !words.length ? underTheirLeader(node, listed) : null;
   return listed.filter((tn) => !under?.has(tn)).sort((a, b) => (rank(a) === rank(b) ? 0 : rank(a) - rank(b)));

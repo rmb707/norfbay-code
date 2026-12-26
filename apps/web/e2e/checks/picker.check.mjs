@@ -65,8 +65,14 @@ export default async function ({ sandbox, chrome, check }) {
   check("and says so", await page.until(`/quick-1 is a favorite now/.test(${dialog}.querySelector('footer').innerText)`), await page.ev(`${dialog}?.querySelector('footer').innerText`));
   await page.key("Escape");
   await page.until(`!${dialog}`);
-  const saved = await sandbox.api("GET", "/api/favorite-models");
-  check("the daemon keeps them, in the order they were marked", saved.favorite_models.map((one) => `${one.provider_id} ${one.model}`).join() === "fleet-local Acme-30b-Tuned,second quick-1", saved);
+  // The star shows before the daemon has answered.
+  let saved, kept = false;
+  for (let i = 0; i < 100 && !kept; i++) {
+    if (i) await new Promise((go) => setTimeout(go, 50));
+    saved = await sandbox.api("GET", "/api/favorite-models");
+    kept = saved.favorite_models.map((one) => `${one.provider_id} ${one.model}`).join() === "fleet-local Acme-30b-Tuned,second quick-1";
+  }
+  check("the daemon keeps them, in the order they were marked", kept, saved);
 
   const other = await chrome.page(sandbox.base);
   await other.goto(at);

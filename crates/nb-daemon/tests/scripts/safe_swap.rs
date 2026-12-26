@@ -82,11 +82,17 @@ impl Machine {
         // Another test can get the same port. Its nbd would answer here, and its swap would stop this one.
         let start = |_| {
             let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            let mut old = Command::new(current.join("nbd"))
-                .env("NB_CODE_BIND", format!("127.0.0.1:{port}"))
-                .env("NB_CODE_WEB_DIST", current.join("dist"))
-                .spawn()
-                .unwrap();
+            let mut nbd = Command::new(current.join("nbd"));
+            nbd.env("NB_CODE_BIND", format!("127.0.0.1:{port}")).env("NB_CODE_WEB_DIST", current.join("dist"));
+            let mut old = loop {
+                match nbd.spawn() {
+                    // A program that another test starts right now can still hold the file open for writing.
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    started => break started.unwrap(),
+                }
+            };
             let mut ended = false;
             wait_for("the old nbd", || {
                 ended = old.try_wait().unwrap().is_some();

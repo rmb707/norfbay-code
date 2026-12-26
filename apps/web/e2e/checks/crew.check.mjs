@@ -156,6 +156,7 @@ export default async function ({ sandbox, chrome, check }) {
   await page.ev("window.__readCrew()");
   check("and isn't one of the agents yet", !(await crew()).some((member) => member.name === "release-notes"));
   await shot("tried");
+  await page.until("document.querySelector('[data-crew-save-draft]')");
   await page.click("[data-crew-save-draft]");
   await page.until("document.querySelector('[data-crew-draft]')");
   await page.click("[data-crew-save]");

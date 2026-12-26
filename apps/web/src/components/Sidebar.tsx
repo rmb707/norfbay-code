@@ -287,7 +287,16 @@ export const Sidebar = memo(function Sidebar({
 
   // Typing never waits for a long list to redraw.
   const search = useDeferredValue(query);
-  const filter = useMemo<SidebarFilter>(() => ({ triage, words: search.toLowerCase().split(/\s+/).filter(Boolean), openTurns: sys?.active_thread_ids }), [triage, search, sys?.active_thread_ids]);
+  const inUse = useListInUse(treeRef);
+  /** What a view by state listed last. Opening a thread there often takes it out of that view. */
+  const listedBefore = useRef<{ triage: Triage; ids: string[] }>({ triage, ids: [] });
+  const byState = triage === "needs_me" || triage === "running";
+  // The next row would slide under the pointer, so the open thread stays, and all others too while someone is there.
+  const stayingKey = byState && listedBefore.current.triage === triage ? listedBefore.current.ids.filter((id) => inUse || id === selectedThreadId).join() : "";
+  const filter = useMemo<SidebarFilter>(
+    () => ({ triage, words: search.toLowerCase().split(/\s+/).filter(Boolean), openTurns: sys?.active_thread_ids, staying: new Set(stayingKey.split(",")) }),
+    [triage, search, sys?.active_thread_ids, stayingKey],
+  );
   const searching = filter.words.length > 0;
   const filtering = searching || triage !== "all";
   useEffect(() => setFilterFolds({}), [triage, search]);
@@ -309,7 +318,6 @@ export const Sidebar = memo(function Sidebar({
   );
   const touched = useMemo(() => new Map(nodes.map((node) => [node, lastTouch(node)])), [nodes]);
 
-  const inUse = useListInUse(treeRef);
   /** What decides about the order besides who worked last. A change of it shows at once. */
   const rules = `${sort} ${arrangement.project_order.join()} ${nodes.filter((node) => node.project.pinned).map((node) => node.project.id).sort().join()}`;
   /** How the list was drawn last. While someone uses it, a reply somewhere moves and folds nothing. */
@@ -424,7 +432,10 @@ export const Sidebar = memo(function Sidebar({
       setExpanded((folds) => (folds[holderId] ? folds : { ...folds, [holderId]: true }));
     }
   }, [selectedThreadId, holderId, selectedSettled]);
-  useKeepsPlace(treeRef, `${triage} ${search} ${activeProfileId ?? ""} ${sort}`);
+  useKeepsPlace(treeRef, `${triage} ${search} ${activeProfileId ?? ""} ${sort}`, inUse);
+  useEffect(() => {
+    listedBefore.current = { triage, ids: byState ? listed.flatMap((node) => projectThreads(node, filter).map((tn) => tn.thread.id)) : [] };
+  });
   useEffect(() => {
     shown.current = {
       rules,

@@ -7,7 +7,8 @@ import { bySender, FOLDER, mentionPattern, sourceLabel, toDraft } from "../compo
 import { keyed } from "../key";
 import { showQuote } from "../composer/quotes";
 import { linesLabel } from "../review/comments";
-import { AnswerDraft, MarkdownView, openLocalPreview } from "./MarkdownView";
+import { MODEL_EXT_RE } from "./InlineModel";
+import { AnswerDraft, MarkdownView, MediaFigure, openLocalPreview } from "./MarkdownView";
 
 const FOLD_LINES = 12;
 const FOLD_CHARS = 1200;
@@ -87,8 +88,8 @@ function Remark({ number, text, about, title, picture, onOpen }: { number: numbe
 export function SentMessage({ content, calls = false, open, onToggle, whole }: { content: string; calls?: boolean; open: boolean; onToggle: () => void; whole?: boolean }) {
   const crew = useCrew();
   const { text, quotes, mentions, attachments, comments, notes } = useMemo(() => toDraft(calls ? linkCalls(content, true) : content), [content, calls, crew]);
-  const pictures = attachments.filter((file) => file.is_image);
-  const files = attachments.filter((file) => !file.is_image);
+  const previews = attachments.filter((file) => file.is_image || (file.mime_type !== FOLDER && MODEL_EXT_RE.test(file.path)));
+  const files = attachments.filter((file) => !previews.includes(file));
   // What people type is shown as typed, except code and pictures, which are unreadable that way.
   const isMarkdown = /^\s*(?:```|~~~)|!\[[^\]]*\]\([^)]+\)/m.test(text);
   const lines = text.split("\n");
@@ -150,7 +151,7 @@ export function SentMessage({ content, calls = false, open, onToggle, whole }: {
           ))}
         </div>
       )}
-      {pictures.length > 0 && <MarkdownView content={pictures.map((file) => `![${file.filename}](${file.path})`).join("\n\n")} />}
+      {previews.map((file) => <MediaFigure key={file.path} alt={file.filename} src={file.path} />)}
       {files.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {files.map((file) => (
