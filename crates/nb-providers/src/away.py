@@ -1,0 +1,675 @@
+"""What NB Code runs on a computer that works for it: keeps a copy of a chat's folder and starts the agent in it.
+
+NB Code sends this file there and calls `python3 away.py <job>`. Only Git and Python have to be there. What a job is about
+is one line of JSON, in base64 behind its name or as the first line it reads. Parts of files and a Git pack can follow.
+Its own computer runs `snapshot` too, so both look at files by the same rules.
+"""
+
+import base64
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from urllib.parse import urlsplit
+
+# For tests, where both computers are the same one.
+ROOT = os.environ.get("NB_AWAY_ROOT", "")
+HOME = os.path.expanduser("~/.nb-code")
+# NB Code makes the same commit from the same files, so an unchanged folder is known by its number.
+SNAPSHOT = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
+            for what, value in (("NAME", "NB Code"), ("EMAIL", "nb-code@localhost"), ("DATE", "946684800 +0000"))}
+GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "advice.addEmbeddedRepo=false"]
+TAIL = 4096
+
+
+class Problem(Exception):
+    pass
+
+
+def git(args, folder, index=None, data=None, ok=(0,), out=subprocess.PIPE, where=None):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", **(where or {})}
+    if args[0] == "commit-tree":
+        env.update(SNAPSHOT)
+    if index:
+        env["GIT_INDEX_FILE"] = index
+    given = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+    done = subprocess.run([*GIT, *args], cwd=folder, env=env, stdout=out, stderr=subprocess.PIPE, **given)
+    if done.returncode not in ok:
+        raise Problem(f"git {args[0]}: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def line(args, folder, **more):
+    return git(args, folder, **more).decode().strip()
+
+
+def rows(args, folder, **more):
+    return [row for row in git([*args, "-z"], folder, **more).split(b"\0") if row]
+
+
+def read(path):
+    try:
+        with open(path) as file:
+            return json.load(file)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def write(path, text):
+    """All of it or nothing, also when the computer goes off."""
+    with open(path + ".new", "w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(path + ".new", path)
+
+
+def remove(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
+@contextlib.contextmanager
+def alone(name):
+    """Nothing that waits for the connection happens in here, so whoever comes next gets their turn."""
+    os.makedirs(os.path.join(HOME, "locks"), exist_ok=True)
+    with open(os.path.join(HOME, "locks", name), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def make_folder(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+    except PermissionError:
+        if ROOT:
+            # The person's own computer, where it isn't for NB Code to become somebody else.
+            raise
+        # Folders have the same path as at home, which can start with one that only root can make.
+        there = path
+        while not os.path.isdir(os.path.dirname(there)):
+            there = os.path.dirname(there)
+        subprocess.run(["sudo", "-n", "mkdir", there], check=True)
+        subprocess.run(["sudo", "-n", "chown", f"{os.getuid()}:{os.getgid()}", there], check=True)
+        os.makedirs(path, exist_ok=True)
+
+
+def is_text(name):
+    """Whether every computer can have a file of this name."""
+    try:
+        return bool(name.decode())
+    except UnicodeDecodeError:
+        return False
+
+
+def is_file(path):
+    return os.path.islink(path) or (os.path.isfile(path) and os.access(path, os.R_OK))
+
+
+def is_repository(path):
+    return os.path.lexists(os.path.join(path, b".git"))
+
+
+def is_other_copy(path):
+    """Whether it is one more folder of the project it is in, made with `git worktree`."""
+    with contextlib.suppress(OSError), open(os.path.join(path, b".git"), "rb") as link:
+        return os.path.basename(os.path.dirname(link.read(TAIL).strip())) == b"worktrees"
+    return False
+
+
+def files_in(root, place):
+    """The files of a repository inside the project. Its history stays where it is."""
+    found = []
+    for name in set(rows(["ls-files", "-c", "-o", "--exclude-standard"], os.path.join(root, place), ok=(0, 128))):
+        name = os.path.join(place, name.rstrip(b"/"))
+        path = os.path.join(root, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            if is_repository(path) and not is_other_copy(path):
+                found += files_in(root, name)
+        elif is_text(name) and is_file(path):
+            found.append(name)
+    return found
+
+
+def entries(folder, index, where):
+    """The names in an index, each with whether another repository is there."""
+    return {row.split(b"\t", 1)[1]: row.startswith(b"160000") for row in rows(["ls-files", "-s"], folder, index=index, where=where)}
+
+
+def covering(names):
+    """Tells whether a name is one of `names` or in a folder that is, which ends with a slash there."""
+    files, folders = set(names), tuple(name for name in names if name.endswith(b"/"))
+    return lambda name: name in files or name.startswith(folders)
+
+
+def ignored(folder, names):
+    """Those that Git is told to ignore. It doesn't look into other repositories, so for theirs it is asked by name."""
+    if not names:
+        return set()
+    asked = git(["check-ignore", "--no-index", "-z", "--stdin"], folder, data=b"\0".join(names) + b"\0", ok=(0, 1))
+    return set(asked.split(b"\0")) - {b""}
+
+
+def twins(names):
+    """Names that are the same as another one here except for how their accents are written. A Mac takes both for one file."""
+    odd = [name.decode() for name in names if not name.isascii() and is_text(name)]
+    others = {unicodedata.normalize("NFC", name) for name in odd if not unicodedata.is_normalized("NFC", name)}
+    return [name.encode() for name in odd if name in others]
+
+
+def snapshot(folder, index, where=None, apart=None):
+    """Puts the files as they are now into `index` and returns them as a tree.
+
+    An index from an earlier time knows the files both sides have. They stay in it when Git is told to ignore them, because
+    otherwise they would count as deleted, and the other side would lose them. At home, where `apart` is given, those are
+    the person's own from then on. The files in `apart` are too. `own` gets the names of what is left out for that.
+    """
+    root, is_home, own = os.fsencode(folder), apart is not None, set()
+    first = os.path.join(folder, line(["rev-parse", "--git-path", "index"], folder, where=where))
+    has_real = os.path.isfile(first) and os.path.getsize(first) > 0
+    if has_real and not os.path.exists(index):
+        # With its time: Git only compares the content of files that are as new as the index.
+        shutil.copy2(first, index)
+    # Exit code 1: some files could not be read, or a repository in there has no commit yet.
+    git(["add", "--all", "--ignore-errors", "--", "."], folder, index, ok=(0, 1), where=where)
+    now = entries(folder, index, where)
+    left = rows(["ls-files", "-o", "--exclude-standard"], folder, index=index, where=where)
+    inside = [name for name, is_other in now.items() if is_other] + [name[:-1] for name in left if name.endswith(b"/")]
+    is_apart = covering([os.fsencode(name) for name in apart or ()])
+    out, more = [name for name in now if not is_text(name) or is_apart(name)], []
+    for name in inside:
+        path = os.path.join(root, name)
+        if is_other_copy(path):
+            out.append(name)
+        elif is_repository(path):
+            out.append(name)
+            more += files_in(root, name)
+    real = entries(folder, None, where) if has_real else {}
+    if is_home:
+        own = {*ignored(folder, more), *rows(["ls-files", "-c", "-i", "--exclude-standard"], folder, index=index)} - real.keys()
+        more = [name for name in more if name not in own and not is_apart(name)]
+        out += [*own, *twins(now)]
+    if has_real:
+        # Added with force although Git ignores them. The same name in other letters is the same file on some computers.
+        forced = [name for name, is_other in real.items()
+                  if not (is_other or name in now or is_apart(name))
+                  and is_text(name) and is_file(os.path.join(root, name))]
+        known = {name.decode(errors="replace").casefold() for name in now} if forced else ()
+        more += [name for name in forced if name.decode().casefold() not in known]
+    for how, names in (("--force-remove", out), ("--add", more)):
+        if names:
+            git(["update-index", how, "-z", "--stdin"], folder, index, b"\0".join(names) + b"\0", where=where)
+    tree = line(["write-tree"], folder, index=index, where=where)
+    return tree, [name.decode() for name in own if is_text(name)]
+
+
+def snapshot_at_home(job):
+    """`kept` is the index of the last time, and `index` the one to fill."""
+    for kept in (job["kept"], None):
+        if kept and os.path.exists(kept):
+            shutil.copy2(kept, job["index"])
+        try:
+            tree, own = snapshot(job["folder"], job["index"], apart=job["apart"])
+            return {"tree": tree, "own": own}
+        except Problem:
+            if not kept:
+                raise
+            # It may be broken. One can be made from nothing, it just takes longer.
+            remove(job["index"])
+            remove(job["index"] + ".lock")
+
+
+class Chat:
+    """The folder of one chat here, and what NB Code keeps about it.
+
+    An agent may do what it wants with `.git` in there, so this finds its way without it.
+    """
+
+    def __init__(self, job):
+        self.id, self.folder = job["chat"], ROOT + job["folder"]
+        self.store = os.path.join(HOME, "projects", job["project"] + ".git")
+        self.gitdir = os.path.join(self.store, "worktrees", self.id)
+        self.where = {"GIT_DIR": self.gitdir, "GIT_WORK_TREE": self.folder}
+        self.own = os.path.join(HOME, "folders", self.id)
+        self.index = os.path.join(self.own, "index")
+        self.doing, self.given = os.path.join(self.own, "doing.json"), os.path.join(self.own, "given.json")
+        os.makedirs(self.own, exist_ok=True)
+
+    def make_gitdir(self, about):
+        if os.path.isfile(os.path.join(self.gitdir, "HEAD")):
+            return
+        # Git makes it beside the folder, because it wants an empty one.
+        aside = os.path.join(self.own, self.id)
+        for old in (self.gitdir, aside):
+            shutil.rmtree(old, ignore_errors=True)
+        git(["worktree", "add", "-f", "--no-checkout", "--detach", aside, about["head"]], self.store)
+        link = os.path.join(self.folder, ".git")
+        write(os.path.join(self.gitdir, "gitdir"), link + "\n")
+        if not os.path.isdir(link):
+            write(link, f"gitdir: {self.gitdir}\n")
+        shutil.rmtree(aside, ignore_errors=True)
+        self.point(about)
+
+    def point(self, about):
+        """Makes `head` the last commit on `branch`, or without one."""
+        remove(os.path.join(self.gitdir, "index.lock"))
+        git(["read-tree", about["head"]], self.folder, where=self.where)
+        git(["update-index", "-q", "--refresh"], self.folder, ok=(0, 1), where=self.where)
+        if about["branch"]:
+            git(["update-ref", "refs/heads/" + about["branch"], about["head"]], self.store)
+            git(["symbolic-ref", "HEAD", "refs/heads/" + about["branch"]], self.folder, where=self.where)
+        else:
+            git(["update-ref", "--no-deref", "HEAD", about["head"]], self.folder, where=self.where)
+
+    def begin(self, about):
+        """Makes the folder what `about` says. From here on that happens even when this program is ended."""
+        write(self.doing, json.dumps(about))
+        self.finish()
+
+    def finish(self):
+        """Goes on with what was begun. It can be cut off anywhere, and is done again then."""
+        about = read(self.doing)
+        if not about:
+            return
+        make_folder(self.folder)
+        if about["fresh"]:
+            remove(self.index)
+            shutil.rmtree(self.gitdir, ignore_errors=True)
+        self.make_gitdir(about)
+        remove(self.index + ".lock")
+        git(["read-tree", "--reset", "-u", about["commit"]], self.folder, self.index, where=self.where)
+        # A branch that another agent is on is its own. What it did there is only in this one.
+        others = self.checked_out(lambda place: place != self.id)
+        for name, commit in about["refs"].items():
+            if name not in others:
+                git(["update-ref", name, commit], self.store)
+        if about["moves"]:
+            self.point(about)
+        write(self.given, json.dumps(about))
+        remove(self.doing)
+
+    def look(self):
+        """What the folder is like now, or `None` when it isn't there."""
+        self.finish()
+        given = read(self.given)
+        if not given or not os.path.isdir(self.folder):
+            return None
+        self.make_gitdir(given)
+        remove(self.index + ".lock")
+        try:
+            tree, _ = snapshot(self.folder, self.index, self.where)
+        except Problem:
+            # Such as after `git gc --prune=now`, which deletes what only this index still names.
+            remove(self.index)
+            remove(self.index + ".lock")
+            tree, _ = snapshot(self.folder, self.index, self.where)
+        head = line(["rev-parse", "-q", "--verify", "HEAD^{commit}"], self.folder, ok=(0, 1, 128), where=self.where) or given["head"]
+        commit = line(["commit-tree", tree, "-p", head, "-m", "NB Code"], self.folder, where=self.where)
+        branch = line(["symbolic-ref", "-q", "--short", "HEAD"], self.folder, ok=(0, 1), where=self.where)
+        return {"commit": commit, "head": head, "branch": branch, "given": given["commit"]}
+
+    def checked_out(self, which):
+        """The branches that folders of the project are on, of those whose name is `which`."""
+        used = set()
+        for place in filter(which, os.listdir(os.path.join(self.store, "worktrees"))):
+            with contextlib.suppress(OSError), open(os.path.join(self.store, "worktrees", place, "HEAD")) as head:
+                used.add(head.read().strip().replace("ref: ", "", 1))
+        return used
+
+    def refs(self, known):
+        """Branches and tags that aren't as NB Code knows them. The branch a chat is on comes with that chat, but agents
+        also make folders of their own."""
+        used = self.checked_out(set(os.listdir(os.path.join(HOME, "folders"))).__contains__)
+        listed = git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"], self.store)
+        found = dict(row.rsplit(" ", 1) for row in listed.decode(errors="replace").splitlines())
+        return {name: commit for name, commit in found.items() if known.get(name) != commit and name not in used}
+
+    def stashes(self):
+        return git(["log", "-g", "--format=%H", "refs/stash", "--"], self.store, ok=(0, 128)).decode().split()
+
+
+def commits_of(store, ids):
+    """Those that are there."""
+    asked = "".join(it + "\n" for it in ids).encode()
+    answer = git(["cat-file", "--batch-check=%(objecttype) %(objectname)"], store, data=asked).decode() if ids else ""
+    return [row.split()[1] for row in answer.splitlines() if row.startswith("commit ")]
+
+
+def cut_off(store):
+    try:
+        with open(os.path.join(store, "shallow")) as listed:
+            return listed.read().split()
+    except FileNotFoundError:
+        return []
+
+
+def notes_of(session):
+    """The files in which Claude Code keeps a conversation, with the length of each and what its end looks like."""
+    found = {}
+    if not session or not session.get("id"):
+        return found
+    projects = os.path.join(ROOT + session["home"], "projects")
+    for folder in sorted(os.listdir(projects)) if os.path.isdir(projects) else []:
+        log = os.path.join(projects, folder, session["id"] + ".jsonl")
+        if not os.path.isfile(log):
+            continue
+        files = [log]
+        for place, _, names in os.walk(log[: -len(".jsonl")]):
+            files += [os.path.join(place, name) for name in names]
+        for path in files[:5000]:
+            if os.path.isfile(path) and not os.path.islink(path):
+                size = os.path.getsize(path)
+                found[os.path.relpath(path, ROOT + session["home"])] = [size, end_of(path, size)]
+        break
+    return found
+
+
+def end_of(path, size):
+    with open(path, "rb") as file:
+        file.seek(max(0, size - TAIL))
+        return hashlib.sha256(file.read(min(size, TAIL))).hexdigest()
+
+
+def parts_for(session, mine):
+    """What NB Code lacks. `have` is what is at home, and `both` what was the same on both sides the last time."""
+    home, have, both, parts = ROOT + session["home"], session["have"], session["both"], []
+    for path, (size, end) in mine.items():
+        theirs, last = have.get(path), both.get(path)
+        if theirs == [size, end]:
+            continue
+        # Notes grow, so mostly it is what came after the end of the ones at home.
+        if theirs and theirs[0] < size and end_of(os.path.join(home, path), theirs[0]) == theirs[1]:
+            start = theirs[0]
+        elif [size, end] != last and (theirs is None or theirs == last):
+            start = 0
+        else:
+            # They went on at home, and that is what counts.
+            continue
+        parts.append({"path": path, "from": start, "bytes": size - start})
+    return parts
+
+
+def put_part(path, start, source, size):
+    make_folder(os.path.dirname(path))
+    if start:
+        with open(path, "r+b") as file:
+            file.seek(start)
+            copy(source, file, size)
+            file.truncate()
+        return
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as file:
+        copy(source, file, size)
+    os.replace(file.name, path)
+
+
+def copy(source, target, size):
+    while size:
+        piece = source.read(min(size, 1 << 20))
+        if not piece:
+            raise Problem("the connection ended too early")
+        target.write(piece)
+        size -= len(piece)
+
+
+def hello(_):
+    """Whether everything an agent needs is there."""
+    url = urlsplit(os.environ.get("ANTHROPIC_BASE_URL", ""))
+    reached = None
+    if url.hostname:
+        try:
+            socket.create_connection((url.hostname, url.port or 443), 5).close()
+            reached = True
+        except OSError:
+            reached = False
+    return {"git": shutil.which("git"), "home": os.path.expanduser("~"), "models": reached, "cores": os.cpu_count(),
+            "system": os.uname().sysname}
+
+
+def take(_):
+    """Gives NB Code the files as they are now, with what the agent committed and what it said."""
+    job = json.loads(sys.stdin.buffer.readline())
+    chat, said, pack = Chat(job), {"there": False, "known": [], "cut": [], "refs": {}, "stashes": []}, None
+    # After a reply its agent has to be gone, or what it still does would be missed.
+    seat = take_seat(chat.id, None) if job["last"] else None
+    if os.path.isdir(chat.store):
+        with alone("chat-" + chat.id):
+            said["known"], said["cut"] = commits_of(chat.store, job["known"]), cut_off(chat.store)
+            now = chat.look()
+            if now:
+                said.update(now, there=True, refs=chat.refs(job["refs"]), stashes=chat.stashes())
+                new = [it for it in (now["commit"], *said["refs"].values(), *said["stashes"]) if it not in said["known"]]
+                if new:
+                    pack = tempfile.TemporaryFile(dir=HOME)
+                    wanted = "\n".join([*new, "--not", *said["known"]]) + "\n"
+                    git(["pack-objects", "--revs", "--thin", "--stdout", "-q"], chat.store, data=wanted.encode(), out=pack)
+    session = job.get("session")
+    said["notes"] = notes_of(session)
+    said["parts"] = parts_for(session, said["notes"]) if session else []
+    if seat:
+        seat.close()
+    out = sys.stdout.buffer
+    out.write(json.dumps(said).encode() + b"\n")
+    for part in said["parts"]:
+        with open(os.path.join(ROOT + session["home"], part["path"]), "rb") as file:
+            file.seek(part["from"])
+            copy(file, out, part["bytes"])
+    if pack:
+        pack.seek(0)
+        shutil.copyfileobj(pack, out)
+    out.flush()
+
+
+def give(_):
+    """Makes the folder here the same as the one at home."""
+    source = sys.stdin.buffer
+    job = json.loads(source.readline())
+    chat, store = Chat(job), None
+    with tempfile.TemporaryFile(dir=HOME) as letter:
+        # Nothing is touched before all of it is here.
+        shutil.copyfileobj(source, letter)
+        files = sum(part["bytes"] for part in job["parts"])
+        if letter.tell() < files or (job["pack"] and letter.tell() == files):
+            raise Problem("the connection ended too early")
+        with alone("project-" + job["project"]):
+            store = chat.store
+            if not os.path.isdir(store):
+                os.makedirs(os.path.dirname(store), exist_ok=True)
+                shutil.rmtree(store + ".new", ignore_errors=True)
+                git(["init", "-q", "--bare", store + ".new"], HOME)
+                # The machine is gone before old snapshots take up room.
+                git(["config", "gc.auto", "0"], store + ".new")
+                os.replace(store + ".new", store)
+            for name, value in job["settings"].items():
+                git(["config", name, value], store)
+            os.makedirs(os.path.join(store, "info"), exist_ok=True)
+            write(os.path.join(store, "info", "exclude"), job["ignored"])
+            if job["pack"]:
+                letter.seek(files)
+                unpacked = subprocess.run([*GIT, "index-pack", "--stdin", "--fix-thin"], cwd=store, stdin=letter,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                if unpacked.returncode:
+                    raise Problem("git index-pack: " + unpacked.stderr.decode(errors="replace").strip())
+            cut = sorted({*cut_off(store), *job["cut"]})
+            if cut:
+                write(os.path.join(store, "shallow"), "".join(it + "\n" for it in cut))
+        with alone("chat-" + chat.id):
+            if job["commit"]:
+                now = chat.look()
+                if (now and now["commit"]) != job["expected"]:
+                    return {"changed": True}
+                about = {name: job[name] for name in ("commit", "head", "branch", "refs")}
+                moves = not now or (now["head"], now["branch"]) != (job["head"], job["branch"])
+                chat.begin({**about, "fresh": not now, "moves": moves})
+            letter.seek(0)
+            for part in job["parts"]:
+                put_part(ROOT + part["path"], part["from"], letter, part["bytes"])
+    return {"done": True}
+
+
+def forget(_):
+    """Takes away what a chat had on the person's own computer. NB Code has all of it by then."""
+    chat = Chat(json.loads(sys.stdin.buffer.readline()))
+    if not ROOT:
+        raise Problem("only a rented machine has the folder where it is at home")
+    take_seat(chat.id, None).close()
+    for path in (chat.folder, chat.own, chat.gitdir):
+        shutil.rmtree(path, ignore_errors=True)
+    remove(os.path.join(HOME, "seats", chat.id))
+    used = os.path.join(chat.store, "worktrees")
+    if not (os.path.isdir(used) and os.listdir(used)):
+        shutil.rmtree(chat.store, ignore_errors=True)
+
+
+def tree_of(root):
+    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE).stdout.decode()
+    pairs = [tuple(map(int, row.split())) for row in listed.splitlines() if len(row.split()) == 2]
+    found = [root]
+    for pid in found:
+        found += [child for child, parent in pairs if parent == pid and child not in found]
+    return found
+
+
+def end():
+    """Ends everything this program started. It first gets a moment to save what it has."""
+    everything = tree_of(os.getpid())[1:]
+    for name, patience in ((signal.SIGTERM, 5), (signal.SIGKILL, 0)):
+        for pid in everything:
+            with contextlib.suppress(OSError):
+                os.kill(pid, name)
+        until = time.time() + patience
+        while time.time() < until and any(map(is_there, everything)):
+            time.sleep(0.05)
+
+
+def wait_for(agent):
+    """Waits for the agent. Whatever else ends below this program meanwhile is let go: until its parent has heard of it, an
+    ended program still looks as if it were there, and the agent would wait for one that it has stopped."""
+    while hasattr(os, "waitid"):
+        ended = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT).si_pid
+        if ended == agent.pid:
+            break
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(ended, 0)
+    return agent.wait()
+
+
+def is_there(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # One that has ended counts as there until its parent has heard of it.
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE).stdout.strip()
+    return bool(state) and not state.startswith(b"Z")
+
+
+def take_seat(name, pid):
+    """One agent works in a folder at a time. An earlier one whose connection was lost has to leave first."""
+    os.makedirs(os.path.join(HOME, "seats"), exist_ok=True)
+    seat = open(os.path.join(HOME, "seats", name), "a+")
+    until = time.time() + 60
+    while True:
+        try:
+            fcntl.flock(seat, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() > until:
+                raise Problem("another agent is still at work in this folder")
+            seat.seek(0)
+            earlier = seat.read().strip()
+            if earlier:
+                with contextlib.suppress(OSError):
+                    os.kill(int(earlier), signal.SIGTERM)
+            time.sleep(0.2)
+    seat.seek(0)
+    seat.truncate()
+    # Only an agent can be asked to leave.
+    seat.write(str(pid or ""))
+    seat.flush()
+    return seat
+
+
+def run(job):
+    """Runs the agent. It ends together with the connection, because nobody could hear or stop it after that."""
+    env = {**os.environ, **job["env"]}
+    if "CLAUDE_CONFIG_DIR" in job["env"]:
+        env["CLAUDE_CONFIG_DIR"] = ROOT + job["env"]["CLAUDE_CONFIG_DIR"]
+        make_folder(env["CLAUDE_CONFIG_DIR"])
+    seat = take_seat(job["name"], os.getpid())
+    if shutil.which("tmux") and not ROOT:
+        # Whoever stops machines without work takes one with an open terminal session as busy. An agent that waits for
+        # an answer looks like no work.
+        still_here = f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 15; done"
+        subprocess.run(["tmux", "new-session", "-d", "-s", "nb-" + job["name"], still_here], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with contextlib.suppress(AttributeError):
+        # PR_SET_CHILD_SUBREAPER: what the agent started stays below this program when the agent ends first.
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+    agent = subprocess.Popen(job["args"], cwd=ROOT + job["folder"], env=env, start_new_session=True)
+    ending = []
+
+    def leave(*_):
+        # Once: a second signal would cut short what they do about the first one.
+        if not ending:
+            ending.append(threading.Thread(target=end))
+            ending[0].start()
+
+    def is_unheard(patience=0):
+        """Whether nobody reads any more what the agent prints."""
+        listener = select.poll()
+        listener.register(1, 0)
+        return bool(listener.poll(patience))
+
+    def watch():
+        while not is_unheard(1000):
+            pass
+        leave()
+
+    signal.signal(signal.SIGTERM, leave)
+    signal.signal(signal.SIGHUP, leave)
+    threading.Thread(target=watch, daemon=True).start()
+    code = wait_for(agent)
+    # The agent itself can notice first that the connection is gone.
+    if not ending and (code < 0 or is_unheard()):
+        leave()
+    # What it started can still be saving something.
+    for one in ending:
+        one.join()
+    seat.close()
+    sys.stdout = None
+    os._exit(code if code >= 0 else 128 - code)
+
+
+def main():
+    about = json.loads(base64.b64decode(sys.argv[2])) if len(sys.argv) > 2 else None
+    # Git would look at these instead of the folder it is called for.
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        os.environ.pop(name, None)
+    # The sandbox hides this folder from what happens at home, which doesn't need it.
+    if sys.argv[1] != "snapshot":
+        os.makedirs(HOME, exist_ok=True)
+    try:
+        # At home the names of files come along, which can be too many for an argument.
+        about = json.load(sys.stdin) if sys.argv[1] == "snapshot" else about
+        said = {"hello": hello, "take": take, "give": give, "run": run, "forget": forget,
+                "snapshot": snapshot_at_home}[sys.argv[1]](about)
+    except (Problem, OSError, subprocess.CalledProcessError) as problem:
+        sys.exit(f"{problem}")
+    if said is not None:
+        print(json.dumps(said))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <!-- An update lets this app start the daemon, see `start_for_update`. -->
+  <key>NBStartsDaemon</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>NB Code connects to models and other computers on your own network.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>NB Code lets terminals, tools, and coding agents interact with macOS apps such as Finder and browsers.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>NB Code accesses project files on your Desktop when you open or run agents in those workspaces.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>NB Code accesses project files in your Documents folder when you open or run agents in those workspaces.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>NB Code accesses downloaded assets and project files when you reference them in chats or workspaces.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>NB Code accesses workspaces and project repositories stored on external and secondary drives.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>NB Code captures windows and screenshots for visual QA and preview workflows.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>NB Code uses the microphone when you invoke voice or local audio model tools.</string>
+</dict>
+</plist>

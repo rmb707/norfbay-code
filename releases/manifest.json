@@ -1,0 +1,1095 @@
+{
+  "schema_version": 1,
+  "product": "NB Code",
+  "repo": "rmb707/norfbay-code",
+  "latest": {
+    "stable": "0.15.6",
+    "beta": "0.15.6"
+  },
+  "releases": [
+    {
+      "version": "0.15.6",
+      "released_at": "2026-12-25",
+      "channel": "stable",
+      "headline": "Long chats make room by themselves",
+      "summary": "A chat that gets full is compacted after a reply, also while it waits for something in the background. Copies of other people's code always run in the sandbox.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Automatic compacting",
+          "summary": "After a reply, NB Code compacts a chat that is 80% full. Commands it left running go on. Under Settings, Behavior you turn this off or pick another share."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Compact whenever you like",
+          "summary": "*Compact now* no longer says no while something runs in the background. It waits for its turn, and you can take it back."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Other people's code always runs in the sandbox",
+          "summary": "In a copy of someone's pull request, agents, helpers and project commands can write only there, also when the sandbox is off for the project. This works on macOS, and on Linux with `bubblewrap`."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Integrations in one place",
+          "summary": "GitHub, GitLab, Linear, Jira, Slack and your connectors share one page and a menu in the chat box. Sign in to GitHub with a code. Slack needs no public address any more, and agents can work with Linear issues and the Slack channels you allow. These were tested against stand-ins so far, so please tell us what doesn't work."
+        },
+        {
+          "badge": "NEW",
+          "title": "A new look for dictation",
+          "summary": "Light rises with your voice while you speak, and your words form out of it."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Your subscriptions at a glance",
+          "summary": "The usage panel at the bottom left opens to show each account, what is left and when it starts again."
+        },
+        {
+          "badge": "FIX",
+          "title": "Your own network after an update",
+          "summary": "On macOS, agents could no longer reach other devices in your network once NB Code had been updated, although you had allowed it. Now they can."
+        }
+      ]
+    },
+    {
+      "version": "0.15.5",
+      "released_at": "2026-12-25",
+      "channel": "stable",
+      "headline": "Open to everyone",
+      "summary": "NB Code is open source, with a download for the Mac that is signed and checked by Apple. A chat can lead a whole project, agents can work in a sandbox or a container, and what you stop stays stopped.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Lead a whole project",
+          "summary": "Any chat can be the Master of a project. One panel shows all its chats and helpers, and you message or stop them together. When a subscription is used up, the work waits for it and goes on by itself, or on another one if you choose that."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Stopped means stopped",
+          "summary": "A chat you stop stays stopped, with its helpers and background work, also after a restart. What other agents send it waits until you write again."
+        },
+        {
+          "badge": "FIX",
+          "title": "A Master can act with every agent",
+          "summary": "With Gemini, Codex, Cursor, Grok or Muse, the Master of a project was locked as if it could only plan. It now may do what the project allows."
+        },
+        {
+          "badge": "NEW",
+          "title": "Dictate in English with Riku",
+          "summary": "Speak instead of typing. NB Code comes with Riku, NorfBay's own speech model: a 58 MB download when you first dictate, and no recording leaves your computer."
+        },
+        {
+          "badge": "NEW",
+          "title": "A sandbox for agents",
+          "summary": "In the sandbox an agent writes only in its project and can't read your keys. Git, language servers and project commands that NB Code starts there run in it too. Turn it on for a project or a chat. It works on macOS and on Linux with `bubblewrap`, not on Windows yet. `git push` over SSH, `gh` and `xcodebuild` don't work inside it, but NB Code's own pull request button does.",
+          "action_section": "sandbox"
+        },
+        {
+          "badge": "NEW",
+          "title": "Other people's code stays apart",
+          "summary": "Open someone's pull request in its own copy. NB Code asks before it runs anything of theirs, and merges their work only when you tick it."
+        },
+        {
+          "badge": "NEW",
+          "title": "Work in a container or over SSH",
+          "summary": "A chat can work in a Docker container, set up by the project's `devcontainer.json` after your yes, or on another computer of yours. Projects with submodules, or sparse, shallow or partial clones, can't use a container yet, and neither can Windows."
+        },
+        {
+          "badge": "NEW",
+          "title": "GitLab, Linear and Slack",
+          "summary": "See issues and merge requests in the app, mention them with `#`, and give one to an agent in its own copy. People you choose can start a chat by messaging your Slack bot. Everything is off until you connect it under Integrations. These are new and were tested against stand-ins so far, so please tell us what doesn't work."
+        },
+        {
+          "badge": "NEW",
+          "title": "Agents can use your Windows PCs",
+          "summary": "NB Code Screen lets an agent see and use a Windows PC of yours. List the PC, allow SSH to it and click *Set up* in the Browser panel. It opens no port in your network, and agents can't use the PC while you do or while it is locked."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Signing in works better",
+          "summary": "Websites can use a new passkey the moment they have it. A tab that never answers is replaced by another one. What an agent does in a signed-in page can no longer reach your other accounts unseen."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Your answer always counts",
+          "summary": "A yes or no that you give while a reply is still ending is no longer lost, and after a no nothing stays open. Messages that waited behind the question go out then too."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Keys stay out of chats",
+          "summary": "Agents, helpers and reviews no longer see any part of a private key and can't write over one. Passwords given to `curl` leave saved text in every form, also over several lines."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Nothing you wrote is lost",
+          "summary": "Undo and discard read every file again before they delete anything. Retry sends the same message with its files, and a task that couldn't be sent stays as a draft."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Safer on Windows",
+          "summary": "Files in copies of pull requests can't contact other computers or write outside of the copy. Search also finds text in UTF-16 files."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "One new NB",
+          "summary": "A cleaner NB everywhere: app, browser tab, phone and menu bar."
+        }
+      ]
+    },
+    {
+      "version": "0.15.0",
+      "released_at": "2026-12-24",
+      "channel": "stable",
+      "headline": "Faster, and it plans first",
+      "summary": "Much less work for your computer while many agents are at work. It plans before it builds, reviews changes, remembers what you tell it and knows your code.",
+      "highlights": [
+        {
+          "badge": "IMPROVED",
+          "title": "Much faster with many agents",
+          "summary": "NB Code uses far less data and processor time while helpers work, also on a phone or another computer. Many worktrees or large untracked files no longer slow down the sidebar and checkpoints. Opening Usage no longer holds up your chats, and deleting a chat is done at once."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "It only calls when you are needed",
+          "summary": "Chats that only check in no longer show under *Needs you*. You are called for an answer to your own message, a decision or a finished result. What an agent reports in between counts as running."
+        },
+        {
+          "badge": "NEW",
+          "title": "Set up with one click",
+          "summary": "Setup installs agents and signs in to them, in a terminal right there. You can add a second Claude or Codex account, or your own server with an address and a key.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "You allow each device once",
+          "summary": "A phone, tablet or computer gets in after you scan the code or answer the question on your computer. Remove it in Settings and it is cut off at once. Devices you already use ask once too: choose Allow on your computer if both show the same number. In another browser on the computer itself, one click on *Open NB Code* is enough.",
+          "action_section": "phone"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Only what you let in",
+          "summary": "Other programs and containers on your computer can no longer use NB Code by themselves. A program that uses NB Code at `http://127.0.0.1:7337/api/mcp` now has to send the header `X-NB-Key` with the key from `~/.nb-code/access-key.json`. Programs that start `nbd mcp-stdio` need no change, only a restart."
+        },
+        {
+          "badge": "NEW",
+          "title": "Plan first, then build",
+          "summary": "Press ⇧Tab and the agent only reads and writes a plan. Edit, reorder or drop steps, then choose *Approve & build*. The plan shows which steps are done while the agent works."
+        },
+        {
+          "badge": "NEW",
+          "title": "Reviews by a model",
+          "summary": "A model reviews your changes, a branch or a pull request and shows what it found next to the lines. Ask for a fix, dismiss a finding or post it. Turn on *Review the changes first* to have each pull request reviewed before it opens. Pull requests from others go only to models that can't use tools while they read."
+        },
+        {
+          "badge": "NEW",
+          "title": "Finds its way in your code",
+          "summary": "Agents find definitions and uses without reading every file. With the language servers you have installed, you see errors and warnings while you edit. A map shows which files use which."
+        },
+        {
+          "badge": "NEW",
+          "title": "Remembers what you tell it",
+          "summary": "Tell it something once with `/remember`, and every new chat in that project knows it. When you correct an agent, NB Code asks whether to remember that. Rules in `.nb/rules`, Cursor rules, `AGENTS.md`, `CLAUDE.md` and Copilot instructions reach every agent, for the files they are meant for."
+        },
+        {
+          "badge": "NEW",
+          "title": "Jira and GitHub Copilot",
+          "summary": "Read, create and move Jira issues, and mention one in a message to give the agent its details. GitHub Copilot is built in, with your custom agents, commands and history."
+        },
+        {
+          "badge": "NEW",
+          "title": "Connectors with one click",
+          "summary": "Add popular connectors from a list. You see what each one starts, or where it connects, before you add it."
+        },
+        {
+          "badge": "NEW",
+          "title": "From scripts and editors",
+          "summary": "`nb run` gives an agent a job from a script, and its exit code says how it ended. Open a file at the right line in VS Code, Cursor, Zed, IntelliJ IDEA or Xcode. The VS Code companion sends code and problems to a thread."
+        },
+        {
+          "badge": "NEW",
+          "title": "What is left, everywhere",
+          "summary": "See what is left of each subscription and balance, with reset times, in the model picker, the message box and the sidebar. Weekly limits no longer mix their histories, and a nearly fresh week no longer warns that it runs out.",
+          "action_section": "usage"
+        },
+        {
+          "badge": "NEW",
+          "title": "For companies",
+          "summary": "A company can ask for its own sign-in (OpenID Connect) before NB Code opens, and keep an activity log of who did what. The log holds actions, not what was written."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Let models race",
+          "summary": "Give one job to up to four models and compare time, cost, changes and your own check. Choose one to merge it. The other copies are deleted, and *Undo* brings them back. *Compare models* is in the `+` menu, or type `/compare`."
+        },
+        {
+          "badge": "NEW",
+          "title": "Delete a project",
+          "summary": "A project's menu now has *Delete project…*. Remove it only from NB Code, or move its folder to the Trash too. It first says what is nowhere else, such as commits you never pushed."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Muse works with a group",
+          "summary": "When Muse starts a group of agents, the thread stays open until they are done and shows what they found."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "A calmer message box",
+          "summary": "There is one round button at a time: Stop while the box is empty, Send once you write. The arrow beside it has the other ways to send, and Stop."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "T3 Code is no longer needed",
+          "summary": "If you came from T3 Code, NB Code takes over your servers, keys and connectors once and then never looks there again."
+        }
+      ]
+    },
+    {
+      "version": "0.13.0",
+      "released_at": "2026-12-24",
+      "channel": "stable",
+      "headline": "One chat leads the work",
+      "summary": "In the new mode Master you talk to one thread. It opens others for the work, hears from them by itself and tells you what matters. The context meter now counts to the point where your agent really sums up, sign-ins last, every subscription of a hub is shown, and a thread can work on a rented machine.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "One chat for the whole job",
+          "summary": "Choose Master below the message box. The threads it opens stand under it in the list and in a panel at the top right: who needs you, who works, who is done. Their questions come up in its message box. The eye shows its own work."
+        },
+        {
+          "badge": "FIX",
+          "title": "Context you can trust",
+          "summary": "The meter counts to where the agent sums up older messages, not to the full size of the model. While it does that, the thread says “Summing up older messages…”. “Compact now” shortens Claude's own session, too."
+        },
+        {
+          "badge": "NEW",
+          "title": "Too long is no longer the end",
+          "summary": "When a model refuses a conversation because it got too long, NB Code sums up the older part and the work goes on, also in a goal and also when NB Code was closed in between."
+        },
+        {
+          "badge": "FIX",
+          "title": "Sign-ins last",
+          "summary": "All your agents now use one Chrome for each account, so a website no longer signs you out because two of them had different cookies. What sites remember is kept when NB Code closes.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "NEW",
+          "title": "Every subscription of a hub",
+          "summary": "A hub now lists all its accounts, with how much each has left of every limit and when it comes back.",
+          "action_section": "usage"
+        },
+        {
+          "badge": "NEW",
+          "title": "Threads on a rented machine",
+          "summary": "Pick Boat above the message box, and the agent works on a Linux machine instead of your computer. Your changes stay the same on both sides. If the connection drops or the machine stops, the thread goes on by itself. Your computer has to stay on."
+        },
+        {
+          "badge": "FIX",
+          "title": "What you read stays in place",
+          "summary": "New replies no longer move the list of threads or the messages you are reading further up. A pinned thread you drag shows its new place at once."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Stop stays where Send was",
+          "summary": "While an agent works, Stop takes the place of Send, and the other buttons come out to its left. A message from another thread shows who sent it."
+        },
+        {
+          "badge": "NEW",
+          "title": "Read Word files",
+          "summary": "Word files open in NB Code with their headings, tables and pictures. PDFs zoom with the same keys as text."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Your dev server beside the thread",
+          "summary": "A click on an address like `localhost:3000`, in the terminal or in an answer, opens it in the built-in browser. With `⌘` it opens in your own."
+        }
+      ]
+    },
+    {
+      "version": "0.12.0",
+      "released_at": "2026-12-23",
+      "channel": "stable",
+      "headline": "Works on one bar, and nothing you write is lost",
+      "summary": "NB Code opens right away on a bad connection and sends your messages once it is back. All your agents' skills are in one place, and each project can have keys of its own.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Made for a weak connection",
+          "summary": "On another device NB Code opens with what you saw last and catches up behind it. Without a connection you can go on writing: your messages wait in the thread, go out in their order, and arrive exactly once, even when you close the page."
+        },
+        {
+          "badge": "NEW",
+          "title": "Files open large",
+          "summary": "Files, pictures, diagrams and page previews open in one large window, and your changes stay open beside the conversation. Zoom with two fingers, `⌘+` and `⌘−`. Right-click a file to copy it, save it or find it in its folder, and double-click a piece of code to select all of it."
+        },
+        {
+          "badge": "NEW",
+          "title": "Comment on what you see",
+          "summary": "Press Comment on a demo in an answer, click something in it or draw a box, and write what should change. In the browser you can now also draw on a page and erase it again, and the agent gets a picture with your lines."
+        },
+        {
+          "badge": "NEW",
+          "title": "Threads talk without waiting",
+          "summary": "A message from one thread to another reaches the agent while it works: it finishes its step, reads the message and goes on. The same now works when you write to Antigravity, which had to be stopped for that before."
+        },
+        {
+          "badge": "NEW",
+          "title": "A limit on memory",
+          "summary": "When something an agent started is about to use up your computer's memory, such as a test browser with a leak, NB Code ends it before everything freezes. The agent hears why and goes on."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Chats with videos take less memory",
+          "summary": "Only the videos near what you see are loaded. A chat with 24 clips took 380 MB for them and now takes 70 MB. A video that plays goes on when you scroll away, and one you come back to is where you left it."
+        },
+        {
+          "badge": "NEW",
+          "title": "All skills in one place",
+          "summary": "See the skills of Claude Code, Codex, Cursor and the others together, switch them off and on, and add new ones from any repository. You read what is inside before it is installed, and see what an update changes. Type `/skills`.",
+          "action_section": "skills"
+        },
+        {
+          "badge": "NEW",
+          "title": "Keys for each project",
+          "summary": "Give a project its test keys in the Actions window, or when an agent asks for one. Its commands get them, and your agents see only the names. A copy with someone else's pull request gets none."
+        },
+        {
+          "badge": "NEW",
+          "title": "Tools from the message box",
+          "summary": "`/mcp` opens the servers your agents get their tools from.",
+          "action_section": "connectors"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "New windows are watched from the start",
+          "summary": "When a page opens another window during a sign-in, NB Code protects it before the page appears. A page that a script rewrites stays protected too.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "FIX",
+          "title": "Files on busy pages",
+          "summary": "Choosing a file for a website works on the first click, also while the page is busy."
+        }
+      ]
+    },
+    {
+      "version": "0.11.0",
+      "released_at": "2026-12-23",
+      "channel": "stable",
+      "headline": "Answers you can see, agents with a name",
+      "summary": "Agents answer with charts and diagrams instead of long text. Call one by its name, and get work back that was checked. Sign in to websites with your fingerprint, and let your agents share one board so they don't get in each other's way.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Answers you can see",
+          "summary": "Every agent can now answer with a chart, a diagram or a live preview in your theme's colors. Point at a chart to read its values, or switch it to a table. Turn it off under Behavior.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Agents with a name",
+          "summary": "Start a message with `@bugs`, `@build`, `@review`, `@speed`, `@design`, `@tester` or `@scout`, and one of them takes the task. What it changes stays in a copy of your project until you add it, and NB Code checks it first: for a bug, a command has to fail on the old code and pass on the new.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Make your own agent",
+          "summary": "Describe it in one sentence and NB Code writes the rest, or bring one from Claude Code, Cursor or Codex. Try it on a real task before you keep it. `/agents` shows everyone.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Sign in with your fingerprint",
+          "summary": "When an agent gets to a login, your Mac asks for your fingerprint, and the agent goes on signed in. NB Code types the password and takes it out of the page before the agent looks again. Codes and passkeys work too.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "NEW",
+          "title": "One board for all agents",
+          "summary": "Agents see who works on which files, leave each other notes, and hear when something lands. It keeps itself up to date.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Favorite models",
+          "summary": "Star a model in the picker and it is at the top on all your devices. Every model has its maker's icon, and models on your own machines show their real size.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "You choose where your data goes",
+          "summary": "The chats you save for training stay on this computer, or are copied to a folder, another drive, Google Drive or your own cloud. Nothing is saved unless you turn it on.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "FIX",
+          "title": "Your messages always arrive",
+          "summary": "A message sent while Claude waits for a command in the background reaches it at once. Edit and Remove are always visible on a waiting message, and Stop stays where it is."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "One thread at a time",
+          "summary": "Every view shows one thread, helpers open beside it, and the numbers in the list, the menu bar and the thread are the same."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Calm restarts",
+          "summary": "Work goes on after an update, and the restart is one quiet line in the thread.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Harder to get around your rules",
+          "summary": "NB Code follows a command through folders, variables and loops before it runs. An agent that may only read can't open your keys or change its own permissions that way.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "FIX",
+          "title": "Stopping no longer blocks Git",
+          "summary": "Stopping an agent, or a slow look at a big project, could leave Git's lock file behind, and then nobody could commit. Git now gets the moment it needs to put it away.",
+          "action_section": "harness"
+        }
+      ]
+    },
+    {
+      "version": "0.10.0",
+      "released_at": "2026-12-22",
+      "channel": "stable",
+      "headline": "Give it a goal, let it work",
+      "summary": "Agents keep going until a goal is met, start by themselves when something happens, and tell you when they need you. Files, pull requests and web pages can be read, changed and commented on beside the chat.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Goals",
+          "summary": "Type `/goal` and what should be true at the end. The agent keeps working until it is, and one line above the message box shows how far it got.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Your project's own commands",
+          "summary": "Keep setup, run and test commands in `nb.json`. Start them from the terminal tab, let agents use them, and have every new copy of the project set itself up.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Work that starts itself",
+          "summary": "Automations now also start when files change, commits arrive, a pull request needs a look, or another service calls. Try one before you turn it on.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Any coding agent",
+          "summary": "Find, install and sign in to more than 40 coding agents under Providers. Each one follows the same rules for asking you.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "Pull requests beside the chat",
+          "summary": "Read, review and merge without leaving NB Code. “Keep an eye on it” wakes the agent when checks fail or someone comments.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Edit files, comment on lines",
+          "summary": "Open any file in the side panel and change it there. In Changes, comment on lines and send the comments to the agent.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Point at a page",
+          "summary": "Click something on a page in the browser panel and write what should change. The agent gets the element, a picture and its place in your code.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "It tells you when it needs you",
+          "summary": "Notifications on your computer and phone, the agents in the menu bar, and a computer that stays awake while they work.",
+          "action_section": "notifications"
+        },
+        {
+          "badge": "NEW",
+          "title": "Usage, limits, shortcuts and health",
+          "summary": "See what each model used and set limits, change any shortcut, pick your own colors, and let Health find out what is wrong.",
+          "action_section": "usage"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "The answer first",
+          "summary": "A reply is its answer. The work before it folds to one line and opens to a log of what the agent said and did, in order. Long replies you already have are sorted too."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Codex, closer",
+          "summary": "Codex hears you while it works, keeps goals, and shows its plan, its speeds and what is left of your subscription.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "A message box for long days",
+          "summary": "Go back to earlier messages, ask another model, put a draft aside, point to files and threads with `@`, and write without leaving the keyboard.",
+          "action_section": "shortcuts"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "A list that tidies itself",
+          "summary": "Threads are named after what they are about. Snooze, mute, select several, drag them, and undo.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "The browser asks before it sends",
+          "summary": "On a site where you are signed in, an agent needs your yes before it sends a form, a file or a message. Passwords stay out of recordings.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "FIX",
+          "title": "Stopped agents keep what they did",
+          "summary": "An agent now hears that it was stopped, and why, before it ends, so its next turn knows what was done.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "FIX",
+          "title": "No login left behind",
+          "summary": "Asking Antigravity for your limits could leave a copy of its login in your temporary folder. The copy is now removed every time.",
+          "action_section": "privacy"
+        }
+      ]
+    },
+    {
+      "version": "0.9.0",
+      "released_at": "2026-12-22",
+      "channel": "stable",
+      "headline": "Say it, steer it, watch it work",
+      "summary": "The message box, sidebar and side panel are new, and every part of NB Code was reviewed for a first public release. Faster speeds and modes are one click away, questions open where you type, and stopping, steering and queueing do what they say.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Fast, Ultrafast and modes",
+          "summary": "The buttons under a message list what your model offers: its speeds, its effort levels, and Build, Plan or Ask. When a plan is ready, start building it with one click. Fast on Claude uses extra credits, and it says so first.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Questions and messages where you look",
+          "summary": "An agent's question opens in the message box and closes when you answer. Messages you queue or steer with stand under the running reply.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "A calmer window",
+          "summary": "A message box of one row, a new sidebar, one button for the side panel, and panels that follow the pointer when you resize them.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Use the agent's browser yourself",
+          "summary": "The side panel shows the page live. Click and type in it whenever you like, then let the agent carry on.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "At home on phones and tablets",
+          "summary": "Add NB Code to the home screen. Back closes what is open, and the message box stays above the keyboard.",
+          "action_section": "tailscale"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "A folder can't start programs on its own",
+          "summary": "Git settings, hooks and agent settings that come with a new project stay off until you choose “Allow in this project”. The projects you have now stay allowed.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Supervised asks at the right moments",
+          "summary": "Agents edit files and run ordinary commands without asking. They ask before a risky one, such as one that uploads commits, deletes a folder or opens saved keys.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "FIX",
+          "title": "Stop, steer and queue are dependable",
+          "summary": "Stopping ends every program the turn started. A message sent while an agent works is never lost, and an error from yesterday no longer looks like a new one.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Delete a chat for good",
+          "summary": "Deleting removes a chat with everything in it. Only the last two backups can still hold it.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Quick with long chats",
+          "summary": "Long chats, big projects and searches open and scroll faster, also while an update is running.",
+          "action_section": "updates"
+        }
+      ]
+    },
+    {
+      "version": "0.8.0",
+      "released_at": "2026-12-21",
+      "channel": "stable",
+      "headline": "NB Code for every agent on every machine",
+      "summary": "Agents on your other computers can work in NB Code, see it, and control your screens. New: automations, hooks, model compare, split view, a phone and tablet layout, links to an exact place, and summaries that really shorten a long thread.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Agents anywhere can use NB Code",
+          "summary": "Run `nb connect` for the setup lines. Agents get pictures of the app, of web pages and of Mac and Windows screens, and can start, follow and stop threads.",
+          "action_section": "mcps"
+        },
+        {
+          "badge": "NEW",
+          "title": "Automations and hooks",
+          "summary": "Run a prompt on a schedule, or a command of your own when a reply finishes, fails or needs you.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "NEW",
+          "title": "Compare models, split the view",
+          "summary": "Send one prompt to up to four models, each in its own copy of the files, and read the threads side by side.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Calmer and clearer throughout",
+          "summary": "One toolbar style, a simpler side panel, settings in plain words, and a command palette that finds threads and projects. Menus fit on phones and tablets.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "New models add themselves",
+          "summary": "Opus 5.6 and Sonnet 5.6 are in. Later models appear in the picker when they're released. Turn this off under Updates.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Your chats are only kept for training if you say so",
+          "summary": "Saving chats as training data and uploading them each have a switch under Privacy, and both now do what they say. If you used the upload before, choose its folder there once.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Passwords and keys stay where they belong",
+          "summary": "A password is only typed into the site you approved it for. Keys no longer appear in command lines, and more kinds of keys are hidden in output.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Closed to other websites and networks",
+          "summary": "Any web page open on your computer could call NB Code. Now only the app, this computer and your own Tailscale devices can.",
+          "action_section": "tailscale"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Updates are checked and can be undone",
+          "summary": "NB Code checks who made an update before it installs it, and goes back to the version you had if the new one doesn't start.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "FIX",
+          "title": "Windows screens show the real desktop",
+          "summary": "Pictures were black or missing and clicks went nowhere. They now come from the signed-in session, and clicks land where the picture shows.",
+          "action_section": "mcps"
+        },
+        {
+          "badge": "FIX",
+          "title": "Signed-in browsers survive updates",
+          "summary": "After an update, agents reconnect to the browser window you left open and keep its logins.",
+          "action_section": "connectors"
+        },
+        {
+          "badge": "FIX",
+          "title": "Queued messages always go out",
+          "summary": "They no longer stall when a reply ends with a question. A turn that fails now says why in the thread.",
+          "action_section": "updates"
+        }
+      ]
+    },
+    {
+      "version": "0.7.2",
+      "released_at": "2026-12-21",
+      "channel": "stable",
+      "headline": "Recovers when macOS restarts its display",
+      "summary": "After macOS restarted its window system, NB Code could no longer read the keychain and models went missing. It now notices, saves running chats, restarts itself and carries on.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "Restarts itself when macOS needs it",
+          "summary": "Running chats and helpers are saved first and continue afterwards.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "FIX",
+          "title": "Clear reasons when a tool can't start",
+          "summary": "Error output of the command-line tools is kept and shown instead of thrown away.",
+          "action_section": "providers"
+        }
+      ]
+    },
+    {
+      "version": "0.7.1",
+      "released_at": "2026-12-21",
+      "channel": "stable",
+      "headline": "Keys without pasting them into a chat",
+      "summary": "Agents ask for a key in a separate window. It goes to the keychain and never into the chat.",
+      "highlights": [
+        {
+          "badge": "SECURITY",
+          "title": "A separate window for keys",
+          "summary": "An agent names the key it needs, and you type it into a masked field. If the key is already saved, nobody asks you.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Run a command with a key",
+          "summary": "The command gets the key, and its output is shown with the key hidden.",
+          "action_section": "privacy"
+        },
+        {
+          "badge": "NEW",
+          "title": "See your saved keys",
+          "summary": "Privacy lists the names of saved keys, never their values.",
+          "action_section": "privacy"
+        }
+      ]
+    },
+    {
+      "version": "0.7.0",
+      "released_at": "2026-12-21",
+      "channel": "stable",
+      "headline": "Browser profiles, screen control and one side panel",
+      "summary": "Agents use a real Chrome with its own profiles, and can control the screens of your computers. Browser, computer, terminal, agents and files share one side panel.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Browser profiles that stay signed in",
+          "summary": "Keep separate profiles, sign in yourself in a real Chrome window, and look at a page's console, network and elements.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "HARNESS",
+          "title": "NB Code's own tools for every agent",
+          "summary": "Claude, Codex, Antigravity, Muse and Grok can use the browser, your screens, helpers and other threads.",
+          "action_section": "mcps"
+        },
+        {
+          "badge": "NEW",
+          "title": "One side panel",
+          "summary": "Browser, computer, terminal, agents and files in one panel you can resize.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Control your other computers",
+          "summary": "NB Code finds the computers you added, reads the controls of Windows apps, and shows which Mac permissions are missing.",
+          "action_section": "tailscale"
+        },
+        {
+          "badge": "FIX",
+          "title": "Helpers finish reliably",
+          "summary": "Their progress shows live, everything they did is kept, and they use another model when a local one can't be reached.",
+          "action_section": "harness"
+        }
+      ]
+    },
+    {
+      "version": "0.6.0",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Rewind, search everywhere and more terminals",
+      "summary": "Go back to any turn, search all projects, and work in several terminals.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "No more freezes while a reply streams",
+          "summary": "Half-written headings and lists could stop the app.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Choose the size of the context",
+          "summary": "Pick how much a model can read at once, where it offers more than one size.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "Commands anywhere, and side questions",
+          "summary": "Type / anywhere in a prompt. Ask a side question with /btw while a reply is running.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Rewind code and chat",
+          "summary": "Every turn starts with a snapshot of your files. Threads can also work in their own copy of the project.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Search, terminals and pull requests",
+          "summary": "Search every project, open up to six terminals, stage single changes and open a pull request.",
+          "action_section": "appearance"
+        }
+      ]
+    },
+    {
+      "version": "0.5.2",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Drop files anywhere",
+      "summary": "Drag pictures, PDFs and folders from Finder onto the window. Models that can see pictures get the real picture.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "Drag and drop from Finder",
+          "summary": "Works on the whole window and on project icons, for files of any size.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Pictures and PDFs reach the model",
+          "summary": "Pictures are sent as pictures, and the text of a PDF is read for models that can't open it.",
+          "action_section": "providers"
+        }
+      ]
+    },
+    {
+      "version": "0.5.1",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Choose how much an agent may do alone",
+      "summary": "Switch between asking first, full access and no questions with Shift+Tab.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Work without questions",
+          "summary": "In this mode shell commands run without asking you.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "More effort levels",
+          "summary": "Choose how long a model thinks on more providers.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "FIX",
+          "title": "Fewer needless questions",
+          "summary": "Cleaning up temporary folders no longer counts as dangerous.",
+          "action_section": "providers"
+        }
+      ]
+    },
+    {
+      "version": "0.5.0",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Work with Git in the app",
+      "summary": "Stage, discard, commit and switch branches next to the chat, and branch a thread from any turn.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "Drafts stay where you typed them",
+          "summary": "A draft no longer moves to another thread, and lists continue by themselves on a new line.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Git, terminal and threads from any turn",
+          "summary": "Stage and commit changes, run a code block in the terminal, and start a new thread from any turn.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Merge or discard a helper's work",
+          "summary": "Helpers work in their own copy, and you decide what comes back.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Faster and steadier",
+          "summary": "Long chats scroll smoothly, and lost connections catch up by themselves.",
+          "action_section": "providers"
+        }
+      ]
+    },
+    {
+      "version": "0.4.0",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Find what needs you",
+      "summary": "Filter the sidebar, jump to the next thread that waits for you, and get a sound or a notification when it matters.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Sidebar filters",
+          "summary": "Show all, waiting, running or pinned threads, and jump between those that need you with Cmd+Shift+J.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "Notifications and sounds",
+          "summary": "Choose which events tell you, and whether they make a sound.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "NEW",
+          "title": "A better message box",
+          "summary": "Long pastes fold away, pasted keys are flagged, and Shift+Tab changes how much an agent may do.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Better code, tables and changes",
+          "summary": "Line numbers, wrapping, copy as CSV, and search inside folded blocks.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Light themes and zoom",
+          "summary": "Every theme got clearer contrast, and the app works at up to 300% zoom.",
+          "action_section": "appearance"
+        }
+      ]
+    },
+    {
+      "version": "0.3.1",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "A centered message box",
+      "summary": "The message box stays in the middle, and the chat keeps the full width.",
+      "highlights": [
+        {
+          "badge": "IMPROVED",
+          "title": "A centered message box",
+          "summary": "It stays compact at every window size.",
+          "action_section": "appearance"
+        }
+      ]
+    },
+    {
+      "version": "0.3.0",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Update without losing work",
+      "summary": "NB Code updates itself, and running chats continue afterwards.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Updates that resume your chats",
+          "summary": "The update downloads while agents work, and they carry on after the restart.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "NEW",
+          "title": "Antigravity usage in the message box",
+          "summary": "See how much of the week is left.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Faster to use from the keyboard",
+          "summary": "Earlier prompts with the arrow keys, pasted screenshots, dropped files and @ for files.",
+          "action_section": "appearance"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Clearer threads",
+          "summary": "Colors show the state of a thread, and you can search inside it.",
+          "action_section": "appearance"
+        }
+      ]
+    },
+    {
+      "version": "0.2.1",
+      "released_at": "2026-12-20",
+      "channel": "stable",
+      "headline": "Usage and safer updates",
+      "summary": "See Antigravity usage in the message box, and keep running chats through an update.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Antigravity usage in the message box",
+          "summary": "See how much of the week is left.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "Chats continue after an update",
+          "summary": "Running chats and helpers are saved before the restart.",
+          "action_section": "updates"
+        }
+      ]
+    },
+    {
+      "version": "0.2.0",
+      "released_at": "2026-12-19",
+      "channel": "stable",
+      "headline": "Tools and models stay up to date",
+      "summary": "NB Code checks the command-line tools you use and tells you about new versions and models.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Updates for your command-line tools",
+          "summary": "Claude Code, Codex, Cursor, Muse, Antigravity and Grok, with one click.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "NEW",
+          "title": "New models",
+          "summary": "See newly released models and add them to the picker.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "NEW",
+          "title": "NB Code updates itself",
+          "summary": "See what is new before you install it.",
+          "action_section": "updates"
+        },
+        {
+          "badge": "NEW",
+          "title": "Profiles",
+          "summary": "Group projects and switch between the groups.",
+          "action_section": "profiles"
+        },
+        {
+          "badge": "HARNESS",
+          "title": "Official tools or your own server",
+          "summary": "Use a provider's own command-line tool, or an address you choose.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Sign in to connected services",
+          "summary": "Sign in on the service's own page. The keychain keeps the result.",
+          "action_section": "connectors"
+        }
+      ]
+    },
+    {
+      "version": "0.1.0",
+      "released_at": "2026-12-18",
+      "channel": "stable",
+      "headline": "The first version",
+      "summary": "Projects, threads and agents in one app on your own computer.",
+      "highlights": [
+        {
+          "badge": "HARNESS",
+          "title": "Local and hosted models",
+          "summary": "Send work to models on your own computers or to a provider.",
+          "action_section": "providers"
+        },
+        {
+          "badge": "NEW",
+          "title": "Goals that check themselves",
+          "summary": "An agent runs your checks and repairs what fails.",
+          "action_section": "harness"
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Five themes",
+          "summary": "Switch between them at any time.",
+          "action_section": "appearance"
+        }
+      ]
+    }
+  ]
+}

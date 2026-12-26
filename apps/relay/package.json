@@ -1,0 +1,21 @@
+{
+  "name": "nb-link-relay",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "local": "node local.mjs",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "dry-run": "wrangler deploy --dry-run",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "esbuild": "^0.28.2",
+    "miniflare": "^5.20261217.1",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.177.0"
+  }
+}

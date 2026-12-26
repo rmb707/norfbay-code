@@ -1,0 +1,165 @@
+pub mod access_key;
+pub mod actions;
+pub mod agent_registry;
+pub mod agent_settings;
+pub mod agents;
+pub mod alerts;
+pub mod arenas;
+pub mod automation_events;
+pub mod automations;
+pub mod backup;
+pub mod behind;
+mod blobs;
+pub mod changelog;
+pub mod cli;
+pub mod clip;
+pub mod crew;
+pub mod deletion;
+pub mod domain;
+pub mod files;
+pub mod fingerprint;
+pub mod fleet;
+pub mod git;
+#[cfg(test)]
+#[path = "../../test-tools/git_settings.rs"]
+mod git_settings;
+pub mod git_version;
+pub mod globs;
+pub mod goals;
+pub mod inside;
+pub mod keychain;
+pub mod leaving_t3;
+pub mod lessons;
+mod machine;
+pub mod memory;
+pub mod model_catalog;
+#[cfg(test)]
+mod older_versions;
+pub mod organize;
+pub mod organizer;
+pub mod outside;
+pub mod plans;
+pub mod playbooks;
+pub mod prices;
+pub mod pull_requests;
+pub mod redact;
+pub mod replies;
+mod repository;
+pub mod retries;
+pub mod reviews;
+pub mod running;
+pub mod search;
+pub mod sent_once;
+pub mod settings;
+pub mod shortcuts;
+pub mod sign_ins;
+pub mod started;
+pub mod stash;
+pub mod store;
+pub mod swarm;
+pub mod t3_import;
+pub mod turn_mode;
+pub mod turns;
+pub mod undone_parts;
+pub mod usage_log;
+pub mod work_log;
+
+pub use actions::{ActionRun, RunStatus};
+pub use alerts::{AlertDevice, AlertKind, AlertRules, AlertSettings, PushAddress};
+pub use automation_events::{AutomationEvent, News};
+pub use automations::{Automation, AutomationRun, AutomationStep, AutomationThreadMode, Condition, Schedule, Wanted};
+pub use changelog::{
+    ChangeBadgeKind, ReleaseEntry, ReleaseHighlight, ReleaseManifest, current_app_version, current_release_entry, is_version_newer,
+    load_embedded_manifest, normalize_version,
+};
+#[cfg(windows)]
+pub use cli::git_bash;
+pub use cli::{AgentCli, AntigravityCopy, find_cli};
+pub use clip::{ARGUMENT_CHARS, beginning, clip, clip_arguments};
+pub use crew::{CrewDraft, CrewMember, Hands};
+pub use domain::*;
+pub use fleet::{Fleet, FleetComputer, apply_fleet_env, fleet, fleet_proxy_origin};
+pub use machine::all_memory;
+pub use memory::{Memory, MemoryCounts, MemoryKind, MemoryPatch, MemoryScope, MemoryStatus, NewMemory};
+pub use model_catalog::{ModelSpec, effort_description, effort_label, model_spec};
+pub use organize::{Before, Organize, ThreadPlace};
+pub use organizer::{
+    ClusterScanResult, ConsolidateResult, DuplicateCluster, OrganizerReport, ProjectCheckout, WorkspaceFingerprint, clean_project_title,
+    extract_host_tag, fingerprint_project, is_sprawl_or_worktree_path, normalize_git_remote, scan_cluster_mirrors, scan_organizer,
+};
+pub use pull_requests::{MergeOrder, PullRequestLink, PullRequestWatch};
+pub use redact::{PLACEHOLDER_NOTE, is_secret_env_name, keeps_private_keys, redact_json, redact_private_keys, redact_text};
+pub use reviews::{
+    CodeReview, FindingStatus, ProjectReviewSettings, ReviewCategory, ReviewFinding, ReviewSeverity, ReviewTargetKind, Reviewer,
+    finding_fingerprint, normalize_file_path, summarize_findings,
+};
+pub use settings::{
+    Capability, DEFAULT_AUTO_COMPACT_PERCENT, FavoriteModel, HarnessConfig, KeepAwake, LocalNodeConfig, MAX_AUTO_COMPACT_PERCENT,
+    MAX_CUSTOM_MAX_TOKENS, MIN_AUTO_COMPACT_PERCENT, MIN_CUSTOM_MAX_TOKENS, ModelGovernanceConfig, OwnModels, PersistedUserSettings,
+    PrivacyConfig, SaveProviderReq, SidebarConfig, TailscalePeerInfo, TailscaleStatus, TeamConfig, ThreadRules, UpdatePreferences,
+    UserSettingsPayload, WorkspaceProfile, default_local_nodes, default_workspace_profiles, discover_tailscale_status, edit_user_settings,
+    infer_provider_tier, load_user_settings, merge_providers_with_settings, move_project_capabilities, own_models, parse_driver_kind,
+    record_peer_sync_time, sanitize_auto_compact_percent, sanitize_max_tokens, sanitize_model_id, save_provider_keychain_secret,
+    save_user_settings, tailscale_program, tailscale_status_json,
+};
+pub use store::Store;
+pub use swarm::{SwarmCaller, SwarmReply, changes_board, swarm_tools};
+pub use t3_import::{
+    BrowserProfileInfo, ChatImportReport, FullImportReport, FullImportRequest, ImportPreview, McpServerConfig, SubscriptionImportInfo,
+    SystemChromeProfileHint, T3ImportReport, active_browser_profile_dir, active_browser_profile_id, browser_profile_dir_by_id,
+    browser_profile_meta_dir, browser_profile_name, clear_profile_cookies, create_browser_profile, default_t3_userdata,
+    delete_browser_profile, discover_browser_profiles, discover_ecosystem_mcps, discover_mcps_beside_t3, discover_system_chrome_profiles,
+    expand_env, import_t3_chats, import_t3_projects, import_t3_projects_with_opts, installed_providers, load_saved_mcps,
+    mcp_headers_service, mcp_secrets, preview_ecosystem_import, profile_cookie_summary, save_mcps, set_active_browser_profile,
+    touch_browser_profile_last_used, update_browser_profile,
+};
+pub use turn_mode::{TurnMode, is_quiet_reply};
+
+use std::path::{Path, PathBuf};
+
+/// Root directory for NB Code runtime state (`~/.nb-code` unless `NB_CODE_HOME` is set).
+pub fn nb_home_dir() -> PathBuf {
+    let users = std::env::home_dir().unwrap_or_else(|| ".".into()).join(".nb-code");
+    let folder = std::env::var("NB_CODE_HOME").ok().filter(|folder| !folder.trim().is_empty()).map(PathBuf::from);
+    let folder = folder.unwrap_or_else(|| users.clone());
+    // Test programs get a folder of their own, not the user's conversations, also when an agent inside NB Code runs
+    // them and passes on its settings.
+    match test_program() {
+        Some(exe) if folder == users => exe.with_extension("home"),
+        _ => folder,
+    }
+}
+
+/// This program, if it runs tests.
+fn test_program() -> Option<PathBuf> {
+    std::env::current_exe().ok().filter(|exe| exe.parent().is_some_and(is_for_tests))
+}
+
+/// Cargo puts test programs in `deps`, and newer versions in `build/<package>/<hash>/out`.
+fn is_for_tests(folder: &Path) -> bool {
+    folder.ends_with("deps") || (folder.ends_with("out") && folder.ancestors().nth(3).is_some_and(|build| build.ends_with("build")))
+}
+
+/// Whether this NB Code is there to try something out. It must leave alone what belongs to the user's own.
+pub fn is_trial() -> bool {
+    test_program().is_some() || std::env::var("NB_CODE_ROLE").is_ok_and(|role| role == "staging")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tests_stay_out_of_the_users_folder() {
+        assert_ne!(super::nb_home_dir(), std::env::home_dir().unwrap().join(".nb-code"));
+        assert_eq!(super::keychain::store_name(), "a private file on this computer");
+    }
+
+    #[test]
+    fn test_programs_are_known_by_where_cargo_puts_them() {
+        let is_for_tests = |folder: &str| super::is_for_tests(folder.as_ref());
+        assert!(is_for_tests("/code/target/debug/deps"));
+        assert!(is_for_tests("/code/target/debug/build/nb-core/019f7924e476d066/out"));
+        for real in ["/code/target/release", "/Applications/NB Code.app/Contents/MacOS", "/home/sam/out", "/home/sam/build/out"] {
+            assert!(!is_for_tests(real), "{real}");
+        }
+    }
+}

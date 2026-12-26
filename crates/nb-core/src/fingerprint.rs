@@ -1,0 +1,278 @@
+//! Secrets that only the owner's fingerprint opens, or the password of their Mac. The key stays inside the Mac's
+//! Secure Enclave (`native/touch.swift`), so the files alone open nothing, on this Mac or another one. It doesn't
+//! protect what is open: a program that runs as the owner can watch the browser while it is being signed in, and can
+//! show the same prompt.
+
+use anyhow::Result;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// How long a prompt stays before it counts as a no. People are often in another room.
+const PROMPT_STAYS: Duration = Duration::from_secs(120);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Refused {
+    #[error("the fingerprint was not given")]
+    ByPerson,
+    #[error("{0}")]
+    ByMac(String),
+}
+
+/// Whether this computer can ask for a fingerprint or its owner's password. Never while something is tried out:
+/// tests and staging must not put a prompt on anyone's screen.
+pub fn is_available() -> bool {
+    !crate::is_trial() && mac::available()
+}
+
+/// A new key: what seals for it, and what the Secure Enclave needs to find it again.
+pub fn new_key() -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut public = mac::make_key().map_err(anyhow::Error::from)?;
+    let private = public.split_off(PUBLIC_KEY);
+    Ok((public, private))
+}
+
+/// A hardware-bound Secure Enclave key that opens without a Touch ID prompt, for sign-ins the owner explicitly allowed
+/// agents to use hands-free.
+pub fn new_hands_free_key() -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut public = mac::make_hands_free_key().map_err(anyhow::Error::from)?;
+    let private = public.split_off(PUBLIC_KEY);
+    Ok((public, private))
+}
+
+const PUBLIC_KEY: usize = 65;
+
+/// Asks nobody. `label` is what the secret belongs to, and it only opens for the same one.
+pub fn seal(public: &[u8], secret: &[u8], label: &str) -> Result<Vec<u8>> {
+    Ok(mac::seal(public, secret, label)?)
+}
+
+/// Asks for the fingerprint and waits. macOS shows `"NB Code" is trying to`, and then the reason.
+pub async fn open(private: Vec<u8>, sealed: Vec<u8>, label: String, reason: String) -> Result<Vec<u8>, Refused> {
+    prompt(move |number| mac::open(number, &private, &sealed, &label, &reason)).await
+}
+
+/// Opens a secret sealed with the hands-free Secure Enclave key without showing any prompt.
+pub async fn open_hands_free(private: Vec<u8>, sealed: Vec<u8>, label: String) -> Result<Vec<u8>, Refused> {
+    tokio::task::spawn_blocking(move || mac::open_hands_free(&private, &sealed, &label))
+        .await
+        .unwrap_or_else(|e| Err(Refused::ByMac(e.to_string())))
+}
+
+/// Asks for the fingerprint as a yes.
+pub async fn confirm(reason: String) -> Result<(), Refused> {
+    prompt(move |number| mac::confirm(number, &reason)).await
+}
+
+/// Takes the prompt off the screen when whoever waited for it no longer does.
+struct Shown(u64);
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        mac::cancel(self.0);
+    }
+}
+
+async fn prompt<T: Send + 'static>(ask: impl FnOnce(u64) -> Result<T, Refused> + Send + 'static) -> Result<T, Refused> {
+    /// Two prompts on top of each other would leave the person guessing which one the finger answers.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let shown = Shown(NEXT.fetch_add(1, Ordering::Relaxed));
+    let number = shown.0;
+    let asked = tokio::task::spawn_blocking(move || ask(number));
+    match tokio::time::timeout(PROMPT_STAYS, asked).await {
+        Ok(answer) => answer.unwrap_or_else(|e| Err(Refused::ByMac(e.to_string()))),
+        Err(_) => Err(Refused::ByPerson),
+    }
+}
+
+/// Brings a program's windows to the front.
+pub fn bring_forward(pid: u32) -> bool {
+    mac::bring_forward(pid)
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::Refused;
+
+    unsafe extern "C" {
+        fn nb_touch_available() -> bool;
+        fn nb_touch_make_key(out: *mut *mut u8, size: *mut isize) -> i32;
+        fn nb_touch_make_hands_free_key(out: *mut *mut u8, size: *mut isize) -> i32;
+        fn nb_touch_seal(
+            public: *const u8,
+            public_size: isize,
+            secret: *const u8,
+            secret_size: isize,
+            label: *const u8,
+            label_size: isize,
+            out: *mut *mut u8,
+            size: *mut isize,
+        ) -> i32;
+        fn nb_touch_open(
+            prompt: u64,
+            private: *const u8,
+            private_size: isize,
+            sealed: *const u8,
+            sealed_size: isize,
+            label: *const u8,
+            label_size: isize,
+            reason: *const u8,
+            reason_size: isize,
+            out: *mut *mut u8,
+            size: *mut isize,
+        ) -> i32;
+        fn nb_touch_open_hands_free(
+            private: *const u8,
+            private_size: isize,
+            sealed: *const u8,
+            sealed_size: isize,
+            label: *const u8,
+            label_size: isize,
+            out: *mut *mut u8,
+            size: *mut isize,
+        ) -> i32;
+        fn nb_touch_confirm(prompt: u64, reason: *const u8, reason_size: isize, out: *mut *mut u8, size: *mut isize) -> i32;
+        fn nb_touch_cancel(prompt: u64);
+        fn nb_touch_free(bytes: *mut u8, size: isize);
+        fn nb_bring_forward(pid: i32) -> bool;
+    }
+
+    fn size(bytes: &[u8]) -> isize {
+        bytes.len() as isize
+    }
+
+    /// Takes over what the Swift part gave, or its reason for giving nothing.
+    fn take(call: impl FnOnce(*mut *mut u8, *mut isize) -> i32) -> Result<Vec<u8>, Refused> {
+        let (mut bytes, mut count) = (std::ptr::null_mut(), 0);
+        let outcome = call(&mut bytes, &mut count);
+        let given = if bytes.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: the Swift part allocated `count` bytes there and gave them up. It frees them itself.
+            unsafe {
+                let copy = std::slice::from_raw_parts(bytes, count as usize).to_vec();
+                nb_touch_free(bytes, count);
+                copy
+            }
+        };
+        match outcome {
+            0 => Ok(given),
+            1 => Err(Refused::ByPerson),
+            _ => Err(Refused::ByMac(String::from_utf8_lossy(&given).into_owned())),
+        }
+    }
+
+    // SAFETY, for all of these: each pointer comes with the length of the slice it points to, and the Swift part keeps
+    // none of them after it returns.
+
+    pub fn available() -> bool {
+        unsafe { nb_touch_available() }
+    }
+
+    pub fn make_key() -> Result<Vec<u8>, Refused> {
+        take(|out, count| unsafe { nb_touch_make_key(out, count) })
+    }
+
+    pub fn make_hands_free_key() -> Result<Vec<u8>, Refused> {
+        take(|out, count| unsafe { nb_touch_make_hands_free_key(out, count) })
+    }
+
+    pub fn seal(public: &[u8], secret: &[u8], label: &str) -> Result<Vec<u8>, Refused> {
+        let label = label.as_bytes();
+        take(|out, count| unsafe {
+            nb_touch_seal(public.as_ptr(), size(public), secret.as_ptr(), size(secret), label.as_ptr(), size(label), out, count)
+        })
+    }
+
+    pub fn open(prompt: u64, private: &[u8], sealed: &[u8], label: &str, reason: &str) -> Result<Vec<u8>, Refused> {
+        let (label, reason) = (label.as_bytes(), reason.as_bytes());
+        take(|out, count| unsafe {
+            nb_touch_open(
+                prompt,
+                private.as_ptr(),
+                size(private),
+                sealed.as_ptr(),
+                size(sealed),
+                label.as_ptr(),
+                size(label),
+                reason.as_ptr(),
+                size(reason),
+                out,
+                count,
+            )
+        })
+    }
+
+    pub fn open_hands_free(private: &[u8], sealed: &[u8], label: &str) -> Result<Vec<u8>, Refused> {
+        let label = label.as_bytes();
+        take(|out, count| unsafe {
+            nb_touch_open_hands_free(
+                private.as_ptr(),
+                size(private),
+                sealed.as_ptr(),
+                size(sealed),
+                label.as_ptr(),
+                size(label),
+                out,
+                count,
+            )
+        })
+    }
+
+    pub fn confirm(prompt: u64, reason: &str) -> Result<(), Refused> {
+        take(|out, count| unsafe { nb_touch_confirm(prompt, reason.as_ptr(), size(reason.as_bytes()), out, count) }).map(|_| ())
+    }
+
+    pub fn cancel(prompt: u64) {
+        unsafe { nb_touch_cancel(prompt) }
+    }
+
+    pub fn bring_forward(pid: u32) -> bool {
+        unsafe { nb_bring_forward(pid as i32) }
+    }
+}
+
+/// Other systems save secrets as `keychain.rs` does, and the person says yes with a click in NB Code.
+#[cfg(not(target_os = "macos"))]
+mod mac {
+    use super::Refused;
+
+    fn missing<T>() -> Result<T, Refused> {
+        Err(Refused::ByMac("this computer can't ask for a fingerprint".into()))
+    }
+
+    pub fn available() -> bool {
+        false
+    }
+
+    pub fn make_key() -> Result<Vec<u8>, Refused> {
+        missing()
+    }
+
+    pub fn make_hands_free_key() -> Result<Vec<u8>, Refused> {
+        missing()
+    }
+
+    pub fn seal(_: &[u8], _: &[u8], _: &str) -> Result<Vec<u8>, Refused> {
+        missing()
+    }
+
+    pub fn open(_: u64, _: &[u8], _: &[u8], _: &str, _: &str) -> Result<Vec<u8>, Refused> {
+        missing()
+    }
+
+    pub fn open_hands_free(_: &[u8], _: &[u8], _: &str) -> Result<Vec<u8>, Refused> {
+        missing()
+    }
+
+    pub fn confirm(_: u64, _: &str) -> Result<(), Refused> {
+        missing()
+    }
+
+    pub fn cancel(_: u64) {}
+
+    pub fn bring_forward(_: u32) -> bool {
+        false
+    }
+}

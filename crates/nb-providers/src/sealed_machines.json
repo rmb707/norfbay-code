@@ -1,0 +1,51 @@
+[
+  {
+    "id": "near/kimi-k3.1-pro",
+    "model": "moonshotai/kimi-k3.1-pro",
+    "key": "3a379444d1c0da92543264cb8c7e01e4c9d0ba3edfd1b5c8e3c6ec91be2c737b",
+    "sealKey": "98a8afd0b49462f3b0ace9c448e8c012fffa0418c0b2811f11f71f8631bb0567",
+    "backup": "near/deepseek-v4.1-flash"
+  },
+  {
+    "id": "near/kimi-k3.1-pro-abliterated",
+    "model": "moonshotai/kimi-k3.1-pro-abliterated",
+    "key": "df6859e8c533fa83cd4314969d57fc7cf69d6d6096253b829892319e8850c2a3",
+    "sealKey": "fafbb2fef602e0285ebdaf722c348bc6d9803183635f5d5ab8aa1987c144d53b",
+    "backup": "near/deepseek-v4.1-flash-abliterated"
+  },
+  {
+    "id": "near/deepseek-v4.1-flash",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "key": "9ea0eac49b49624d5567c5b4f2d093beabe610e98e5e494cb20b22f27d754aa7",
+    "sealKey": "9d8757b1bb1e2b1f5bd9989f4f68f4f1b3d76dbbc07e0cc3d0e5852f7c9c0c74",
+    "backup": "near/qwen3.8-27b"
+  },
+  {
+    "id": "near/deepseek-v4.1-flash-abliterated",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated",
+    "key": "256f4805c52a9a3ff73120cd085f8efcf916bcc2d68b203c13efa72d65db6f34",
+    "sealKey": "cde268ac9203750455158d2d288bed3784baf2de6e199d2b94cdcac323847477",
+    "backup": "near/qwen3.8-27b-abliterated"
+  },
+  {
+    "id": "near/qwen3.8-27b-abliterated",
+    "model": "Qwen/Qwen3.8-27B-abliterated",
+    "key": "a98ab3b8ad5da12d18bf8896bafbefa52fe1b7d721de695a235bdecd68fdb07e",
+    "sealKey": "30f39fdb871a95873b19527fff5fff7860bd666224157ee28dd7f9daed7b3076",
+    "backup": "near/deepseek-v4.1-flash-abliterated"
+  },
+  {
+    "id": "near/qwen3.8-27b",
+    "model": "Qwen/Qwen3.8-27B",
+    "key": "89154a43a47684742c3d1753252bb6f49f61da9d8c84fc9b1def2df130cb2d93",
+    "sealKey": "84f3566ef96cd92fa3a3351402cc4d32fbc09a4e9125a44718273422a1f86c2a",
+    "backup": "near/qwen3.6-35b-a3b"
+  },
+  {
+    "id": "near/qwen3.6-35b-a3b",
+    "model": "Qwen/Qwen3.6-35B-A3B-FP8",
+    "key": "89fb781a9530473a6d3bddd6bb0a0536c8d155058798edae88b19153bd8f4350",
+    "sealKey": "a1f27f8542be93d1b827e2dac1fdf5122772832c623ab4e43662b60f29f0324c",
+    "backup": "near/qwen3.8-27b"
+  }
+]

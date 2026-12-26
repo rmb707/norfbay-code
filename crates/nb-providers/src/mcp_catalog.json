@@ -1,0 +1,21 @@
+{
+  "servers": [
+    {"id": "github", "name": "GitHub", "category": "Developer", "description": "Repositories, issues and pull requests.", "transport": "http", "url": "https://api.githubcopilot.com/mcp/", "auth_standard": "api_key", "docs_url": "https://github.com/github/github-mcp-server"},
+    {"id": "linear", "name": "Linear", "category": "Work", "description": "Issues, projects, cycles and # mentions.", "transport": "http", "url": "https://mcp.linear.app/mcp", "auth_standard": "oauth2_dcr", "docs_url": "https://linear.app/docs/mcp"},
+    {"id": "postgres", "name": "Postgres", "category": "Developer", "description": "Look at tables and run queries, with the account in the address you give it (postgres://…). Choose one that can only read.", "transport": "stdio", "command": "npx", "args": ["-y", "@bytebase/dbhub@2.3.0"], "auth_standard": "stdio_local", "required_env_vars": ["DSN"], "docs_url": "https://github.com/bytebase/dbhub"},
+    {"id": "sentry", "name": "Sentry", "category": "Developer", "description": "Errors, stack traces and releases.", "transport": "http", "url": "https://mcp.sentry.dev/mcp", "auth_standard": "oauth2_dcr", "docs_url": "https://docs.sentry.io/product/sentry-mcp/"},
+    {"id": "playwright", "name": "Playwright", "category": "Developer", "description": "Click through web pages in a browser of its own.", "transport": "stdio", "command": "npx", "args": ["-y", "@playwright/mcp@0.0.88"], "auth_standard": "stdio_local", "docs_url": "https://github.com/microsoft/playwright-mcp"},
+    {"id": "cloudflare", "name": "Cloudflare", "category": "Developer", "description": "Workers, databases, storage and access rules.", "transport": "http", "url": "https://mcp.cloudflare.com/mcp", "auth_standard": "oauth2_dcr", "docs_url": "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/"},
+    {"id": "figma", "name": "Figma", "category": "Design", "description": "Read designs. Needs the Figma desktop app, open and with its MCP server switched on.", "transport": "http", "url": "http://127.0.0.1:3845/mcp", "auth_standard": "open_mcp", "docs_url": "https://developers.figma.com/docs/figma-mcp-server/"},
+    {"id": "context7", "name": "Context7", "category": "Developer", "description": "Up-to-date documentation of libraries.", "transport": "http", "url": "https://mcp.context7.com/mcp", "auth_standard": "open_mcp", "docs_url": "https://github.com/upstash/context7"},
+    {"id": "stripe", "name": "Stripe", "category": "Work", "description": "Payments, customers and invoices.", "transport": "http", "url": "https://mcp.stripe.com", "auth_standard": "oauth2_dcr", "docs_url": "https://docs.stripe.com/mcp"},
+    {"id": "fetch", "name": "Fetch", "category": "Local", "description": "Read web pages as plain text.", "transport": "stdio", "command": "uvx", "args": ["mcp-server-fetch@2026.12.18"], "auth_standard": "stdio_local", "docs_url": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"}
+  ],
+  "skills": [
+    {"name": "Anthropic", "repo": "anthropics/skills", "description": "Documents, design and engineering."},
+    {"name": "Cloudflare", "repo": "cloudflare/skills", "description": "Workers, Durable Objects, agents and Wrangler."},
+    {"name": "OpenAI", "repo": "openai/skills", "description": "Code, reviews and routine work."},
+    {"name": "Vercel", "repo": "vercel-labs/agent-skills", "description": "React, Next.js and web design."},
+    {"name": "Remotion", "repo": "remotion-dev/skills", "description": "Videos and motion graphics in React."}
+  ]
+}

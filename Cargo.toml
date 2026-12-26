@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nb-attest",
+    "crates/nb-core",
+    "crates/nb-context",
+    "crates/nb-providers",
+    "crates/nb-training",
+    "crates/nb-daemon",
+]
+exclude = ["apps/web/src-tauri", "third_party"]
+
+[workspace.package]
+version = "0.15.6"
+edition = "2024"
+authors = ["The NB Code authors"]
+license = "MIT"
+
+# Matters of taste. Every other warning of clippy is worth fixing.
+[workspace.lints.clippy]
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+wrong_self_convention = "allow"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-stream = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1.0"
+futures = "0.3"
+hex = "0.4"
+portable-pty = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+ring = { version = "0.17", features = ["std"] }
+rusqlite = { version = "0.32", features = ["backup", "bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-stream = "0.1"
+tokio-tungstenite = "0.26"
+tower-http = { version = "0.6", features = ["compression-gzip", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+walkdir = "2.5"
+
+# `nb-attest` for the website, which loads it over the network: see `scripts/attest-wasm.sh`.
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

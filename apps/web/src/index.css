@@ -1,0 +1,1144 @@
+@import "tailwindcss";
+
+/* Screens without a hovering pointer: `touch:` shows what a mouse would reveal on hover. */
+@custom-variant touch (@media (hover: none));
+@custom-variant not-touch (@media (hover: hover));
+
+/* `font-sans` is the font of the page, for text inside code. */
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  /* What turns or pulses while an agent works moves 12 times a second. Smooth, it has the whole window drawn 60 times a
+     second or more for as long as that takes. `main.tsx` puts all of it on one beat, so many cost no more than one. */
+  --animate-spin: spin 1s steps(12) infinite;
+  --animate-pulse: pulse 2s steps(12) infinite;
+}
+
+:root,
+/* For the series of a chart, in this order: neighbors stay apart for people with any color vision, on every theme. */
+:root {
+  --chart-1: #338ced;
+  --chart-2: #e76624;
+  --chart-3: #00a888;
+  --chart-4: #d28e05;
+  --chart-5: #e24d8b;
+  --chart-6: #0aac23;
+  --chart-7: #9887ef;
+  --chart-8: #eb6263;
+}
+html[data-theme="light"] {
+  --chart-1: #257de0;
+  --chart-2: #f47230;
+  --chart-3: #00b894;
+  --chart-4: #f2a600;
+  --chart-5: #ee7fac;
+  --chart-6: #008a17;
+  --chart-7: #6a4ce2;
+  --chart-8: #ec4647;
+}
+
+html[data-theme="obsidian"] {
+  color-scheme: dark;
+  --bg: #09090c;
+  --sidebar: #0e0e12;
+  --surface: #141419;
+  --surface-modal: #141419;
+  --surface-elevated: #1c1c23;
+  --surface-hover: rgba(255, 255, 255, 0.052);
+  --surface-active: rgba(255, 255, 255, 0.09);
+  --message-surface: #1b1c23;
+  --code-bg: #0c0c10;
+  --border: rgba(255, 255, 255, 0.072);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --fg: #f5f5f7;
+  --fg-muted: #b4b5bf;
+  --fg-subtle: #9799a5;
+  --accent: #649fff;
+  --accent-fg: #070b14;
+  --accent-soft: rgba(94, 155, 255, 0.15);
+  --accent-glow: rgba(94, 155, 255, 0.3);
+  --success: #34d399;
+  --warning: #fbbf24;
+  --danger: #ff9090;
+  --danger-fg: #14080a;
+  --status-input: #c790fc;
+  --status-input-fg: #12081c;
+  --status-input-soft: rgba(192, 132, 252, 0.16);
+  --syn-kw: #c084fc;
+  --syn-str: #34d399;
+  --syn-num: #fbbf24;
+  --syn-com: #858d9e;
+  --syn-type: #60a5fa;
+  --syn-fn: #7dd3fc;
+  --syn-attr: #f472b6;
+  --ease-apple: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --glass-surface: rgba(22, 23, 30, 0.84);
+  --glass-toolbar: rgba(12, 12, 16, 0.8);
+  --glass-popover: rgba(21, 22, 29, 0.96);
+  --glass-card: rgba(255, 255, 255, 0.032);
+  --glass-card-hover: rgba(255, 255, 255, 0.056);
+  --inspector-well: rgba(255, 255, 255, 0.034);
+  --glass-segmented: rgba(0, 0, 0, 0.32);
+  --glass-segmented-active: rgba(255, 255, 255, 0.11);
+  --glass-pill: rgba(255, 255, 255, 0.048);
+  --glass-pill-hover: rgba(255, 255, 255, 0.088);
+  --glass-rim: rgba(255, 255, 255, 0.135);
+  --glass-rim-focus: rgba(255, 255, 255, 0.23);
+  --glass-highlight: rgba(255, 255, 255, 0.18);
+  --glass-specular: rgba(255, 255, 255, 0.26);
+  --shadow-card: 0 2px 10px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --shadow-card-hover: 0 12px 30px -14px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+  --shadow-segmented: 0 1px 3px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --shadow-composer: 0 24px 60px -20px rgba(0, 0, 0, 0.88), 0 2px 10px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --shadow-composer-hover: 0 26px 64px -18px rgba(0, 0, 0, 0.92), 0 4px 14px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-composer-focus: 0 28px 68px -18px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  --shadow-popover: 0 28px 68px -16px rgba(0, 0, 0, 0.9), 0 4px 18px -4px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+html[data-theme="graphite"] {
+  color-scheme: dark;
+  --bg: #131417;
+  --sidebar: #191a1e;
+  --surface: #1f2025;
+  --surface-modal: #1f2025;
+  --surface-elevated: #28292f;
+  --surface-hover: rgba(246, 248, 255, 0.055);
+  --surface-active: rgba(246, 248, 255, 0.095);
+  --message-surface: #25262d;
+  --code-bg: #101115;
+  --border: rgba(246, 248, 255, 0.08);
+  --border-strong: rgba(246, 248, 255, 0.155);
+  --fg: #f4f4f6;
+  --fg-muted: #c2c3cc;
+  --fg-subtle: #a7a8b3;
+  --accent: #90b0ff;
+  --accent-fg: #0d1018;
+  --accent-soft: rgba(140, 173, 255, 0.14);
+  --accent-glow: rgba(140, 173, 255, 0.28);
+  --glass-surface: rgba(31, 32, 39, 0.86);
+  --glass-toolbar: rgba(19, 20, 23, 0.84);
+  --glass-popover: rgba(33, 34, 41, 0.96);
+  --glass-rim: rgba(246, 248, 255, 0.15);
+  --glass-specular: rgba(246, 248, 255, 0.24);
+}
+
+html[data-theme="t3-rose"] {
+  color-scheme: dark;
+  --bg: #120d11;
+  --sidebar: #191118;
+  --surface: #21171f;
+  --surface-modal: #21171f;
+  --surface-elevated: #2c1f2a;
+  --surface-hover: rgba(255, 225, 241, 0.065);
+  --surface-active: rgba(255, 225, 241, 0.115);
+  --message-surface: #281c26;
+  --code-bg: #140d13;
+  --border: rgba(255, 225, 241, 0.09);
+  --border-strong: rgba(255, 225, 241, 0.17);
+  --fg: #f9eff4;
+  --fg-muted: #d9c3ce;
+  --fg-subtle: #b79ead;
+  --accent: #ff8cc3;
+  --accent-fg: #140a10;
+  --accent-soft: rgba(255, 140, 195, 0.16);
+  --accent-glow: rgba(255, 140, 195, 0.34);
+  --glass-surface: rgba(33, 23, 31, 0.86);
+  --glass-toolbar: rgba(18, 13, 17, 0.84);
+  --glass-popover: rgba(36, 25, 34, 0.96);
+  --glass-rim: rgba(255, 225, 241, 0.17);
+  --glass-specular: rgba(255, 225, 241, 0.24);
+}
+
+html[data-theme="midnight"] {
+  color-scheme: dark;
+  --bg: #080e16;
+  --sidebar: #0d1520;
+  --surface: #131d2b;
+  --surface-modal: #131d2b;
+  --surface-elevated: #1b2838;
+  --surface-hover: rgba(211, 232, 255, 0.06);
+  --surface-active: rgba(211, 232, 255, 0.105);
+  --message-surface: #192636;
+  --code-bg: #0a1019;
+  --border: rgba(211, 232, 255, 0.085);
+  --border-strong: rgba(211, 232, 255, 0.16);
+  --fg: #eef5fc;
+  --fg-muted: #b8cce1;
+  --fg-subtle: #92acc8;
+  --accent: #38bdf8;
+  --accent-fg: #04131d;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-glow: rgba(56, 189, 248, 0.3);
+  --glass-surface: rgba(18, 28, 43, 0.86);
+  --glass-toolbar: rgba(8, 14, 22, 0.84);
+  --glass-popover: rgba(19, 30, 46, 0.96);
+  --glass-rim: rgba(211, 232, 255, 0.16);
+  --glass-specular: rgba(211, 232, 255, 0.22);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --sidebar: #f5f6f8;
+  --surface: #f7f8fa;
+  --surface-modal: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-hover: rgba(15, 23, 42, 0.055);
+  --surface-active: rgba(15, 23, 42, 0.095);
+  --message-surface: #eff2f7;
+  --code-bg: #f6f8fb;
+  --border: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --fg: #0f172a;
+  --fg-muted: #334155;
+  --fg-subtle: #475569;
+  --accent: #0057af;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(0, 113, 227, 0.11);
+  --accent-glow: rgba(0, 113, 227, 0.22);
+  --success: #046c4e;
+  --warning: #964900;
+  --danger: #ab1d1d;
+  --danger-fg: #ffffff;
+  --status-input: #7134d8;
+  --status-input-fg: #ffffff;
+  --status-input-soft: rgba(124, 58, 237, 0.12);
+  --syn-kw: #6d28d9;
+  --syn-str: #065f46;
+  --syn-num: #92400e;
+  --syn-com: #526075;
+  --syn-type: #0369a1;
+  --syn-fn: #1d4ed8;
+  --syn-attr: #be185d;
+  --glass-surface: rgba(255, 255, 255, 0.96);
+  --glass-toolbar: rgba(255, 255, 255, 0.92);
+  --glass-popover: rgba(255, 255, 255, 0.98);
+  --glass-card: #ffffff;
+  --glass-card-hover: #ffffff;
+  --inspector-well: #f4f6f9;
+  --glass-segmented: rgba(15, 23, 42, 0.06);
+  --glass-segmented-active: #ffffff;
+  --glass-pill: rgba(15, 23, 42, 0.048);
+  --glass-pill-hover: rgba(15, 23, 42, 0.085);
+  --glass-rim: rgba(15, 23, 42, 0.12);
+  --glass-rim-focus: rgba(15, 23, 42, 0.2);
+  --glass-highlight: rgba(255, 255, 255, 0.98);
+  --glass-specular: rgba(255, 255, 255, 0.96);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px -6px rgba(15, 23, 42, 0.07);
+  --shadow-card-hover: 0 2px 5px rgba(15, 23, 42, 0.05), 0 10px 24px -10px rgba(15, 23, 42, 0.1);
+  --shadow-segmented: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
+  --shadow-composer: 0 1px 3px rgba(15, 23, 42, 0.04), 0 6px 24px rgba(15, 23, 42, 0.06);
+  --shadow-composer-hover: 0 2px 6px rgba(15, 23, 42, 0.05), 0 10px 28px rgba(15, 23, 42, 0.08);
+  --shadow-composer-focus: 0 2px 6px rgba(15, 23, 42, 0.06), 0 14px 36px rgba(15, 23, 42, 0.11);
+  --shadow-popover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 16px 38px -10px rgba(15, 23, 42, 0.14);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    /* The page itself never scrolls, so pulling a list down must not reload it. */
+    overscroll-behavior: none;
+  }
+
+  /* The visible height, without the browser's own bars and the on-screen keyboard. */
+  #root {
+    height: calc(100dvh / var(--nb-zoom, 1) - var(--nb-keyboard, 0px));
+  }
+
+  /* Fingers need bigger targets than a pointer. Controls inside running text keep their size. */
+  @media (pointer: coarse) {
+    button:not(.nb-switch, .nb-inline-target),
+    summary,
+    select {
+      min-width: 44px;
+      min-height: 44px;
+    }
+
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]) {
+      min-height: 44px;
+    }
+
+    button[aria-label]:has(> svg:only-child) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .nb-switch::after {
+      content: "";
+      position: absolute;
+      inset: -12px -4px;
+    }
+  }
+
+  kbd {
+    font-family: inherit;
+  }
+
+  html,
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--nb-code-font, "SF Mono"), "JetBrains Mono", ui-monospace, Menlo, monospace;
+  }
+
+  /* Every font size is multiplied by `--nb-text` (vite.config.ts). Only what people read and write gets bigger. */
+  [data-timeline-scroll],
+  [data-composer-shell] {
+    --nb-text: var(--nb-reading, 1);
+  }
+
+  * {
+    border-color: var(--border);
+  }
+
+  input {
+    accent-color: var(--accent);
+  }
+
+  ::placeholder {
+    color: var(--fg-subtle);
+    opacity: 1;
+  }
+
+  button:enabled, select:enabled {
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-apple), border-color 140ms var(--ease-apple), color 140ms var(--ease-apple), opacity 140ms var(--ease-apple), transform 120ms var(--ease-apple);
+  }
+
+  button:enabled:active {
+    opacity: 0.82;
+  }
+
+  .nb-no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .nb-no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  /* More tabs than there is room for fade out on the side where they are. */
+  [data-more~="left"] { --more-left: 1.25rem; }
+  [data-more~="right"] { --more-right: 1.25rem; }
+  [data-more]:not([data-more=""]) {
+    mask-image: linear-gradient(to right, transparent, black var(--more-left, 0px), black calc(100% - var(--more-right, 0px)), transparent);
+  }
+
+  .font-mono, time, output, [role="meter"] {
+    font-variant-numeric: tabular-nums;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: color-mix(in srgb, var(--fg-muted) 32%, transparent) transparent;
+    }
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    min-height: 28px;
+    min-width: 28px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--fg-muted) 32%, transparent);
+  }
+
+  ::-webkit-scrollbar-thumb:active {
+    background-color: var(--accent);
+  }
+
+  ::-webkit-scrollbar-thumb:hover:not(:active) {
+    background-color: color-mix(in srgb, var(--fg-muted) 52%, transparent);
+  }
+
+  :focus-visible {
+    outline: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
+    outline-offset: 1px;
+  }
+}
+
+.nb-composer-input:focus,
+.nb-composer-input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+@keyframes nb-pop-in {
+  from { opacity: 0; transform: scale(0.965) translateY(4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes nb-reveal-down {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes nb-grow-x {
+  from { transform: scaleX(0); }
+}
+
+@keyframes nb-grow-y {
+  from { transform: scaleY(0); }
+}
+
+@keyframes nb-draw-x {
+  from { clip-path: inset(-10% 100% -10% 0); }
+  to { clip-path: inset(-10% 0 -10% 0); }
+}
+
+/* ============================================================================
+   Apple Liquid Glass Materials — Toolbar, Cards, Segmented Controls & Popovers
+   ============================================================================ */
+.nb-toolbar-glass {
+  background: var(--glass-toolbar);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  backdrop-filter: blur(28px) saturate(185%);
+  border-bottom: 1px solid var(--border);
+}
+
+/* In a layer, so that a utility such as `hidden` can change a single button. */
+@layer components {
+  .nb-tool-btn {
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+    height: 28px;
+    min-width: 28px;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 0 6px;
+    border-radius: 8px;
+    color: var(--fg-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    transition: background-color 140ms var(--ease-apple), color 140ms var(--ease-apple), transform 140ms var(--ease-apple);
+
+    @media (pointer: coarse) {
+      min-width: 44px;
+      min-height: 44px;
+    }
+  }
+  .nb-tool-btn:hover {
+    background: var(--surface-hover);
+    color: var(--fg);
+  }
+  .nb-tool-btn:is([aria-expanded="true"], [aria-pressed="true"], [data-on="true"]) {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .nb-tool-btn:enabled:active {
+    transform: scale(0.95);
+  }
+  .nb-tool-btn:disabled {
+    opacity: 0.4;
+  }
+}
+
+/* A main button that can't be used yet: quiet, and still easy to read. */
+button[class*="bg-[var(--accent)]"]:disabled {
+  background: var(--surface-active);
+  color: var(--fg-muted);
+  opacity: 1;
+}
+
+.nb-glass-card {
+  background: var(--glass-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  transition:
+    background-color 180ms var(--ease-apple),
+    border-color 180ms var(--ease-apple),
+    box-shadow 220ms var(--ease-spring),
+    transform 180ms var(--ease-spring);
+}
+.nb-glass-card:hover {
+  background: var(--glass-card-hover);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-1px);
+}
+.nb-glass-card:active {
+  transform: translateY(0) scale(0.992);
+}
+
+.nb-inspector-well {
+  background: var(--inspector-well);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent);
+}
+
+.nb-segmented-glass {
+  background: var(--glass-segmented);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.nb-segmented-pill-active {
+  background: var(--glass-segmented-active);
+  box-shadow: var(--shadow-segmented);
+}
+
+.nb-receipt-pill {
+  background: var(--glass-card);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  transition:
+    background-color 160ms var(--ease-apple),
+    border-color 160ms var(--ease-apple),
+    box-shadow 180ms var(--ease-apple);
+}
+.nb-receipt-pill:hover {
+  background: var(--glass-card-hover);
+  border-color: var(--border-strong);
+}
+
+.nb-glass-popover {
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: blur(32px) saturate(185%);
+  backdrop-filter: blur(32px) saturate(185%);
+  border: 1px solid var(--glass-rim);
+  box-shadow: var(--shadow-popover);
+}
+
+.nb-glass-chip {
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--glass-rim);
+  box-shadow: 0 8px 24px -12px rgba(0, 0, 0, 0.58), inset 0 1px 0 var(--glass-highlight);
+}
+html[data-theme="light"] .nb-glass-chip {
+  box-shadow: 0 6px 20px -10px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+/* Composer shell stays free of backdrop-filter & container-type so child popovers keep
+   the true page backdrop root (W3C Filter Effects Level 2) and render real frosted glass! */
+.nb-composer-shell {
+  position: relative;
+  border: 1px solid var(--glass-rim);
+  box-shadow: var(--shadow-composer);
+  transition:
+    border-color 180ms var(--ease-spring),
+    box-shadow 220ms var(--ease-spring);
+}
+.nb-composer-glass-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--glass-surface);
+  -webkit-backdrop-filter: blur(32px) saturate(185%);
+  backdrop-filter: blur(32px) saturate(185%);
+  z-index: 0;
+}
+.nb-composer-shell button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.nb-composer-shell::before {
+  content: "";
+  position: absolute;
+  inset: 0 18px auto 18px;
+  height: 1px;
+  pointer-events: none;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--glass-highlight) 28%,
+    var(--glass-specular) 50%,
+    var(--glass-highlight) 72%,
+    transparent
+  );
+  opacity: 0.65;
+  transition: opacity 220ms var(--ease-spring);
+}
+.nb-composer-shell:hover {
+  border-color: color-mix(in srgb, var(--fg) 18%, var(--glass-rim));
+  box-shadow: var(--shadow-composer-hover);
+}
+.nb-composer-shell:hover::before {
+  opacity: 0.88;
+}
+.nb-composer-shell:focus-within {
+  border-color: var(--glass-rim-focus);
+  box-shadow: var(--shadow-composer-focus);
+}
+.nb-composer-shell:focus-within::before {
+  opacity: 1;
+}
+
+.nb-composer-fade-skirt {
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--bg) 82%, transparent) 28%,
+    var(--bg) 50%,
+    var(--bg) 100%
+  );
+}
+
+.nb-timeline-top-fade {
+  background: linear-gradient(
+    to bottom,
+    var(--bg) 0%,
+    color-mix(in srgb, var(--bg) 72%, transparent) 45%,
+    transparent 100%
+  );
+}
+
+/* Container-aware Header & Center Stage rules (adapts cleanly to 1024px AND 200%-300% CSS/native zoom!) */
+.nb-header-cq {
+  container-type: inline-size;
+  container-name: nb-header;
+}
+@container nb-header (max-width: 960px) {
+  .nb-h-hide-960 { display: none !important; }
+}
+@container nb-header (max-width: 780px) {
+  .nb-h-hide-780 { display: none !important; }
+}
+
+.nb-stage-cq {
+  container-type: inline-size;
+  container-name: nb-stage;
+}
+@container nb-stage (min-width: 680px) {
+  .nb-minimap-nav {
+    display: flex !important;
+  }
+  .nb-stage-has-minimap {
+    padding-right: 36px !important;
+  }
+}
+
+/* The threads of a leader stand beside its conversation, which makes room for them. */
+.nb-stage-cq:has([data-led-panel="beside"]) [data-timeline-scroll] {
+  padding-right: 316px !important;
+}
+/* The minimap would lie under it. */
+.nb-stage-cq:has([data-led-panel="beside"]) .nb-minimap-nav {
+  display: none !important;
+}
+
+/* A folded one leaves the first message free. */
+.nb-stage-cq:has([data-led-panel="folded"], [data-led-panel="over"]) [data-timeline-scroll] {
+  padding-top: 56px;
+}
+
+/* A thread that leads others looks like the top one of a few cards. */
+.nb-stacked > [data-thread-id] {
+  margin-bottom: 9px;
+  background-image: linear-gradient(var(--glass-card), var(--glass-card));
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.nb-stacked > [data-thread-id]::before,
+.nb-stacked > [data-thread-id]::after {
+  content: "";
+  position: absolute;
+  inset: 100% 6px auto;
+  height: 4px;
+  border: 1px solid var(--border-strong);
+  border-top: 0;
+  border-radius: 0 0 7px 7px;
+  background: var(--glass-card);
+  pointer-events: none;
+}
+.nb-stacked > [data-thread-id]::after {
+  inset: calc(100% + 4px) 13px auto;
+  height: 3px;
+  opacity: 0.6;
+}
+
+/* What gives way when the message box is narrow, one step after the other (useRowFit), nb-c-hide-1 first. The + menu
+   has what is hidden. Step 4 takes the signs beside the numbers, because nobody knows what a number is without its
+   word, and step 6 the effort. Both are back once step 7 takes the words beside what is left of the plan and how full
+   the context is. Step 8 is for a phone where a mode is on as well: the ring and the icon before the model's name make
+   room, and in step 9 what is left of the plan. Step 10 leaves three buttons, for very large text. */
+[data-fit~="1"] .nb-c-hide-1,
+[data-fit~="2"] .nb-c-hide-2,
+[data-fit~="3"] .nb-c-hide-3,
+[data-fit~="4"] .nb-c-hide-4,
+[data-fit~="4"]:not([data-fit~="7"]) .nb-c-sign,
+[data-fit~="5"] .nb-c-hide-5,
+[data-fit~="6"] .nb-c-hide-6,
+[data-fit~="6"]:not([data-fit~="7"]) .nb-c-for-numbers,
+[data-fit~="7"] .nb-c-hide-7,
+[data-fit~="8"] .nb-c-hide-8,
+[data-fit~="8"]:not([data-fit~="10"]) svg:has(+ [data-fit-name]),
+[data-fit~="9"] .nb-c-hide-9,
+[data-fit~="10"] .nb-c-hide-10 { display: none !important; }
+/* The + button has the bolt of a faster speed while the effort, which has it otherwise, is away. */
+.nb-c-stand-in { display: none; }
+[data-fit~="6"]:not([data-fit~="7"]) .nb-c-stand-in,
+[data-fit~="10"] .nb-c-stand-in { display: block; }
+
+/* ============================================================================
+   Animated Interactive Composer Controls (Effort Glass Pill, Goal Orbit, Send)
+   ============================================================================ */
+@layer components {
+  /* A setting in the message box that opens a menu. */
+  .nb-composer-pick {
+    @apply inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--fg-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--fg)];
+  }
+  /* The same without words. */
+  .nb-composer-icon {
+    @apply inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-[var(--fg-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] touch:size-11;
+  }
+  .nb-composer-pick-open {
+    @apply bg-[var(--surface-active)] text-[var(--fg)];
+  }
+  /* What the sidebar starts with: a new thread, a search. */
+  .nb-side-action {
+    @apply flex h-8 items-center rounded-[10px] border border-[var(--border)] bg-[var(--glass-pill)] text-[12.5px] text-[var(--fg)] transition hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] active:scale-[0.985] touch:h-11 touch:text-[14.5px];
+  }
+  /* One line of a menu. The keyboard and the pointer mark it the same way. */
+  .nb-menu-row {
+    @apply flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface-hover)] focus-visible:bg-[var(--surface-hover)] focus-visible:outline-none;
+  }
+}
+
+.nb-effort-bar {
+  width: 2px;
+  border-radius: 999px;
+  transform-origin: bottom center;
+  transition:
+    background-color 180ms var(--ease-spring),
+    transform 180ms var(--ease-spring),
+    opacity 180ms ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nb-pop {
+    animation: nb-pop-in 150ms var(--ease-apple);
+  }
+  .nb-reveal {
+    animation: nb-reveal-down 160ms var(--ease-apple);
+  }
+  /* A chart that was watched arriving draws itself, once. */
+  [data-arrives] .nb-grow {
+    transform-origin: var(--from, left);
+    animation: nb-grow-x 520ms var(--ease-spring) backwards;
+  }
+  [data-arrives="true"][data-chart="column"] .nb-grow {
+    animation-name: nb-grow-y;
+  }
+  [data-arrives] .nb-draw {
+    animation: nb-draw-x 700ms var(--ease-spring) backwards;
+  }
+}
+
+/* Smooth GPU-friendly accordion collapse/expand (Arc / Things 3 / macOS feel) */
+.nb-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 190ms var(--ease-apple),
+    opacity 150ms ease-out;
+}
+.nb-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.nb-collapse > .nb-collapse-inner {
+  overflow: hidden;
+}
+
+.nb-horizon-popover {
+  animation: nb-horizon-pop 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Bars fill up when their popover opens. */
+.nb-meter-part {
+  transform-origin: left;
+  animation: nb-meter-fill 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* A model the owner trained. Its fist rests until someone points at it or it is at work. */
+.nb-punch > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.nb-punch-echo {
+  --echo: -21%;
+  opacity: 0;
+  transform: translate(8%, var(--echo));
+}
+.nb-punch-echo + .nb-punch-echo {
+  --echo: 21%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* From pose to pose, one for each beat of `--animate-spin`: sixteen of them, and the fist rests for the last seven. */
+  @keyframes nb-punch {
+    0%, 56.25% { transform: none; }
+    6.25%, 18.75%, 31.25%, 43.75% { transform: translateX(-12.5%); }
+    12.5%, 25%, 37.5%, 50% { transform: translateX(12.5%) scale(1.05); }
+  }
+  @keyframes nb-punch-echo {
+    0%, 18.75%, 31.25%, 43.75% { opacity: 0; }
+    12.5%, 25%, 37.5% { opacity: 0.45; }
+  }
+  @keyframes nb-punch-air {
+    0%, 56.25% { opacity: 1; transform: none; }
+    12.5%, 37.5% { opacity: 0.3; transform: translateX(-8%); }
+    25%, 50% { opacity: 1; transform: translateX(4%); }
+  }
+  [data-model-row]:hover .nb-punch,
+  [data-model-picker-trigger]:hover .nb-punch,
+  .nb-punch[data-punching="true"] {
+    .nb-punch-hand { animation: nb-punch calc(4s / 3) step-end infinite; }
+    .nb-punch-air { animation: nb-punch-air calc(4s / 3) step-end infinite; }
+    .nb-punch-echo { animation: nb-punch-echo calc(4s / 3) step-end infinite; }
+    .nb-punch-echo + .nb-punch-echo { animation-delay: calc(1s / 12); }
+  }
+}
+
+@keyframes nb-meter-fill {
+  from { transform: scaleX(0); }
+}
+
+@keyframes nb-horizon-pop {
+  from { opacity: 0; transform: translateY(5px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* What the agent does now: a light passes over the words. It is the gap in a veil that slides across them as one piece.
+   A gradient that moves inside the letters looks the same, but has them painted again for every frame. */
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  @keyframes nb-text-shimmer {
+    from { transform: translateX(-75%); }
+  }
+  .nb-shimmer-text {
+    position: relative;
+    overflow: hidden;
+    color: var(--fg);
+  }
+  .nb-shimmer-text::after {
+    --veil: color-mix(in srgb, var(--bg) 22%, transparent);
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 400%;
+    background: linear-gradient(90deg, var(--veil) 41%, transparent, var(--veil) 59%);
+    animation: nb-text-shimmer 3s steps(36) infinite;
+  }
+}
+
+/* Reduced motion: nothing moves, except that a spinner still turns, slowly, to show that work goes on. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  .animate-spin {
+    animation: spin 3s steps(36) infinite !important;
+  }
+  .nb-glass-card:is(:hover, :active) {
+    transform: none;
+  }
+}
+
+/* High contrast mode replaces every background colour. Keep what only a colour shows: what is on, what is
+   selected, dots and meters. */
+@media (forced-colors: active) {
+  .nb-switch {
+    outline: 1px solid ButtonText;
+  }
+  .nb-switch[aria-checked="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .nb-switch > span {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+  .nb-switch[aria-checked="true"] > span {
+    background: HighlightText;
+  }
+  :is([aria-pressed="true"], [aria-checked="true"]:not(.nb-switch), [aria-selected="true"], [aria-current]) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .rounded-full:empty,
+  [role="meter"] *,
+  [role="progressbar"] * {
+    forced-color-adjust: none;
+  }
+}
+
+/* iOS zooms the page into any field with smaller text. Outside the layers, so it wins over text sizes. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]),
+  textarea,
+  select {
+    font-size: max(16px, 16px * var(--nb-text, 1));
+  }
+}
+
+/* Dropdowns share one quiet arrow instead of each system's own. */
+select:not([multiple], [size]) {
+  appearance: none;
+  padding-right: 24px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238a8f9c' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 6.5 3 3 3-3'/%3E%3C/svg%3E");
+  background-position: right 6px center;
+  background-size: 14px;
+  background-repeat: no-repeat;
+}
+
+/* Find in thread: every match is tinted, the current one is solid. */
+::highlight(nb-find) {
+  background-color: color-mix(in srgb, #ffd60a 32%, transparent);
+}
+
+::highlight(nb-find-current) {
+  color: #1c1c1e;
+  background-color: #ffd60a;
+}
+
+.nb-find-active {
+  border-radius: 8px;
+  background: var(--surface-hover);
+  box-shadow: 0 0 0 8px var(--surface-hover);
+}
+
+input[type="search"]::-webkit-search-cancel-button {
+  display: none;
+}
+
+/* Dims the page behind a dialog without hiding it. */
+.nb-overlay {
+  position: fixed;
+  inset: 0 0 var(--nb-keyboard, 0px);
+  z-index: 50;
+}
+/* A dialog of the browser's own covers the window the same way. */
+.nb-overlay,
+dialog::backdrop {
+  background: rgba(4, 4, 8, 0.46);
+  -webkit-backdrop-filter: blur(6px) saturate(130%);
+  backdrop-filter: blur(6px) saturate(130%);
+}
+html[data-theme="light"] :is(.nb-overlay, .nb-scrim),
+html[data-theme="light"] dialog::backdrop {
+  background: rgba(30, 41, 59, 0.24);
+}
+
+/* What covers the window keeps clear of the status bar, the rounded corners and the home indicator. */
+.nb-overlay,
+.nb-safe-area {
+  border: 0 solid transparent;
+  border-width: env(safe-area-inset-top) env(safe-area-inset-right)
+    max(0px, env(safe-area-inset-bottom) - var(--nb-keyboard, 0px)) env(safe-area-inset-left);
+}
+
+/* On a phone, settings fill the screen. */
+@media (max-width: 639px) {
+  .nb-overlay:has(> .nb-settings) {
+    border: 0;
+  }
+  .nb-settings {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+      max(0px, env(safe-area-inset-bottom) - var(--nb-keyboard, 0px)) env(safe-area-inset-left);
+  }
+}
+
+/* The setting that was picked in the search. */
+.nb-setting-found {
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+
+/* Side panels that lie over the page on small screens. */
+[data-app-shell] {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    max(0px, env(safe-area-inset-bottom) - var(--nb-keyboard, 0px)) env(safe-area-inset-left);
+}
+
+/* A long question in the message box scrolls when the window has no room for all of it. */
+.nb-question-room {
+  max-height: max(
+    130px,
+    100dvh / var(--nb-zoom, 1) - var(--nb-keyboard, 0px) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 250px
+  );
+}
+
+.nb-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.nb-drawer {
+  position: fixed;
+  top: 0;
+  bottom: var(--nb-keyboard, 0px);
+  z-index: 45;
+  display: flex;
+  max-width: 100vw;
+  overflow: hidden;
+  background: var(--sidebar);
+  box-shadow: var(--shadow-popover);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: max(0px, env(safe-area-inset-bottom) - var(--nb-keyboard, 0px));
+  outline: none;
+}
+
+.nb-drawer-left {
+  left: 0;
+  padding-left: env(safe-area-inset-left);
+}
+
+.nb-drawer-right {
+  right: 0;
+  padding-right: env(safe-area-inset-right);
+}
+
+/* A drag that crosses a frame would otherwise end there. */
+body[style*="col-resize"] iframe,
+[data-dragging] iframe {
+  pointer-events: none;
+}
+
+[data-dragging] * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+
+[data-dragging] [role="tooltip"] {
+  display: none;
+}
+
+[data-drop-target] {
+  border-radius: 10px;
+  background: var(--accent-soft);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nb-scrim,
+  .nb-overlay {
+    animation: nb-scrim-in 160ms ease-out;
+  }
+  .nb-drawer-left {
+    animation: nb-drawer-from-left 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .nb-drawer-right {
+    animation: nb-drawer-from-right 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@keyframes nb-scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes nb-drawer-from-left {
+  from {
+    transform: translateX(-100%);
+  }
+}
+
+@keyframes nb-drawer-from-right {
+  from {
+    transform: translateX(100%);
+  }
+}
+
+/* A Word file, which comes as plain page parts. It reads like an answer in a chat. */
+.nb-word {
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+
+  & :is(h1, h2, h3, h4, h5, h6) {
+    margin: 1.5em 0 0.5em;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  & h1 {
+    font-size: 1.6em;
+  }
+  & h2 {
+    font-size: 1.3em;
+  }
+  & h3 {
+    font-size: 1.12em;
+  }
+  & :is(p, ul, ol, table) {
+    margin: 0 0 0.8em;
+  }
+  & :is(ul, ol) {
+    padding-inline-start: 1.6em;
+  }
+  & ul {
+    list-style: disc;
+  }
+  & ol {
+    list-style: decimal;
+  }
+  & table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+  }
+  & :is(td, th) {
+    min-width: 6em;
+    border: 1px solid var(--border-strong);
+    padding: 0.4em 0.7em;
+    text-align: start;
+    vertical-align: top;
+  }
+  & :is(td, th) > :last-child {
+    margin-bottom: 0;
+  }
+  & a {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  & img {
+    max-width: 100%;
+    height: auto;
+  }
+  & > :first-child {
+    margin-top: 0;
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "What NB Code's own pages may ask the window to do",
+  "windows": ["main", "thread-*"],
+  "local": false,
+  "remote": { "urls": ["http://127.0.0.1:7337"] },
+  "permissions": ["allow-set-native-zoom", "allow-open-thread-window", "allow-show-in-main-window"]
+}

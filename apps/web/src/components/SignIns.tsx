@@ -1,0 +1,276 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fingerprint, KeyRound, Trash2 } from "lucide-react";
+import { api, errorText } from "../api";
+import type { OlderPassword, SavedSignIn } from "../types";
+import { ActionDialog } from "./ActionDialog";
+
+const quiet = "h-8 shrink-0 rounded-lg border border-[var(--border)] px-2.5 text-[11.5px] text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-45";
+const field = "h-8 w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[12px] text-[var(--fg)] placeholder:text-[var(--fg-subtle)] focus:border-[var(--border-strong)] focus:outline-none";
+/** Longer lists can be searched. */
+const MANY = 8;
+const CHECK_EVERY = 4000;
+
+const EMPTY = { site: "", account: "", password: "", code_key: "", hands_free: false };
+
+/** The passwords and passkeys that agents sign in with once their owner agrees. Nothing here shows a password. */
+export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: "success" | "danger" }) => void }) {
+  const [list, setList] = useState<SavedSignIn[] | null>(null);
+  const [byFingerprint, setByFingerprint] = useState(true);
+  const [canSave, setCanSave] = useState(true);
+  const [older, setOlder] = useState<OlderPassword[]>([]);
+  const [failed, setFailed] = useState("");
+  const [filter, setFilter] = useState("");
+  const [adding, setAdding] = useState<typeof EMPTY | null>(null);
+  const [removing, setRemoving] = useState<SavedSignIn | OlderPassword | null>(null);
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const saved = await api.signIns();
+      setList(saved.sign_ins);
+      setByFingerprint(saved.by_fingerprint);
+      setCanSave(saved.can_save);
+      setFailed("");
+    } catch (err) {
+      setFailed(errorText(err));
+    }
+  }, []);
+  // Others are saved elsewhere: in the window that signs in to a page, or by a site that makes a passkey.
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => !document.hidden && void load(), CHECK_EVERY);
+    return () => window.clearInterval(timer);
+  }, [load]);
+  // Nothing adds to these any more. Without them there is nothing to show, so a problem with the Keychain isn't told.
+  const loadOlder = useCallback(() => api.olderPasswords().then(({ older }) => setOlder(older), () => {}), []);
+  useEffect(() => void loadOlder(), [loadOlder]);
+
+  const work = async (failed: string, action: () => Promise<string>) => {
+    setBusy(true);
+    try {
+      onNotify(await action(), { tone: "success" });
+      await load();
+    } catch (err) {
+      onNotify(`${failed}: ${errorText(err)}`, { tone: "danger" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    if (!adding) return;
+    void work("The sign-in could not be saved", async () => {
+      const { sign_in } = await api.signInSave({
+        site: adding.site,
+        account: adding.account,
+        password: adding.password,
+        code_key: adding.code_key || undefined,
+        hands_free: adding.hands_free,
+      });
+      setAdding(null);
+      return `Saved for ${sign_in.site}`;
+    });
+  };
+
+  const toggleHandsFree = (one: SavedSignIn) =>
+    work("Could not update sign-in", async () => {
+      const next = !one.hands_free;
+      await api.signInSetHandsFree(one.id, next);
+      return next ? `Agents can sign in to ${one.site} without asking` : `${one.site} will ask each time again`;
+    });
+
+  const bringIn = (file: File) =>
+    work("The passwords could not be imported", async () => {
+      const { saved, skipped } = await api.signInsImport(await file.text());
+      return `${saved} imported${skipped ? `, ${skipped} left out without an address or password` : ""}. Delete ${file.name} now, anyone can read it`;
+    });
+
+  const move = (one: OlderPassword) =>
+    work("The password could not be moved", async () => {
+      await api.olderPasswordMove(one);
+      await loadOlder();
+      return `Moved ${one.account} for ${one.site}`;
+    });
+
+  const remove = (one: SavedSignIn | OlderPassword) =>
+    work("The sign-in could not be deleted", async () => {
+      await ("id" in one ? api.signInRemove(one.id) : api.olderPasswordRemove(one));
+      setRemoving(null);
+      await loadOlder();
+      return `Deleted ${one.account || "the passkey"} for ${one.site}`;
+    });
+
+  const query = filter.trim().toLowerCase();
+  const shown = (list ?? []).filter((one) => `${one.site} ${one.account}`.toLowerCase().includes(query));
+  return (
+    <section aria-label="Sign-ins" className="space-y-2">
+      <div className="flex items-center gap-1.5">
+        <h3 className="min-w-0 flex-1 font-semibold text-[var(--fg)]">Sign-ins</h3>
+        {canSave && (
+          <>
+            <button type="button" disabled={busy} aria-expanded={Boolean(adding)} onClick={() => setAdding(adding ? null : EMPTY)} className="nb-tool-btn">
+              Add
+            </button>
+            <button type="button" disabled={busy} title="A list of passwords (.csv) that Apple Passwords, Chrome or a password app exported" onClick={() => fileRef.current?.click()} className="nb-tool-btn">
+              Import
+            </button>
+          </>
+        )}
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".csv,text/csv"
+          hidden
+          aria-label="File with passwords"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void bringIn(file);
+          }}
+        />
+      </div>
+
+      {adding && (
+        <form onSubmit={save} className="space-y-1.5 rounded-xl border border-[var(--border)] p-2.5">
+          {(
+            [
+              ["site", "Website, such as github.com", "url"],
+              ["account", "Email or user name", "text"],
+              ["password", "Password", "password"],
+              ["code_key", "Authenticator key, if it asks for codes", "password"],
+            ] as const
+          ).map(([key, label, type]) => (
+            <input
+              key={key}
+              type={type === "url" ? "text" : type}
+              inputMode={type === "url" ? "url" : undefined}
+              autoFocus={key === "site"}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              aria-label={label}
+              placeholder={label}
+              value={adding[key]}
+              onChange={(e) => setAdding({ ...adding, [key]: e.target.value })}
+              className={field}
+            />
+          ))}
+          <label className="flex items-center gap-2 pt-0.5 text-[11.5px] text-[var(--fg-muted)]">
+            <input
+              type="checkbox"
+              checked={adding.hands_free}
+              onChange={(e) => setAdding({ ...adding, hands_free: e.target.checked })}
+            />
+            Let agents sign in without asking
+          </label>
+          <div className="flex justify-end gap-1.5 pt-1">
+            <button type="button" onClick={() => setAdding(null)} className={quiet}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy || !adding.site.trim() || !adding.account.trim() || !adding.password}
+              className="h-8 rounded-lg bg-[var(--accent)] px-3 font-medium text-[var(--accent-fg)] hover:brightness-110 disabled:opacity-45"
+            >
+              Save
+            </button>
+          </div>
+        </form>
+      )}
+
+      {failed && !list ? (
+        <p role="alert" className="text-[var(--danger)] [overflow-wrap:anywhere]">
+          {failed}
+        </p>
+      ) : list?.length === 0 && !adding ? (
+        <p className="leading-relaxed text-[var(--fg-muted)]">
+          {canSave
+            ? `Save a password here and your agents can sign in with it. ${byFingerprint ? "You give your fingerprint each time" : "You are asked each time"}, and NB Code types it for them.`
+            : "This computer can't ask for your fingerprint or password, so no passwords are kept here. When an agent needs a site, you sign in yourself."}
+        </p>
+      ) : (
+        <>
+          {(list?.length ?? 0) > MANY && <input value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Find a sign-in" placeholder="Find" className={field} />}
+          <ul className="max-h-72 overflow-y-auto">
+            {shown.map((one) => {
+              const Icon = one.kind === "passkey" ? Fingerprint : KeyRound;
+              return (
+                <li key={one.id} className="group flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--surface-hover)]">
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--fg-subtle)]" aria-label={one.kind === "passkey" ? "Passkey" : "Password"} />
+                  <span className="min-w-0 truncate text-[var(--fg)]">{one.site}</span>
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--fg-subtle)]">
+                    {one.account}
+                    {one.has_code && " · with code"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={Boolean(one.hands_free)}
+                    title={one.hands_free ? "Agents sign in on this exact site without asking. Click to ask each time" : "Click to let agents sign in on this exact site without asking"}
+                    onClick={() => void toggleHandsFree(one)}
+                    className={one.hands_free ? "h-6 shrink-0 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent)] hover:brightness-110 disabled:opacity-45" : "h-6 shrink-0 rounded-md border border-[var(--border)] px-2 text-[10.5px] text-[var(--fg-subtle)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-45"}
+                  >
+                    {one.hands_free ? "Without asking" : "Ask each time"}
+                  </button>
+                  <button type="button" aria-label={`Delete ${one.account} for ${one.site}`} title="Delete" onClick={() => setRemoving(one)} className="nb-tool-btn -my-1 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100">
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {query && shown.length === 0 && <p className="py-2 text-center text-[var(--fg-subtle)]">Nothing matches.</p>}
+        </>
+      )}
+
+      {older.length > 0 && (
+        <div className="space-y-1.5 rounded-xl border border-[var(--border)] p-2.5">
+          <p className="leading-relaxed text-[var(--fg-muted)]">
+            An earlier version saved {older.length === 1 ? "this password" : "these passwords"} in the Keychain, where other programs can read {older.length === 1 ? "it" : "them"}.
+            {canSave && ` Move ${older.length === 1 ? "it" : "them"} here to use ${older.length === 1 ? "it" : "them"} again.`}
+          </p>
+          <ul aria-label="Passwords from an earlier version">
+            {older.map((one) => (
+              <li key={`${one.site} ${one.account}`} className="flex items-center gap-2 py-1">
+                <span className="min-w-0 truncate text-[var(--fg)]">{one.site}</span>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--fg-subtle)]">{one.account}</span>
+                {canSave && (
+                  <button type="button" disabled={busy} aria-label={`Move ${one.account} for ${one.site}`} onClick={() => void move(one)} className={quiet}>
+                    Move
+                  </button>
+                )}
+                <button type="button" disabled={busy} aria-label={`Delete ${one.account} for ${one.site} from the Keychain`} onClick={() => setRemoving(one)} className={quiet}>
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {removing && (
+        <ActionDialog
+          title={"kind" in removing && removing.kind === "passkey" ? "Delete this passkey?" : "Delete this password?"}
+          icon={<Trash2 className="h-4 w-4 text-[var(--danger)]" />}
+          busy={busy}
+          onClose={() => setRemoving(null)}
+          footer={
+            <button type="button" disabled={busy} onClick={() => void remove(removing)} className="h-8 rounded-lg bg-[var(--danger)] px-3 font-medium text-[var(--danger-fg)] hover:brightness-110 disabled:opacity-45">
+              {busy ? "Deleting…" : "Delete"}
+            </button>
+          }
+        >
+          <p>
+            {"id" in removing ? "Your agents can no longer sign in to" : "The Keychain no longer has it for"} {removing.site}
+            {removing.account && ` as ${removing.account}`}
+            {"id" in removing && " with it"}.
+          </p>
+          {"kind" in removing && removing.kind === "passkey" && <p className="text-[var(--fg-muted)]">It exists only here. Make sure you have another way to sign in to this site first. It can't be undone.</p>}
+        </ActionDialog>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,168 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NB Code</title>
+<script>
+// A hidden page that makes videos and compares pictures (`browser_studio.rs`), so that NB Code needs no other program.
+"use strict";
+const base64 = (bytes) => {
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return btoa(text);
+};
+const load = (data) => createImageBitmap(new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]));
+
+/** A picture of the video at most this often, and only when something moves. */
+const EVERY = 80;
+const RIPPLE = 450;
+const CODEC = "vp09.00.40.08";
+
+const film = {
+  chunks: [], presses: [], pointer: null, image: null, at: 0, keyAt: -Infinity, changed: false,
+
+  start(width, height) {
+    // The video's own size is even in both directions, as the codec wants it.
+    this.canvas = new OffscreenCanvas(width & ~1, height & ~1);
+    this.encoder = new VideoEncoder({
+      output: (chunk) => {
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        this.chunks.push({ at: Math.round(chunk.timestamp / 1000), key: chunk.type === "key", data: base64(data) });
+      },
+      error: (error) => (this.problem = String(error)),
+    });
+    const { width: w, height: h } = this.canvas;
+    this.encoder.configure({ codec: CODEC, width: w, height: h, bitrate: Math.round(Math.max(800_000, w * h * 2.4)), framerate: 1000 / EVERY, latencyMode: "quality" });
+  },
+
+  draw(at) {
+    const { width, height } = this.canvas, g = this.canvas.getContext("2d");
+    g.fillStyle = "#111";
+    g.fillRect(0, 0, width, height);
+    if (!this.image) return;
+    // A page that changed its size meanwhile is shown whole.
+    const scale = Math.min(width / this.image.width, height / this.image.height);
+    const left = (width - this.image.width * scale) / 2, top = (height - this.image.height * scale) / 2;
+    g.drawImage(this.image, left, top, this.image.width * scale, this.image.height * scale);
+    const unit = (this.image.width * scale) / this.page.width;
+    const place = ({ x, y }) => [left + x * unit, top + y * unit];
+    for (const press of this.presses) {
+      const age = (at - press.at) / RIPPLE;
+      if (age < 0 || age > 1) continue;
+      g.beginPath();
+      g.arc(...place(press), 8 + 18 * age, 0, 7);
+      g.fillStyle = `rgba(59,130,246,${0.45 * (1 - age)})`;
+      g.fill();
+    }
+    if (!this.pointer) return;
+    const [x, y] = place(this.pointer);
+    g.save();
+    g.translate(x, y);
+    const arrow = new Path2D("M0 0 L0 17 L4.4 13.2 L7.3 19.6 L10 18.4 L7.2 12.2 L12.6 12.2 Z");
+    g.lineWidth = 2.4;
+    g.lineJoin = "round";
+    g.strokeStyle = "#fff";
+    g.stroke(arrow);
+    g.fillStyle = "#111";
+    g.fill(arrow);
+    g.restore();
+  },
+
+  async encode(at) {
+    this.draw(at);
+    const keyFrame = at - this.keyAt >= 4000; // so that a player can start in the middle
+    if (keyFrame) this.keyAt = at;
+    const frame = new VideoFrame(this.canvas, { timestamp: at * 1000 });
+    this.encoder.encode(frame, { keyFrame });
+    frame.close();
+    while (this.encoder.encodeQueueSize > 4) await new Promise((next) => setTimeout(next, 2));
+    if (this.problem) throw new Error(this.problem);
+  },
+
+  /** Draws what moved until then. */
+  async until(at) {
+    for (let next = this.at + EVERY; next <= at; next += EVERY) {
+      this.presses = this.presses.filter((press) => next - press.at < RIPPLE + EVERY);
+      if (this.changed || this.presses.length) await this.encode(next);
+      this.changed = false;
+      this.at = next;
+    }
+  },
+
+  async add({ at, image, page, pointer, presses }) {
+    if (this.encoder) await this.until(at);
+    this.at = Math.max(this.at, at - EVERY);
+    if (page) this.page = page;
+    if (image) {
+      this.image?.close();
+      this.image = await load(image);
+      if (!this.encoder) {
+        this.start(this.image.width, this.image.height);
+        await this.encode(0); // steps count from the start, so the video does too
+      }
+    }
+    if (pointer) this.pointer = pointer;
+    this.presses.push(...presses);
+    this.changed = true;
+    return this.chunks.splice(0);
+  },
+
+  async end(at) {
+    if (!this.encoder) throw new Error("the page was never drawn");
+    await this.until(at);
+    await this.encode(Math.max(this.at + 1, at)); // the last picture stays until the end
+    await this.encoder.flush();
+    return { width: this.canvas.width, height: this.canvas.height, chunks: this.chunks };
+  },
+};
+
+/** Marks what is different between two pictures of a page. Rows count from the top of both. */
+async function compare(before, after) {
+  const [old, now] = await Promise.all([load(before), load(after)]);
+  const width = Math.max(old.width, now.width), height = Math.max(old.height, now.height);
+  const pixels = (image) => {
+    const g = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+    g.drawImage(image, 0, 0);
+    return g.getImageData(0, 0, width, height).data;
+  };
+  const [a, b] = [pixels(old), pixels(now)];
+  // Squares of the page, so that a word is one place and not a hundred letters.
+  const SIDE = 12, across = Math.ceil(width / SIDE), down = Math.ceil(height / SIDE);
+  const hit = new Uint8Array(across * down);
+  let different = 0;
+  for (let y = 0, at = 0; y < height; y++) {
+    for (let x = 0; x < width; x++, at += 4) {
+      // Edges of letters may be drawn a little differently without any change.
+      if (Math.abs(a[at] - b[at]) + Math.abs(a[at + 1] - b[at + 1]) + Math.abs(a[at + 2] - b[at + 2]) + Math.abs(a[at + 3] - b[at + 3]) < 48) continue;
+      different++;
+      hit[Math.floor(y / SIDE) * across + Math.floor(x / SIDE)] = 1;
+    }
+  }
+  const places = [];
+  for (let start = 0; start < hit.length; start++) {
+    if (hit[start] !== 1) continue;
+    let [left, top, right, bottom] = [across, down, 0, 0];
+    const open = [start];
+    hit[start] = 2;
+    while (open.length) {
+      const cell = open.pop(), cx = cell % across, cy = Math.floor(cell / across);
+      [left, top, right, bottom] = [Math.min(left, cx), Math.min(top, cy), Math.max(right, cx), Math.max(bottom, cy)];
+      for (let ny = Math.max(0, cy - 2); ny <= Math.min(down - 1, cy + 2); ny++) {
+        for (let nx = Math.max(0, cx - 2); nx <= Math.min(across - 1, cx + 2); nx++) {
+          const near = ny * across + nx;
+          if (hit[near] === 1) { hit[near] = 2; open.push(near); }
+        }
+      }
+    }
+    places.push({ x: left * SIDE, y: top * SIDE, w: Math.min(width, (right + 1) * SIDE) - left * SIDE, h: Math.min(height, (bottom + 1) * SIDE) - top * SIDE });
+  }
+  places.sort((one, other) => other.w * other.h - one.w * one.h);
+  const canvas = new OffscreenCanvas(width, height), g = canvas.getContext("2d");
+  g.drawImage(now, 0, 0);
+  g.lineWidth = 3;
+  g.strokeStyle = "#f43f5e";
+  g.fillStyle = "rgba(244,63,94,.12)";
+  for (const { x, y, w, h } of places) { g.fillRect(x, y, w, h); g.strokeRect(x + 1.5, y + 1.5, w - 3, h - 3); }
+  const marked = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality: 0.85 })).arrayBuffer());
+  return { width, height, changed_percent: Math.round((different / (width * height)) * 10_000) / 100, places: places.slice(0, 20), marked: base64(marked) };
+}
+</script>

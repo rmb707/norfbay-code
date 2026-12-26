@@ -1,0 +1,90 @@
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { availableParallelism, loadavg } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+/**
+ * How long to wait for something that usually takes `ms`. Everything takes several times as long while other builds keep
+ * the computer busy. Short waits stay short, because those check that something happens at once.
+ */
+export const patient = (ms) => (ms < 2000 ? ms : ms * Math.min(6, Math.max(1, Math.round(loadavg()[0] / availableParallelism() / 2))));
+
+/** Waits for something outside the page, such as a file or a process. */
+export async function poll(done, ms = 6000) {
+  for (const end = Date.now() + patient(ms); Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) if (await done()) return true;
+  return false;
+}
+
+/** The programs that draw pages, of the sandbox in this folder only. */
+export const drawing = (home) => execFileSync("ps", ["axww", "-o", "pid,command"], { encoding: "utf8", maxBuffer: 64 << 20 })
+  .split("\n").filter((line) => line.includes("--type=renderer") && line.includes(home)).map((line) => parseInt(line, 10));
+
+/** Ends them, as a crash does. One can be gone already. */
+export function crash(home) {
+  for (const pid of drawing(home)) try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+}
+
+/** The Chromes whose folder starts like this, with all programs that belong to each. */
+export function chromes(folder) {
+  const running = execFileSync("ps", ["axww", "-o", "pid,command"], { encoding: "utf8", maxBuffer: 64 << 20 }).split("\n");
+  const found = running.map((line) => ({ pid: parseInt(line, 10), folder: line.match(/--user-data-dir=(\S+)/)?.[1], isMain: !line.includes(" --type=") }));
+  return found.filter((one) => one.folder?.startsWith(folder));
+}
+
+/** Their control ports, which only `listening-chrome.sh` opens. */
+export const chromePorts = (folder) => [...new Set(chromes(folder).map((one) => one.folder))].flatMap((own) => {
+  try { return [readFileSync(join(own, "DevToolsActivePort"), "utf8").split("\n")[0]]; } catch { return []; }
+});
+
+/** The ports on which any of these programs takes connections. */
+export function listening(pids) {
+  if (!pids.length) return [];
+  const [program, ...how] = process.platform === "darwin" ? ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pids.join()] : ["ss", "-ltnpH"];
+  const lines = (spawnSync(program, how, { encoding: "utf8" }).stdout ?? "").split("\n");
+  return lines.filter((line) => pids.some((pid) => line.includes(process.platform === "darwin" ? ` ${pid} ` : `pid=${pid},`)));
+}
+
+/** Page expression for the button with this text. */
+export const button = (text, scope = "document") => `[...(${scope}?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === ${JSON.stringify(text)})`;
+
+/** Page expression for the open dialog. */
+export const DIALOG = `document.querySelector('[role="dialog"][aria-modal="true"]')`;
+
+/** An MCP client over stdio, for `nbd mcp-stdio` and the Python client. */
+export function connect(command, args, env) {
+  const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+  const waiting = new Map(), stray = [];
+  let next = 0;
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    const reply = JSON.parse(line), done = waiting.get(reply.id);
+    waiting.delete(reply.id);
+    done ? done(reply) : stray.push(reply);
+  });
+  const write = (line) => child.stdin.write(line + "\n");
+  const request = (method, params, id = ++next) => new Promise((resolve) => {
+    waiting.set(id, resolve);
+    setTimeout(resolve, 60_000, { error: { message: `${params?.name ?? method} did not answer within a minute` } }).unref();
+    write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  });
+  child.on("exit", () => waiting.forEach((done) => done({ error: { message: `${command} ended` } })));
+  const called = new Set();
+  const call = async (name, args = {}) => {
+    called.add(name);
+    const { result, error } = await request("tools/call", { name, arguments: args });
+    if (error) return { failed: true, text: error.message };
+    const text = result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+    let data;
+    try { data = JSON.parse(result.content[0].text); } catch {}
+    return { failed: result.isError, text, data, picture: result.content.find((block) => block.type === "image")?.data };
+  };
+  const cancel = (id) => { waiting.delete(id); write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })); };
+  return { request, call, cancel, write, stray, called, close: () => child.kill() };
+}
+
+/** Models that the owner of this sandbox trained: their names start with `acme-`. */
+export function trainOwnModels({ home }) {
+  const file = `${home}/settings.json`;
+  const settings = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...settings, own_models: { prefix: "acme-", badge: "ACM", title: "Acme's own model" } }));
+}

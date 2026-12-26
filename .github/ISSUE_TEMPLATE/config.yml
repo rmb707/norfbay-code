@@ -1,0 +1,6 @@
+# People can also open an issue without a form: TRADEMARKS.md asks for one.
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/rmb707/norfbay-code/security/advisories/new
+    about: Please report it here, where only the maintainers can read it, and not in an issue.

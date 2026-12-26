@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stands in for GitHub's command line tool in tests. Answers with the files next to the link it's started
+# through: NAME.out for an answer, NAME.err for a refusal, NAME@TOKEN.… for one account. Writes down each call.
+dir=$(dirname "$0")
+case "$*" in *"--input -"*) input=$(cat) ;; esac
+printf '%s|%s|%s\n' "$GH_TOKEN" "$*" "$input" >> "$dir/calls"
+case "$1 $2" in
+  "auth token") for last; do :; done; echo "token-of-$last"; exit 0 ;;
+  "auth status") name=accounts ;;
+  "api graphql") name=$(printf '%s' "$input" | sed -n 's/.*"operationName":"\([A-Za-z]*\)".*/\1/p') ;;
+  *) for word; do case "$word" in repos/* | rate_limit) name=$(printf '%s' "$word" | tr '/?&=' '----') ;; esac; done ;;
+esac
+for file in "$dir/$name${GH_TOKEN:+@$GH_TOKEN}" "$dir/$name"; do
+  if [ -e "$file.err" ]; then
+    [ -e "$file.out" ] && cat "$file.out"
+    cat "$file.err" >&2
+    exit 1
+  fi
+  [ -e "$file.out" ] && exec cat "$file.out"
+done
+echo "gh: Not Found (HTTP 404)" >&2
+exit 1

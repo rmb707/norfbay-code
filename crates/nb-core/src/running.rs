@@ -1,0 +1,218 @@
+//! Programs that may be stopped halfway. They are asked to end first, because a killed one can't tidy up: Git would
+//! leave its `index.lock` behind, and while that is there nobody can commit.
+
+use std::io::{Error, ErrorKind, Result};
+use std::ops::{Deref, DerefMut};
+use std::process::{Output, Stdio};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+
+/// How long a program gets to tidy up before it is killed. On a busy computer even that takes a moment.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
+
+/// How much is kept of what a program prints. One in a container can go on for ever, and would fill the memory.
+const MOST: u64 = if cfg!(test) { 4 << 20 } else { 256 << 20 };
+
+/// Runs `command` and returns what it printed. One that takes longer than `limit` has ended when this returns.
+pub async fn output(command: &mut Command, limit: Duration) -> Result<Output> {
+    start(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?.output(None, limit).await
+}
+
+pub fn start(command: &mut Command) -> Result<Running> {
+    Ok(Running(Some(crate::started::start(command.kill_on_drop(false))?)))
+}
+
+/// A program at work. It is stopped when nobody waits for it any more.
+pub struct Running(Option<Child>);
+
+impl Running {
+    /// Gives it `input` and returns what it printed.
+    pub async fn output(mut self, input: Option<&[u8]>, limit: Duration) -> Result<Output> {
+        let (stdin, stdout, stderr) = (self.stdin.take(), self.stdout.take(), self.stderr.take());
+        let feed = async {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                // It may stop reading early. How it ends says whether that was a problem.
+                let _ = stdin.write_all(input).await;
+            }
+            Ok(())
+        };
+        let work = async { tokio::try_join!(self.wait(), read(stdout), read(stderr), feed) };
+        match tokio::time::timeout(limit, work).await {
+            Ok(done) => done.map(|(status, stdout, stderr, ())| Output { status, stdout, stderr }),
+            Err(_) => {
+                if let Some(child) = self.0.take() {
+                    // On its own, so that it goes on when nobody waits for this either.
+                    let _ = tokio::spawn(stop(child, PATIENCE)).await;
+                }
+                Err(Error::new(ErrorKind::TimedOut, format!("it took longer than {} seconds", limit.as_secs())))
+            }
+        }
+    }
+}
+
+async fn read(pipe: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>> {
+    let mut text = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.take(MOST).read_to_end(&mut text).await?;
+    }
+    if text.len() as u64 == MOST { Err(Error::other("it printed too much")) } else { Ok(text) }
+}
+
+fn ask_to_end(child: &Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: only sends a signal. The number can't belong to another program before this one has been waited for.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        // SAFETY: Win32 handle opened for this child PID and closed immediately.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+async fn stop(mut child: Child, patience: Duration) {
+    ask_to_end(&child);
+    if tokio::time::timeout(patience, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(child) = self.0.take().filter(|child| child.id().is_some()) else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn(stop(child, PATIENCE))),
+            Err(_) => ask_to_end(&child),
+        }
+    }
+}
+
+const THERE: &str = "only the end takes it away";
+
+impl Deref for Running {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        self.0.as_ref().expect(THERE)
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect(THERE)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    fn folder() -> PathBuf {
+        let folder = std::env::temp_dir().join(crate::new_id("nb-running"));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn script(folder: &Path, text: &str) -> Command {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", text]).current_dir(folder);
+        shell
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(90), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Takes a lock and gives it back when it is asked to end, as Git does.
+    const LOCKS: &str = "trap 'rm lock; exit 1' TERM; touch lock; while :; do sleep 0.05; done";
+
+    #[tokio::test]
+    async fn returns_what_was_printed_and_how_it_ended() {
+        let folder = folder();
+        let done = output(&mut script(&folder, "echo out; echo err >&2; exit 3"), Duration::from_secs(90)).await.unwrap();
+        assert_eq!((&*done.stdout, &*done.stderr, done.status.code()), (&b"out\n"[..], &b"err\n"[..], Some(3)));
+
+        // More than a pipe holds, in both directions at once.
+        let much = vec![b'x'; 1 << 20];
+        let mut cat = script(&folder, "cat");
+        let cat = start(cat.stdin(Stdio::piped()).stdout(Stdio::piped())).unwrap();
+        assert!(cat.output(Some(&much), Duration::from_secs(90)).await.unwrap().stdout == much);
+
+        // It ends without reading any of it.
+        let mut deaf = script(&folder, "exit 0");
+        let deaf = start(deaf.stdin(Stdio::piped())).unwrap();
+        assert!(deaf.output(Some(&much), Duration::from_secs(90)).await.unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn one_that_takes_too_long_tidies_up_before_the_caller_goes_on() {
+        let folder = folder();
+        let mut slow = script(&folder, LOCKS);
+        let running = start(&mut slow).unwrap();
+        until("it takes its lock", || folder.join("lock").exists()).await;
+        let late = running.output(None, Duration::from_millis(1)).await.unwrap_err();
+        assert_eq!(late.kind(), ErrorKind::TimedOut);
+        assert!(!folder.join("lock").exists());
+    }
+
+    #[tokio::test]
+    async fn one_that_nobody_waits_for_tidies_up_too() {
+        let folder = folder();
+        let running = start(&mut script(&folder, LOCKS)).unwrap();
+        until("it takes its lock", || folder.join("lock").exists()).await;
+        drop(running);
+        until("its lock goes away", || !folder.join("lock").exists()).await;
+    }
+
+    #[tokio::test]
+    async fn one_that_does_not_listen_is_killed() {
+        let folder = folder();
+        let mut running = start(&mut script(&folder, "trap '' TERM; touch ready; while :; do sleep 0.05; done")).unwrap();
+        until("it is ready", || folder.join("ready").exists()).await;
+        let pid = running.id().unwrap() as i32;
+        stop(running.0.take().unwrap(), Duration::from_millis(100)).await;
+        // SAFETY: signal 0 only asks whether the program is there.
+        until("it ends", || unsafe { libc::kill(pid, 0) } != 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_program_that_never_stops_talking_is_stopped() {
+        let error = output(&mut Command::new("yes"), Duration::from_secs(60)).await.unwrap_err();
+        assert_eq!(error.to_string(), "it printed too much");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn returns_output_and_stops_timed_out_windows_command() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "echo out & echo err 1>&2 & exit /B 3"]);
+        let done = output(&mut cmd, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(done.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&done.stdout).contains("out"));
+        assert!(String::from_utf8_lossy(&done.stderr).contains("err"));
+
+        let mut slow = Command::new("cmd.exe");
+        slow.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        let err = output(&mut slow, Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+}

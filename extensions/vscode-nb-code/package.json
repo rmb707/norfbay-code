@@ -1,0 +1,53 @@
+{
+  "name": "nb-code-companion",
+  "displayName": "NB Code Companion",
+  "description": "Send code and problems from the editor to your agents in NB Code.",
+  "version": "0.1.0",
+  "publisher": "norfbay",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/rmb707/norfbay-code.git", "directory": "extensions/vscode-nb-code" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other"],
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "nbCode.sendSelection", "title": "Send Selection", "category": "NB Code" },
+      { "command": "nbCode.sendProblem", "title": "Send Problem", "category": "NB Code" },
+      { "command": "nbCode.showThreads", "title": "Show Threads", "category": "NB Code" }
+    ],
+    "keybindings": [
+      { "command": "nbCode.sendSelection", "key": "ctrl+alt+n", "mac": "cmd+alt+n", "when": "editorTextFocus" }
+    ],
+    "menus": {
+      "editor/context": [
+        { "command": "nbCode.sendSelection", "when": "editorHasSelection", "group": "z_nbcode@1" },
+        { "command": "nbCode.sendProblem", "group": "z_nbcode@2" }
+      ]
+    },
+    "configuration": {
+      "title": "NB Code",
+      "properties": {
+        "nbCode.address": {
+          "type": "string",
+          "default": "http://127.0.0.1:7337",
+          "scope": "machine",
+          "description": "Where NB Code runs on this computer."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "vscode:prepublish": "tsc",
+    "build": "tsc",
+    "test": "tsc && node test/run.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/test-electron": "^2.4.1",
+    "typescript": "^5.5.0"
+  }
+}

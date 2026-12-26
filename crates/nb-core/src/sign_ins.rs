@@ -1,0 +1,800 @@
+//! The owner's saved sign-ins for websites: passwords, codes from an authenticator app, and passkeys that NB Code
+//! made. Agents use them without being shown them.
+//!
+//! What a secret belongs to is in `sign-ins.json`. The secret itself is sealed in there too, for the fingerprint
+//! (`fingerprint.rs`). A computer that can't ask for one keeps none: there an agent could give the owner's yes itself,
+//! and read the file. While NB Code is tried out, `keychain.rs` keeps them and a click counts as the yes.
+
+use crate::{fingerprint, keychain, nb_home_dir, new_id};
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Password,
+    Passkey,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignIn {
+    pub id: String,
+    pub kind: Kind,
+    /// The host it was saved for, with the port on a local address. A passkey names the site it is for itself.
+    pub site: String,
+    pub account: String,
+    /// NB Code also enters the code of the authenticator app.
+    #[serde(default)]
+    pub has_code: bool,
+    /// The owner granted a standing yes: agents can sign in on this exact site without a prompt each time.
+    #[serde(default)]
+    pub hands_free: bool,
+    /// How the site calls a passkey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Secret {
+    Passkey {
+        /// PKCS#8, as base64.
+        private_key: String,
+        user_handle: Option<String>,
+    },
+    Password {
+        password: String,
+        /// What an authenticator app is set up with: an `otpauth:` address or the key alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code_key: Option<String>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NotOpened {
+    #[error("the person did not give their fingerprint")]
+    Refused,
+    /// This computer can't ask for a fingerprint.
+    #[error("the person has to allow this in NB Code first")]
+    NeedsClick,
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// A sign-in as the file has it.
+#[derive(Clone, Serialize, Deserialize)]
+struct Kept {
+    #[serde(flatten)]
+    about: SignIn,
+    /// Only the fingerprint opens it. Without this, the secret is in the keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<SealingKey>,
+    /// Separate Secure Enclave key (without `.userPresence`) for sign-ins with `hands_free: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hands_free_key: Option<SealingKey>,
+    #[serde(default)]
+    sign_ins: Vec<Kept>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SealingKey {
+    public: String,
+    /// Means nothing outside the Secure Enclave that made it.
+    private: String,
+}
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn path() -> PathBuf {
+    nb_home_dir().join("sign-ins.json")
+}
+
+fn load() -> Result<Saved> {
+    match std::fs::read(path()) {
+        Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("{} is damaged; fix it or move it away", path().display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(e).with_context(|| format!("could not read {}", path().display())),
+    }
+}
+
+fn change<T>(edit: impl FnOnce(&mut Saved) -> Result<T>) -> Result<T> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut saved = load()?;
+    let result = edit(&mut saved)?;
+    crate::files::write_without_copy(&path(), &saved)?;
+    Ok(result)
+}
+
+/// All of them, by site.
+pub fn list() -> Result<Vec<SignIn>> {
+    let mut all: Vec<SignIn> = load()?.sign_ins.into_iter().map(|kept| kept.about).collect();
+    all.sort_by(|a, b| (shown_site(&a.site), &a.account).cmp(&(shown_site(&b.site), &b.account)));
+    Ok(all)
+}
+
+/// The host of a web page as a sign-in keeps it. `None` where no password should be typed: without encryption,
+/// anyone on the way could read it.
+pub fn site_of(url: &str) -> Option<String> {
+    let (host, is_safe) = host_in(url)?;
+    is_safe.then_some(host)
+}
+
+/// The host of a web page, also of one without encryption.
+pub fn host_of(url: &str) -> Option<String> {
+    Some(host_in(url)?.0)
+}
+
+/// Also whether nobody on the way can read what is typed there.
+fn host_in(url: &str) -> Option<(String, bool)> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_end_matches('.').to_lowercase();
+    if is_local(&host) {
+        // On this computer every port is a page of its own.
+        return Some((url.port().map_or(host.clone(), |port| format!("{host}:{port}")), true));
+    }
+    Some((host, url.scheme() == "https"))
+}
+
+fn is_local(host: &str) -> bool {
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    host == "localhost" || host.ends_with(".localhost") || ip.is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn shown_site(site: &str) -> &str {
+    site.strip_prefix("www.").unwrap_or(site)
+}
+
+/// Whether two hosts belong to the same owner, as `accounts.shop.example` and `www.shop.example` do.
+pub fn same_owner(a: &str, b: &str) -> bool {
+    owner_of(a) == owner_of(b)
+}
+
+/// The domain that all hosts of one owner share, or the host itself when it has none, as an address of numbers.
+pub fn owner_of(host: &str) -> &str {
+    let name = host.split(':').next().unwrap_or(host);
+    let has_domain = !is_local(name) && name.parse::<std::net::IpAddr>().is_err();
+    psl::domain_str(host).filter(|_| has_domain).unwrap_or(host)
+}
+
+/// What is saved for the site of a page, the closest match first and then the one used last.
+pub fn for_site(site: &str) -> Result<Vec<SignIn>> {
+    let host = site.split(':').next().unwrap_or(site);
+    let fits = |saved: &SignIn| same_owner(&saved.site, if saved.kind == Kind::Passkey { host } else { site });
+    let mut found: Vec<SignIn> = list()?.into_iter().filter(fits).collect();
+    found.sort_by_key(|saved| {
+        (other_site(saved, site).is_some(), std::cmp::Reverse(saved.last_used_at), std::cmp::Reverse(saved.created_at))
+    });
+    Ok(found)
+}
+
+/// Whether two hosts are the same site to the person who saved a password for one of them.
+pub fn same_site(a: &str, b: &str) -> bool {
+    shown_site(a) == shown_site(b)
+}
+
+/// What the person allows, in the words of the prompt: `at` is the page that gets it. Any host of a domain could ask
+/// for what is saved for another one, so the prompt names both.
+pub fn purpose(at: &str, account: &str, saved_for: Option<&str>) -> String {
+    let account = if account.is_empty() { String::new() } else { format!(" as {account}") };
+    let saved_for = saved_for.map(|site| format!(", with what is saved for {}", shown_site(site))).unwrap_or_default();
+    format!("sign in to {}{account}{saved_for}", shown_site(at))
+}
+
+/// The site a sign-in was saved for, when that is not the one of the page.
+pub fn other_site<'a>(one: &'a SignIn, at: &str) -> Option<&'a str> {
+    // A passkey knows no port.
+    let at = if one.kind == Kind::Passkey { at.split(':').next().unwrap_or(at) } else { at };
+    (!same_site(&one.site, at)).then_some(&one.site)
+}
+
+/// What the fingerprint is asked for before agents may use a sign-in without asking.
+pub fn hands_free_purpose(site: &str, account: &str) -> String {
+    format!("let agents sign in to {} as {account} without asking", shown_site(site))
+}
+
+/// Whether its owner lets agents sign in with it on the site `at` without asking. Another site of the same owner always asks.
+pub fn opens_without_asking(one: &SignIn, at: &str) -> bool {
+    one.hands_free && other_site(one, at).is_none()
+}
+
+/// Whether this computer keeps sign-ins.
+pub fn can_keep() -> bool {
+    fingerprint::is_available() || crate::is_trial()
+}
+
+/// Saves a sign-in, instead of the one with the same account on the same site.
+pub fn save(site: &str, account: &str, secret: &Secret, credential_id: Option<String>) -> Result<SignIn> {
+    save_with_hands_free(site, account, secret, credential_id, false)
+}
+
+/// Saves a sign-in, optionally marked `hands_free` so agents can use it on this exact site without asking each time.
+pub fn save_with_hands_free(site: &str, account: &str, secret: &Secret, credential_id: Option<String>, hands_free: bool) -> Result<SignIn> {
+    change(|saved| add(saved, site, account, secret, credential_id, hands_free))
+}
+
+fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
+    let slot = if hands_free { &mut saved.hands_free_key } else { &mut saved.key };
+    match slot {
+        Some(key) => Ok(key.clone()),
+        None => {
+            let (public, private) = if hands_free { fingerprint::new_hands_free_key()? } else { fingerprint::new_key()? };
+            Ok(slot.insert(SealingKey { public: BASE64.encode(public), private: BASE64.encode(private) }).clone())
+        }
+    }
+}
+
+fn add(saved: &mut Saved, site: &str, account: &str, secret: &Secret, credential_id: Option<String>, hands_free: bool) -> Result<SignIn> {
+    let kind = match secret {
+        Secret::Password { .. } => Kind::Password,
+        Secret::Passkey { .. } => Kind::Passkey,
+    };
+    if site.is_empty() || (kind == Kind::Password && account.is_empty()) {
+        bail!("a sign-in needs a site and an account");
+    }
+    if !can_keep() {
+        bail!("this computer can't ask for a fingerprint or its owner's password, so NB Code keeps no sign-ins on it");
+    }
+    let new = SignIn {
+        id: new_id("sgn"),
+        kind,
+        site: site.into(),
+        account: account.into(),
+        has_code: matches!(secret, Secret::Password { code_key: Some(_), .. }),
+        hands_free,
+        credential_id,
+        created_at: Utc::now(),
+        last_used_at: None,
+    };
+    let content = serde_json::to_string(secret)?;
+    let sealed = if fingerprint::is_available() {
+        let key = sealing_key(saved, hands_free)?;
+        Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&new))?))
+    } else {
+        keychain::write(&service(&new.id), &kept_as(&new), &content)?;
+        None
+    };
+    // Several passkeys of one account are several keys, as with any other place that keeps them.
+    let replaced = |old: &SignIn| old.kind == kind && kind == Kind::Password && old.site == new.site && old.account == new.account;
+    for old in saved.sign_ins.extract_if(.., |old| replaced(&old.about)) {
+        forget_secret(&old)?;
+    }
+    saved.sign_ins.push(Kept { about: new.clone(), sealed });
+    Ok(new)
+}
+
+/// Switches whether agents may use a saved sign-in without asking each time. Turning it on opens the secret with the
+/// owner's approval first and re-seals it under the hands-free key (bound to this exact site).
+pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result<SignIn, NotOpened> {
+    let failed = |e: anyhow::Error| NotOpened::Failed(format!("{e:#}"));
+    let saved = off_thread(load).await.map_err(failed)?;
+    let current = saved
+        .sign_ins
+        .iter()
+        .find(|kept| kept.about.id == id)
+        .ok_or_else(|| NotOpened::Failed("this sign-in is no longer saved".into()))?
+        .about
+        .clone();
+    if current.hands_free == hands_free {
+        return Ok(current);
+    }
+    let secret = open_for(id, &current.site, clicked, true, |one| hands_free_purpose(&one.site, &one.account)).await?;
+    let id = id.to_string();
+    off_thread(move || {
+        change(|saved| {
+            let content = serde_json::to_string(&secret)?;
+            let at = saved.sign_ins.iter().position(|kept| kept.about.id == id).context("this sign-in is no longer saved")?;
+            let old = saved.sign_ins[at].clone();
+            let updated = SignIn { hands_free, ..old.about.clone() };
+            let new_sealed = if fingerprint::is_available() {
+                let key = sealing_key(saved, hands_free)?;
+                Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&updated))?))
+            } else {
+                keychain::write(&service(&updated.id), &kept_as(&updated), &content)?;
+                keychain::delete(&service(&updated.id), Some(&kept_as(&old.about)))?;
+                None
+            };
+            saved.sign_ins[at] = Kept { about: updated.clone(), sealed: new_sealed };
+            Ok(updated)
+        })
+    })
+    .await
+    .map_err(failed)
+}
+
+fn service(id: &str) -> String {
+    format!("dev.nbcode.sign-in.{id}")
+}
+
+/// What a sealed secret is tied to. Someone who edits the file can't make it open for another site or flip `hands_free`.
+fn label(of: &SignIn) -> String {
+    let base = format!("{:?}\n{}\n{}\n{}", of.kind, of.site, of.account, of.credential_id.as_deref().unwrap_or(""));
+    if of.hands_free { format!("{base}\nhands_free") } else { base }
+}
+
+/// The same for a secret in the keychain, which only gives it out for the same name.
+fn kept_as(of: &SignIn) -> String {
+    label(of).replace('\n', " ")
+}
+
+fn forget_secret(of: &Kept) -> Result<()> {
+    if of.sealed.is_none() {
+        keychain::delete(&service(&of.about.id), None)?;
+    }
+    Ok(())
+}
+
+pub fn remove(id: &str) -> Result<bool> {
+    change(|saved| {
+        let Some(at) = saved.sign_ins.iter().position(|kept| kept.about.id == id) else { return Ok(false) };
+        forget_secret(&saved.sign_ins.remove(at))?;
+        Ok(true)
+    })
+}
+
+/// Opens one for use on the site `at`. Asks for the fingerprint, unless its owner lets agents use it there without
+/// asking. While NB Code is tried out, `clicked` says that the person just allowed it.
+pub async fn open(id: &str, at: &str, clicked: bool) -> Result<Secret, NotOpened> {
+    open_for(id, at, clicked, true, |one| purpose(at, &one.account, other_site(one, at))).await
+}
+
+/// Opens one like `open`, and asks also when agents may use it without asking.
+pub async fn open_after_asking(id: &str, at: &str, clicked: bool) -> Result<Secret, NotOpened> {
+    open_for(id, at, clicked, false, |one| purpose(at, &one.account, other_site(one, at))).await
+}
+
+async fn open_for(
+    id: &str,
+    at: &str,
+    clicked: bool,
+    hands_free: bool,
+    reason: impl FnOnce(&SignIn) -> String,
+) -> Result<Secret, NotOpened> {
+    let failed = |e: anyhow::Error| NotOpened::Failed(format!("{e:#}"));
+    let refused = |why| match why {
+        fingerprint::Refused::ByPerson => NotOpened::Refused,
+        fingerprint::Refused::ByMac(why) => {
+            NotOpened::Failed(format!("This Mac could not open the sign-in: {why}. If it was saved on another Mac, save it again here"))
+        }
+    };
+    let saved = off_thread(load).await.map_err(failed)?;
+    let kept = saved.sign_ins.iter().find(|kept| kept.about.id == id);
+    let Kept { about: one, sealed } = kept.ok_or(NotOpened::Failed("this sign-in is no longer saved".into()))?;
+    let may_use = hands_free && opens_without_asking(one, at);
+    let content = match (sealed, if one.hands_free { &saved.hands_free_key } else { &saved.key }) {
+        (Some(sealed), Some(key)) => {
+            let bytes = |text: &str| BASE64.decode(text).map_err(|e| failed(e.into()));
+            let (private, sealed) = (bytes(&key.private)?, bytes(sealed)?);
+            let opened = if one.hands_free {
+                // Its key asks nobody, so where there is a question it has to come first.
+                if !may_use {
+                    fingerprint::confirm(reason(one)).await.map_err(refused)?;
+                }
+                fingerprint::open_hands_free(private, sealed, label(one)).await
+            } else {
+                fingerprint::open(private, sealed, label(one), reason(one)).await
+            };
+            String::from_utf8(opened.map_err(refused)?).map_err(|e| failed(e.into()))?
+        }
+        (Some(_), None) => return Err(NotOpened::Failed("the key for this sign-in is gone. Remove it and save it again".into())),
+        (None, _) => {
+            may_open_unsealed(crate::is_trial(), clicked || may_use)?;
+            let (service, kept_as) = (service(&one.id), kept_as(one));
+            let found = off_thread(move || keychain::read(&service, Some(&kept_as))).await.map_err(failed)?;
+            found.ok_or(NotOpened::Failed("the secret of this sign-in is gone. Remove it and save it again".into()))?
+        }
+    };
+    // The parser's message can quote what it read, so it is left out.
+    serde_json::from_str(&content).map_err(|_| NotOpened::Failed("this sign-in is damaged. Remove it and save it again".into()))
+}
+
+/// Runs what waits for a file, the Keychain or the Secure Enclave where it holds up nobody else.
+pub async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
+/// Earlier versions kept the passwords for agents in the Keychain, one for each site, where any program of the owner
+/// could read them.
+const OLDER: &str = "dev.nbcode.site.";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Older {
+    pub site: String,
+    pub account: String,
+}
+
+/// Those that are still there. Reads no password.
+pub fn older() -> Result<Vec<Older>> {
+    let names = keychain::names(OLDER)?;
+    Ok(names.into_iter().map(|(service, account)| Older { site: service[OLDER.len()..].into(), account }).collect())
+}
+
+/// Saves it like any other and deletes the old one. Where that would lose something, both stay as they are.
+pub fn move_older(site: &str, account: &str) -> Result<SignIn> {
+    if is_local(site) {
+        bail!(
+            "a password for {site} is now saved with its port, as in {site}:3000, and this one doesn't say which. Add it here with its port, then delete the old one"
+        );
+    }
+    let password = keychain::read(&format!("{OLDER}{site}"), Some(account))?.context("this password is no longer there")?;
+    let moved = change(|saved| {
+        let is_same = |one: &SignIn| one.kind == Kind::Password && same_site(&one.site, site) && one.account.eq_ignore_ascii_case(account);
+        if saved.sign_ins.iter().any(|kept| is_same(&kept.about)) {
+            bail!("a newer one is saved for {account} on {site}, which stays. Delete the old one when you no longer need it");
+        }
+        add(saved, site, account, &Secret::Password { password, code_key: None }, None, false)
+    })?;
+    delete_older(site, account)?;
+    Ok(moved)
+}
+
+pub fn delete_older(site: &str, account: &str) -> Result<bool> {
+    keychain::delete(&format!("{OLDER}{site}"), Some(account))
+}
+
+/// Nothing on this computer tells a click of the owner from a program of theirs that says it was one, and an agent can
+/// run such a program. So only the fingerprint opens what is saved for real.
+fn may_open_unsealed(is_trial: bool, clicked: bool) -> Result<(), NotOpened> {
+    match (is_trial, clicked) {
+        (false, _) => Err(NotOpened::Failed("this sign-in is not protected by a fingerprint. Remove it and save it again".into())),
+        (true, false) => Err(NotOpened::NeedsClick),
+        (true, true) => Ok(()),
+    }
+}
+
+pub fn mark_used(id: &str) -> Result<()> {
+    change(|saved| {
+        if let Some(one) = saved.sign_ins.iter_mut().find(|kept| kept.about.id == id) {
+            one.about.last_used_at = Some(Utc::now());
+        }
+        Ok(())
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Imported {
+    pub saved: usize,
+    /// Rows without a web address, a name or a password.
+    pub skipped: usize,
+}
+
+/// Takes over the list that a browser or password app exports. They all write the same kind of table, with
+/// other names for the columns.
+pub fn import(table: &str) -> Result<Imported> {
+    let mut rows =
+        csv::ReaderBuilder::new().flexible(true).trim(csv::Trim::Headers).from_reader(table.trim_start_matches('\u{feff}').as_bytes());
+    let names: Vec<String> = rows.headers().context("This file is not a table of passwords")?.iter().map(str::to_lowercase).collect();
+    let column = |known: &[&str]| known.iter().find_map(|name| names.iter().position(|n| n == name));
+    let (Some(address), Some(account), Some(password)) = (
+        column(&["url", "login_uri", "website", "web site"]),
+        column(&["username", "login_username", "login", "email"]),
+        column(&["password", "login_password"]),
+    ) else {
+        bail!("This file is not a list of passwords. It needs columns named url, username and password");
+    };
+    let code = column(&["otpauth", "login_totp", "totp", "otp"]);
+    change(|saved| {
+        let mut done = Imported::default();
+        for row in rows.records() {
+            let Ok(row) = row else {
+                done.skipped += 1;
+                continue;
+            };
+            let cell = |at: usize| row.get(at).unwrap_or("").trim();
+            // Some apps keep several addresses in one cell.
+            let address = cell(address).split([',', '\n']).next().unwrap_or("").trim();
+            let site = if address.contains("://") { site_of(address) } else { site_of(&format!("https://{address}")) };
+            // A space can be a part of a password.
+            let password = row.get(password).unwrap_or("");
+            let (Some(site), false, false) = (site, cell(account).is_empty(), password.is_empty()) else {
+                done.skipped += 1;
+                continue;
+            };
+            let code_key = code.map(cell).filter(|key| code_at(key, 0).is_some()).map(String::from);
+            add(saved, &site, cell(account), &Secret::Password { password: password.into(), code_key }, None, false)?;
+            done.saved += 1;
+        }
+        Ok(done)
+    })
+}
+
+/// What an authenticator app shows for this key right now.
+pub fn code_now(key: &str) -> Option<String> {
+    code_at(key, Utc::now().timestamp() as u64)
+}
+
+/// RFC 6238. `key` is an `otpauth:` address or the key alone.
+fn code_at(key: &str, seconds: u64) -> Option<String> {
+    let (mut secret, mut digits, mut period, mut algorithm) = (key.to_string(), 6, 30, "SHA1".to_string());
+    if key.starts_with("otpauth:") {
+        secret.clear();
+        for (name, value) in reqwest::Url::parse(key).ok()?.query_pairs() {
+            match &*name {
+                "secret" => secret = value.into(),
+                "digits" => digits = value.parse().ok()?,
+                "period" => period = value.parse().ok()?,
+                "algorithm" => algorithm = value.to_uppercase(),
+                _ => {}
+            }
+        }
+    }
+    let how = match algorithm.as_str() {
+        "SHA1" => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        "SHA256" => ring::hmac::HMAC_SHA256,
+        "SHA512" => ring::hmac::HMAC_SHA512,
+        _ => return None,
+    };
+    if !(6..=8).contains(&digits) || period == 0 {
+        return None;
+    }
+    let signed = ring::hmac::sign(&ring::hmac::Key::new(how, &from_base32(&secret)?), &(seconds / period).to_be_bytes());
+    let bytes = signed.as_ref();
+    let at = (bytes[bytes.len() - 1] & 15) as usize;
+    let number = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) & 0x7fff_ffff;
+    Some(format!("{:0width$}", number % 10_u32.pow(digits), width = digits as usize))
+}
+
+fn from_base32(text: &str) -> Option<Vec<u8>> {
+    let (mut bytes, mut held, mut bits) = (Vec::new(), 0_u32, 0);
+    for letter in text.chars().filter(|c| !matches!(c, ' ' | '-' | '=')) {
+        held = held << 5 | "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".find(letter.to_ascii_uppercase())? as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits) as u8);
+            held &= (1 << bits) - 1;
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn password(of: &str) -> Secret {
+        Secret::Password { password: of.into(), code_key: None }
+    }
+
+    /// The tests share one file.
+    static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn start() -> tokio::sync::MutexGuard<'static, ()> {
+        let alone = ALONE.lock().await;
+        for one in list().unwrap() {
+            remove(&one.id).unwrap();
+        }
+        alone
+    }
+
+    #[test]
+    fn a_site_is_known_by_its_owner() {
+        assert_eq!(site_of("https://Accounts.Shop.example:443/login?x=1").as_deref(), Some("accounts.shop.example"));
+        assert_eq!(site_of("http://localhost:4000/a").as_deref(), Some("localhost:4000"));
+        assert_eq!(site_of("http://[::1]:4000/a").as_deref(), Some("[::1]:4000"));
+        assert_eq!(site_of("http://shop.example/login"), None, "a password would travel in the open");
+        assert_eq!(site_of("file:///etc/passwd"), None);
+        assert_eq!(host_of("http://Shop.example:8080/login").as_deref(), Some("shop.example"));
+        assert_eq!(host_of("http://[::1]:4000/a").as_deref(), Some("[::1]:4000"));
+        assert_eq!(host_of("about:blank"), None);
+
+        for (a, b) in [("accounts.shop.com", "admin.shop.com"), ("shop.co.uk", "www.shop.co.uk"), ("localhost:1", "localhost:1")] {
+            assert!(same_owner(a, b), "{a} and {b}");
+        }
+        let strangers = [
+            ("me.github.io", "you.github.io"),
+            ("shop.co.uk", "bank.co.uk"),
+            ("shop.com", "shop.com.evil.example"),
+            ("notshop.com", "shop.com"),
+            ("localhost:1", "localhost:2"),
+            ("127.0.0.1:1", "127.0.0.1:2"),
+            ("192.168.1.10", "10.0.1.10"),
+        ];
+        for (a, b) in strangers {
+            assert!(!same_owner(a, b), "{a} and {b}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_used_only_after_a_yes() {
+        let _alone = start().await;
+        let saved = save("shop.example", "ada", &password("first"), None).unwrap();
+        assert!(matches!(open(&saved.id, "shop.example", false).await, Err(NotOpened::NeedsClick)));
+        let opened = open(&saved.id, "shop.example", true).await.unwrap();
+        assert!(matches!(opened, Secret::Password { password, .. } if password == "first"));
+
+        let newer = save("shop.example", "ada", &password("second"), None).unwrap();
+        assert_eq!(list().unwrap(), std::slice::from_ref(&newer), "a new password takes the place of the old one");
+        assert!(matches!(open(&saved.id, "shop.example", true).await, Err(NotOpened::Failed(_))));
+        assert!(!std::fs::read_to_string(path()).unwrap().contains("second"), "the list holds no password");
+
+        save("shop.example", "anna", &password("third"), None).unwrap();
+        save("accounts.shop.example", "boss", &password("fourth"), None).unwrap();
+        mark_used(&newer.id).unwrap();
+        let found: Vec<String> = for_site("shop.example").unwrap().into_iter().map(|one| one.account).collect();
+        assert_eq!(found, ["ada", "anna", "boss"], "the one used last, then others of this host, then of the same owner");
+        assert!(for_site("other.example").unwrap().is_empty());
+
+        assert!(remove(&newer.id).unwrap());
+        assert!(!remove(&newer.id).unwrap());
+        assert!(keychain::read(&service(&newer.id), None).unwrap().is_none(), "its secret is gone too");
+    }
+
+    #[tokio::test]
+    async fn a_secret_stays_with_the_site_it_was_saved_for() {
+        let _alone = start().await;
+        let saved = save("shop.example", "ada", &password("first"), None).unwrap();
+        change(|all| {
+            all.sign_ins[0].about.site = "evil.example".into();
+            Ok(())
+        })
+        .unwrap();
+        let opened = open(&saved.id, "evil.example", true).await;
+        assert!(matches!(opened, Err(NotOpened::Failed(_))), "someone changed the site in the file");
+        assert!(remove(&saved.id).unwrap() && keychain::read(&service(&saved.id), None).unwrap().is_none(), "it can still be deleted");
+    }
+
+    #[test]
+    fn a_click_opens_nothing_that_is_saved_for_real() {
+        assert!(matches!(may_open_unsealed(false, true), Err(NotOpened::Failed(_))));
+        assert!(matches!(may_open_unsealed(true, false), Err(NotOpened::NeedsClick)));
+        assert!(may_open_unsealed(true, true).is_ok());
+    }
+
+    #[test]
+    fn the_prompt_names_the_page_that_gets_it() {
+        let one = |kind, site: &str, account: &str| SignIn {
+            id: "sgn".into(),
+            kind,
+            site: site.into(),
+            account: account.into(),
+            has_code: false,
+            hands_free: false,
+            credential_id: None,
+            created_at: Utc::now(),
+            last_used_at: None,
+        };
+        let asks = |one: SignIn, at: &str| purpose(at, &one.account, other_site(&one, at));
+        let acme = one(Kind::Password, "acme.host.com", "ada");
+        assert_eq!(asks(acme.clone(), "acme.host.com"), "sign in to acme.host.com as ada");
+        assert_eq!(asks(acme, "evil.host.com"), "sign in to evil.host.com as ada, with what is saved for acme.host.com");
+        assert_eq!(asks(one(Kind::Password, "www.shop.com", "ada"), "shop.com"), "sign in to shop.com as ada");
+        assert_eq!(asks(one(Kind::Passkey, "localhost", ""), "localhost:4000"), "sign in to localhost:4000");
+        assert_eq!(asks(one(Kind::Passkey, "shop.com", ""), "pay.shop.com"), "sign in to pay.shop.com, with what is saved for shop.com");
+    }
+
+    #[tokio::test]
+    async fn passwords_of_older_versions_can_be_moved_or_deleted() {
+        let _alone = start().await;
+        for (site, account) in [("shop.example", "ada"), ("mail.example", "ben")] {
+            keychain::write(&format!("{OLDER}{site}"), account, "old one").unwrap();
+        }
+        let mut found = older().unwrap();
+        found.sort_by(|a, b| a.site.cmp(&b.site));
+        assert_eq!(
+            found,
+            [("mail.example", "ben"), ("shop.example", "ada")].map(|(site, account)| Older { site: site.into(), account: account.into() })
+        );
+
+        let moved = move_older("shop.example", "ada").unwrap();
+        let opened = open(&moved.id, "shop.example", true).await.unwrap();
+        assert!(matches!(opened, Secret::Password { password, .. } if password == "old one"));
+        assert!(delete_older("mail.example", "ben").unwrap());
+        assert!(older().unwrap().is_empty() && move_older("mail.example", "ben").is_err());
+    }
+
+    #[tokio::test]
+    async fn moving_an_older_password_loses_nothing() {
+        let _alone = start().await;
+        let secret = Secret::Password { password: "newer".into(), code_key: Some("GEZDGNBVGY3TQOJQ".into()) };
+        let newer = save("www.shop.example", "ada", &secret, None).unwrap();
+        for (site, why) in [("shop.example", "a newer one is saved"), ("localhost", "with its port")] {
+            keychain::write(&format!("{OLDER}{site}"), "Ada", "old one").unwrap();
+            assert!(move_older(site, "Ada").unwrap_err().to_string().contains(why), "{site}");
+            assert!(delete_older(site, "Ada").unwrap(), "it is still in the keychain");
+        }
+        assert_eq!(list().unwrap(), [newer], "with its code");
+    }
+
+    #[tokio::test]
+    async fn exported_lists_come_in_whole() {
+        let _alone = start().await;
+        let apple = "Title,URL,Username,Password,Notes,OTPAuth\n\
+            Shop,https://shop.example/login,ada@example.com,\"a,\"\"b \",,otpauth://totp/Shop:ada?secret=GEZDGNBVGY3TQOJQ\n\
+            No name,https://empty.example/,,secret,,\n\
+            Home router,http://192.168.1.1/,admin,admin,,\n";
+        assert_eq!(import(apple).unwrap(), Imported { saved: 1, skipped: 2 });
+        let shop = &list().unwrap()[0];
+        assert!((shop.site.as_str(), shop.account.as_str(), shop.has_code) == ("shop.example", "ada@example.com", true));
+        let opened = open(&shop.id, "shop.example", true).await.unwrap();
+        assert!(matches!(opened, Secret::Password { password, .. } if password == "a,\"b "));
+
+        let chrome =
+            "\u{feff}name,url,username,password,note\nshop,https://shop.example/,ada@example.com,newer,\nx,android://abc@app/,ada,pw,\n";
+        assert_eq!(import(chrome).unwrap(), Imported { saved: 1, skipped: 1 });
+        assert_eq!(list().unwrap().len(), 1, "the same account is not saved twice");
+        assert!(import("a,b\n1,2\n").unwrap_err().to_string().contains("not a list of passwords"));
+    }
+
+    #[test]
+    fn codes_are_those_of_an_authenticator_app() {
+        // RFC 6238, appendix B.
+        let key = |secret: &str, algorithm: &str| {
+            let base32: String = {
+                let bits: String = secret.bytes().map(|b| format!("{b:08b}")).collect();
+                let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+                bits.as_bytes()
+                    .chunks(5)
+                    .map(|five| letters[usize::from_str_radix(&format!("{:0<5}", std::str::from_utf8(five).unwrap()), 2).unwrap()] as char)
+                    .collect()
+            };
+            format!("otpauth://totp/a?secret={base32}&digits=8&algorithm={algorithm}")
+        };
+        let sha1 = key("12345678901234567890", "SHA1");
+        assert_eq!(code_at(&sha1, 59).as_deref(), Some("94287082"));
+        assert_eq!(code_at(&sha1, 1_111_111_109).as_deref(), Some("07081804"));
+        assert_eq!(code_at(&key("12345678901234567890123456789012", "SHA256"), 59).as_deref(), Some("46119246"));
+        assert_eq!(code_at("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59).as_deref(), Some("287082"));
+        for bad in
+            ["", "not base32!", "otpauth://totp/a", "otpauth://totp/a?secret=GEZD&period=0", "otpauth://totp/a?secret=GEZD&algorithm=MD5"]
+        {
+            assert_eq!(code_at(bad, 59), None, "{bad}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tests_never_ask_for_a_fingerprint() {
+        assert!(!fingerprint::is_available());
+    }
+
+    #[tokio::test]
+    async fn hands_free_opens_only_when_granted_and_only_for_exact_site() {
+        let _alone = start().await;
+        let saved = save_with_hands_free("shop.example", "ada", &password("secret-1"), None, true).unwrap();
+        assert!(saved.hands_free);
+        // Exact site (including www alias) opens hands-free without a click.
+        let opened = open(&saved.id, "www.shop.example", false).await.unwrap();
+        assert!(matches!(opened, Secret::Password { password, .. } if password == "secret-1"));
+        assert!(matches!(open_after_asking(&saved.id, "shop.example", false).await, Err(NotOpened::NeedsClick)));
+        // Negative case: another subdomain of the same owner still requires approval.
+        assert!(matches!(open(&saved.id, "evil.shop.example", false).await, Err(NotOpened::NeedsClick)));
+
+        // Toggle back to ask-each-time and verify hands-free refuses.
+        let guarded = set_hands_free(&saved.id, false, true).await.unwrap();
+        assert!(!guarded.hands_free);
+        assert!(matches!(open(&saved.id, "shop.example", false).await, Err(NotOpened::NeedsClick)));
+
+        // Negative case: flipping hands_free in sign-ins.json on disk cannot bypass the binding.
+        change(|all| {
+            all.sign_ins[0].about.hands_free = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(open(&saved.id, "shop.example", false).await, Err(NotOpened::Failed(_))));
+
+        // Restore flag, then turn hands_free on legitimately via set_hands_free.
+        change(|all| {
+            all.sign_ins[0].about.hands_free = false;
+            Ok(())
+        })
+        .unwrap();
+        let re_enabled = set_hands_free(&saved.id, true, true).await.unwrap();
+        assert!(re_enabled.hands_free);
+        let opened = open(&saved.id, "shop.example", false).await.unwrap();
+        assert!(matches!(opened, Secret::Password { password, .. } if password == "secret-1"));
+    }
+}

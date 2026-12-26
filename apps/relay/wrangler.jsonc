@@ -1,0 +1,26 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nb-link-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ACCOUNT_RELAY",
+        "class_name": "AccountRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AccountRelay"]
+    }
+  ],
+  "vars": {
+    "OIDC_ISSUER": "https://auth.norfbay.com",
+    "OIDC_JWKS_URI": "https://auth.norfbay.com/oauth/v2/keys",
+    "OIDC_CLIENT_ID": "405438044854812684",
+    "ALLOWED_ORIGINS": "https://code.norfbay.ai"
+  }
+}

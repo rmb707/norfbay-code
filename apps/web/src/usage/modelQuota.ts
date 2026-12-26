@@ -1,0 +1,72 @@
+import type { QuotaWindowSummary, SystemStatusPayload } from "../types";
+import { money, percent, resetTime } from "./format";
+
+/** What the model picker says beside a provider or one of its models. */
+export interface ModelQuota {
+  text: string;
+  /** "Resets Dec 27, 4:00 PM", or nothing when nobody can tell. */
+  resets: string;
+  title: string;
+  tone: "bad" | "warn" | "quiet";
+}
+
+const say = (text: string, tone: ModelQuota["tone"] = "quiet", title = text, resets = ""): ModelQuota => ({ text, resets, title, tone });
+
+/** Antigravity counts Google's own models and all others apart. */
+const familyOf = (model: string) => (/claude|opus|sonnet|haiku|gpt/i.test(model) ? "3p" : "gemini");
+
+/** The earliest of the times these windows reset at. */
+const firstReset = (windows: QuotaWindowSummary[]) => windows.flatMap((w) => w.resets_at_utc ?? []).sort()[0];
+
+export function quotaOf(sys: SystemStatusPayload | null, providerId: string, model = ""): ModelQuota | null {
+  if (!sys) return null;
+  const balance = sys.provider_balances?.find((b) => b.provider_id === providerId);
+  if (balance) {
+    if (balance.available == null) return null;
+    const left = money(balance.available, balance.currency);
+    const tone = balance.status === "critical" || balance.status === "exhausted" ? "bad" : balance.status === "low" ? "warn" : "quiet";
+    return say(left, tone, `${left} left`);
+  }
+
+  if (!sys.cluster) return null;
+  const { pools } = sys.cluster;
+  const pool =
+    pools.find((x) => x.pool === providerId) ??
+    pools.find((x) => providerId.startsWith(x.pool)) ??
+    pools.find((x) => ["claude", "codex"].some((kind) => providerId.startsWith(kind) && x.pool.startsWith(kind)));
+  if (!pool) return providerId === "cursor" ? say("Not reported", "quiet", "Cursor doesn't report quota") : null;
+  if (pool.status === "not_reported") return say("Not reported", "quiet", "It doesn't report quota");
+  if (pool.status === "signed_out") return say("Sign-in expired", "warn");
+  if (pool.status === "error") return say("Error", "bad", "What is left could not be read");
+
+  // The limits that hold for this model: not those of other models.
+  const family = providerId === "antigravity" ? familyOf(model) : null;
+  const windows = (pool.windows ?? []).filter((w) =>
+    family ? w.id.startsWith(`${family}-`) : !w.model || model.toLowerCase().includes(w.model.toLowerCase()),
+  );
+  const week = family ? (windows.find((w) => w.id === `${family}-weekly`) ?? windows[0]) : pool.weekly_window;
+  // A model with a week of its own has whichever of the two is shorter.
+  const main = windows.filter((w) => w.model && w.duration_minutes >= 1440).reduce((low, w) => (low && low.left_percent <= w.left_percent ? low : w), week ?? undefined);
+  const left = family ? main?.left_percent : (main?.left_percent ?? pool.left_percent);
+  if (left == null) return null;
+
+  const old = pool.status === "stale" ? " These are old figures." : "";
+  const tone = left <= 15 || old ? "warn" : "quiet";
+  const accounts = (pool.subscriptions ?? []).filter((one) => one.on);
+  if (accounts.length > 1) {
+    const active = pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
+    if (active === 0) {
+      const back = resetTime(firstReset(accounts.flatMap((one) => one.windows.filter((w) => w.left_percent <= 0))), null);
+      return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`);
+    }
+    const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
+    return say(`${active}/${accounts.length} active · ${percent(left)}`, tone, `${active} of ${accounts.length} subscriptions have something left, the most ${percent(left)}.${old}`, resets && `Resets ${resets}`);
+  }
+  const spent = windows.filter((w) => w.left_percent <= 0);
+  if (spent.length > 0 || pool.status === "exhausted" && !family) {
+    const back = resetTime(firstReset(spent) ?? pool.resets_at_utc, null);
+    return say("Used up", "bad", `Used up.${old}`, back && `Back ${back}`);
+  }
+  const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
+  return say(percent(left), tone, `${percent(left)} of its allowance left.${old}`, resets && `Resets ${resets}`);
+}

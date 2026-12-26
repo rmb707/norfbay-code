@@ -1,0 +1,67 @@
+[package]
+name = "nb-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nbd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bzip2 = "0.6"
+chrono.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+nb-context = { path = "../nb-context" }
+nb-core = { path = "../nb-core" }
+nb-providers = { path = "../nb-providers" }
+nb-training = { path = "../nb-training" }
+portable-pty.workspace = true
+qrcodegen = "1.8"
+regex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# build.rs checks the library this version downloads. Change both together.
+# Direct dependency on sherpa-onnx-sys (which declares `links = "sherpa-onnx"`) ensures Cargo runs
+# its build script before nb-daemon's build.rs on a fresh checkout.
+sherpa-onnx = "=2.0.4"
+sherpa-onnx-sys = "=2.0.4"
+shell-words = "1"
+subtle.workspace = true
+tar = "0.4"
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export NB_CODE_WEB_DIST="$ROOT/apps/web/dist"
+BIN="$ROOT/target/release/nbd"
+if [[ ! -x "$BIN" ]]; then
+  BIN="$ROOT/target/debug/nbd"
+fi
+if [[ ! -x "$BIN" ]]; then
+  echo "NB Code is not built yet. Run this in $ROOT first: cargo build --release --bin nbd" >&2
+  exit 1
+fi
+exec "$BIN" "$@"

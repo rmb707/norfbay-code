@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <title>NB Code</title>
+    <script src="/theme.js"></script>
+    <meta name="theme-color" content="#09090c" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <style>
+      #nb-comes { position: fixed; inset: 0; display: grid; place-content: center; margin: 0; font: 13px system-ui; color: #8b8b96; opacity: 0; animation: nb-comes .3s .6s forwards; }
+      #nb-comes::after { content: ""; width: 9rem; height: 2px; margin: .75rem auto 0; border-radius: 2px; background: linear-gradient(90deg, transparent, currentColor, transparent) 0 0 / 50% 100% no-repeat; animation: nb-goes 1.4s ease-in-out infinite; }
+      html:has(#nb-comes) { background: #09090c; }
+      html[data-theme="light"]:has(#nb-comes) { background: #fff; }
+      @keyframes nb-comes { to { opacity: 1; } }
+      @keyframes nb-goes { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+      @media (prefers-reduced-motion: reduce) { #nb-comes::after { animation: none; } }
+    </style>
+  </head>
+  <body class="overflow-hidden antialiased">
+    <!-- Until the app is here. On a fast connection nobody sees it. -->
+    <div id="root"><p id="nb-comes" role="status">Opening NB Code…</p></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

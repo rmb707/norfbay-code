@@ -1,0 +1,180 @@
+// Secrets that only the owner's fingerprint opens. The key is made in the Mac's Secure Enclave and never
+// leaves it, so nobody can open them without the owner's yes on this Mac, whatever they read from the disk.
+
+import AppKit
+import CryptoKit
+import Foundation
+import LocalAuthentication
+
+public typealias Bytes = UnsafeMutablePointer<UInt8>
+public typealias Out = UnsafeMutablePointer<Bytes?>
+public typealias Size = UnsafeMutablePointer<Int>
+
+private let done: Int32 = 0
+private let refused: Int32 = 1
+private let failed: Int32 = 2
+
+private func give(_ data: Data, _ out: Out, _ size: Size) {
+    let copy = Bytes.allocate(capacity: max(data.count, 1))
+    data.copyBytes(to: copy, count: data.count)
+    out.pointee = copy
+    size.pointee = data.count
+}
+
+private func fail(_ error: Error, _ out: Out, _ size: Size) -> Int32 {
+    var cause = error as NSError
+    while let inner = cause.userInfo[NSUnderlyingErrorKey] as? NSError { cause = inner }
+    if cause.domain == LAErrorDomain,
+       [LAError.userCancel, .appCancel, .systemCancel, .userFallback, .authenticationFailed].contains(where: { $0.rawValue == cause.code }) {
+        return refused
+    }
+    give(Data(cause.localizedDescription.utf8), out, size)
+    return failed
+}
+
+private func data(_ start: UnsafePointer<UInt8>, _ count: Int) -> Data { Data(bytes: start, count: count) }
+
+private func symmetricKey(_ shared: SharedSecret, _ sender: Data) -> SymmetricKey {
+    shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: sender, sharedInfo: Data("nb-code sign-in".utf8), outputByteCount: 32)
+}
+
+/// The prompts on screen, by the number their caller gave them, so that they can be taken back.
+private final class Prompts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open: [UInt64: LAContext] = [:]
+
+    func start(_ id: UInt64) -> LAContext {
+        let context = LAContext()
+        lock.withLock { open[id] = context }
+        return context
+    }
+
+    func end(_ id: UInt64) { lock.withLock { open.removeValue(forKey: id) }?.invalidate() }
+}
+
+private let prompts = Prompts()
+
+@_cdecl("nb_touch_available")
+public func available() -> Bool {
+    SecureEnclave.isAvailable && LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+}
+
+/// Makes a key. Gives what the Secure Enclave needs to find it again, and after that the 65 bytes that seal for it.
+@_cdecl("nb_touch_make_key")
+public func makeKey(_ out: Out, _ size: Size) -> Int32 {
+    do {
+        var problem: Unmanaged<CFError>?
+        // Any finger the Mac knows, or its password, so that a new finger or a closed lid locks nobody out.
+        guard let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .userPresence], &problem
+        ) else { throw problem!.takeRetainedValue() as Error }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+        give(key.publicKey.x963Representation + key.dataRepresentation, out, size)
+        return done
+    } catch { return fail(error, out, size) }
+}
+
+/// Makes a hardware-bound Secure Enclave key that opens without a Touch ID prompt, for sign-ins the owner explicitly
+/// approved for hands-free agent use. It works on this Mac only, but there for any program of the same user.
+@_cdecl("nb_touch_make_hands_free_key")
+public func makeHandsFreeKey(_ out: Out, _ size: Size) -> Int32 {
+    do {
+        var problem: Unmanaged<CFError>?
+        guard let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage], &problem
+        ) else { throw problem!.takeRetainedValue() as Error }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+        give(key.publicKey.x963Representation + key.dataRepresentation, out, size)
+        return done
+    } catch { return fail(error, out, size) }
+}
+
+/// Needs no fingerprint. `label` has to be the same when it is opened.
+@_cdecl("nb_touch_seal")
+public func seal(
+    _ publicKey: UnsafePointer<UInt8>, _ publicSize: Int, _ secret: UnsafePointer<UInt8>, _ secretSize: Int,
+    _ label: UnsafePointer<UInt8>, _ labelSize: Int, _ out: Out, _ size: Size
+) -> Int32 {
+    do {
+        let receiver = try P256.KeyAgreement.PublicKey(x963Representation: data(publicKey, publicSize))
+        let once = P256.KeyAgreement.PrivateKey()
+        let sender = once.publicKey.x963Representation
+        let key = symmetricKey(try once.sharedSecretFromKeyAgreement(with: receiver), sender)
+        let box = try AES.GCM.seal(data(secret, secretSize), using: key, authenticating: data(label, labelSize))
+        give(sender + box.combined!, out, size)
+        return done
+    } catch { return fail(error, out, size) }
+}
+
+/// Asks for the fingerprint and waits for it. macOS puts the program's name before `reason`.
+@_cdecl("nb_touch_open")
+public func open(
+    _ prompt: UInt64, _ keyBlob: UnsafePointer<UInt8>, _ keySize: Int, _ sealed: UnsafePointer<UInt8>, _ sealedSize: Int,
+    _ label: UnsafePointer<UInt8>, _ labelSize: Int, _ reason: UnsafePointer<UInt8>, _ reasonSize: Int, _ out: Out, _ size: Size
+) -> Int32 {
+    let context = prompts.start(prompt)
+    defer { prompts.end(prompt) }
+    do {
+        context.localizedReason = String(decoding: data(reason, reasonSize), as: UTF8.self)
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(
+            dataRepresentation: data(keyBlob, keySize), authenticationContext: context)
+        let bytes = data(sealed, sealedSize)
+        let sender = bytes.prefix(65)
+        let shared = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sender))
+        let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(65))
+        var secret = try AES.GCM.open(box, using: symmetricKey(shared, sender), authenticating: data(label, labelSize))
+        give(secret, out, size)
+        secret.resetBytes(in: 0..<secret.count)
+        return done
+    } catch { return fail(error, out, size) }
+}
+
+/// Opens a hands-free secret using the Secure Enclave key without showing a prompt.
+@_cdecl("nb_touch_open_hands_free")
+public func openHandsFree(
+    _ keyBlob: UnsafePointer<UInt8>, _ keySize: Int, _ sealed: UnsafePointer<UInt8>, _ sealedSize: Int,
+    _ label: UnsafePointer<UInt8>, _ labelSize: Int, _ out: Out, _ size: Size
+) -> Int32 {
+    do {
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: data(keyBlob, keySize))
+        let bytes = data(sealed, sealedSize)
+        let sender = bytes.prefix(65)
+        let shared = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sender))
+        let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(65))
+        var secret = try AES.GCM.open(box, using: symmetricKey(shared, sender), authenticating: data(label, labelSize))
+        give(secret, out, size)
+        secret.resetBytes(in: 0..<secret.count)
+        return done
+    } catch { return fail(error, out, size) }
+}
+
+/// Asks for the fingerprint as a yes, with nothing to open.
+@_cdecl("nb_touch_confirm")
+public func confirm(_ prompt: UInt64, _ reason: UnsafePointer<UInt8>, _ reasonSize: Int, _ out: Out, _ size: Size) -> Int32 {
+    let context = prompts.start(prompt)
+    defer { prompts.end(prompt) }
+    let answered = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var problem: Error?
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: String(decoding: data(reason, reasonSize), as: UTF8.self)) { _, error in
+        problem = error
+        answered.signal()
+    }
+    answered.wait()
+    return problem.map { fail($0, out, size) } ?? done
+}
+
+@_cdecl("nb_touch_cancel")
+public func cancel(_ prompt: UInt64) { prompts.end(prompt) }
+
+/// Wipes and frees what one of these gave.
+@_cdecl("nb_touch_free")
+public func free(_ bytes: Bytes, _ size: Int) {
+    memset_s(bytes, size, 0, size)
+    bytes.deallocate()
+}
+
+/// Brings a program's windows to the front.
+@_cdecl("nb_bring_forward")
+public func bringForward(_ pid: Int32) -> Bool {
+    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows]) ?? false
+}
