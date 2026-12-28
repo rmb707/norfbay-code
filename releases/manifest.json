@@ -3,10 +3,238 @@
   "product": "NB Code",
   "repo": "rmb707/norfbay-code",
   "latest": {
-    "stable": "0.15.6",
-    "beta": "0.15.6"
+    "stable": "0.16.4",
+    "beta": "0.16.4"
   },
   "releases": [
+    {
+      "version": "0.16.4",
+      "released_at": "2026-12-27",
+      "channel": "stable",
+      "headline": "Installs in one line, and safer on Windows and phones",
+      "summary": "Install NB Code with one line on a Mac, Linux or Windows. On Windows, NB Code now knows which program is asking, and the phone apps ask before they connect to a computer they don't know.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Install it in one line",
+          "summary": "One line in a terminal installs NB Code on a Mac, Linux or Windows, and checks the download first. On a Mac it is also in Homebrew, on Windows in Scoop."
+        },
+        {
+          "badge": "FIX",
+          "title": "Windows: discarding a chat keeps your files",
+          "summary": "When a chat's copy of a project had a link to another folder, discarding the chat could empty that folder. Now only the link is removed."
+        },
+        {
+          "badge": "FIX",
+          "title": "Windows: only programs you allow get in",
+          "summary": "NB Code finds out which program and which user opens a connection, as it already did on a Mac and Linux."
+        },
+        {
+          "badge": "FIX",
+          "title": "Phone apps ask first",
+          "summary": "An address or code that the app doesn't know asks before it opens, and the app lock stays shut until you unlock it."
+        }
+      ]
+    },
+    {
+      "version": "0.16.3",
+      "released_at": "2026-12-27",
+      "channel": "stable",
+      "headline": "Safer commands, and answers that arrive once",
+      "summary": "Commands in the sandbox can no longer reach NB Code itself. A yes or no you give on your phone counts exactly once, also when the connection drops.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "The sandbox keeps commands away from NB Code",
+          "summary": "A command in the sandbox could reach NB Code's own address. It no longer can."
+        },
+        {
+          "badge": "FIX",
+          "title": "Your answer arrives once",
+          "summary": "When the connection drops as you approve something or answer a question, NB Code sends it again by itself, and it counts only once."
+        },
+        {
+          "badge": "FIX",
+          "title": "Chats start only where their agent is",
+          "summary": "A chat could be put on a computer that doesn't have its coding agent, and failed at the first message. NB Code now picks one that has it, or says why it can't."
+        }
+      ]
+    },
+    {
+      "version": "0.16.2",
+      "released_at": "2026-12-27",
+      "channel": "stable",
+      "headline": "NB Code notices when something goes wrong",
+      "summary": "A window that turns black on a Mac comes back by itself. Health lists what failed in NB Code itself, and your usage stays visible when a server can't be reached.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "A black window comes back by itself",
+          "summary": "On a Mac, the window could turn black while your agents worked on. NB Code now notices and brings it back, so you don't have to restart it."
+        },
+        {
+          "badge": "NEW",
+          "title": "Health shows crashes and errors",
+          "summary": "Settings → Health lists what failed in NB Code itself: how often, when and in which version. You can copy a report. The list stays on this computer, and keys and the text of your chats are left out."
+        },
+        {
+          "badge": "FIX",
+          "title": "Usage keeps what it knows",
+          "summary": "When a server can't be reached, NB Code keeps showing the last figures it has for up to a day and marks them as old. Figures from before a reset are no longer shown."
+        }
+      ]
+    },
+    {
+      "version": "0.16.1",
+      "released_at": "2026-12-26",
+      "channel": "stable",
+      "headline": "More of what you know from Chrome",
+      "summary": "The Browser panel gets bookmarks, a stop button, full window and tabs you can drag. A yes covers only what the question showed. You can still drag files from a chat into other apps.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "More of what you know from Chrome",
+          "summary": "See where a link goes before you click it, stop a page that is loading, drag tabs into order, give a page the full window, and keep a bookmarks bar. You can bring over passwords from the file Chrome saves them in."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "A yes covers only what you saw",
+          "summary": "An old answer can't approve a new request. After you say no to a script, its page can't send anything until it reloads. NB Code asks first if a form has something in it or the page is too busy to check."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "When another page can still send an order",
+          "summary": "A script can signal another open page of the same site in the same browser profile. That page's own code can send an order without asking, even after a no. Close other tabs of that site before the agent starts. A script that sent nothing and never prompted you can also send when you take over. Save your work and reload the page before using it to clear the script."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "What to expect when a page reloads",
+          "summary": "A window on a site where the agent ran a script can reload too. An unresponsive page can close without notice once you agree to reload. If a click comes too soon, click again after the page loads. A newly opened page can rarely miss a request. Reload it to retry. A background page that stops responding can keep the guard waiting until it answers, closes or you take over. The disconnected page check has no separate test."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Nothing stays behind when a chat moves into a container",
+          "summary": "Web servers, commands and terminals that a chat had running on your computer now end when it moves into a container, and the chat says which ones. If you opened an app from the chat, the chat stays where it is until you have saved your work there and closed it. About programs it can't place, NB Code asks. Before, a web server could load what the container wrote and run it outside of it."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "A password in an address stays yours",
+          "summary": "Pages and agents no longer see it."
+        },
+        {
+          "badge": "FIX",
+          "title": "What a failed helper wrote is there at once",
+          "summary": "A helper was marked as failed a moment before its last text was saved, so its chat could miss it. The text is now saved first."
+        },
+        {
+          "badge": "FIX",
+          "title": "The list stays where you are when you settle a chat",
+          "summary": "With Settled unfolded, settling a chat scrolled the list down to it."
+        }
+      ]
+    },
+    {
+      "version": "0.16.0",
+      "released_at": "2026-12-26",
+      "channel": "stable",
+      "headline": "Many more helpers at once, and pages you share with your agent",
+      "summary": "Helpers on Claude Code share programs instead of starting one each, so hundreds of them fit into the memory a few took before. And you can take over a page in the middle of an agent's work.",
+      "highlights": [
+        {
+          "badge": "IMPROVED",
+          "title": "Helpers share a program",
+          "summary": "Up to 50 helpers with the same rights work in one Claude Code. Codex, Antigravity and Grok chats with the same rights share one too, and so do tool servers. A chat that only waits for its helpers keeps no program of its own meanwhile."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "As much at once as the memory allows",
+          "summary": "NB Code looks at the free memory every second and starts more or fewer programs, and your chats go before their helpers. The old limit of 6 to 24 helpers for a project is gone. If you chose another number yourself, it still holds."
+        },
+        {
+          "badge": "NEW",
+          "title": "Use a page together",
+          "summary": "Take over the page in an agent's reply, click and type in it yourself, and give it back. The agent goes on from there. The Browser panel shows two signed-in people side by side, opens sites on your SSH servers that you approved, and on Linux runs a program on a display of its own."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Tabs that stay as you left them",
+          "summary": "A tab keeps its name, its icon and what you typed when you go to another one, and it's back at once instead of loading again. Your own tabs also come back after a restart."
+        },
+        {
+          "badge": "NEW",
+          "title": "The Browser panel knows where you've been",
+          "summary": "Type a few letters and the address completes from your history, your bookmarks and your open tabs. Keep pages with the star, reopen a closed tab, right-click a page, and use the shortcuts you know from Chrome. You can bring over bookmarks and history from Chrome, or bookmarks from a file. NB Code gives neither to agents."
+        },
+        {
+          "badge": "NEW",
+          "title": "Point at it",
+          "summary": "Pin a spot on a 3D model and add it to your message. Step through a recording of a page and see what the agent did when."
+        },
+        {
+          "badge": "NEW",
+          "title": "Show and tell",
+          "summary": "A shortcut opens a small chat over any app on the Mac. Circle what you mean, say what you want, and the agent gets the picture while it works. Turn it on in Settings."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "What waits for your yes stays",
+          "summary": "When NB Code crashed or quit while an action on a site waited for your yes, Chrome could still send it. Now nothing leaves, and your newest sign-ins are kept. A yes that comes late counts only for the action it was meant for."
+        },
+        {
+          "badge": "SECURITY",
+          "title": "Keys in the keyring on Linux",
+          "summary": "Your keys go into the keyring of the desktop, with nothing extra to install."
+        },
+        {
+          "badge": "FIX",
+          "title": "Sent once, read once",
+          "summary": "A message that arrived while Claude was starting could be answered twice. Programs that were stopped also no longer stay behind when NB Code quits."
+        },
+        {
+          "badge": "FIX",
+          "title": "One data folder, one NB Code",
+          "summary": "Two NB Codes can no longer open the same data folder and overwrite each other's chats. If your folder is on a network drive that can't lock files, NB Code says so when it starts. Move the folder to this computer, or set NB_CODE_HOME."
+        },
+        {
+          "badge": "FIX",
+          "title": "Old tabs stay closed",
+          "summary": "After a restart Chrome opened every old tab again, unseen, and they kept using the processor and memory. Now only the pages your agents still use come back, and you stay signed in."
+        }
+      ]
+    },
+    {
+      "version": "0.15.8",
+      "released_at": "2026-12-25",
+      "channel": "stable",
+      "headline": "Agents see how busy each of your computers is",
+      "summary": "Work goes to the computer that really has the most room.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "Each computer speaks for itself",
+          "summary": "With several computers in `NB_AGENT_COMPUTERS`, all of them showed the load of the one that answered first. Now each is asked over a connection of its own."
+        }
+      ]
+    },
+    {
+      "version": "0.15.7",
+      "released_at": "2026-12-25",
+      "channel": "stable",
+      "headline": "Agents spread their work over your computers",
+      "summary": "Name the computers your agents may use, and they open threads there by themselves, on the one with the most room.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "Your other computers do their part",
+          "summary": "A thread that another one opens can work over SSH on a computer you named in `NB_AGENT_COMPUTERS`. Files and commits come back to this one."
+        },
+        {
+          "badge": "NEW",
+          "title": "Agents know how busy each computer is",
+          "summary": "They see processor, memory and how many agents are at work on each, and a full one gets no more."
+        }
+      ]
+    },
     {
       "version": "0.15.6",
       "released_at": "2026-12-25",

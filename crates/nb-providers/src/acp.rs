@@ -3,15 +3,22 @@
 //! An agent is another program that can crash, go silent, print anything or change its mind. Whatever it
 //! does, the turn ends and says why. Muse stays when a workflow it launched is still running.
 
+#[path = "acp_pool.rs"]
+pub(crate) mod pool;
+
+pub use pool::{
+    cancel_session_for_chat as cancel_acp_session_for_chat, drain_provider, is_pooled, pooled_process_count,
+    shutdown_all as shutdown_acp_pool,
+};
+
 use crate::acp_offers::{self, Offer, SetBy};
 use crate::acp_questions::{Asker, Decision, describe_acp_tool, names_only, select_acp_permission_option, wants_to_run};
 use crate::acp_terminals::{Terminals, command_line, variables};
 use crate::acp_tools::ToolCalls;
 use crate::away::Away;
-use crate::cli_bridges::{
-    ORCHESTRATION_TOOLS, STEER_CHECK, caller_in_sandbox, combined_prompt, last_user_message, leads_or_is_led, may_write,
-};
+use crate::cli_bridges::{ORCHESTRATION_TOOLS, caller_in_sandbox, combined_prompt, last_user_message, leads_or_is_led, may_write};
 use crate::cli_process::{CliProcess, clip, command_for, explain, guard};
+use crate::mcp_shared::Sharing;
 use crate::one_question::WANTED_A_TOOL;
 use crate::own_tools::NAME as NB_CODE;
 use crate::permission::{heed_project_settings, trusts_project};
@@ -170,8 +177,36 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How long an agent may say nothing at all before it counts as stuck. Hard thinking takes minutes.
 const SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
+/// How long to confirm an ACP process stays alive while stdin is still open after `session/prompt`
+/// answers. Real Antigravity 1.6.1 catches SIGTERM, replies `stopReason: "end_turn"` in 1-3 ms,
+/// and exits with code 0 ~180-207 ms later while stdin is still open.
+const UNSOLICITED_EXIT_CHECK: Duration = Duration::from_millis(500);
+const UNSOLICITED_EXIT_CHECK_WITH_RUNNING_TOOL: Duration = Duration::from_millis(2_000);
+
+fn unsolicited_exit_check(had_running_tools: bool) -> Duration {
+    if let Ok(raw) = std::env::var("NB_ACP_EXIT_CHECK_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms);
+    }
+    if had_running_tools { UNSOLICITED_EXIT_CHECK_WITH_RUNNING_TOOL } else { UNSOLICITED_EXIT_CHECK }
+}
+
+fn default_silence_limit() -> Duration {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("NB_ACP_TEST_SILENCE_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.max(20));
+    }
+    SILENCE_LIMIT
+}
+
 /// The same while one of its tools runs, such as a long build.
 const TOOL_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How long an agent may refuse messages after a question of its own was answered, unless it goes on before.
+const DEAF_AFTER_ANSWER: Duration = Duration::from_secs(2);
 
 /// The silence that ends a reply Muse began by itself.
 const GOES_ON_QUIET: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
@@ -193,11 +228,22 @@ pub(crate) struct Launch<'a> {
     pub added: Option<&'a nb_core::agents::AddedAgent>,
 }
 
+pub(crate) enum AcpTransport {
+    Dedicated(CliProcess),
+    Pooled(pool::PooledHandle),
+}
+
 /// A running ACP agent and what it has done so far this turn.
 pub(crate) struct Acp<'a> {
-    pub cli: CliProcess,
+    pub transport: AcpTransport,
     pub agent: String,
     last_id: u64,
+    /// Pending JSON-RPC requests when multiplexed over a pooled connection.
+    pending_rpcs: FuturesUnordered<BoxFuture<'static, (u64, Result<Answer>)>>,
+    /// Cached `initialize` payload when running over a pooled connection.
+    init_info: Option<Arc<pool::InitInfo>>,
+    /// True when reusing a warm idle session on a pooled process (skip `greet` + `open_session`, still apply `choose`).
+    warm_reused: bool,
     /// The session already open in a process that was kept from the last reply.
     session: Option<String>,
     takes_images: bool,
@@ -223,6 +269,8 @@ pub(crate) struct Acp<'a> {
     approved: Vec<String>,
     /// What the user said instead of approving. The protocol has no place for it in the answer.
     follow_ups: Vec<String>,
+    /// What came for it while it worked. The next program gets that again when this one ends before it said anything.
+    given: Vec<Added>,
     plans: BTreeMap<String, Vec<PlanStepEntry>>,
     after_tool: bool,
     message_id: Option<String>,
@@ -263,7 +311,7 @@ enum Heard {
 }
 
 /// What NB Code can do for an agent. It keeps no unsaved copies of files, so agents read and write those themselves.
-fn hello(added: bool) -> Value {
+pub(crate) fn hello(added: bool) -> Value {
     let mut can = json!({
         "elicitation": { "form": {}, "url": {} },
         "plan": {},
@@ -309,7 +357,7 @@ pub(crate) async fn play_turn(
             endpoint: None,
         })
         .await;
-    let mut resume_id = req.resume_session_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let mut owned_resume_id = req.resume_session_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(String::from);
     let away = tool_ctx.as_ref().and_then(|ctx| ctx.away.as_ref());
     let chat = tool_ctx
         .as_ref()
@@ -321,7 +369,7 @@ pub(crate) async fn play_turn(
     let setup = format!("{} {trusted} {sandbox}", setup_of(&launch, &req));
     let taken = match &chat {
         // With the session: a chat that starts over must not go on in the old one.
-        Some(chat) => crate::acp_kept::take(chat, &format!("{setup} {}", resume_id.unwrap_or_default())).await,
+        Some(chat) => crate::acp_kept::take(chat, &format!("{setup} {}", owned_resume_id.as_deref().unwrap_or_default())).await,
         None => crate::acp_kept::Taken::None,
     };
     let (mut kept, lost) = match taken {
@@ -329,10 +377,31 @@ pub(crate) async fn play_turn(
         crate::acp_kept::Taken::Kept(kept) => (Some(*kept), Vec::new()),
         crate::acp_kept::Taken::Ended(tasks) => (None, tasks),
     };
+    let pool_key = pool::PoolKey::for_turn(provider, &launch, &req, tool_ctx.as_ref());
+    let mcp_fingerprint = pool_key.as_ref().map(|_| {
+        let caller = caller_in_sandbox(tool_ctx.as_ref(), req.mode);
+        pool::session_mcp_fingerprint(&req.cwd, &caller, tool_ctx.as_ref())
+    });
+    let mut pool_retried = false;
+    let mut auth_retried = false;
     loop {
+        let resume_id = owned_resume_id.as_deref();
         let asker = Asker::new(&launch.name, tool_ctx.as_ref(), req.mode);
         let mut acp = if let Some(kept) = kept.take() {
             Acp::adopt(kept, asker, req.cwd.clone().into(), &tx)
+        } else if let (Some(key), Some(ctx), Some(fp)) = (pool_key.as_ref(), tool_ctx.as_ref(), mcp_fingerprint.as_deref()) {
+            match pool::acquire(key.clone(), provider, &launch, &req, ctx, resume_id, fp).await {
+                Ok(pool::Acquired::Warm { handle, saved, init }) => {
+                    Acp::from_pooled_warm(handle, saved, init, asker, req.cwd.clone().into(), &tx)
+                }
+                Ok(pool::Acquired::Fresh { handle, init }) => Acp::from_pooled(handle, init, asker, req.cwd.clone().into(), &tx),
+                Err(error) => {
+                    let (signed_out, message) = failure(&launch, &error, "");
+                    let code = if signed_out { "auth_failed" } else { "acp_error" };
+                    let _ = tx.send(StreamEvent::Error { code: code.into(), message: message.clone(), retryable: !signed_out }).await;
+                    bail!(message);
+                }
+            }
         } else {
             let mut cmd = command_for(&launch.program);
             cmd.args(&launch.args).envs(launch.envs.iter().map(|(name, value)| (name, value)));
@@ -354,11 +423,18 @@ pub(crate) async fn play_turn(
                 let mut outcome = std::mem::take(&mut acp.outcome);
                 let tasks = std::mem::take(&mut acp.workflows);
                 // A session without NB Code's tools isn't kept, so that the next message tries again to give it some.
-                let ends = tasks.is_empty() || !acp.cli.is_listening() || acp.lost_tools.is_some();
+                let ends = tasks.is_empty() || !acp.is_listening() || acp.lost_tools.is_some();
                 match (&chat, outcome.provider_session_id.clone(), ends) {
                     (Some(chat), Some(session), false) => {
                         let setup = format!("{setup} {session}");
                         crate::acp_kept::keep(acp.into_kept(session, tasks), chat.clone(), setup);
+                    }
+                    _ if acp.is_pooled() && acp.is_listening() && acp.lost_tools.is_none() && acp.session.is_some() => {
+                        if let Some(fp) = mcp_fingerprint.clone() {
+                            acp.release_idle(fp);
+                        } else {
+                            acp.leave(false).await;
+                        }
                     }
                     _ => acp.leave(launch.added.is_some()).await,
                 }
@@ -367,14 +443,44 @@ pub(crate) async fn play_turn(
             }
             Err(error) => error,
         };
-        let notes = acp.cli.last_notes().await;
-        let (signed_out, message) = failure(&launch, &error, &notes);
-        let error = error.to_string();
-        let stale = error.contains("unknown model key") || error.contains("model not found");
-        if stale && !acp.outcome.has_output() && resume_id.take().is_some() {
-            // An old session can hold on to a model that no longer exists. A new one takes the current model.
+        let notes = acp.last_notes().await;
+        let can_recover_session = acp.is_pooled()
+            && !pool_retried
+            && !acp.outcome.has_output()
+            && error.to_string().contains("exited before it answered")
+            && acp.init_info.as_ref().is_some_and(|i| i.can_resume || i.can_load);
+        let recover_sid = acp.session.clone().or_else(|| owned_resume_id.clone());
+        if can_recover_session && let Some(sid) = recover_sid {
+            tracing::warn!(session_id = %sid, "shared ACP process died before reply; reopening session on a fresh process");
+            pool_retried = true;
+            owned_resume_id = Some(sid);
+            acp.hand_back(&req);
+            acp.leave(false).await;
             continue;
         }
+        let (signed_out, message) = failure(&launch, &error, &notes);
+        if acp.is_pooled() && signed_out {
+            acp.drain_pooled_connection();
+            if !auth_retried && !acp.outcome.has_output() {
+                tracing::warn!(
+                    provider_id = %provider.id,
+                    "pooled ACP process returned auth failure; draining and retrying once on a fresh process"
+                );
+                auth_retried = true;
+                acp.hand_back(&req);
+                acp.leave(false).await;
+                continue;
+            }
+        }
+        let error = error.to_string();
+        let stale = error.contains("unknown model key") || error.contains("model not found");
+        if stale && !acp.outcome.has_output() && owned_resume_id.take().is_some() {
+            // An old session can hold on to a model that no longer exists. A new one takes the current model.
+            acp.hand_back(&req);
+            acp.leave(false).await;
+            continue;
+        }
+        acp.leave(launch.added.is_some()).await;
         if let Some(excerpt) = extract_sec_trust_stderr_excerpt(&notes) {
             tracing::error!(provider_id = %provider.id, stderr = %excerpt, "the ACP agent lost access to the macOS keychain");
             let message = format!("{error} [macOS Security.framework stderr: {excerpt}]");
@@ -470,9 +576,12 @@ impl<'a> Acp<'a> {
     ) -> Result<Self> {
         let terminals = Terminals::held_to(asker.ctx.cloned());
         Ok(Self {
-            cli: CliProcess::start_at(asker.ctx.and_then(|ctx| ctx.away.as_ref()), cmd)?,
+            transport: AcpTransport::Dedicated(CliProcess::start_at(asker.ctx.and_then(|ctx| ctx.away.as_ref()), cmd)?),
             agent: asker.agent.clone(),
             last_id: 0,
+            pending_rpcs: FuturesUnordered::new(),
+            init_info: None,
+            warm_reused: false,
             session: None,
             takes_images: false,
             heard: Vec::new(),
@@ -490,6 +599,7 @@ impl<'a> Acp<'a> {
             calls: ToolCalls::default(),
             approved: Vec::new(),
             follow_ups: Vec::new(),
+            given: Vec::new(),
             plans: BTreeMap::new(),
             after_tool: false,
             message_id: None,
@@ -505,18 +615,139 @@ impl<'a> Acp<'a> {
         })
     }
 
+    fn from_pooled(
+        handle: pool::PooledHandle,
+        init: Arc<pool::InitInfo>,
+        asker: Asker<'a>,
+        cwd: PathBuf,
+        tx: &'a mpsc::Sender<StreamEvent>,
+    ) -> Self {
+        let terminals = Terminals::held_to(asker.ctx.cloned());
+        Self {
+            transport: AcpTransport::Pooled(handle),
+            agent: asker.agent.clone(),
+            last_id: 0,
+            pending_rpcs: FuturesUnordered::new(),
+            takes_images: init.takes_images,
+            counted_before: init.is_copilot.then_some(Value::Null),
+            init_info: Some(init),
+            warm_reused: false,
+            session: None,
+            heard: Vec::new(),
+            workflows: Vec::new(),
+            unasked: false,
+            over_after: None,
+            only_answers: false,
+            ctx: asker.ctx,
+            tx,
+            outcome: TurnOutcome::default(),
+            cwd,
+            asker: Arc::new(asker),
+            answering: FuturesUnordered::new(),
+            terminals,
+            calls: ToolCalls::default(),
+            approved: Vec::new(),
+            follow_ups: Vec::new(),
+            given: Vec::new(),
+            plans: BTreeMap::new(),
+            after_tool: false,
+            message_id: None,
+            offers: Vec::new(),
+            commands: Vec::new(),
+            replayed: None,
+            last_heard: Instant::now(),
+            answered: None,
+            patience: default_silence_limit(),
+            deadline: None,
+            lost_tools: None,
+        }
+    }
+
+    fn from_pooled_warm(
+        handle: pool::PooledHandle,
+        saved: pool::IdleSessionState,
+        init: Arc<pool::InitInfo>,
+        asker: Asker<'a>,
+        cwd: PathBuf,
+        tx: &'a mpsc::Sender<StreamEvent>,
+    ) -> Self {
+        let session = handle.session_id().map(String::from);
+        let mut acp = Self::from_pooled(handle, init, asker, cwd, tx);
+        acp.session = session;
+        acp.warm_reused = true;
+        acp.offers = saved.offers;
+        acp.commands = saved.commands;
+        acp.counted_before = saved.counted_before;
+        acp
+    }
+
+    pub(crate) fn is_pooled(&self) -> bool {
+        matches!(self.transport, AcpTransport::Pooled(_))
+    }
+
+    fn drain_pooled_connection(&self) {
+        if let AcpTransport::Pooled(handle) = &self.transport {
+            handle.drain_connection();
+        }
+    }
+
+    pub(crate) fn is_listening(&self) -> bool {
+        match &self.transport {
+            AcpTransport::Dedicated(cli) => cli.is_listening(),
+            AcpTransport::Pooled(handle) => handle.is_listening(),
+        }
+    }
+
+    pub(crate) async fn last_notes(&mut self) -> String {
+        match &mut self.transport {
+            AcpTransport::Dedicated(cli) => cli.last_notes().await,
+            AcpTransport::Pooled(handle) => handle.last_notes(),
+        }
+    }
+
+    fn current_notes(&self) -> String {
+        match &self.transport {
+            AcpTransport::Dedicated(cli) => cli.notes(),
+            AcpTransport::Pooled(handle) => handle.last_notes(),
+        }
+    }
+
     /// Ends an agent that has nothing more to do. Added agents often run behind a launcher, which would
-    /// leave the agent itself behind.
+    /// leave the agent itself behind. On a pooled connection, closes ONLY this session.
     pub(crate) async fn leave(self, with_helpers: bool) {
-        if with_helpers { self.cli.stop_with_helpers().await } else { self.cli.stop().await }
+        match self.transport {
+            AcpTransport::Dedicated(cli) => {
+                if with_helpers {
+                    cli.stop_with_helpers().await
+                } else {
+                    cli.stop().await
+                }
+            }
+            AcpTransport::Pooled(handle) => handle.close_now(),
+        }
+    }
+
+    fn release_idle(self, mcp_fingerprint: String) {
+        if let AcpTransport::Pooled(handle) = self.transport {
+            handle.release_idle(pool::IdleSessionState {
+                cwd: self.cwd,
+                mcp_fingerprint,
+                offers: self.offers,
+                commands: self.commands,
+                counted_before: self.counted_before,
+            });
+        }
     }
 
     fn adopt(kept: crate::acp_kept::Kept, asker: Asker<'a>, cwd: PathBuf, tx: &'a mpsc::Sender<StreamEvent>) -> Self {
         let terminals = Terminals::held_to(asker.ctx.cloned());
         Self {
-            cli: kept.cli,
+            transport: AcpTransport::Dedicated(kept.cli),
             agent: asker.agent.clone(),
             last_id: kept.last_id,
+            pending_rpcs: FuturesUnordered::new(),
+            init_info: None,
+            warm_reused: false,
             session: Some(kept.session),
             takes_images: kept.takes_images,
             heard: kept.heard,
@@ -534,6 +765,7 @@ impl<'a> Acp<'a> {
             calls: ToolCalls::default(),
             approved: Vec::new(),
             follow_ups: Vec::new(),
+            given: Vec::new(),
             plans: BTreeMap::new(),
             after_tool: false,
             message_id: None,
@@ -550,8 +782,38 @@ impl<'a> Acp<'a> {
     }
 
     fn into_kept(self, session: String, tasks: Vec<crate::claude_kept::BackgroundTask>) -> crate::acp_kept::Kept {
-        let Self { cli, last_id, takes_images, .. } = self;
-        crate::acp_kept::Kept { cli, last_id, session, takes_images, tasks, goes_on: false, heard: Vec::new() }
+        let Self { transport, last_id, takes_images, heard, .. } = self;
+        let AcpTransport::Dedicated(cli) = transport else {
+            unreachable!("Muse stays on dedicated processes so stopped workflows always end");
+        };
+        crate::acp_kept::Kept { cli, last_id, session, takes_images, tasks, goes_on: false, heard }
+    }
+
+    /// Confirms the ACP process stays alive briefly while stdin is still open after `session/prompt`
+    /// returns. Catches agents like Antigravity 1.6.1 that catch SIGTERM, emit a premature
+    /// `stopReason: "end_turn"` in 1-3 ms, and exit with code 0 ~200 ms later.
+    async fn confirm_still_alive(&mut self, grace: Duration) -> Result<()> {
+        if grace.is_zero() {
+            return Ok(());
+        }
+        match &mut self.transport {
+            AcpTransport::Dedicated(cli) => {
+                let deadline = tokio::time::Instant::now() + grace;
+                loop {
+                    match tokio::time::timeout_at(deadline, cli.next()).await {
+                        Ok(Ok(Some(msg))) => {
+                            if msg["method"] == "session/update" {
+                                crate::acp_kept::follow(&msg["params"]["update"], &mut self.workflows);
+                            }
+                            self.heard.push(msg);
+                        }
+                        Ok(Ok(None)) | Ok(Err(_)) => bail!("it exited before it answered"),
+                        Err(_) => return Ok(()),
+                    }
+                }
+            }
+            AcpTransport::Pooled(handle) => handle.confirm_still_alive(grace).await,
+        }
     }
 
     /// Starts the conversation. Returns what the agent says about itself.
@@ -580,11 +842,17 @@ impl<'a> Acp<'a> {
     ) -> Result<String> {
         let mut facts = None;
         let (session_id, resumed) = if let Some(session_id) = self.session.clone() {
+            if self.warm_reused {
+                self.choose(provider, launch, req, &session_id, "").await?;
+            }
             (session_id, true)
         } else {
-            let about = self.greet(launch.added.is_some()).await?;
+            let about = match &self.init_info {
+                Some(init) => init.about.clone(),
+                None => self.greet(launch.added.is_some()).await?,
+            };
             self.takes_images = about.pointer("/agentCapabilities/promptCapabilities/image") == Some(&Value::Bool(true));
-            let (session_id, answer, resumed) = self.open_session(&about, launch, req, resume_id).await?;
+            let (session_id, answer, resumed) = self.open_session(&about, launch, req, resume_id, &provider.id).await?;
             self.session = Some(session_id.clone());
             self.offers = acp_offers::offers(&answer);
             let mut opened = self.facts(&about, launch, &answer["models"]);
@@ -611,6 +879,11 @@ impl<'a> Acp<'a> {
             self.only_answers = self.ctx.is_none() && resume_id.is_none();
             self.converse(&session_id, prompt, inbox).await?
         };
+        // The end of every reply waits for this, so only for the agent that is known to do it.
+        if provider.driver == ProviderDriverKind::AntigravityAcp && stop_reason != "cancelled" {
+            let had_running_tools = self.calls.any_running_outside_workflows();
+            self.confirm_still_alive(unsolicited_exit_check(had_running_tools)).await?;
+        }
         self.calls.finish_all(&mut self.outcome, self.tx).await;
         if let (Some(mut facts), true) = (facts, launch.added.is_some()) {
             acp_offers::note_model(&mut facts, &self.offers);
@@ -659,8 +932,13 @@ impl<'a> Acp<'a> {
     /// Gives the agent the prompt and everything the user adds while it works. Returns why it stopped.
     async fn converse(&mut self, session_id: &str, prompt: Vec<Value>, inbox: Option<&SteeringInbox>) -> Result<String> {
         // An agent that hears it was stopped keeps what it has done for the next turn.
-        let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session_id } });
-        self.cli.set_farewell(Some(format!("{cancel}\n")));
+        match &mut self.transport {
+            AcpTransport::Dedicated(cli) => {
+                let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session_id } });
+                cli.set_farewell(Some(format!("{cancel}\n")));
+            }
+            AcpTransport::Pooled(handle) => handle.set_cancel_on_drop(true),
+        }
         let mut open = vec![(self.prompt(session_id, prompt), None)];
         let mut later: Vec<String> = Vec::new();
         let mut stop_reason = "end_turn".to_string();
@@ -676,6 +954,9 @@ impl<'a> Acp<'a> {
                 Heard::Answer(id, answer) => {
                     let Some(at) = open.iter().position(|(asked, _)| *asked == id) else { continue };
                     let (_, added) = open.remove(at);
+                    if let AcpTransport::Pooled(handle) = &mut self.transport {
+                        handle.mark_prompt_finished(id);
+                    }
                     match (answer, added) {
                         (Ok(done), _) => {
                             self.count_usage(&done["usage"]);
@@ -699,7 +980,10 @@ impl<'a> Acp<'a> {
                 }
             }
         }
-        self.cli.set_farewell(None);
+        match &mut self.transport {
+            AcpTransport::Dedicated(cli) => cli.set_farewell(None),
+            AcpTransport::Pooled(handle) => handle.set_cancel_on_drop(false),
+        }
         Ok(stop_reason)
     }
 
@@ -759,6 +1043,7 @@ impl<'a> Acp<'a> {
         launch: &Launch<'_>,
         req: &ModelRequest,
         resume_id: Option<&str>,
+        account: &str,
     ) -> Result<(String, Value, bool)> {
         let can = &about["agentCapabilities"];
         let away = self.ctx.and_then(|ctx| ctx.away.as_ref());
@@ -767,14 +1052,17 @@ impl<'a> Acp<'a> {
         // question, such as a review.
         let is_chat = self.ctx.is_some() || resume_id.is_some();
         let can_have_tools = is_chat && away.is_none();
-        let mut servers = if can_have_tools { resolve_nb_code_acp_mcp_servers(&caller_in_sandbox(self.ctx, req.mode)) } else { Vec::new() };
+        let caller = caller_in_sandbox(self.ctx, req.mode);
+        let takes_http = can["mcpCapabilities"]["http"] == true;
+        let mut sharing = if can_have_tools && takes_http { Sharing::of(self.ctx, &req.cwd, account, caller.clone()) } else { None };
+        let mut servers = if can_have_tools { nb_code_acp_mcp_servers(&caller, sharing.as_ref()) } else { Vec::new() };
         if launch.added.is_some()
             && let Some(ctx) = self.ctx
             // Nobody can hold it to asking before it uses them, which a stranger's files could talk it into.
             && !ctx.has_strangers_files()
             && let Some(connectors) = ctx.mcp.clone()
         {
-            servers.extend(connectors.for_agent(&ctx.project_id, can["mcpCapabilities"]["http"] == true).await);
+            servers.extend(connectors.for_agent(&ctx.project_id, takes_http, sharing.as_mut()).await);
         }
         // Resuming doesn't play the whole conversation again, so it comes first. The agents built in here
         // could load a session before all of them said so.
@@ -791,9 +1079,15 @@ impl<'a> Acp<'a> {
                 Ok(answer) => {
                     self.say_lost_tools(req).await?;
                     let id = answer["sessionId"].as_str().unwrap_or(id).to_string();
+                    if let AcpTransport::Pooled(handle) = &mut self.transport {
+                        handle.bind_opened_session(id.clone());
+                    }
                     return Ok((id, answer, true));
                 }
                 Err(error) => {
+                    if let AcpTransport::Pooled(handle) = &mut self.transport {
+                        handle.clear_failed_preregistration();
+                    }
                     tracing::warn!("{} could not reopen session {id}: {error}", self.agent);
                     let text =
                         format!("{} could not reopen its earlier session, so it starts again from the recent messages.\n\n", self.agent);
@@ -808,6 +1102,9 @@ impl<'a> Acp<'a> {
         let answer = self.with_or_without_tools("session/new", params, launch).await?.map_err(refused)?;
         self.say_lost_tools(req).await?;
         let id = answer["sessionId"].as_str().context("it opened a session without an id")?;
+        if let AcpTransport::Pooled(handle) = &mut self.transport {
+            handle.bind_opened_session(id.to_string());
+        }
         Ok((id.to_string(), answer, false))
     }
 
@@ -1035,7 +1332,7 @@ impl<'a> Acp<'a> {
                     }
                 }
                 () = tokio::time::sleep(Duration::from_millis(400)) => {
-                    let link = link_in(&self.cli.notes());
+                    let link = link_in(&self.current_notes());
                     if link != told {
                         link.iter().cloned().for_each(&on_link);
                         told = link;
@@ -1046,9 +1343,26 @@ impl<'a> Acp<'a> {
     }
 
     fn ask(&mut self, method: &str, params: Value) -> u64 {
-        self.last_id += 1;
-        self.send(json!({ "jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params }));
-        self.last_id
+        match &mut self.transport {
+            AcpTransport::Dedicated(cli) => {
+                self.last_id += 1;
+                cli.send(format!("{}\n", json!({ "jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params })));
+                self.last_id
+            }
+            AcpTransport::Pooled(handle) => match handle.start_request(method, params) {
+                Ok((id, rx)) => {
+                    self.pending_rpcs
+                        .push(Box::pin(async move { (id, rx.await.map_err(|_| anyhow::anyhow!("it exited before it answered"))) }));
+                    id
+                }
+                Err(error) => {
+                    self.last_id += 1;
+                    let id = self.last_id;
+                    self.pending_rpcs.push(Box::pin(std::future::ready((id, Err(error)))));
+                    id
+                }
+            },
+        }
     }
 
     /// Sends a request and serves the agent until it answers. `live` is false while it replays old messages.
@@ -1074,19 +1388,36 @@ impl<'a> Acp<'a> {
         }
     }
 
+    fn hand_back(&mut self, req: &ModelRequest) {
+        if let Some(inbox) = &req.steering_inbox {
+            inbox.lock().expect("steering inbox lock").put_back(std::mem::take(&mut self.given));
+        }
+    }
+
     /// Antigravity refuses a message while it asks for approval, and until it has gone on with its work after that.
     fn can_hear(&self) -> bool {
-        self.answering.is_empty() && self.answered.is_none_or(|at| self.last_heard > at || at.elapsed() > Duration::from_secs(2))
+        self.answering.is_empty() && self.answered.is_none_or(|at| self.last_heard > at || at.elapsed() >= DEAF_AFTER_ANSWER)
+    }
+
+    /// From when on it takes messages again without having gone on.
+    fn hears_from(&self) -> Option<Instant> {
+        self.answered.filter(|_| self.answering.is_empty() && !self.can_hear()).map(|at| at + DEAF_AFTER_ANSWER)
     }
 
     /// Serves the agent until it answers a request, or the user adds a message for it.
     async fn listen(&mut self, live: bool, inbox: Option<&SteeringInbox>) -> Result<Heard> {
         loop {
             // Looked at every time round: an agent that writes without a pause never lets the timer below run out.
-            let added = if self.can_hear() { drain_steering_inbox(&inbox.cloned()) } else { Vec::new() };
-            if !added.is_empty() {
-                return Ok(Heard::Added(added));
+            if let Some(inbox) = inbox.filter(|_| self.can_hear()) {
+                let added = inbox.lock().expect("steering inbox lock").drain();
+                if !added.is_empty() {
+                    let texts = added.iter().map(|message| message.text.clone()).collect();
+                    self.given.extend(added);
+                    return Ok(Heard::Added(texts));
+                }
             }
+            // While the agent is silent, nothing else would look at the inbox again.
+            let hears_from = self.hears_from().filter(|_| inbox.is_some());
             let patience = match self.over_after {
                 Some(_) if self.calls.any_running_outside_workflows() => TOOL_LIMIT,
                 Some(quiet) if !self.outcome.assistant_text.is_empty() => quiet,
@@ -1094,51 +1425,160 @@ impl<'a> Acp<'a> {
                 _ => self.patience,
             };
             let limit = self.deadline.unwrap_or(self.last_heard + patience);
-            // Every branch can be given up halfway without losing anything.
-            let message = tokio::select! {
-                message = self.cli.next() => message?,
-                Some(reply) = self.answering.next(), if !self.answering.is_empty() => {
-                    self.reply(reply).await;
-                    continue;
-                }
-                () = tokio::time::sleep(STEER_CHECK), if inbox.is_some() => continue,
-                () = tokio::time::sleep_until(limit.into()) => {
-                    // Whoever has a question open is waiting for the user, not stuck.
-                    if self.asker.is_waiting() {
-                        self.last_heard = Instant::now();
-                        self.deadline = self.deadline.map(|_| Instant::now() + SETUP_LIMIT);
+            let inbox_notify = inbox.map(|box_| box_.lock().expect("steering inbox lock").notify_handle());
+            match &mut self.transport {
+                AcpTransport::Dedicated(cli) => {
+                    // Every branch can be given up halfway without losing anything.
+                    let message = tokio::select! {
+                        message = cli.next() => message?,
+                        Some(reply) = self.answering.next(), if !self.answering.is_empty() => {
+                            self.reply(reply).await;
+                            continue;
+                        }
+                        () = async {
+                            if let Some(n) = &inbox_notify {
+                                n.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if inbox_notify.is_some() => continue,
+                        () = tokio::time::sleep_until(hears_from.unwrap_or_else(Instant::now).into()), if hears_from.is_some() => continue,
+                        () = tokio::time::sleep_until(limit.into()) => {
+                            // Whoever has a question open is waiting for the user, not stuck.
+                            if self.asker.is_waiting() {
+                                self.last_heard = Instant::now();
+                                self.deadline = self.deadline.map(|_| Instant::now() + SETUP_LIMIT);
+                                continue;
+                            }
+                            match self.deadline {
+                                Some(_) => bail!("it did not answer in time"),
+                                None => bail!("it has not said anything for {} minutes, so it was stopped", patience.as_secs() / 60),
+                            }
+                        }
+                    };
+                    self.last_heard = Instant::now();
+                    let Some(message) = message else { bail!("it exited before it answered") };
+                    let Some(method) = message["method"].as_str() else {
+                        if let Some(id) = message["id"].as_u64() {
+                            let error = &message["error"];
+                            let answer = if error.is_null() { Ok(message["result"].clone()) } else { Err(error.clone()) };
+                            return Ok(Heard::Answer(id, answer));
+                        }
+                        continue;
+                    };
+                    let params = &message["params"];
+                    let is_request = !message["id"].is_null();
+                    let is_step =
+                        method == "session/update" && !ONLY_SAYS.contains(&params["update"]["sessionUpdate"].as_str().unwrap_or(""));
+                    if self.only_answers && (is_request || is_step) {
+                        bail!(WANTED_A_TOOL);
+                    }
+                    if !is_request {
+                        if method == "session/update" {
+                            self.update(&params["update"], live).await;
+                        }
                         continue;
                     }
-                    match self.deadline {
-                        Some(_) => bail!("it did not answer in time"),
-                        None => bail!("it has not said anything for {} minutes, so it was stopped", patience.as_secs() / 60),
+                    self.serve(method, message["id"].clone(), params.clone()).await;
+                }
+                AcpTransport::Pooled(handle) => {
+                    enum PooledNext {
+                        Rpc(u64, Result<Answer>),
+                        Event(Option<pool::SessionMsg>),
+                        Reply(Reply),
+                        Inbox,
+                        Timeout,
+                    }
+                    // Drain inbound events before RPC responses (`biased;`) so every `session/update`
+                    // emitted before a `session/prompt` response is processed in strict FIFO order.
+                    let next = tokio::select! {
+                        biased;
+                        ev = handle.next_event() => PooledNext::Event(ev),
+                        Some(reply) = self.answering.next(), if !self.answering.is_empty() => PooledNext::Reply(reply),
+                        Some((id, res)) = self.pending_rpcs.next(), if !self.pending_rpcs.is_empty() => PooledNext::Rpc(id, res),
+                        () = async {
+                            if let Some(n) = &inbox_notify {
+                                n.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if inbox_notify.is_some() => PooledNext::Inbox,
+                        () = tokio::time::sleep_until(hears_from.unwrap_or_else(Instant::now).into()), if hears_from.is_some() => {
+                            PooledNext::Inbox
+                        }
+                        () = tokio::time::sleep_until(limit.into()) => PooledNext::Timeout,
+                    };
+                    match next {
+                        PooledNext::Inbox => continue,
+                        PooledNext::Reply(reply) => {
+                            self.reply(reply).await;
+                            continue;
+                        }
+                        PooledNext::Timeout => {
+                            if self.asker.is_waiting() {
+                                self.last_heard = Instant::now();
+                                self.deadline = self.deadline.map(|_| Instant::now() + SETUP_LIMIT);
+                                continue;
+                            }
+                            match self.deadline {
+                                Some(_) => bail!("it did not answer in time"),
+                                None => bail!("it has not said anything for {} minutes, so it was stopped", patience.as_secs() / 60),
+                            }
+                        }
+                        PooledNext::Rpc(id, res) => {
+                            self.last_heard = Instant::now();
+                            // Drain any events that were pushed onto `event_tx` by the reader task
+                            // before this RPC response was resolved, preserving stdout FIFO order.
+                            while let Some(ev) = match &mut self.transport {
+                                AcpTransport::Pooled(h) => h.try_next_event(),
+                                _ => None,
+                            } {
+                                self.handle_pooled_event(ev, live).await?;
+                            }
+                            return Ok(Heard::Answer(id, res?));
+                        }
+                        PooledNext::Event(ev) => {
+                            self.last_heard = Instant::now();
+                            let Some(ev) = ev else { bail!("it exited before it answered") };
+                            self.handle_pooled_event(ev, live).await?;
+                        }
                     }
                 }
-            };
-            self.last_heard = Instant::now();
-            let Some(message) = message else { bail!("it exited before it answered") };
-            let Some(method) = message["method"].as_str() else {
-                if let Some(id) = message["id"].as_u64() {
-                    let error = &message["error"];
-                    let answer = if error.is_null() { Ok(message["result"].clone()) } else { Err(error.clone()) };
-                    return Ok(Heard::Answer(id, answer));
-                }
-                continue;
-            };
-            let params = &message["params"];
-            let is_request = !message["id"].is_null();
-            let is_step = method == "session/update" && !ONLY_SAYS.contains(&params["update"]["sessionUpdate"].as_str().unwrap_or(""));
-            if self.only_answers && (is_request || is_step) {
-                bail!(WANTED_A_TOOL);
             }
-            if !is_request {
+        }
+    }
+
+    async fn handle_pooled_event(&mut self, ev: pool::SessionMsg, live: bool) -> Result<()> {
+        match ev {
+            pool::SessionMsg::ProcessDied => bail!("it exited before it answered"),
+            pool::SessionMsg::Notification { method, params } => {
+                let is_step = method == "session/update" && !ONLY_SAYS.contains(&params["update"]["sessionUpdate"].as_str().unwrap_or(""));
+                if self.only_answers && is_step {
+                    bail!(WANTED_A_TOOL);
+                }
                 if method == "session/update" {
                     self.update(&params["update"], live).await;
                 }
-                continue;
             }
-            self.serve(method, message["id"].clone(), params.clone()).await;
+            pool::SessionMsg::Request { id, method, params } => {
+                if self.only_answers {
+                    bail!(WANTED_A_TOOL);
+                }
+                // Defense-in-depth session ownership check on top of the pool router.
+                if let Some(expected) = self.session.as_deref()
+                    && params["sessionId"].as_str() != Some(expected)
+                {
+                    self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Refused: sessionId mismatch" }
+                    }));
+                    return Ok(());
+                }
+                self.serve(&method, id, params).await;
+            }
         }
+        Ok(())
     }
 
     /// Answers a request of the agent. An agent that gets no answer waits for one forever.
@@ -1238,7 +1678,10 @@ impl<'a> Acp<'a> {
     }
 
     fn send(&self, message: Value) {
-        self.cli.send(format!("{message}\n"));
+        match &self.transport {
+            AcpTransport::Dedicated(cli) => cli.send(format!("{message}\n")),
+            AcpTransport::Pooled(handle) => handle.send_reply(message),
+        }
     }
 
     /// Takes in one update. Old messages the agent plays again are here already; what it offers is not.
@@ -1453,7 +1896,11 @@ fn build_nb_code_acp_mcp_server(nbd_path: &str, daemon_url: &str, caller: &[(&st
     })
 }
 
-fn resolve_nb_code_acp_mcp_servers(caller: &[(&str, String)]) -> Vec<Value> {
+/// NB Code's own tools: at their address, or as a program for an agent that shares nothing.
+fn nb_code_acp_mcp_servers(caller: &[(&str, String)], sharing: Option<&Sharing>) -> Vec<Value> {
+    if let Some(sharing) = sharing {
+        return vec![sharing.acp_server(NB_CODE, &sharing.own_tools())];
+    }
     let served_by = crate::own_tools::served_by();
     served_by.map(|(program, address)| build_nb_code_acp_mcp_server(&program, &address, caller)).into_iter().collect()
 }
@@ -1505,7 +1952,10 @@ echo '{"id":1,"result":{}}'"#;
             let (tx, _rx) = mpsc::channel(64);
             let mut acp = agent(bash(), &["-c", script], Some(&ctx), &tx);
             acp.request("session/prompt", Value::Null, true).await.unwrap().unwrap();
-            let (_, notes) = acp.cli.finish().await;
+            let (_, notes) = match acp.transport {
+                AcpTransport::Dedicated(cli) => cli.finish().await,
+                AcpTransport::Pooled(_) => unreachable!(),
+            };
             assert!(notes.contains("-32601"), "{notes}");
             assert_eq!(notes.matches(&format!(r#""optionId":"{option}""#)).count(), 2, "{notes}");
             assert_eq!(asked.lock().unwrap().len(), questions);

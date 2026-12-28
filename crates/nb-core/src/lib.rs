@@ -13,6 +13,7 @@ mod blobs;
 pub mod changelog;
 pub mod cli;
 pub mod clip;
+pub mod crashes;
 pub mod crew;
 pub mod deletion;
 pub mod domain;
@@ -79,7 +80,9 @@ pub use clip::{ARGUMENT_CHARS, beginning, clip, clip_arguments};
 pub use crew::{CrewDraft, CrewMember, Hands};
 pub use domain::*;
 pub use fleet::{Fleet, FleetComputer, apply_fleet_env, fleet, fleet_proxy_origin};
-pub use machine::all_memory;
+#[cfg(windows)]
+pub use machine::windows_memory_status;
+pub use machine::{all_memory, system_start};
 pub use memory::{Memory, MemoryCounts, MemoryKind, MemoryPatch, MemoryScope, MemoryStatus, NewMemory};
 pub use model_catalog::{ModelSpec, effort_description, effort_label, model_spec};
 pub use organize::{Before, Organize, ThreadPlace};
@@ -96,11 +99,11 @@ pub use reviews::{
 pub use settings::{
     Capability, DEFAULT_AUTO_COMPACT_PERCENT, FavoriteModel, HarnessConfig, KeepAwake, LocalNodeConfig, MAX_AUTO_COMPACT_PERCENT,
     MAX_CUSTOM_MAX_TOKENS, MIN_AUTO_COMPACT_PERCENT, MIN_CUSTOM_MAX_TOKENS, ModelGovernanceConfig, OwnModels, PersistedUserSettings,
-    PrivacyConfig, SaveProviderReq, SidebarConfig, TailscalePeerInfo, TailscaleStatus, TeamConfig, ThreadRules, UpdatePreferences,
-    UserSettingsPayload, WorkspaceProfile, default_local_nodes, default_workspace_profiles, discover_tailscale_status, edit_user_settings,
-    infer_provider_tier, load_user_settings, merge_providers_with_settings, move_project_capabilities, own_models, parse_driver_kind,
-    record_peer_sync_time, sanitize_auto_compact_percent, sanitize_max_tokens, sanitize_model_id, save_provider_keychain_secret,
-    save_user_settings, tailscale_program, tailscale_status_json,
+    PrivacyConfig, SaveProviderReq, ShowAndTell, SidebarConfig, TailscalePeerInfo, TailscaleStatus, TeamConfig, ThreadRules,
+    UpdatePreferences, UserSettingsPayload, WorkspaceProfile, default_local_nodes, default_workspace_profiles, discover_tailscale_status,
+    edit_user_settings, infer_provider_tier, load_user_settings, merge_providers_with_settings, move_project_capabilities, own_models,
+    parse_driver_kind, record_peer_sync_time, sanitize_auto_compact_percent, sanitize_max_tokens, sanitize_model_id,
+    save_provider_keychain_secret, save_user_settings, tailscale_program, tailscale_status_json,
 };
 pub use store::Store;
 pub use swarm::{SwarmCaller, SwarmReply, changes_board, swarm_tools};
@@ -111,7 +114,7 @@ pub use t3_import::{
     delete_browser_profile, discover_browser_profiles, discover_ecosystem_mcps, discover_mcps_beside_t3, discover_system_chrome_profiles,
     expand_env, import_t3_chats, import_t3_projects, import_t3_projects_with_opts, installed_providers, load_saved_mcps,
     mcp_headers_service, mcp_secrets, preview_ecosystem_import, profile_cookie_summary, save_mcps, set_active_browser_profile,
-    touch_browser_profile_last_used, update_browser_profile,
+    system_chrome_folder, touch_browser_profile_last_used, update_browser_profile,
 };
 pub use turn_mode::{TurnMode, is_quiet_reply};
 
@@ -130,9 +133,48 @@ pub fn nb_home_dir() -> PathBuf {
     }
 }
 
+#[doc(hidden)]
+pub static IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Happens before anything else in a program of tests. See `these_are_tests`.
+#[doc(hidden)]
+pub fn begin_tests() {
+    IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Conversations that tests write down don't belong among the user's either.
+    // SAFETY: Nothing else runs yet that could read or change them.
+    unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", nb_home_dir().join("claude")) };
+}
+
+/// Belongs in every crate that has tests. It keeps them away from the user's own files and keys, also when their program was
+/// copied out of the folder where Cargo puts it.
+#[macro_export]
+macro_rules! these_are_tests {
+    () => {
+        #[cfg(test)]
+        #[used]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[cfg_attr(all(unix, not(target_vendor = "apple")), unsafe(link_section = ".init_array"))]
+        #[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+        static THESE_ARE_TESTS: extern "C" fn() = {
+            extern "C" fn say() {
+                $crate::begin_tests();
+            }
+            say
+        };
+
+        #[cfg(test)]
+        #[test]
+        fn tests_know_that_they_are_tests() {
+            assert!($crate::IN_TESTS.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    };
+}
+these_are_tests!();
+
 /// This program, if it runs tests.
 fn test_program() -> Option<PathBuf> {
-    std::env::current_exe().ok().filter(|exe| exe.parent().is_some_and(is_for_tests))
+    let is_one = |exe: &PathBuf| IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) || exe.parent().is_some_and(is_for_tests);
+    std::env::current_exe().ok().filter(is_one)
 }
 
 /// Cargo puts test programs in `deps`, and newer versions in `build/<package>/<hash>/out`.
@@ -151,6 +193,24 @@ mod tests {
     fn tests_stay_out_of_the_users_folder() {
         assert_ne!(super::nb_home_dir(), std::env::home_dir().unwrap().join(".nb-code"));
         assert_eq!(super::keychain::store_name(), "a private file on this computer");
+        assert_eq!(std::env::var_os("CLAUDE_CONFIG_DIR"), Some(super::nb_home_dir().join("claude").into()));
+    }
+
+    #[test]
+    fn a_program_of_tests_stays_out_of_the_users_folder_wherever_it_is() {
+        let elsewhere = std::env::temp_dir().join(crate::new_id("nb-moved-tests"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let moved = elsewhere.join("moved");
+        std::fs::copy(std::env::current_exe().unwrap(), &moved).unwrap();
+        let ran = std::process::Command::new(&moved)
+            .args(["--exact", "tests::tests_stay_out_of_the_users_folder"])
+            .env_remove("NB_CODE_HOME")
+            .env_remove("NB_CODE_ROLE")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        std::fs::remove_dir_all(elsewhere).unwrap();
     }
 
     #[test]

@@ -18,7 +18,7 @@ const SAVED = "nb-shortcuts";
 const DONE = "\u2060";
 const NAMES: Record<string, string> = { "⌘": "Ctrl+", "⌥": "Alt+", "⇧": "Shift+", "↵": "Enter" };
 const SIGNS: Record<string, string> = {
-  mod: "⌘", alt: "⌥", shift: "⇧", enter: "↵", space: "Space", tab: "Tab", backspace: "⌫", delete: "Del",
+  mod: "⌘", cmd: "⌘", ctrl: "⌃", alt: "⌥", shift: "⇧", enter: "↵", space: "Space", tab: "Tab", backspace: "⌫", delete: "Del",
   arrowup: "↑", arrowdown: "↓", arrowleft: "←", arrowright: "→", pageup: "Page up", pagedown: "Page down", home: "Home", end: "End",
 };
 
@@ -65,7 +65,7 @@ export const keysOf = (command: Command): string[] =>
   isChanged(command) ? [changed[command.id]].filter(Boolean) : command.keys;
 
 /** `mod+shift+k` as ⌘⇧K. */
-const written = (keys: string) =>
+export const written = (keys: string) =>
   keys.replace(/\+$/, "+plus").split("+").map((part) => (part === "plus" ? "+" : SIGNS[part] ?? part.toUpperCase())).join("");
 
 const named = (text: string) => (MAC ? text : text.replace(/[⌘⌥⇧↵]/g, (sign) => NAMES[sign]));

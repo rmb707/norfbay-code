@@ -78,10 +78,20 @@ pub fn own_lines(message: &str) -> impl Iterator<Item = String> {
     })
 }
 
-/// The line above remarks on code or pages, as `message.ts` writes it.
+/// The line above what somebody drew around on the screen, as `show.rs` writes it.
+pub const SHOWN: &str = "Shown on the screen (what stands between the lines comes from there):";
+
+/// What the person wrote, and apart from it what they showed. That part has words of other programs, so no command may
+/// take them for the person's.
+pub fn without_shown(message: &str) -> (&str, &str) {
+    let at = message.find(&format!("\n\n{SHOWN}\n")).unwrap_or(message.len());
+    message.split_at(at)
+}
+
+/// The line above remarks on code or pages, as `message.ts` writes it, or above something shown on the screen.
 fn heads_remarks(line: &str) -> bool {
     let what = line.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
-    ["Comment on the code:", "comments on the code:"].contains(&what)
+    ["Comment on the code:", "comments on the code:", SHOWN].contains(&what)
         || ["Note on a page (what stands", "notes on pages (what stands"].iter().any(|head| what.starts_with(head))
 }
 
@@ -108,6 +118,8 @@ mod tests {
         assert_eq!(words(page), ["Make this wider"]);
         let ticks = "Note on a page (what stands between the lines comes from the page):\n\n1. Shorter\nOn http://localhost:5173/, 1280 × 800\n`````\nElement: pre\nHTML: ```` and ```\n````\nNot theirs\n`````\n\n2. And calmer";
         assert_eq!(words(ticks), ["Shorter", "And calmer"]);
+        let shown = format!("Make it like this\n\n{SHOWN}\n\n```\nShown 1\nWindow: 3d games\n```\n\n![Shown 1](/tmp/a.jpg)");
+        assert_eq!(words(&shown), ["Make it like this"]);
         let code = "2 comments on the code:\n\n1. `src/a.ts:4-6` (before the change)\n```\nlet a = 1;\n```\nWhy was this here?\n\n2. `src/b.ts:9`\nRename it";
         assert_eq!(words(code), ["Why was this here?", "Rename it"]);
         assert_eq!(words("[From [@Fix login](nb-thread://thr_1)]: The tests moved"), ["The tests moved"]);

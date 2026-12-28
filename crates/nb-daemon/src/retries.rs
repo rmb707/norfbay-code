@@ -235,18 +235,27 @@ pub fn for_page(state: &AppState, thread_id: &str) -> Value {
     waiting.map_or(Value::Null, |retry| json!({ "at": retry.at, "reason": retry.why.reason, "refused": retry.why.refused }))
 }
 
-/// Starts the one that has waited longest. The others follow a moment later, one at a time.
+/// Starts at most one due retry per provider account per tick so threads refused by the same
+/// provider come back one after another, while unrelated providers can recover concurrently.
 pub async fn tick(state: &Arc<AppState>, now: DateTime<Utc>) {
+    let mut started_providers = std::collections::HashSet::<String>::new();
     for retry in state.store.waiting_retries().unwrap_or_default() {
         if retry.at.is_none_or(|at| at > now) {
             return;
+        }
+        let provider_key = match &retry.whose {
+            Whose::Thread(id) => state.store.get_thread(id).ok().flatten().map(|t| t.provider_id).unwrap_or_default(),
+            Whose::Helper(id) => state.store.get_lane(id).ok().flatten().map(|l| l.provider_id).unwrap_or_default(),
+        };
+        if started_providers.contains(&provider_key) {
+            continue;
         }
         let started = match &retry.whose {
             Whose::Thread(id) => start_thread(state, id, &retry.why).await,
             Whose::Helper(id) => start_helper(state, id).await.is_ok_and(|started| started),
         };
         if started {
-            return;
+            started_providers.insert(provider_key);
         }
     }
 }
@@ -323,10 +332,7 @@ pub async fn start_helper(state: &Arc<AppState>, lane_id: &str) -> anyhow::Resul
     let Err(e) = crate::orchestrator::go_on_with_lane(state.clone(), &lane.project_id, lane_id).await else { return Ok(true) };
     let why = format!("It could not go on: {e:#}");
     state.store.forget_retry(lane_id)?;
-    state.store.update_lane_state(lane_id, "failed", None, None)?;
-    state.store.update_lane_activity(lane_id, Some(&why))?;
-    crate::orchestrator::tell_parent(state, &lane, &why).await;
-    crate::orchestrator::helper_ended(state, &lane, "failed");
+    crate::orchestrator::did_not_begin(state, &lane, &why).await;
     Err(e)
 }
 

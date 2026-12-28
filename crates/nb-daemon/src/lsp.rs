@@ -996,6 +996,12 @@ impl LspManager {
         });
     }
 
+    /// The groups of those at work in this folder.
+    pub fn groups_in(&self, folder: &Path) -> Vec<u32> {
+        let folder = nb_core::files::real_path(folder).unwrap_or_else(|_| folder.to_path_buf());
+        lock(&self.servers).iter().filter(|((root, _), _)| root.starts_with(&folder)).filter_map(|(_, server)| server.group).collect()
+    }
+
     /// What the servers said before, without starting or asking any. Files that changed since are left out: what was
     /// said there may be mended.
     pub fn known(&self, root: &Path, path: Option<&str>) -> DiagnosticsSnapshot {

@@ -53,6 +53,12 @@ pub fn stand_in(program: &Path, script: &str) -> PathBuf {
     program
 }
 
+/// Where the script of a program that `stand_in` made is.
+#[allow(dead_code)]
+pub fn script_of(program: &Path) -> PathBuf {
+    if cfg!(windows) { program.with_extension("sh") } else { program.into() }
+}
+
 /// A path as scripts write it, in quotation marks.
 #[allow(dead_code)]
 pub fn in_script(path: &Path) -> String {

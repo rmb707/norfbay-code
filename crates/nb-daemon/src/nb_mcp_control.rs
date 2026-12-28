@@ -25,7 +25,7 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nb_health",
-            "description": "Whether NB Code and what it needs work: the app, saved chats, disk space, Git, each agent and its sign-in, the browser, Tailscale and updates. Problems come with what to do. Takes a few seconds, because every agent is asked.",
+            "description": "Whether NB Code and what it needs work: the app, saved chats, disk space, Git, each agent and its sign-in, the browser, Tailscale and updates. Problems come with what to do. Also the crashes and errors of NB Code itself that it recorded. Takes a few seconds, because every agent is asked.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({

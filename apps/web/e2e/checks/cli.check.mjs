@@ -142,7 +142,7 @@ export default async function ({ sandbox, check }) {
   const free = await run('[[tool run_shell {"command":"touch alone.txt && rm -r junk"}]] [[then Done.]]', ["--ephemeral", "--unsupervised"], { url: dead });
   check("--unsupervised lets it run the command", free.code === 0 && existsSync(join(dir, "alone.txt")), free);
   mkdirSync(join(dir, "junk"));
-  for (const variable of ["NB_CODE_THREAD_ID", "NB_CODE_STARTED_FOR"]) {
+  for (const variable of ["NB_CODE_THREAD_ID", "NB_CODE_STARTED_FOR", "NB_CODE_BY_AGENT"]) {
     for (const more of [[], ["--unsupervised"]]) {
       const agent = await run('[[tool run_shell {"command":"touch agent.txt && rm -r junk"}]]', ["--ephemeral", "--json", ...more], { as: { [variable]: threads[0].id } });
       check(`an agent can't start one of its own (${[variable, ...more].join(" ")})`, agent.code === 1 && agent.lines().length === 1 && agent.last().code === "not_for_agents" && !existsSync(join(dir, "agent.txt")), agent);

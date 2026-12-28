@@ -35,6 +35,7 @@ pub fn computer_tools(pages: bool, desktops: bool) -> Vec<ToolDef> {
                 "width": { "type": "integer", "description": "Pixels" },
                 "height": { "type": "integer", "description": "Pixels" },
                 "mobile": { "type": "boolean", "description": "Be a phone, 390x844 unless sized" },
+                "fast": { "type": "boolean", "description": "Only read the page: returns its text at once, without sign-ins, and leaves no page open. For documentation and the like. If that fails or shows too little, open it without this" },
                 "window": { "type": "boolean", "description": "Open a Chrome window on the person's screen. Only when they asked to have it there (default false)" }
             }))],
             &["url"],

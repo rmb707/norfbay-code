@@ -55,6 +55,9 @@ const LANE_STATUS_LABELS: Record<SubagentLane["status"], string> = {
 /** The helpers of a thread, those at work first. */
 export function SubagentList({ lanes, onOpen, onStart }: { lanes: SubagentLane[]; onOpen: (lane: SubagentLane) => void; onStart: () => void }) {
   const crew = useCrew();
+  const [limit, setLimit] = useState(50);
+  const shown = lanes.length > limit ? lanes.slice(0, limit) : lanes;
+  const hidden = lanes.length - shown.length;
   return (
     <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-3">
       <button type="button" onClick={onStart} className="nb-side-action mb-2.5 w-full gap-2 px-3">
@@ -62,7 +65,7 @@ export function SubagentList({ lanes, onOpen, onStart }: { lanes: SubagentLane[]
         Call an agent
       </button>
       {lanes.length === 0 && <p className="px-2 py-4 text-center text-[11.5px] text-[var(--fg-subtle)]">Agents you start show here.</p>}
-      {lanes.map((lane) => {
+      {shown.map((lane) => {
         const over = lane.status === "completed" || lane.status === "cancelled";
         const tone = lane.status === "failed" ? "text-[var(--danger)]" : over ? "text-[var(--fg-subtle)]" : "text-[var(--accent)]";
         return (
@@ -77,6 +80,15 @@ export function SubagentList({ lanes, onOpen, onStart }: { lanes: SubagentLane[]
           </button>
         );
       })}
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setLimit((n) => n + 100)}
+          className="nb-side-action w-full justify-center px-3 text-[11.5px] tabular-nums"
+        >
+          Show {Math.min(100, hidden)} more ({hidden.toLocaleString()} remaining)
+        </button>
+      )}
     </div>
   );
 }

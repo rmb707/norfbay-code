@@ -1,3 +1,5 @@
+nb_core::these_are_tests!();
+
 pub mod gdrive;
 
 pub use gdrive::{DriveSyncStatus, copy_to_folder, rclone_remotes, rclone_sync_to_drive};

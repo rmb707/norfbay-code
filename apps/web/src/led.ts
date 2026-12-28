@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { bySender } from "./composer/message";
 import { extractQuestionsFromMessage, type Question } from "./composer/questions";
 import { needsYou, STATUS, threadStatus } from "./threadStatus";
@@ -110,6 +110,8 @@ export interface LedQuestion {
   questions: Question[];
   /** The request its agent waits for in the middle of a turn. Without one the answer is its next message. */
   requestId?: string;
+  /** The reply that asked at its end, when there is no request. */
+  replyId?: string;
 }
 
 /** What the threads under a leader ask the person, the oldest first. */
@@ -118,7 +120,7 @@ export function askedByLed(led: ThreadTreeNode[]): LedQuestion[] {
     if (!asks) return [];
     if ("reply" in asks) {
       const questions = extractQuestionsFromMessage(asks.reply);
-      return questions.length ? [{ key: `reply:${asks.id}`, thread, questions }] : [];
+      return questions.length ? [{ key: `reply:${asks.id}`, thread, questions, replyId: asks.id }] : [];
     }
     const { request_id: requestId, question, options, placeholder } = asks;
     // A question with set answers, such as an agent's request to run a command, is shown as it came.
@@ -294,11 +296,45 @@ export function feedItems(items: TimelineItem[], level: FeedLevel): TimelineItem
   return items.filter((item) => kept.has(item) || isNews(item));
 }
 
+/** In-memory mirror of localStorage maps so 200+ thread rows never synchronously JSON.parse on every render. */
+const keptCache = new Map<string, Record<string, unknown>>();
+const keptListeners = new Set<() => void>();
+let listenedWindow: EventTarget | null = null;
+
+function notifyKept() {
+  keptListeners.forEach((listener) => listener());
+}
+
+function onStorageEvent(event: Event) {
+  const key = "key" in event ? (event as StorageEvent).key : null;
+  if (key === null) keptCache.clear();
+  else keptCache.delete(key);
+  notifyKept();
+}
+
+function ensureStorageListener() {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  if (listenedWindow === window) return;
+  listenedWindow = window;
+  window.addEventListener("storage", onStorageEvent);
+}
+
+const subscribeKept = (listener: () => void) => {
+  ensureStorageListener();
+  keptListeners.add(listener);
+  return () => void keptListeners.delete(listener);
+};
+
 /** Kept in this browser, the latest of each. */
-function kept<T>(key: string): Record<string, T> {
+export function kept<T>(key: string): Record<string, T> {
+  ensureStorageListener();
+  const hit = keptCache.get(key);
+  if (hit) return hit as Record<string, T>;
   try {
     const found: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
-    return found && typeof found === "object" ? (found as Record<string, T>) : {};
+    const map = found && typeof found === "object" ? (found as Record<string, unknown>) : {};
+    keptCache.set(key, map);
+    return map as Record<string, T>;
   } catch {
     return {};
   }
@@ -306,19 +342,25 @@ function kept<T>(key: string): Record<string, T> {
 
 function keep<T>(key: string, id: string, value: T) {
   const { [id]: _, ...others } = kept<T>(key);
-  localStorage.setItem(key, JSON.stringify(Object.fromEntries([...Object.entries(others).slice(-199), [id, value]])));
+  const next = Object.fromEntries([...Object.entries(others).slice(-199), [id, value]]);
+  keptCache.set(key, next);
+  try {
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // Storage quota full or unavailable in restricted environments.
+  }
+  notifyKept();
 }
 
 const FEED = "nb-code-feed";
 
 export function useFeedLevel(id: string | null): [FeedLevel, (level: FeedLevel) => void] {
-  const [, setSaved] = useState(0);
-  const show = (level: FeedLevel) => {
+  const level = useSyncExternalStore(subscribeKept, () => (id && kept<FeedLevel>(FEED)[id]) || "quiet");
+  const show = (next: FeedLevel) => {
     if (!id) return;
-    keep(FEED, id, level);
-    setSaved((n) => n + 1);
+    keep(FEED, id, next);
   };
-  return [(id && kept<FeedLevel>(FEED)[id]) || "quiet", show];
+  return [level, show];
 }
 
 const FOLDS = "nb-code-unfolded";
@@ -326,10 +368,9 @@ const FOLDS = "nb-code-unfolded";
 /** Whether the person has a thread unfolded, in the list or in the panel. Null before they chose. */
 export function useUnfolded(id: string, place: "list" | "panel"): [boolean | null, (open: boolean) => void] {
   const key = `${FOLDS}-${place}`;
-  const [open, setOpen] = useState<boolean | null>(() => kept<boolean>(key)[id] ?? null);
+  const open = useSyncExternalStore(subscribeKept, () => kept<boolean>(key)[id] ?? null);
   const choose = (next: boolean) => {
     keep(key, id, next);
-    setOpen(next);
   };
   return [open, choose];
 }

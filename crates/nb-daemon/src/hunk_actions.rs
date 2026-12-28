@@ -17,7 +17,6 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -348,9 +347,8 @@ fn validate_single_hunk_patch(patch: &str, expected: &str) -> Result<ValidatedPa
 
 async fn git_with_stdin(top: &Path, args: &[&str], stdin_data: &[u8]) -> Result<std::process::Output, HunkError> {
     let mut cmd = nb_core::git::command(top, args).await.map_err(|error| HunkError::Internal(format!("Git could not start: {error}")))?;
-    let git = nb_core::running::start(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()))
-        .map_err(|error| HunkError::Internal(format!("Git could not start: {error}")))?;
-    git.output(Some(stdin_data), Duration::from_secs(15)).await.map_err(|error| HunkError::Internal(format!("Git failed: {error}")))
+    let done = nb_core::running::output_of(&mut cmd, Some(stdin_data), Duration::from_secs(15)).await;
+    done.map_err(|error| HunkError::Internal(format!("Git failed: {error}")))
 }
 
 /// Which version of the file a part is applied to.

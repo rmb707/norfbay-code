@@ -2,7 +2,7 @@
 
 NB Code is a desktop workspace for people who work with coding agents. It runs the agents you already have (Claude Code, Codex, Cursor, a model on your own computer, or an API key) next to each other in one window, keeps every conversation, and shows what they changed.
 
-**[Download for Mac](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg)** (Apple chip, macOS 13 or newer) · [Build on Linux & Windows](#install) · Open source, [MIT license](LICENSE)
+**[Install](#install)** on Mac, Linux or Windows · Open source, [MIT license](LICENSE)
 
 ![NB Code with example projects: an agent answers with a chart and a diagram](apps/web/public/app.jpg)
 
@@ -13,6 +13,7 @@ NB Code is a desktop workspace for people who work with coding agents. It runs t
 - Separate working copies, so two agents don't edit the same files.
 - One conversation can lead a whole project: it starts others, and you see, message and stop them in one panel.
 - A sandbox that lets agents write only in their project and keeps your keys from them, on macOS and Linux. It is off until you turn it on.
+- Agents spread their work over the computers you name, and see how busy each one is.
 - Long chats make room by themselves, and commands they left running go on.
 - Automations that start on a schedule or when something happens, and the same prompt sent to several models to compare.
 - Works from your phone and other computers through your own Tailscale network.
@@ -21,18 +22,67 @@ NB Code has no account and sends no usage data. The agents and models you connec
 
 ## Install
 
-**On a Mac** with an Apple chip, open the [downloaded file](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg) and drag NB Code into Applications. It is signed and checked by Apple, and new versions install from inside the app.
+**Mac** (Apple chip) **or Linux** (x86_64), in a terminal:
 
-**On Linux**, or to change it, build it from source. You need:
+```bash
+curl -fsSL https://github.com/rmb707/norfbay-code/releases/latest/download/install.sh | sh
+```
+
+**Windows** (10 or 11, x64), in PowerShell:
+
+```powershell
+irm https://github.com/rmb707/norfbay-code/releases/latest/download/install.ps1 | iex
+```
+
+Or with a package manager:
+
+| | |
+| --- | --- |
+| Homebrew, on a Mac | `brew install --cask rmb707/tap/nb-code` |
+| Scoop, on Windows | `scoop bucket add rmb707 https://github.com/rmb707/scoop-bucket`, then `scoop install rmb707/nb-code` |
+
+Or download it yourself: the [Mac disk image](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg), the [Windows installer](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-windows-x64-setup.exe), or for Linux the [AppImage](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.AppImage) or [.deb](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.deb). [SHA256SUMS](https://github.com/rmb707/norfbay-code/releases/latest/download/SHA256SUMS) has their checksums.
+
+- The Mac app is signed and checked by Apple. The Windows installer is not signed, so Windows warns when you open one that you downloaded yourself.
+- NB Code needs [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win): agents run their commands in its Git Bash. The built-in browser needs Chrome or Chromium.
+- Linux has to be Ubuntu 24.04 or as new. For an older one, an Intel Mac or Linux on Arm, [build it yourself](#build-it-yourself).
+- The one-line installers check what they download against the checksum of the release, and ask for no administrator rights.
+
+**To update:** on a Mac, the app does it itself. On Linux and Windows, quit NB Code and run the same line again, or `scoop update nb-code`. Your conversations and settings stay.
+
+### Which systems
+
+| | macOS 13+ | Linux | Windows 10/11 |
+| --- | --- | --- | --- |
+| NB Code in a web browser | yes | yes | yes |
+| Desktop app (Tauri) | yes (`.app`/`.dmg`) | yes (`.deb`/`.AppImage`) | yes (`.exe`) |
+| Seeing and controlling this computer's screen | yes | no | no |
+| Seeing and controlling Windows PCs over SSH ([setup](ARCHITECTURE.md#your-own-servers-and-computers)) | yes | yes | yes |
+| Dictation | in English with Riku, a 58 MB download the first time; in other languages with `mlx-audio` or `whisper.cpp`, and `ffmpeg` | Riku, or `whisper.cpp` and `ffmpeg` | Riku, or `whisper.cpp` and `ffmpeg` |
+| Reading aloud | yes | with `espeak-ng` | no |
+| Saved secrets store | macOS Keychain | Secret Service, or `secrets.json` without a keyring | Windows Credential Manager |
+| Saved browser sign-ins for agents | yes | no | no |
+| Keep computer awake while working | yes (`caffeinate`) | yes (`systemd-inhibit`) | yes (`SetThreadExecutionState`) |
+| List of running dev servers | yes | yes, with `lsof` or `ss` | yes; it knows the project only if the server's command names its folder |
+| Threads in a container or over SSH | yes | yes | no |
+| Agents that may only look are kept from changing files by the system | yes | no, only by their instructions and tools | no, only by their instructions and tools |
+| Programs of agents that take all the memory are ended | yes | yes | no |
+| Agents in the tray / menu bar, system notifications | desktop app | desktop app (`notify-send` / tray) | desktop app (Windows toast / tray) |
+| Updates from inside the app | desktop app only | no | no |
+
+A Windows or Linux PC can also [use another machine's NB Code from its browser](#use-it-from-your-other-devices).
+
+## Build it yourself
+
+For a system without a download, or to change NB Code. You need:
 
 | | |
 | --- | --- |
 | [Rust](https://rustup.rs) | current stable |
 | [Bun](https://bun.sh) 1.3 or newer, or npm with Node 20 or newer | builds the interface |
 | [Git](https://git-scm.com/downloads) 2.38 or newer and a C compiler | `xcode-select --install` on a Mac |
-| Chrome or Chromium | only for the built-in browser |
 
-On a new Ubuntu or Debian, this installs all of it but Chrome:
+**On a Mac or Linux.** On a new Ubuntu or Debian, this installs what you need:
 
 ```bash
 sudo apt install build-essential curl git unzip
@@ -56,17 +106,7 @@ With npm, the third line is `cd apps/web && npm install && npm run build && cd .
 
 Then open <http://127.0.0.1:7337>. NB Code runs until you press `Ctrl+C` or close the terminal. To keep it running without one: `nohup ./nb-code > nb-code.log 2>&1 &`.
 
-You can also build the Mac app yourself. This needs an Apple chip, and takes a while because it runs all tests first:
-
-```bash
-scripts/release.sh 0.15.6   # the version in Cargo.toml
-```
-
-The app is then in `dist-releases`. That one is not signed, so it opens on your own Mac only.
-
-**To update** what you built, run `git pull`, build again with the same commands, and start NB Code again. Your conversations and settings stay.
-
-**On Windows** (Windows 10/11, x86_64), install [Rust](https://rustup.rs) (MSVC toolchain), [Node.js](https://nodejs.org) 24+ and [Git for Windows](https://git-scm.com/download/win) 2.38 or newer. Agents run their commands in the Git Bash that comes with it. Then in PowerShell:
+**On Windows**, install [Rust](https://rustup.rs) (MSVC toolchain), [Node.js](https://nodejs.org) 24+ and Git for Windows. Then in PowerShell:
 
 ```powershell
 git clone https://github.com/rmb707/norfbay-code.git
@@ -76,35 +116,17 @@ cargo build --release --bin nbd
 .\target\release\nbd.exe
 ```
 
-**The desktop app for Windows or Linux** has no download yet. To make its installer (`.exe`, or `.deb` and `.AppImage`), build the interface as above, install Python 3, and run:
+**The desktop app.** Build the interface as above, install Python 3, and run:
 
 ```bash
 node scripts/build-installer.mjs
 ```
 
-On Ubuntu or Debian this also needs `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`. The installers are in `apps/web/src-tauri/target/release/bundle`. They are not signed, so Windows warns before it opens one.
+On Ubuntu or Debian this also needs `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`. It makes a `.exe`, or a `.deb` and an `.AppImage`, in `apps/web/src-tauri/target/release/bundle`. They are not signed.
 
-### Which systems
+On a Mac with an Apple chip, run `scripts/release.sh <version>` with the version from `Cargo.toml`. It runs all tests first, so it takes a while. The app is then in `dist-releases`. It is not signed, so it opens on your own Mac only.
 
-| | macOS 13+ | Linux | Windows 10/11 |
-| --- | --- | --- | --- |
-| NB Code in a web browser | yes | yes | yes |
-| Desktop app (Tauri) | yes (`.app`/`.dmg`) | yes (`.deb`/`.AppImage`) | yes (`.exe`) |
-| Seeing and controlling this computer's screen | yes | no | no |
-| Seeing and controlling Windows PCs over SSH ([setup](ARCHITECTURE.md#your-own-servers-and-computers)) | yes | yes | yes |
-| Dictation | in English with Riku, a 58 MB download the first time; in other languages with `mlx-audio` or `whisper.cpp`, and `ffmpeg` | Riku, or `whisper.cpp` and `ffmpeg` | Riku, or `whisper.cpp` and `ffmpeg` |
-| Reading aloud | yes | with `espeak-ng` | no |
-| Saved secrets store | macOS Keychain | Secret Service (`secret-tool`) or `secrets.json` | Windows Credential Manager |
-| Saved browser sign-ins for agents | yes | no | no |
-| Keep computer awake while working | yes (`caffeinate`) | yes (`systemd-inhibit`) | yes (`SetThreadExecutionState`) |
-| List of running dev servers | yes | yes, with `lsof` or `ss` | yes; it knows the project only if the server's command names its folder |
-| Threads in a container or over SSH | yes | yes | no |
-| Agents that may only look are kept from changing files by the system | yes | no, only by their instructions and tools | no, only by their instructions and tools |
-| Programs of agents that take all the memory are ended | yes | yes | no |
-| Agents in the tray / menu bar, system notifications | desktop app | desktop app (`notify-send` / tray) | desktop app (Windows toast / tray) |
-| Updates from inside the app | desktop app only | no | no |
-
-A Windows or Linux PC can also [use another machine's NB Code from its browser](#use-it-from-your-other-devices).
+**To update** what you built, run `git pull`, build again with the same commands, and start NB Code again.
 
 ## First steps
 
@@ -129,6 +151,7 @@ New projects start **supervised**: the agent edits files and runs ordinary comma
 - **Changes** shows what an agent did. Comment on a line, and the comment goes out with your next message. The same works for pull requests, with their checks, reviews and merging.
 - **In a company**, people can sign in with their company account, and a log keeps who did what. [How to set it up](docs/company.md).
 - **GitHub Copilot** brings its models, commands and custom agents. Choose a custom agent in the mode menu, go on with a conversation from the terminal through `⌘K`, "Earlier agent conversations", and see what is left of your plan with the other limits.
+- [**Live sessions**](docs/live-sessions.md) let you take over a page in a reply, compare two signed-in users, open private SSH previews and run an approved Linux program on its own display.
 - **The browser** is shared by you and your agents. Click something on a page, or draw on it, and write a note about it, try phone and tablet sizes, compare before and after, or record what you do and get a video, the steps and a Playwright test. Agents use it, and the screens of your computers, without opening a window or taking yours; press *Show* to watch. All pages of an account share one Chrome, so whoever signs in, you or an agent, does it for all of them, and it lasts for as long as the site allows. When you open a window for an account, the pages that agents have there load again in it.
 - **Models and accounts**: setup finds the agents on your computer, and installs and signs in to others with one click. **Settings → Providers** adds API keys, a second Claude or Codex account, or a server of your own.
 - **Sign-ins**: when an agent gets to a login, your Mac asks for your fingerprint, or for the Mac's password if it has no reader. NB Code then types the password for the agent and takes it out of the page before the agent looks again. A password goes only to the site you saved it for; for another site of the same owner, the question names both. For a site you use all day, turn on **Without asking** in the list, and agents sign in there by themselves. Save sign-ins in the browser panel or import them from another password app. Codes from an authenticator app and passkeys work too. This has [limits you should know](SECURITY.md#passwords-in-the-built-in-browser). On Linux nothing is saved, and you sign in yourself.
@@ -249,19 +272,19 @@ On a phone or tablet, choose *Add to Home Screen* in the browser's menu to use i
 
 **Settings → Notifications** tells you there, and on any computer, when an agent needs an answer or an approval, fails or is finished. You can answer many of them right in the notification. Nothing comes while you look at the thread, or during your quiet hours. Agents can only work while the computer is awake: **Settings → Behavior** keeps it awake while they do.
 
-Agents on those devices can work in NB Code too, through MCP. `nb` is the program you built under another name:
+Agents on those devices can work in NB Code too, through MCP, with the `nb` command. The installers for Mac and Linux put it in `~/.local/bin` (add that to your `PATH` if the terminal doesn't find it). Homebrew and Scoop call it `nb-code` (`nb-code open`), because other programs are called `nb`. After another installer on Windows it is `& "$env:LOCALAPPDATA\NB Code\nbd.exe" cli`. In a build of your own it is the program under another name: `mkdir -p ~/.local/bin && ln -s "$PWD/target/release/nbd" ~/.local/bin/nb`.
 
 ```bash
-mkdir -p ~/.local/bin && ln -s "$PWD/target/release/nbd" ~/.local/bin/nb
-~/.local/bin/nb open       # opens NB Code in your browser (or prints a one-time link)
-~/.local/bin/nb connect    # prints the exact commands for your other computers
-~/.local/bin/nb tools      # lists the tools
-~/.local/bin/nb doctor     # says whether everything works, and what to do if not
+nb open       # opens NB Code in your browser (or prints a one-time link)
+nb connect    # prints the exact commands for your other computers
+nb tools      # lists the tools
+nb doctor     # says whether everything works, and what to do if not
 ```
 
 ## Where your data is
 
-Everything is in `~/.nb-code`, or in the folder named by `NB_CODE_HOME`. What matters most there:
+Everything is in `~/.nb-code`, or in the folder named by `NB_CODE_HOME`. It has to be on a drive that can lock files, so that
+two NB Codes never use the same folder. Some network drives can't. What matters most there:
 
 | | |
 | --- | --- |
@@ -274,6 +297,7 @@ Everything is in `~/.nb-code`, or in the folder named by `NB_CODE_HOME`. What ma
 | `browser-profile/`, `browser-profiles/` | the built-in browser: cookies and what sites store, and with them where you are signed in |
 | `browser-pages.json` | the addresses of pages agents had open in the last 24 hours, so they come back after a restart |
 | `sign-ins.json` | on a Mac, passwords and passkeys you saved for agents. Only your fingerprint or the Mac's password opens them, except those you marked "Without asking" |
+| `crashes.json`, `running.json` | what failed in NB Code itself, for **Settings → Health**, and whether it was asked to end the last time. It has no text of your chats, and nothing sends it anywhere |
 | `worktrees/` | separate working copies: **may hold changes you haven't merged** |
 | `scratch/` | folders of threads without a project: **may hold files made there** |
 | `attachments/`, `media/` | files you added and pictures agents made |
@@ -282,7 +306,7 @@ Everything is in `~/.nb-code`, or in the folder named by `NB_CODE_HOME`. What ma
 | `untracked/` | what Git last made of files it doesn't track, so that checkpoints are quick. Can be deleted at any time |
 | `fleet.json` | your own servers and computers, only if you write one (see [ARCHITECTURE.md](ARCHITECTURE.md#your-own-servers-and-computers)) |
 
-API keys are kept in macOS Keychain on a Mac, Windows Credential Manager on Windows, and Linux Secret Service (`secret-tool`) when a desktop session is available on Linux (falling back to `secrets.json` in this folder on headless systems). Most have names that start with `dev.nbcode.` or `nb-code`. Secrets that you or an agent added have the name they were given: **Settings → Privacy** lists those and can delete them. When the `secrets.json` fallback is used, nothing is encrypted inside that file, so leave it out of backups you share.
+API keys are kept where the system keeps passwords: in macOS Keychain, in Windows Credential Manager, and on Linux in the keyring of your desktop (Secret Service). Without a keyring, as on most servers, they are in `secrets.json` in this folder, and move into the keyring once NB Code finds one that is unlocked. Most have names that start with `dev.nbcode.` or `nb-code`. Secrets that you or an agent added have the name they were given: **Settings → Privacy** lists those and can delete them. When the `secrets.json` fallback is used, nothing is encrypted inside that file, so leave it out of backups you share.
 
 To make a backup, quit NB Code and copy the folder. To **move to another computer**, put that copy in the same place there, and your projects in the same folders as before. Then sign in to your agents again. Keys from the macOS Keychain and saved sign-ins do not come along: enter them again.
 
@@ -290,8 +314,15 @@ To make a backup, quit NB Code and copy the folder. To **move to another compute
 
 1. Delete your secrets in **Settings → Privacy**. Then quit NB Code, and stop `nbd` if you started it yourself.
 2. Merge or copy anything you need from `~/.nb-code/worktrees` and `~/.nb-code/scratch`.
-3. Delete `/Applications/NB Code.app` or this folder, and `~/.nb-code`.
-4. On a Mac, search for `nbcode` and `nb-code` in Keychain Access and delete what is left.
+3. Remove the program, the way you installed it:
+   - Homebrew: `brew uninstall --cask nb-code`. Scoop: `scoop uninstall nb-code`.
+   - Windows, any other way: *NB Code* in Settings → Apps.
+   - Mac: delete `NB Code.app` from Applications, and `~/.local/bin/nb`.
+   - Linux: `rm -rf ~/.local/share/nb-code ~/.local/share/applications/nb-code.desktop ~/.local/bin/nb-code ~/.local/bin/nb`, or `sudo apt remove nb-code` for the `.deb`.
+   - A build of your own: delete its folder.
+
+   None of this touches `~/.nb-code`, where your conversations are. Delete that folder too if you don't want to keep them.
+4. On a Mac, search for `nbcode` and `nb-code` in Keychain Access and delete what is left. On Linux, look for `NB Code` in your keyring.
 5. If you shared it: `tailscale serve --https=7337 off`.
 
 Your files and your agents' own settings stay as they are. In projects that use Git, NB Code also kept the states you can go back to. To remove those, run this in each project:

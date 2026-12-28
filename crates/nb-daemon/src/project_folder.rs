@@ -294,7 +294,8 @@ mod tests {
         let refused = async |root: &Path| may_go(&disk.state, &disk.project("Mine", root)).await.unwrap_err();
         let home = std::env::home_dir().unwrap();
         assert!(refused(Path::new("/")).await.contains("top of a disk"));
-        assert!(refused(home.ancestors().nth(1).unwrap()).await.contains("top of a disk"));
+        // The one below the disk itself, such as `/home`. A home folder can lie further down.
+        assert!(refused(home.ancestors().collect::<Vec<_>>().iter().rev().nth(1).unwrap()).await.contains("top of a disk"));
         assert!(refused(&home).await.contains("home folder"));
         assert!(refused(std::env::current_exe().unwrap().parent().unwrap()).await.contains("NB Code itself"));
         assert!(refused(&disk.folder.join("gone")).await.contains("no folder at"));

@@ -63,7 +63,7 @@ export function startMockModel(port) {
       : answering !== null ? (asked.match(/\[\[then ([\s\S]+?)\]\]/)?.[1] ?? `The tool returned:\n\n${answering.slice(0, 400)}`)
       : /\[\[long\]\]/.test(asked) ? Array.from({ length: 400 }, (_, i) => (i % 9 ? `- item ${i} with some words` : `\n## Part ${i}\n`)).join("\n")
       // A follow-up to an edit comes with the first instruction, and is what counts.
-      : (asked.slice(asked.lastIndexOf("<follow_up>") + 1).match(/\[\[say ([\s\S]+?)\]\]/)?.[1] ?? (/^\[From .*I'm done\./s.test(asked) ? "[quiet]" : REPLY));
+      : (asked.slice(asked.lastIndexOf("<follow_up>") + 1).match(/\[\[say ([\s\S]+?)\]\]/)?.[1] ?? (/^(\[SENT TO YOU WHILE YOU WORK[^\]]*\]\s*)?\[From .*I'm done\./s.test(asked) ? "[quiet]" : REPLY));
     const usage = { prompt_tokens: Math.ceil(JSON.stringify(messages).length / 4), completion_tokens: Math.ceil(reply.length / 4) };
     if (!body.stream) {
       res.setHeader("content-type", "application/json");

@@ -57,8 +57,10 @@ impl Way {
     fn options(&self, chat: &str) -> Result<Vec<String>> {
         let folder = nb_core::nb_home_dir().join("away");
         std::fs::create_dir_all(&folder)?;
-        // All calls of a chat share one connection, because making one takes longer than most of them.
-        let shared = folder.join(format!("own-{}", &hex::encode(Sha256::digest(chat))[..12]));
+        // All calls of a chat to a computer share one connection, because making one takes longer than most of them.
+        // `ssh` takes whatever is open there and doesn't ask where it leads.
+        let whose = format!("{chat} {} {:?}", self.host, self.port);
+        let shared = folder.join(format!("own-{}", &hex::encode(Sha256::digest(whose))[..12]));
         let shared = format!("ControlPath=\"{}\"", shared.display());
         let settings = ["ControlMaster=auto", &shared, "ControlPersist=600", "ConnectTimeout=15", "ServerAliveInterval=15"];
         let more = ["ServerAliveCountMax=4", "BatchMode=yes", "LogLevel=ERROR"];
@@ -94,6 +96,16 @@ impl Way {
         }
         let home = hello["home"].as_str().unwrap_or_default();
         self.away(chat, self.folder.clone().unwrap_or_else(|| format!("{home}/{FOLDER}")).trim_end_matches('/').into())
+    }
+
+    /// Runs a Python program there that is no chat's.
+    pub fn asking(&self, program_there: &str) -> Result<Command> {
+        self.check()?;
+        let there = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, program_there);
+        let mut command = Command::new(program());
+        command.args(self.options("computers")?);
+        command.arg(format!(r#"exec bash -lc 'exec python3 -c "import base64;exec(base64.b64decode(\"{there}\"))"'"#));
+        Ok(command)
     }
 
     /// Ends the connection of a chat, if there is one.
@@ -223,6 +235,20 @@ mod tests {
         }
         let options = way("dev").options("chat").unwrap();
         assert_eq!(options[options.len() - 2..], ["--", "dev"]);
+    }
+
+    #[test]
+    fn a_connection_leads_to_one_computer() {
+        let way = |host: &str, port| Way { host: host.into(), port, ..Way::default() };
+        let shared = |way: Way, chat: &str| {
+            let options = way.options(chat).unwrap();
+            options.into_iter().find(|it| it.starts_with("ControlPath=")).unwrap()
+        };
+        let first = shared(way("dev", None), "computers");
+        assert_eq!(shared(way("dev", None), "computers"), first);
+        for (other, chat) in [(way("build", None), "computers"), (way("dev", Some(2222)), "computers"), (way("dev", None), "chat")] {
+            assert_ne!(shared(other, chat), first);
+        }
     }
 
     #[test]

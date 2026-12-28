@@ -395,7 +395,7 @@ async fn recv_close(conn: &mut RelayConn, expected_sid: [u8; SESSION]) {
 }
 
 /// Starts a real loopback Axum server protected by `access::guard`, exposing `/api/account` and test endpoints.
-async fn start_local_server(account: Arc<Account>, events: broadcast::Sender<Value>) -> (reqwest::Url, std::path::PathBuf) {
+async fn start_local_server(account: Arc<Account>, events: broadcast::Sender<Arc<Value>>) -> (reqwest::Url, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(nb_core::new_id("link-guard-srv"));
     let web = WebPairingStore::open(dir.join("web-pairing.json"));
     let gate = Gate { web, devices: Arc::default(), account: Some(account.clone()), events };

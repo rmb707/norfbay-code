@@ -80,7 +80,8 @@ export function useTimelineScroll(threadKey: string | null, onNearTop: () => voi
       }
       if (!key.current) return;
       places.current.delete(key.current);
-      if (place.current) places.current.set(key.current, place.current);
+      // Never retain live DOM Element references across inactive threads (would pin detached React Fiber trees in RAM).
+      if (place.current) places.current.set(key.current, { ...place.current, element: null });
       if (places.current.size > PLACES_KEPT) places.current.delete(places.current.keys().next().value!);
     };
 
@@ -116,6 +117,7 @@ export function useTimelineScroll(threadKey: string | null, onNearTop: () => voi
     };
 
     const settle = () => {
+      if (document.hidden) return;
       const root = element.current;
       if (!root) return;
       const scrolled = noticeReader(root);
@@ -185,6 +187,11 @@ export function useTimelineScroll(threadKey: string | null, onNearTop: () => voi
   }, []);
 
   useLayoutEffect(() => {
+    const prevKey = key.current;
+    if (prevKey && places.current.has(prevKey)) {
+      const saved = places.current.get(prevKey)!;
+      if (saved.element) places.current.set(prevKey, { ...saved, element: null });
+    }
     key.current = threadKey;
     place.current = (threadKey && places.current.get(threadKey)) || null;
     following.current = !place.current;

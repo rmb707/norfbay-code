@@ -3,9 +3,10 @@ import { useMemo, type ReactNode } from "react";
 import { notePlace, noteTitle } from "../browser/pageNotes";
 import type { Mention } from "../composer/drafts";
 import { crewIdIn, linkCalls, useCrew } from "../crew/crew";
-import { bySender, FOLDER, mentionPattern, sourceLabel, toDraft } from "../composer/message";
+import { bySender, FOLDER, mentionPattern, sourceLabel, takeShown, toDraft } from "../composer/message";
 import { keyed } from "../key";
 import { showQuote } from "../composer/quotes";
+import { useMediaDragOut } from "../files/dragOut";
 import { linesLabel } from "../review/comments";
 import { MODEL_EXT_RE } from "./InlineModel";
 import { AnswerDraft, MarkdownView, MediaFigure, openLocalPreview } from "./MarkdownView";
@@ -83,13 +84,45 @@ function Remark({ number, text, about, title, picture, onOpen }: { number: numbe
   );
 }
 
+/** A non-image file pill that was sent with the message; regular files can also be dragged straight out. */
+function SentAttachmentPill({ file }: { file: { path: string; filename: string; mime_type: string } }) {
+  const isFolder = file.mime_type === FOLDER;
+  const dragOut = useMediaDragOut({ path: file.path, enabled: !isFolder });
+  return (
+    <button
+      type="button"
+      data-user-attachment="true"
+      data-file-link={file.path}
+      data-drag-file={isFolder ? undefined : file.path}
+      data-dragging={dragOut.dragging ? "true" : undefined}
+      {...(isFolder ? {} : dragOut.dragProps)}
+      title={isFolder ? file.path : `${file.path} — drag into another app or click to open`}
+      onClick={() => {
+        if (!dragOut.wasDragged()) openLocalPreview({ path: file.path });
+      }}
+      className={`inline-flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--glass-pill)] px-2 py-1 text-[12px] text-[var(--fg-muted)] transition hover:bg-[var(--glass-pill-hover)] hover:text-[var(--fg)] touch:min-h-11 ${
+        isFolder ? "" : "cursor-grab active:cursor-grabbing"
+      }`}
+    >
+      {isFolder ? <Folder className="h-3.5 w-3.5 shrink-0" /> : <FileText className="h-3.5 w-3.5 shrink-0" />}
+      <span className="truncate">{file.filename}</span>
+    </button>
+  );
+}
+
 /** What a person sent: passages they quoted, their words, remarks on code and pages, and the files that went along. One that
  *  `calls` agents shows them alike, however they were typed. */
 export function SentMessage({ content, calls = false, open, onToggle, whole }: { content: string; calls?: boolean; open: boolean; onToggle: () => void; whole?: boolean }) {
   const crew = useCrew();
-  const { text, quotes, mentions, attachments, comments, notes } = useMemo(() => toDraft(calls ? linkCalls(content, true) : content), [content, calls, crew]);
-  const previews = attachments.filter((file) => file.is_image || (file.mime_type !== FOLDER && MODEL_EXT_RE.test(file.path)));
-  const files = attachments.filter((file) => !previews.includes(file));
+  const { text, quotes, mentions, attachments, comments, notes, shown: marks } = useMemo(() => {
+    const [rest, shown] = takeShown(calls ? linkCalls(content, true) : content);
+    return { ...toDraft(rest), shown };
+  }, [content, calls, crew]);
+  // The window with the line on it, then what is inside the line.
+  const picturesOf = (name: string) => attachments.filter((file) => file.filename === name || file.filename === `${name}, close up`);
+  const isMarkPicture = (file: (typeof attachments)[number]) => marks.some((mark) => picturesOf(mark.name).includes(file));
+  const previews = attachments.filter((file) => (file.is_image && !isMarkPicture(file)) || (file.mime_type !== FOLDER && MODEL_EXT_RE.test(file.path)));
+  const files = attachments.filter((file) => !file.is_image && !previews.includes(file));
   // What people type is shown as typed, except code and pictures, which are unreadable that way.
   const isMarkdown = /^\s*(?:```|~~~)|!\[[^\]]*\]\([^)]+\)/m.test(text);
   const lines = text.split("\n");
@@ -126,8 +159,23 @@ export function SentMessage({ content, calls = false, open, onToggle, whole }: {
             : isMarkdown ? <AnswerDraft.Provider value={null}><MarkdownView content={text} whole={whole} /></AnswerDraft.Provider> : withMentions(shown, mentions)}
         </div>
       )}
-      {(comments.length > 0 || notes.length > 0) && (
+      {(comments.length > 0 || notes.length > 0 || marks.length > 0) && (
         <div className="space-y-1.5">
+          {marks.map(({ name, about }, i) => {
+            const [whole, inside = whole] = picturesOf(name);
+            const words = about["Under the line"] ?? about.Window ?? about.App ?? name;
+            return (
+              <Remark
+                key={name}
+                number={i + 1}
+                text={words}
+                about={[about.App, about.Window, about.Address].filter((part) => part && part !== words).join(", ")}
+                title={about.Address ?? words}
+                picture={inside?.preview_url}
+                onOpen={whole && (() => openLocalPreview({ path: whole.path! }))}
+              />
+            );
+          })}
           {comments.map((comment, i) => (
             <Remark
               key={comment.id}
@@ -155,18 +203,7 @@ export function SentMessage({ content, calls = false, open, onToggle, whole }: {
       {files.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {files.map((file) => (
-            <button
-              key={file.path}
-              type="button"
-              data-user-attachment="true"
-              data-file-link={file.path}
-              title={file.path}
-              onClick={() => openLocalPreview({ path: file.path })}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--glass-pill)] px-2 py-1 text-[12px] text-[var(--fg-muted)] transition hover:bg-[var(--glass-pill-hover)] hover:text-[var(--fg)] touch:min-h-11"
-            >
-              {file.mime_type === FOLDER ? <Folder className="h-3.5 w-3.5 shrink-0" /> : <FileText className="h-3.5 w-3.5 shrink-0" />}
-              <span className="truncate">{file.filename}</span>
-            </button>
+            <SentAttachmentPill key={file.path} file={file} />
           ))}
         </div>
       )}

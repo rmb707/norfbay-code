@@ -307,7 +307,7 @@ pub fn listen(state: &AppState, thread_id: &str, message: &str, by_agent: bool) 
     let thread = state.store.get_thread(thread_id).ok().flatten()?;
     let in_project = (thread.project_id != NO_PROJECT).then(|| thread.project_id.clone());
     let own_scope = if in_project.is_some() { MemoryScope::Project } else { MemoryScope::User };
-    let Some((scope, fact)) = parse_remember_command(message) else {
+    let Some((scope, fact)) = parse_remember_command(crate::references::without_shown(message).0) else {
         if !by_agent {
             capture_corrections(state, in_project.as_deref(), own_scope, thread_id, message);
         }
@@ -496,12 +496,28 @@ pub async fn guidance(
     }
     let (root, message) = (root.to_path_buf(), message.to_string());
     let earlier = earlier[earlier.len().saturating_sub(MESSAGES_LOOKED_AT)..].to_vec();
+    if rules.len() <= 32 && memories.len() <= 64 {
+        return Guidance::new(rules, reads_itself, &memories, &files_in_play(&root, &message, &earlier), &message);
+    }
     apart(move || Guidance::new(rules, reads_itself, &memories, &files_in_play(&root, &message, &earlier), &message)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_rule_counts_from_the_moment_it_is_written() {
+        let root = std::env::temp_dir().join(nb_core::new_id("nb-rules"));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = async || rules_in(&root).await.rules.into_iter().map(|rule| rule.path).collect::<Vec<_>>();
+        assert!(paths().await.is_empty());
+        save_nb_rule(&root, true, "ui.md", Some("Looks"), true, "", "Use the theme.").unwrap();
+        assert_eq!(paths().await, [".nb/rules/ui.md"]);
+        std::fs::write(root.join("AGENTS.md"), "Be brief.").unwrap();
+        assert_eq!(paths().await.len(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn remember_is_a_command_only_at_the_start() {

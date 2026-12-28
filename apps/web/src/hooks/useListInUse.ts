@@ -44,15 +44,23 @@ export function useListInUse(list: RefObject<HTMLElement | null>): boolean {
 /** What tells a row of the list from the others, also after it was drawn anew. */
 const idOf = (row: HTMLElement) => row.dataset.threadId ?? row.dataset.projectId!;
 
-/** How far each row is from the start of the list, whatever part of it is on screen. */
-function placesIn(list: HTMLElement): Map<string, number> {
+/** How far each row is from the start of the list, whatever part of it is on screen, and the section it is in. */
+interface Rows {
+  places: Map<string, number>;
+  sections: Map<string, Element | null>;
+}
+
+function rowsIn(list: HTMLElement): Rows {
   const box = list.getBoundingClientRect();
   const scale = box.height / list.offsetHeight || 1;
-  const places = new Map<string, number>();
+  const places: Rows["places"] = new Map();
+  const sections: Rows["sections"] = new Map();
   for (const row of list.querySelectorAll<HTMLElement>("[data-thread-id], [data-project-id]")) {
-    if (!places.has(idOf(row))) places.set(idOf(row), (row.getBoundingClientRect().top - box.top) / scale + list.scrollTop);
+    if (places.has(idOf(row))) continue;
+    places.set(idOf(row), (row.getBoundingClientRect().top - box.top) / scale + list.scrollTop);
+    sections.set(idOf(row), row.closest("section"));
   }
-  return places;
+  return { places, sections };
 }
 
 /** The row at this height of the list: the last one that starts above it. */
@@ -85,11 +93,14 @@ export function hasMoved(before: Drawn, now: Drawn, height: number): boolean {
  * by itself, and no browser does when the row at the top is the one that moves. `view` names what is listed: another
  * filter is another list.
  *
+ * The row under the pointer stays there, unless it went to another section: whoever settles a thread goes on where they
+ * were, and doesn't follow it down to Settled.
+ *
  * What can't stay moves on, and then a click that was already on its way opens the row it was meant for: opening a
  * thread can make its row lower or take it out of the list, and the second click of a double click would open the next.
  */
 export function useKeepsPlace(list: RefObject<HTMLElement | null>, view: string, inUse: boolean) {
-  const seen = useRef<(Drawn & { view: string }) | null>(null);
+  const seen = useRef<(Drawn & Rows & { view: string }) | null>(null);
   /** How the list was before its rows moved, and when they did: each time in the last moment, the first one first. */
   const moved = useRef<(Drawn & { at: number })[]>([]);
   /** Where the mouse is over the list, in pixels from its top, and since when. */
@@ -100,7 +111,7 @@ export function useKeepsPlace(list: RefObject<HTMLElement | null>, view: string,
 
   useLayoutEffect(() => {
     const el = list.current!;
-    const look = () => (seen.current = { view: seen.current?.view ?? view, top: el.scrollTop, places: placesIn(el) });
+    const look = () => (seen.current = { view: seen.current?.view ?? view, top: el.scrollTop, ...rowsIn(el) });
     const onScroll = () => seen.current && (seen.current.top = el.scrollTop);
     const onPress = (event: Event) => {
       const target = event.target as Element;
@@ -177,7 +188,7 @@ export function useKeepsPlace(list: RefObject<HTMLElement | null>, view: string,
   useLayoutEffect(() => {
     const el = list.current!;
     const before = seen.current;
-    const places = placesIn(el);
+    const { places, sections } = rowsIn(el);
     // A list that got shorter is already scrolled back to its new end.
     const isCut = before && el.scrollTop < before.top && el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
     const top = isCut ? before.top : el.scrollTop;
@@ -185,10 +196,11 @@ export function useKeepsPlace(list: RefObject<HTMLElement | null>, view: string,
     const pressed = press.current && now - press.current.at < PRESS_MS ? press.current : null;
     if (before?.view === view && (top > 0 || (inUse && mouse.current))) {
       const held = pressed?.id || (mouse.current && rowAt(before.places, mouse.current.y + before.top));
-      const by = moveOf(before.places, places, top, top + el.clientHeight, held || null);
+      const stays = held && before.sections.get(held) === sections.get(held);
+      const by = moveOf(before.places, places, top, top + el.clientHeight, stays ? held : null);
       if (top + by !== el.scrollTop) el.scrollTop = top + by;
     }
-    seen.current = { view, top: el.scrollTop, places };
+    seen.current = { view, top: el.scrollTop, places, sections };
     if (before?.view !== view || (pressed && !pressed.opens)) moved.current = [];
     else if (hasMoved(before, seen.current, el.clientHeight)) {
       moved.current = [...moved.current.filter(({ at }) => at > now - UNSEEN_MS), { places: before.places, top: before.top, at: now }];

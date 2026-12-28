@@ -227,6 +227,16 @@ export default async function ({ sandbox, chrome, check }) {
     const went = [await jump(), await jump(), await jump()];
     check("a key goes from one to the next and around", went[0] && went[1] && went[0] !== went[1] && went[2] === went[0], went);
 
+    // An agent at work opens what it stands in. Whoever reads there goes on reading when it is done.
+    const { lane: reader } = await post(`/api/projects/${project.id}/lanes`, { role: "scout", title: "Read the shop", prompt: "[[wait 4]] [[say Read it.]] Look", parent_thread_id: sub.id, provider_id: "mock", model: "mock-1" });
+    const reads = (inside) => `document.querySelector('[data-led-agent="${reader.id}"] ${inside}')`;
+    await page.until(`${reads("[aria-label^=Working]")} || ${reads("[aria-label=Finished]")}`, 10_000);
+    const wasAtWork = await page.ev(`!!${reads("[aria-label^=Working]")}`);
+    await page.click(`[data-led-agent="${reader.id}"] button`);
+    const opened = await page.until(reads("[data-led-output]"));
+    const stays = await page.until(`${reads("[aria-label=Finished]")} && ${reads("[data-led-output]")}`, 15_000);
+    check("what someone reads there stays when the agent is done", wasAtWork && opened && stays, [wasAtWork, opened, stays]);
+
     await page.ev(`document.querySelector('[data-led-unfold="${sub.id}"][aria-expanded=false]')?.click()`);
     const branch = `document.querySelector('[data-led-card="${sub.id}"]')`;
     check("threads and agents stand under the thread that opened them", await page.until(`${branch}?.querySelector('[data-led-card="${pushes}"]') && ${branch}.querySelector('[data-led-agent="${lane.id}"]') && ${branch}.querySelector("[data-led-under]")?.innerText.includes("2 threads")`), await page.ev(`${branch}?.innerText`));

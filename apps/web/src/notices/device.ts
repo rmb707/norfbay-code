@@ -6,6 +6,12 @@ import { changeAlerts, loadAlerts, type Alerts } from "./alerts";
 /** How notices get here: through the browser's push service, from an open page only, or shown by the desktop app. */
 type Way = "push" | "page" | "app";
 
+declare global {
+  interface Window {
+    __nbApp?: { openSettings: () => void };
+  }
+}
+
 interface ThisDevice {
   id: string;
   sound: boolean;
@@ -64,6 +70,10 @@ export const thisDevice = () => device;
 export const useThisDevice = () => useSyncExternalStore(subscribe, thisDevice);
 
 export const inDesktopApp = () => Boolean(window.__TAURI_INTERNALS__);
+/** The app for iPhone, iPad or Android, see `apps/mobile/page.js`. It has no push: its notices come from the open page. */
+export const inMobileApp = () => window.__nbApp;
+/** What that app can say honestly about notices. */
+export const APP_NOTICES = "Only while this app is open. When it's closed, nothing arrives";
 /** The desktop app from before an update has to be started again before it can show notices itself. */
 const isOldDesktopApp = () => inDesktopApp() && !window.__nbShowsNotices;
 

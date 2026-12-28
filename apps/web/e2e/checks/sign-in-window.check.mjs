@@ -49,6 +49,8 @@ const PAGES = {
   "/grid": `<!doctype html><title>Grid</title><script>document.write("<table>" + ("<tr>" + "<td><input></td>".repeat(20) + "</tr>").repeat(600) + "</table>");</script>`,
   "/busy": "<!doctype html><title>Busy</title><h1>Busy</h1><script>setTimeout(() => { while (true); }, 5000);</script>",
   "/export": "<!doctype html><title>Export</title><h1>All of it</h1>",
+  // The second time it takes long to load.
+  "/later": `<!doctype html><title>Later</title><h1>Later</h1><script>if (localStorage[location.search]) document.write('<img src="/export">'); localStorage[location.search] = 1;</script>`,
   "/asks": `<!doctype html><title>Asks</title><h1>Leave</h1><script>document.title = "They said " + confirm("Do you want to leave?");</script>`,
   "/partner": `<!doctype html><title>Shop</title><iframe src="/address"></iframe><button onclick="location.href = location.origin.replace('partner', 'account') + '/stay'">Sign in</button>`,
   "/address": `<!doctype html><title>Address</title><h1>Where to?</h1><input name="street">`,
@@ -646,6 +648,7 @@ export default onSites(PAGES, ({ sandbox, agent, site, check, act, run, look, in
         await run(marked, LISTENS);
         const session = await inWindow(`partner${nth}`, "/partner");
         await evaluate(session, `void setTimeout(() => document.querySelector("button").click(), ${300 + nth * 40})`);
+        await look(session);
         for (let keys = 0; keys < 3; keys++) await act(session, "press_key", { key: "x" });
         const person = await personAt(site.at(`account${nth}`, "/stay"));
         // A key of the agent can still arrive there, and then it is loaded again already.
@@ -677,23 +680,43 @@ export default onSites(PAGES, ({ sandbox, agent, site, check, act, run, look, in
     async "tabs of a window when NB Code starts again"() {
       // The windows of the parts before would open again as well, one after another.
       for (const { session_id } of (await sandbox.api("GET", "/api/browser/sessions")).sessions) await sandbox.api("DELETE", `/api/browser/sessions/${session_id}`);
-      await inWindow("tabs", "/stay");
+      // NB Code knows a window by one of its tabs. In an account of its own there are only the two of this part.
+      const { profile } = await sandbox.api("POST", "/api/browser/profiles", { name: "Tabs" });
+      await ownPage(site.at("tabs", "/stay"), { window: true, profile_id: profile.id });
       const [first, second] = [site.at("tabs", "/stay"), site.at("tabs", "/links")];
       const chrome = async (what, how) => fetch(`http://${new URL((await windows()).find(({ url }) => url === first || url === second).webSocketDebuggerUrl).host}/json/${what}`, how);
       const has = async (...urls) => { const open = (await windows()).map(({ url }) => url); return [first, second].every((url) => open.includes(url) === urls.includes(url)); };
-      const isKnown = async () => (await sandbox.api("GET", "/api/browser/sessions")).sessions.length > 0;
+      const known = async () => (await sandbox.api("GET", "/api/browser/sessions")).sessions.filter((one) => one.profile_id === profile.id).map(({ url }) => url);
+      const isKnown = async () => (await known()).length > 0;
       const restarts = async (...urls) => { await sandbox.restart("SIGTERM"); return poll(async () => (await has(...urls)) && isKnown(), 20_000); };
       await chrome(`new?${encodeURIComponent(second)}`, { method: "PUT" }); // As with Cmd+T: it has no opener.
       const both = (await poll(() => has(first, second))) && (await restarts(first, second));
       check("a tab that its owner opened in a window comes back with it", both, (await windows()).map(({ url }) => url));
       await chrome(`close/${(await windows()).find(({ url }) => url === first).id}`);
-      const one = (await poll(async () => (await has(second)) && !(await isKnown()))) && (await restarts(second));
-      check("also when they closed the first one a while ago", one, (await windows()).map(({ url }) => url));
+      const gone = await poll(async () => (await has(second)) && !(await isKnown()));
+      check("also when they closed the first one a while ago", gone && (await restarts(second)), { gone, after: [(await windows()).map(({ url }) => url), await known()] });
       await chrome(`close/${(await windows()).find(({ url }) => url === second).id}`);
-      await poll(() => has());
+      // Someone who closes it doesn't end NB Code in the same moment.
+      const noticed = await poll(async () => (await has()) && !(await isKnown()), 10_000);
+      const before = [(await windows()).map(({ url }) => url), await known()];
       await sandbox.restart("SIGTERM");
       await new Promise((later) => setTimeout(later, 4000));
-      check("a window that its owner closed stays closed", await has(), (await windows()).map(({ url }) => url));
+      check("a window that its owner closed stays closed", noticed && (await has()), { noticed, before, after: [(await windows()).map(({ url }) => url), await known()] });
+      // It can also still be opening again when they close it and NB Code quits. One time can go well by luck.
+      const closed = [];
+      for (let nth = 0; nth < 5; nth++) {
+        const url = site.at("tabs", `/later?${nth}`), shown = async () => (await windows()).find((one) => one.url === url);
+        await ownPage(url, { window: true, profile_id: profile.id });
+        await sandbox.restart("SIGTERM");
+        let own;
+        await poll(async () => (own = await shown()), 20_000);
+        if (own) await fetch(`http://${new URL(own.webSocketDebuggerUrl).host}/json/close/${own.id}`);
+        while ((await windows()).some(({ id }) => id === own?.id)); // It is gone, but NB Code may not have noticed.
+        await sandbox.restart("SIGTERM");
+        await new Promise((later) => setTimeout(later, 3000));
+        closed.push([own ? "opened again" : "never opened", (await shown()) ? "came back" : "stayed closed"].join(", "));
+      }
+      check("also one that they close while it opens, just before NB Code quits", closed.every((it) => it === "opened again, stayed closed"), closed);
     },
     async "when NB Code is gone"() {
       let sent = 0;

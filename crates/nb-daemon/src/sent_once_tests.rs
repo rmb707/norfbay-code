@@ -76,3 +76,35 @@ async fn one_that_never_arrived_completely_can_be_sent_again() {
     assert_eq!(sent, StatusCode::ACCEPTED);
     app.until_asked(1).await;
 }
+
+#[tokio::test]
+async fn a_yes_that_arrives_again_is_taken_once_and_another_one_is_refused() {
+    let app = app().await;
+    app.state
+        .store
+        .create_approval(&nb_core::ApprovalRequest {
+            id: "appr".into(),
+            project_id: app.project_id.clone(),
+            thread_id: Some(app.thread_id.clone()),
+            lane_id: None,
+            tool_name: "run_command".into(),
+            canonical_args_json: "{}".into(),
+            observation_digest: None,
+            call_digest: "digest".into(),
+            reason: "deploy".into(),
+            status: "pending".into(),
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        })
+        .unwrap();
+    let url = |name: &str| format!("{}/api/approvals/appr/decide?once={name}", app.base);
+    let decide = |name: &str, approved: bool| own_client().post(url(name)).json(&json!({ "approved": approved })).send();
+    assert_eq!(decide("answer-phone", false).await.unwrap().status(), StatusCode::OK);
+    // The reply got lost, so the phone sends the same no again.
+    let again = decide("answer-phone", false).await.unwrap();
+    assert_eq!((again.status(), again.json::<Value>().await.unwrap()["again"].as_bool()), (StatusCode::OK, Some(true)));
+    // Another device that still shows the card says yes, which counts for nothing.
+    let late = decide("answer-tablet", true).await.unwrap();
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert_eq!(app.state.store.last_answer(&app.thread_id).unwrap(), Some(false));
+}

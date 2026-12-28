@@ -81,7 +81,7 @@ export function RunNote({ note, text }: { note: TurnMeta; text: string }) {
       const { actions } = await projectActions.list(run.project_id, run.thread_id);
       const action = actions.find((action) => action.id === run.action);
       if (!action?.agreed) return openActions({ projectId: run.project_id, threadId: run.thread_id, action: run.action, stay: true });
-      await projectActions.run(run.project_id, run.thread_id, run.action);
+      await projectActions.run(run.project_id, run.thread_id, run.action, run);
     });
 
   const lines = (run?.output ?? "").trimEnd().split("\n");

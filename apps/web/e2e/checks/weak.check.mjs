@@ -73,7 +73,7 @@ export default async function ({ sandbox, chrome, check }) {
     await page.key("Backspace");
     far.loseAnswer(/^POST .*\/send/);
     await write("Only once please");
-    check("a message whose answer got lost is not sent twice", await page.until(`${WAITING}.length === 0 && ${SCROLL}.innerText.includes("Only once please")`, 15_000), await page.ev(WAITING));
+    check("a message whose answer got lost is not sent twice", await page.until(`${WAITING}.length === 0 && ${SCROLL}.innerText.includes("Only once please")`, 15_000), await page.ev(`[${WAITING}, ${BOX}.value, ${SCROLL}.innerText.slice(-200)]`));
     await idle();
     await page.until("false", 500);
     check("the thread has it once", (await arrived("Only once please")) === 1, await arrived("Only once please"));

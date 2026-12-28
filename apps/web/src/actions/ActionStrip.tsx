@@ -20,7 +20,7 @@ export function ActionStrip({ run }: { run: ActionRun }) {
       const action = [...list.actions, ...list.suggested].find(({ id }) => id === run.action);
       if (action && !action.agreed) return openActions({ projectId: run.project_id, threadId: run.thread_id, action: run.action });
       startedHere.add(run.id);
-      await projectActions.run(run.project_id, run.thread_id, run.action);
+      await projectActions.run(run.project_id, run.thread_id, run.action, run);
     });
   const running = run.status === "running";
   const primary =

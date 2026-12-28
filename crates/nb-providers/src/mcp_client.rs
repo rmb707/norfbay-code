@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -45,11 +45,11 @@ impl std::fmt::Display for SessionGone {
 impl std::error::Error for SessionGone {}
 
 fn hello() -> Value {
-    json!({
-        "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": {},
-        "clientInfo": { "name": "NB Code", "version": env!("CARGO_PKG_VERSION") }
-    })
+    hello_from(&json!({ "name": "NB Code", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+fn hello_from(client: &Value) -> Value {
+    json!({ "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": client })
 }
 
 pub(crate) fn initialize_message() -> Value {
@@ -71,7 +71,7 @@ fn too_slow(limit: Duration) -> anyhow::Error {
 
 type Reply = oneshot::Sender<Result<Value>>;
 
-/// Tells the server to stop working on a request that nobody waits for any more.
+/// A request that is on its way. When nobody waits for it any more, the server is told to stop working on it.
 struct Unanswered<'a> {
     server: &'a StdioServer,
     id: Option<u64>,
@@ -83,6 +83,8 @@ impl Drop for Unanswered<'_> {
             let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } });
             let _ = self.server.outbox.send((cancel, None));
         }
+        self.server.used();
+        self.server.at_work.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -91,6 +93,8 @@ pub(crate) struct StdioServer {
     outbox: mpsc::UnboundedSender<(Value, Option<Reply>)>,
     next_id: AtomicU64,
     last_used: Mutex<Instant>,
+    /// How many requests wait for an answer.
+    at_work: AtomicUsize,
 }
 
 impl StdioServer {
@@ -102,79 +106,145 @@ impl StdioServer {
         env: Vec<(String, String)>,
         empty: Option<Temporary>,
     ) -> Result<Self> {
+        Ok(Self::start_for(None, None, command, args, cwd, env, empty).await?.0)
+    }
+
+    /// The same for another `client`, which some servers offer other tools. Also returns how the server introduced itself. One that
+    /// says nothing at all for as long as `silence`, while somebody waits for it, is stopped.
+    pub(crate) async fn start_for(
+        client: Option<&Value>,
+        silence: Option<Duration>,
+        command: &str,
+        args: &[String],
+        cwd: &str,
+        env: Vec<(String, String)>,
+        empty: Option<Temporary>,
+    ) -> Result<(Self, Value)> {
         let program = nb_core::find_cli(command).map_or_else(|| command.into(), |path| path.display().to_string());
         let mut cmd = command_for(Path::new(&program));
+        // Short ones are no keys, and would be found in ordinary words.
+        let secrets = env.iter().map(|(_, value)| value.clone()).filter(|value| value.len() >= 8).collect();
         cmd.args(args).current_dir(cwd).envs(env);
         let process =
             CliProcess::start(&mut cmd).with_context(|| format!("`{command}` could not be started. Check that it is installed"))?;
         let (outbox, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(exchange(empty, process, inbox));
-        let server = Self { outbox, next_id: AtomicU64::new(1), last_used: Mutex::new(Instant::now()) };
-        server.request("initialize", hello(), START_LIMIT).await?;
+        tokio::spawn(exchange(empty, process, inbox, silence, secrets));
+        let server = Self { outbox, next_id: AtomicU64::new(1), last_used: Mutex::new(Instant::now()), at_work: AtomicUsize::new(0) };
+        let about = server.request("initialize", client.map_or_else(hello, hello_from), START_LIMIT).await?;
         let _ = server.outbox.send((json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), None));
-        Ok(server)
+        Ok((server, about))
     }
 
     pub(crate) fn is_running(&self) -> bool {
         !self.outbox.is_closed()
     }
 
+    fn used(&self) {
+        if let Ok(mut at) = self.last_used.lock() {
+            *at = Instant::now();
+        }
+    }
+
+    /// How long nobody has needed it.
     pub(crate) fn idle(&self) -> Duration {
+        if self.at_work.load(Ordering::Relaxed) > 0 {
+            return Duration::ZERO;
+        }
         self.last_used.lock().map_or(Duration::ZERO, |at| at.elapsed())
     }
 
     pub(crate) async fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
-        if let Ok(mut at) = self.last_used.lock() {
-            *at = Instant::now();
-        }
+        result_of(timeout(limit, self.relay(method, params)).await.map_err(|_| too_slow(limit))??)
+    }
+
+    /// Passes a request on, under an id of its own, and returns the whole reply. Waits for as long as the server runs.
+    pub(crate) async fn relay(&self, method: &str, params: Value) -> Result<Value> {
+        self.at_work.fetch_add(1, Ordering::Relaxed);
+        let mut unanswered = Unanswered { server: self, id: None };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         let stopped = || anyhow!("the server has stopped");
         self.outbox
             .send((json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }), Some(reply)))
             .map_err(|_| stopped())?;
-        let mut unanswered = Unanswered { server: self, id: Some(id) };
-        let answer = timeout(limit, answer).await.map_err(|_| too_slow(limit))?;
+        unanswered.id = Some(id);
+        let answer = answer.await;
         unanswered.id = None;
         answer.map_err(|_| stopped())?
     }
 }
 
 /// Carries messages both ways, so that a slow tool doesn't hold up the others. `_empty` comes first, so that it goes last.
-async fn exchange(_empty: Option<Temporary>, mut process: CliProcess, mut inbox: mpsc::UnboundedReceiver<(Value, Option<Reply>)>) {
+async fn exchange(
+    _empty: Option<Temporary>,
+    mut process: CliProcess,
+    mut inbox: mpsc::UnboundedReceiver<(Value, Option<Reply>)>,
+    silence: Option<Duration>,
+    secrets: Vec<String>,
+) {
     let mut waiting: HashMap<u64, Reply> = HashMap::new();
+    // When it said something last, or was asked something while nobody waited.
+    let mut heard = Instant::now();
+    let mut asked_for_life = false;
+    let mut look = tokio::time::interval(silence.map_or(Duration::from_secs(3600), |silence| silence / 4));
+    let mut hangs = false;
     loop {
         tokio::select! {
             message = inbox.recv() => {
                 let Some((message, reply)) = message else { return };
+                if waiting.is_empty() {
+                    heard = Instant::now();
+                }
                 if let (Some(id), Some(reply)) = (message["id"].as_u64(), reply) {
                     waiting.insert(id, reply);
+                } else if let Some(id) = message["params"]["requestId"].as_u64() {
+                    waiting.remove(&id);
                 }
                 process.send(format!("{message}\n"));
             }
             message = process.next() => {
                 let Ok(Some(message)) = message else { break };
+                (heard, asked_for_life) = (Instant::now(), false);
                 if message["method"].is_string() {
                     if !message["id"].is_null() {
                         process.send(format!("{}\n", answer_server(&message)));
                     }
                 } else if let Some(reply) = message["id"].as_u64().and_then(|id| waiting.remove(&id)) {
-                    let _ = reply.send(result_of(message));
+                    let _ = reply.send(Ok(message));
+                }
+            }
+            _ = look.tick(), if silence.is_some() && !waiting.is_empty() => {
+                let quiet = heard.elapsed();
+                if silence.is_some_and(|silence| quiet >= silence) {
+                    hangs = true;
+                    break;
+                }
+                // A tool can take long. A server that is well answers this meanwhile.
+                if !asked_for_life && silence.is_some_and(|silence| quiet >= silence / 2) {
+                    asked_for_life = true;
+                    process.send(format!("{}\n", json!({ "jsonrpc": "2.0", "id": "nb-ping", "method": "ping" })));
                 }
             }
         }
     }
-    // Waits for the last words on stderr, which hold the reason.
-    let (_, notes) = process.finish().await;
     inbox.close();
     let mut unanswered: Vec<Reply> = waiting.into_values().collect();
     while let Some((_, reply)) = inbox.recv().await {
         unanswered.extend(reply);
     }
-    let last: Vec<&str> = notes.lines().filter(|line| !line.trim().is_empty()).rev().take(5).collect();
-    let said = if last.is_empty() { String::new() } else { format!(": {}", last.into_iter().rev().collect::<Vec<_>>().join("\n")) };
+    let why = if hangs {
+        drop(process);
+        "the server hung, so NB Code stopped it".to_string()
+    } else {
+        // Waits for the last words on stderr, which hold the reason.
+        let (_, mut notes) = process.finish().await;
+        secrets.iter().for_each(|secret| notes = notes.replace(secret, "…"));
+        let last: Vec<&str> = notes.lines().filter(|line| !line.trim().is_empty()).rev().take(5).collect();
+        let said = if last.is_empty() { String::new() } else { format!(": {}", last.into_iter().rev().collect::<Vec<_>>().join("\n")) };
+        format!("the server stopped{said}")
+    };
     for reply in unanswered {
-        let _ = reply.send(Err(anyhow!("the server stopped{said}")));
+        let _ = reply.send(Err(anyhow!("{why}")));
     }
 }
 

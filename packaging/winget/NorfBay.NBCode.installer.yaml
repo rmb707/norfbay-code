@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: NorfBay.NBCode
+PackageVersion: "@VERSION@"
+MinimumOSVersion: 10.0.0.0
+InstallerType: nullsoft
+Scope: user
+UpgradeBehavior: install
+ProductCode: NB Code
+ReleaseDate: @RELEASE_DATE@
+Installers:
+- Architecture: x64
+  InstallerUrl: "@RELEASES@/v@VERSION@/NB-Code-windows-x64-setup.exe"
+  InstallerSha256: @SHA256_WINDOWS_UPPER@
+ManifestType: installer
+ManifestVersion: 1.10.0

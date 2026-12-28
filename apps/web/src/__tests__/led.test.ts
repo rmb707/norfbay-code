@@ -1,7 +1,7 @@
 // @ts-ignore Bun provides this module when it runs the tests; the app itself doesn't install Bun's types.
 import { describe, expect, test } from "bun:test";
 import {
-  askedByLed, betweenUs, branches, broadcastTargets, byHeadroom, byWork, counts, feedItems, flowLines, inPlace, isNews, leads, ledLine, needsOf, nextNeed, sorted,
+  askedByLed, betweenUs, branches, broadcastTargets, byHeadroom, byWork, counts, feedItems, flowLines, inPlace, isNews, kept, leads, ledLine, needsOf, nextNeed, sorted,
   underLeaders, underRow, underTheirLeader, within, type ThreadBranch,
 } from "../led";
 import { headroomFromPlans } from "../masterApi";
@@ -245,6 +245,46 @@ describe("how much of its work a master's chat shows", () => {
     expect(isNews(item("user", "I'm done."))).toBe(false);
     expect(isNews(item("user", `Wait.\n\n${done.content}`))).toBe(false);
     expect(isNews(item("assistant", done.content))).toBe(false);
+  });
+});
+
+describe("kept browser preferences", () => {
+  test("invalidates cached localStorage maps when another window fires a storage event", () => {
+    const backing = new Map<string, string>([
+      ["nb-code-feed", JSON.stringify({ t1: "quiet" })],
+      ["nb-code-unfolded-list", JSON.stringify({ t1: false })],
+    ]);
+    const target = new EventTarget();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    (globalThis as { window?: unknown }).window = target;
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => void backing.set(k, v),
+    };
+    try {
+      expect(kept<string>("nb-code-feed").t1).toBe("quiet");
+      expect(kept<boolean>("nb-code-unfolded-list").t1).toBe(false);
+
+      // Another window writes a new value and triggers a keyed storage event.
+      backing.set("nb-code-feed", JSON.stringify({ t1: "full" }));
+      const keyed = Object.assign(new Event("storage"), { key: "nb-code-feed" });
+      target.dispatchEvent(keyed);
+      expect(kept<string>("nb-code-feed").t1).toBe("full");
+      expect(kept<boolean>("nb-code-unfolded-list").t1).toBe(false);
+
+      // Another window clears storage (key === null).
+      backing.clear();
+      const cleared = Object.assign(new Event("storage"), { key: null });
+      target.dispatchEvent(cleared);
+      expect(kept<string>("nb-code-feed")).toEqual({});
+      expect(kept<boolean>("nb-code-unfolded-list")).toEqual({});
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+      if (prevStorage === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
+      else (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
+    }
   });
 });
 

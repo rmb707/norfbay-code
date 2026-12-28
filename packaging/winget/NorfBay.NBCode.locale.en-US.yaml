@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: NorfBay.NBCode
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: NorfBay LLC
+PublisherUrl: https://github.com/rmb707/norfbay-code
+PublisherSupportUrl: https://github.com/rmb707/norfbay-code/issues
+PackageName: NB Code
+PackageUrl: https://github.com/rmb707/norfbay-code
+License: MIT
+LicenseUrl: https://github.com/rmb707/norfbay-code/blob/main/LICENSE
+ShortDescription: Desktop workspace for coding agents
+Description: Runs the coding agents you already have next to each other in one window, keeps every conversation and shows what they changed.
+Moniker: nb-code
+Tags:
+- agent
+- ai
+- coding
+ReleaseNotesUrl: https://github.com/rmb707/norfbay-code/releases/tag/v@VERSION@
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

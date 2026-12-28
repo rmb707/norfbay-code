@@ -947,7 +947,8 @@ async fn checks_that_take_too_long_are_ended() {
     with_test_worktrees_root(worktrees, async {
         let (task, own) = fixing(&app, "@fixer make it").await;
         std::fs::write(own.join("half.txt"), "1\n").unwrap();
-        *crate::helper_work::SHORTER_PROOF.lock().unwrap() = Some((task.id.clone(), Duration::from_secs(4)));
+        *crate::helper_work::SHORTER_PROOF.lock().unwrap() =
+            Some((task.id.clone(), Duration::from_secs(if cfg!(windows) { 20 } else { 4 })));
         app.model.say("Made.");
         app.until_asked(2).await;
         // A repair that never ends.

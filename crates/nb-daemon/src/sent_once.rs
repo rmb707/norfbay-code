@@ -1,5 +1,5 @@
-//! Takes a message once, however often it arrives. On a bad connection the answer can get lost on its way back, and then
-//! the app sends the same message again.
+//! Takes a message, a yes, a no or an answer once, however often it arrives. On a bad connection the reply can get lost on
+//! its way back, and then the app sends the same again.
 
 use crate::api::fail;
 use crate::orchestrator::AppState;
@@ -14,13 +14,13 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Names the message, for as long as the app tries to send it. It stands in the address, which computers with an older
+/// Names what is sent, for as long as the app tries to send it. It stands in the address, which computers with an older
 /// NB Code take from the website too. They would refuse a header they don't know.
 const NAME: &str = "once=";
-const TAKEN_FROM: [&str; 3] = ["/send", "/steer", "/thoughts"];
+const TAKEN_FROM: [&str; 7] = ["/send", "/steer", "/thoughts", "/decide", "/input", "/answer", "/approve"];
 /// How long a second one waits for the answer to the first.
 const WAITS: Duration = Duration::from_secs(8);
-const MOST_BYTES: usize = 64 << 20;
+pub const MOST_BYTES: usize = 64 << 20;
 
 /// Goes inside `finish_what_was_started`, so that an answer is kept when nobody waits for it any more.
 pub fn layer(app: Router<Arc<AppState>>, state: &Arc<AppState>) -> Router<Arc<AppState>> {
@@ -67,13 +67,21 @@ impl Drop for Taking {
 }
 
 async fn once(State((state, starts_ms)): State<(Arc<AppState>, i64)>, req: Request, next: Next) -> Response {
-    let Some(name) = name_of(&req) else {
+    let is_shown = req.method() == Method::POST && req.uri().path() == crate::show::SEND;
+    let mut name = name_of(&req);
+    if name.is_none() && !is_shown {
         return next.run(req).await;
-    };
+    }
     // First all of it has to be here. One that breaks off on its way was never taken.
     let (parts, body) = req.into_parts();
     let Ok(body) = to_bytes(body, MOST_BYTES).await else {
         return fail(StatusCode::BAD_REQUEST, "The message did not arrive completely");
+    };
+    if is_shown {
+        name = crate::show::name_of(&body).map(|name| format!("{} {name}", crate::show::SEND));
+    }
+    let Some(name) = name else {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
     };
     let waits_until = tokio::time::Instant::now() + WAITS;
     loop {
@@ -84,10 +92,10 @@ async fn once(State((state, starts_ms)): State<(Arc<AppState>, i64)>, req: Reque
                 return (status, Json(json!({ "ok": true, "again": true }))).into_response();
             }
             Ok(Sent::Begun(at)) if at < starts_ms => {
-                return fail(StatusCode::CONFLICT, "NB Code stopped while it took this message. Look in the thread whether it is there");
+                return fail(StatusCode::CONFLICT, "NB Code stopped while it took this. Look in the thread whether it arrived");
             }
             Ok(Sent::Begun(_)) if tokio::time::Instant::now() > waits_until => {
-                return fail(StatusCode::SERVICE_UNAVAILABLE, "NB Code is still taking this message");
+                return fail(StatusCode::SERVICE_UNAVAILABLE, "NB Code is still taking this");
             }
             Ok(Sent::Begun(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
             Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),

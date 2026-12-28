@@ -422,6 +422,19 @@ prepare_desktop_app() {
 
 # The new app comes first, because it starts the new nbd.
 put_desktop_app_in() {
+  # Mark the window app's running note as asked-to-end before pkill so the next start does not report this update as a crash.
+  if [ -f "$LIVE_HOME/desktop-running.json" ]; then
+    python3 - "$LIVE_HOME/desktop-running.json" <<'PY' 2>/dev/null || true
+import json, os, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["was_asked_to_end"] = True
+tmp = p + f".{os.getpid()}.tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2)
+os.replace(tmp, p)
+PY
+  fi
   pkill -f "^$APP_BUNDLE/Contents/MacOS/nb-code-desktop" 2>/dev/null || true
   sleep 0.5
   rm -rf "$PREV_SLOT/NB Code.app"

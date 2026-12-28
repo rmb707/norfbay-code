@@ -1,5 +1,6 @@
 // Both ends of a conversation use the same viewer. No model can ask for another resource.
-import { copyFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { IcosahedronGeometry, Mesh } from "three";
@@ -8,7 +9,7 @@ import { STLExporter } from "three/addons/exporters/STLExporter.js";
 import { connect } from "../helpers.mjs";
 import { daemon } from "../sandbox.mjs";
 
-export const options = { projects: 1, threads: 3, messages: 2 };
+export const options = { projects: 1, threads: 4, messages: 2 };
 
 function fixtures(dir) {
   const mesh = new Mesh(new IcosahedronGeometry());
@@ -34,8 +35,148 @@ function fixtures(dir) {
   return { file, obj: new OBJExporter().parse(mesh) };
 }
 
+const CARD = "[data-inline-model]";
+const CANVAS = `document.querySelector("${CARD} canvas")`;
+const POINT = '[aria-label="Comment on a point"]';
+const words = "document.querySelector('[data-composer-shell] textarea').value";
+const saved = "localStorage.getItem('nb-model-points:v1')";
+const row = (number) => `document.querySelector('[data-model-point="${number}"]')`;
+
+/** A model on the page of a thread, ready to be turned. */
+async function openModel(page, address) {
+  await page.goto(address);
+  const ready = await page.until(`${CANVAS}?.tabIndex === 0`, 15000);
+  await page.ev(`${CANVAS}.scrollIntoView({block:'center'})`);
+  await page.settled();
+  return ready;
+}
+
+/** A place in the picture, from 0 to 1 across and down. */
+const spotIn = (page, across, down) => page.ev(`(({x,y,width,height})=>({x:x+width*${across},y:y+height*${down}}))(${CANVAS}.getBoundingClientRect())`);
+
+async function press(page, across, down, dx = 0) {
+  const { x, y } = await spotIn(page, across, down);
+  for (const [type, by] of [["mousePressed", 0], ...(dx ? [["mouseMoved", dx]] : []), ["mouseReleased", dx]]) {
+    await page.send("Input.dispatchMouseEvent", { type, button: "left", clickCount: 1, x: x + by, y });
+  }
+  await page.settled();
+}
+
+/** The model as it is drawn, without the words over it. Chrome on Linux smooths those words differently while the model has the
+ *  focus, and right after something moved it can hand out a picture that is one colour step off. So the words are hidden, and
+ *  the picture counts once two in a row are equal. That one has to match exactly. */
+async function picture(page, clip) {
+  await page.ev(`document.head.insertAdjacentHTML("beforeend", "<style id=wordless>${CARD} canvas ~ [role=status]{visibility:hidden}</style>")`);
+  let last, data;
+  for (let i = 0; i < 10 && (!data || data !== last); i++) {
+    last = data;
+    await page.settled();
+    ({ data } = await page.send("Page.captureScreenshot", { format: "png", clip }));
+  }
+  await page.ev("document.getElementById('wordless').remove()");
+  if (data !== last) throw new Error("the picture of the model never stood still");
+  return data;
+}
+
+/** The picture of the model in the middle of the window. */
+async function look(page) {
+  await page.ev(`(document.activeElement?.blur(),${CANVAS}.scrollIntoView({block:'center'}))`);
+  await page.settled();
+  const clip = await page.ev(`(({x,y,width,height})=>({x:x+16,y:y+16,width:width-32,height:height-32,scale:1}))(${CANVAS}.getBoundingClientRect())`);
+  return picture(page, clip);
+}
+
+/** A comment on a point of the model goes into the message, and the point can be found again while the file is the same. */
+async function points({ page, check, address, id, file }) {
+  const sent = () => page.requests.filter(({ method, url }) => method === "POST" && url.includes(id) && /message|turn|send/.test(url)).length;
+  check("a model to comment on", await openModel(page, address));
+  await page.click(POINT);
+  await press(page, 0.5, 0.5, 60);
+  check("turning the model places no point", !(await page.ev("!!document.querySelector('[data-model-note]')")));
+  await press(page, 0.02, 0.05);
+  check("beside the model there is nothing to comment on", await page.ev(`document.querySelector('${CARD}').innerText.includes("Choose a point on it") && !document.querySelector('[data-model-note]')`));
+  await press(page, 0.52, 0.45);
+  check("a press on the model asks for the comment", await page.until("document.activeElement?.matches('[data-model-note] textarea')"));
+  await page.type("Make this face flatter.");
+  check("nothing is kept or written before it is added", (await page.ev(`${words} === '' && ${saved} === null`)));
+  if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "model-point.jpg"));
+  await page.click("[data-model-note] [data-diff-comment-submit]");
+  const text = (await page.until(`${words}.includes("flatter")`)) ? await page.ev(words) : "";
+  const at = /at x (\S+), y (\S+), z (\S+) in/.exec(text)?.slice(1).map(Number) ?? [];
+  const away = Math.hypot(...at);
+  // The shape has its corners at 1, and the middle of its faces at 0.795.
+  check("the message names the file, its version and a place on the surface", text.startsWith(`Point 1 on the 3D model \`${file}\``) && away > 0.79 && away < 1.001 && text.includes(createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 12)), text);
+  check("nothing is sent by itself", sent() === 0);
+
+  const pinned = await look(page);
+  await press(page, 0.5, 0.5, 90);
+  await page.click('[aria-label="Zoom out"]');
+  check("the view can move on", pinned !== await look(page));
+  await page.click('[data-model-point="1"] button');
+  check("a point brings its view back", pinned === await look(page));
+  check("going back changes no words", text === await page.ev(words));
+
+  // Without a mouse.
+  await page.ev(`document.querySelector('${POINT}').focus()`);
+  await page.key("Enter");
+  check("the keyboard goes to the model", await page.ev(`document.activeElement === ${CANVAS}`));
+  await page.key("ArrowRight", "s");
+  check("Shift and an arrow move the cross", await page.ev("document.querySelector('[data-model-aim]').style.left === '54%'"));
+  await page.key("Enter");
+  check("Enter places a point", await page.until("document.activeElement?.matches('[data-model-note] textarea')"));
+  await page.type("Never mind");
+  await page.key("Escape");
+  check("Escape leaves nothing behind", await page.ev(`!document.querySelector('[data-model-note]') && !${row(2)} && ${words} === ${JSON.stringify(text)} && document.activeElement === ${CANVAS}`));
+
+  check("the point is there after a reload", await openModel(page, address) && await page.ev(`!!${row(1)} && !${row(1)}.querySelector('button').disabled && !!document.querySelector('[data-model-mark="1"]')`));
+  await page.click('[data-model-point="1"] button');
+  check("and still brings its view back", pinned === await look(page));
+
+  const before = readFileSync(file);
+  const changed = Buffer.from(before);
+  changed.writeFloatLE(changed.readFloatLE(changed.length - 12) * 0.5, changed.length - 12);
+  writeFileSync(file, changed);
+  await openModel(page, address);
+  check("a changed file keeps the comment, but shows no place for it", await page.ev(`${row(1)}.querySelector('button').disabled && ${row(1)}.innerText.includes("changed since") && ${row(1)}.innerText.includes("flatter") && !document.querySelector('[data-model-mark]')`));
+  check("a changed file changes no words", text === await page.ev(words));
+  if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "model-changed.jpg"));
+  writeFileSync(file, before);
+  await openModel(page, address);
+  check("the same file again has its point again", await page.ev(`!${row(1)}.querySelector('button').disabled`));
+
+  await page.click('[aria-label="Remove point 1"]');
+  check("removing a point leaves the message alone", await page.ev(`!${row(1)} && ${words} === ${JSON.stringify(text)}`));
+  for (const broken of [{ [id]: 5 }, { [id]: [null, { path: file }, { id: "a", path: file, revision: "b", part: "", note: "Broken", number: 1, at: ["x", 0, 0], normal: [0, 0, 1], eye: [0, 0, 1] }] }]) {
+    await page.ev(`localStorage.setItem('nb-model-points:v1', ${JSON.stringify(JSON.stringify(broken))})`);
+    check("damaged points are left out", await openModel(page, address) && !(await page.ev("!!document.querySelector('[data-model-point]')")));
+  }
+  await page.click(POINT);
+  await press(page, 0.5, 0.5);
+  await page.until("!!document.querySelector('[data-model-note] textarea')");
+  await page.type("After the damage");
+  await page.key("Enter", "c");
+  check("a new one gets a number that the message doesn't have yet", await page.until(`!!${row(2)} && ${words}.includes("Point 2 on the 3D model")`) && !(await page.ev(`!!${row(1)}`)));
+
+}
+
+async function pointsOnPhone({ phone, check, address }) {
+  check("a model on a phone", await openModel(phone, address));
+  await phone.click(POINT);
+  await phone.click(`${CARD} canvas`);
+  check("a tap places a point", await phone.until("!!document.querySelector('[data-model-note] textarea')"));
+  await phone.type("Rounder here, please, so that it is comfortable to hold in one hand");
+  if (process.env.E2E_SHOTS) await phone.shot(join(process.env.E2E_SHOTS, "model-phone-comment.jpg"));
+  await phone.click("[data-model-note] [data-diff-comment-submit]");
+  check("the phone writes it into the message", await phone.until(`${words}.includes("comfortable")`));
+  await phone.ev(`(document.activeElement?.blur(),document.querySelector('${CARD}').scrollIntoView({block:'center'}))`);
+  await phone.settled();
+  if (process.env.E2E_SHOTS) await phone.shot(join(process.env.E2E_SHOTS, "model-phone.jpg"));
+  const small = await phone.ev(`[...document.querySelectorAll('${CARD} [aria-label="Comment on a point"], ${CARD} li button')].map(b=>b.getBoundingClientRect()).filter(b=>b.width<44||b.height<44).length`);
+  check("fingers can reach everything, and nothing sticks out", small === 0 && await phone.ev(`document.querySelector('${CARD}').scrollWidth <= document.querySelector('${CARD}').clientWidth && document.documentElement.scrollWidth <= innerWidth`), { small });
+}
+
 export default async function ({ sandbox, chrome, check }) {
-  const { dir, project, threads: [thread, other] } = sandbox.projects[0];
+  const { dir, project, threads: [thread, other, third] } = sandbox.projects[0];
   const { file, obj } = fixtures(dir);
   const mcp = connect(daemon(), ["mcp-stdio"], { NB_CODE_URL: sandbox.base, NB_CODE_HOME: sandbox.home, HOME: sandbox.home });
   let markdown;
@@ -49,6 +190,9 @@ export default async function ({ sandbox, chrome, check }) {
   const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
   const reply = db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'");
   reply.run(markdown, thread.id);
+  const own = join(dir, "bracket.glb");
+  copyFileSync(file, own);
+  reply.run("![Bracket](bracket.glb)", third.id);
   reply.run(["[Shape](shape.stl)", "![Embedded](embedded.gltf)", "![Outside](outside.gltf)", "![Broken](broken.glb)", "![Remote](https://example.invalid/model.glb)"].join("\n\n"), other.id);
   db.close();
 
@@ -59,12 +203,9 @@ export default async function ({ sandbox, chrome, check }) {
   check("the reply is interactive", await page.until(`${canvas}?.tabIndex === 0`, 15000), page.errors);
   await page.ev(`${canvas}.scrollIntoView({block:'center'})`);
   await page.settled();
-  // Compare the model itself: inside the rounded corners and focus ring, and above the caption, whose letters the ring redraws a shade off.
-  const clip = await page.ev(`(({x,y,width,height})=>({x:x+16,y:y+16,width:width-32,height:height-80,scale:1}))(${canvas}.getBoundingClientRect())`);
-  const pixels = async () => {
-    await page.settled();
-    return (await page.send("Page.captureScreenshot", { format: "png", clip })).data;
-  };
+  // Compare the rendered pixels inside the rounded corners and focus ring. A keyboard reset leaves the ring visible.
+  const clip = await page.ev(`(({x,y,width,height})=>({x:x+16,y:y+16,width:width-32,height:height-32,scale:1}))(${canvas}.getBoundingClientRect())`);
+  const pixels = () => picture(page, clip);
   const before = await pixels();
   const x = clip.x + clip.width / 2, y = clip.y + clip.height / 2;
   for (const [type, dx] of [["mousePressed", 0], ["mouseMoved", 70], ["mouseReleased", 70]]) {
@@ -105,5 +246,11 @@ export default async function ({ sandbox, chrome, check }) {
   check("retry reads the repaired file", await page.until(`document.querySelector('${broken} canvas')?.tabIndex === 0`));
   check("remote models stay links", await page.ev("!!document.querySelector('a[data-remote-media]')"));
   check("no external resources are requested", !page.requests.some(({ url }) => /should-never-load|example\.invalid/.test(url)));
-  check("no uncaught errors", page.errors.length === 0, page.errors.slice(0, 3));
+
+  await points({ page, check, address: at(third.id), id: third.id, file: own });
+  // Opened only now: a page behind another one draws nothing.
+  const phone = await chrome.page(sandbox.base, "phone", { theme: "light" });
+  await pointsOnPhone({ phone, check, address: at(third.id) });
+  const errors = [...page.errors, ...phone.errors];
+  check("no uncaught errors", errors.length === 0, errors.slice(0, 3));
 }

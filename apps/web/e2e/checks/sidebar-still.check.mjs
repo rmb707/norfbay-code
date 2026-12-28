@@ -40,7 +40,7 @@ export default async function ({ sandbox, chrome, check }) {
   const answers = async () => (await sandbox.api("GET", `/api/threads/${replied}/state`)).timeline.filter((it) => it.role === "assistant" && it.content?.includes("Done.")).length;
   await reply(next);
   let came = false;
-  for (let i = 0; i < 60 && !came; i++) {
+  for (let i = 0; i < 300 && !came; i++) { // on a busy computer an answer takes a while
     await move(120 + (i % 2), 400);
     came = (await answers()) > 0;
     await page.ev("new Promise((r)=>setTimeout(r,150))");

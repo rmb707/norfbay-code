@@ -51,6 +51,25 @@ impl App {
         (reply.status(), reply.json().await.unwrap_or_default())
     }
 
+    /// Its agent waits for a yes to "Go on".
+    fn wants_a_yes(&self, id: &str) {
+        let request = ApprovalRequest {
+            id: id.into(),
+            project_id: self.project_id.clone(),
+            thread_id: Some(self.thread_id.clone()),
+            lane_id: None,
+            tool_name: "run_command".into(),
+            canonical_args_json: "{}".into(),
+            observation_digest: None,
+            call_digest: "d".into(),
+            reason: "Go on".into(),
+            status: "pending".into(),
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        };
+        self.state.store.create_approval(&request).unwrap();
+    }
+
     async fn led_thread(&self, title: &str) -> String {
         let body = json!({ "title": title, "provider_id": "scripted", "model": "m", "led_by": self.thread_id });
         let made = self.post(&format!("/api/projects/{}/threads", self.project_id), body).await.1;
@@ -167,21 +186,7 @@ async fn everything_the_person_does_there_sets_it_going_again() {
                 own_client().post(url).json(&content).send().await.unwrap().status()
             }
             "approval" => {
-                let request = ApprovalRequest {
-                    id: "appr_stopped".into(),
-                    project_id: app.project_id.clone(),
-                    thread_id: Some(app.thread_id.clone()),
-                    lane_id: None,
-                    tool_name: "run_command".into(),
-                    canonical_args_json: "{}".into(),
-                    observation_digest: None,
-                    call_digest: "d".into(),
-                    reason: "Go on".into(),
-                    status: "pending".into(),
-                    created_at: chrono::Utc::now(),
-                    decided_at: None,
-                };
-                app.state.store.create_approval(&request).unwrap();
+                app.wants_a_yes("appr_stopped");
                 app.post("/api/approvals/appr_stopped/decide", json!({ "approved": true })).await.0
             }
             _ => app.thread(way, content).await.0,
@@ -198,6 +203,71 @@ async fn everything_the_person_does_there_sets_it_going_again() {
             assert!(app.model.prompts.lock().unwrap().iter().any(|prompt| prompt.contains("news")), "{way}");
         }
         app.until("nothing waits any more", |a| a.kept().is_empty()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_yes_that_arrives_after_the_stop_does_not_set_it_going_again() {
+    let app = app().await;
+    app.thread("send", json!({ "content": "Build the page" })).await;
+    app.until_asked(1).await;
+    app.wants_a_yes("appr_late");
+    assert_eq!(app.thread("stop", json!({})).await.1["stopped"], true);
+    assert_eq!(app.post("/api/approvals/appr_late/decide", json!({ "approved": true })).await.0, StatusCode::CONFLICT);
+    app.stays_stopped(1, "a late yes").await;
+}
+
+#[tokio::test]
+async fn a_chat_that_only_waits_asks_for_nothing_once_it_is_stopped() {
+    let app = app().await;
+    let mark = || app.state.live_threads.read().unwrap().get(&app.thread_id).map(|(mark, _)| mark.clone());
+    for (asks, stays) in [("approval", None), ("input", None), ("error", Some("error"))] {
+        app.state.set_thread_activity(&app.thread_id, asks, "It waits");
+        assert_eq!(app.thread("stop", json!({ "cascade": true })).await.1["stopped"], false);
+        assert_eq!(mark().as_deref(), stays, "{asks}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_answer_only_reaches_the_reply_that_asked() {
+    let app = app().await;
+    let says = async |words: &str, asked: usize| {
+        app.thread("send", json!({ "content": "Go on" })).await;
+        app.until_asked(asked).await;
+        app.model.say(words);
+        app.until("the reply is over", |a| !a.state.is_busy(&a.thread_id)).await;
+        crate::api::last_reply_of(&app.state, &app.thread_id).unwrap().id
+    };
+    let metres = says("Use metres?", 1).await;
+    let delete = says("Delete the old database?", 2).await;
+    assert_ne!(metres, delete);
+    assert_eq!(app.thread("input", json!({ "answer": "Yes", "reply_id": metres })).await.0, StatusCode::CONFLICT);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(app.model.prompts.lock().unwrap().len(), 2, "the agent heard nothing");
+    app.state.store.set_stopped_by_person(&app.thread_id, true).unwrap();
+    assert_eq!(app.thread("input", json!({ "answer": "Yes", "reply_id": delete })).await.0, StatusCode::CONFLICT);
+    app.stays_stopped(2, "a late answer").await;
+    app.state.store.set_stopped_by_person(&app.thread_id, false).unwrap();
+    assert!(app.thread("input", json!({ "answer": "No, keep it", "reply_id": delete })).await.0.is_success());
+    app.until_asked(3).await;
+    assert!(app.prompt(2).contains("No, keep it"));
+}
+
+#[tokio::test]
+async fn two_devices_that_approve_a_plan_at_once_start_it_once() {
+    let app = app().await;
+    let thread = app.state.store.get_thread(&app.thread_id).unwrap().unwrap();
+    for round in 0..20 {
+        crate::plan_mode::record_plan(&app.state, &thread, &format!("msg_{round}"), "# Move the data\n1. Edit `src/db.rs`", false);
+        let plan = app.state.store.latest_plan_for_thread(&thread.id).unwrap().unwrap();
+        let path = format!("/api/threads/{}/plans/{}/approve", thread.id, plan.id);
+        let (one, other) = tokio::join!(app.post(&path, json!({})), app.post(&path, json!({})));
+        let started = [&one, &other].iter().filter(|reply| reply.0 == StatusCode::OK).count();
+        assert_eq!(started, 1, "round {round}: {one:?} {other:?}");
+        assert_eq!(app.state.store.get_plan(&plan.id).unwrap().unwrap().state, nb_core::plans::PlanState::Executing, "round {round}");
+        app.until_asked(round + 1).await;
+        app.thread("stop", json!({})).await;
+        app.until("it ended", |a| !a.state.is_busy(&a.thread_id)).await;
     }
 }
 
@@ -318,8 +388,13 @@ async fn a_background_task_that_ended_at_that_moment_does_not_wake_it() {
 async fn a_late_helper_does_not_wake_it() {
     let app = app().await;
     app.is_stopped_at_work().await;
+    let refused = app.helper("the header").await.unwrap_err().to_string();
+    assert_eq!(refused, "It was stopped before it began.");
+    // As if this one had begun just before that, and nobody had found it.
+    app.state.store.set_stopped_by_person(&app.thread_id, false).unwrap();
     app.helper("the footer").await.unwrap();
-    app.until_asked(2).await;
+    app.state.store.set_stopped_by_person(&app.thread_id, true).unwrap();
+    app.until("the helper is at work", |a| a.model.prompts.lock().unwrap().iter().any(|asked| asked.contains("the footer"))).await;
     app.model.say("The footer is done.");
     app.until("its answer is kept", |a| !a.kept().is_empty()).await;
     app.stays_stopped(2, "the end of a helper").await;

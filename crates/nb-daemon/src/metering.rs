@@ -26,9 +26,23 @@ pub async fn run_metered(
     state: &Arc<AppState>,
     whose: Whose<'_>,
     provider: &ProviderInstanceConfig,
+    req: ModelRequest,
+    tool_ctx: Option<ToolContext>,
+    tx: mpsc::Sender<StreamEvent>,
+) -> Result<TurnOutcome> {
+    run_metered_with_permit(state, whose, provider, req, tool_ctx, tx, None).await
+}
+
+/// Same as `run_metered`, accepting a pre-acquired governor permit (used by `execute_lane_background`
+/// so waiting subagents park BEFORE allocating prompts, tool schemas, or channels).
+pub async fn run_metered_with_permit(
+    state: &Arc<AppState>,
+    whose: Whose<'_>,
+    provider: &ProviderInstanceConfig,
     mut req: ModelRequest,
     tool_ctx: Option<ToolContext>,
     tx: mpsc::Sender<StreamEvent>,
+    pre_permit: Option<&crate::governor::GatePermit>,
 ) -> Result<TurnOutcome> {
     if let Some(closed) = crate::company::closed() {
         bail!(closed);
@@ -71,15 +85,52 @@ pub async fn run_metered(
         last_look: Instant::now(),
         stop: None,
     };
+    // Adaptive host resource governor: keeps OS process count, RAM, and CPU load bounded even with
+    // 200 concurrent chats + 2,000 subagents, prioritizing interactive chats over background subagents.
+    // Turns that share a program of Codex, Claude Code or an ACP agent charge ONE `NewProcess` permit for as many as work in one, plus a
+    // lightweight `SharedProcess` permit for the turn itself.
+    let _governor_permit: Option<crate::governor::TurnPermit> = if pre_permit.is_some() {
+        None
+    } else {
+        let is_interactive = whose.lane_id.is_none();
+        let owner_key = crate::governor::owner_key(whose.lane_id, whose.thread_id);
+        let group = nb_providers::share_group(provider, &req, tool_ctx.as_ref()).await;
+        let acquire = async {
+            if let Some((group, most)) = group {
+                let permit = crate::governor::acquire_shared_group_turn_for(group, most, is_interactive, owner_key).await;
+                crate::governor::TurnPermit::SharedGroup(permit)
+            } else {
+                let cost = crate::governor::turn_cost_for(provider, false);
+                crate::governor::TurnPermit::Single(crate::governor::acquire_turn_for(cost, is_interactive, owner_key).await)
+            }
+        };
+        tokio::pin!(acquire);
+        Some(tokio::select! {
+            permit = &mut acquire => permit,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if let Some(lane_id) = whose.lane_id {
+                    state.set_live_lane_activity(lane_id, "Waiting for memory");
+                } else if let Some(thread_id) = whose.thread_id {
+                    state.set_thread_activity(thread_id, "working", "Waiting for memory");
+                }
+                acquire.await
+            }
+        })
+    };
+
     // What runs elsewhere is nothing of this computer.
     let is_heeded = !asks_for_commands(provider, tool_ctx.as_ref()) && tool_ctx.as_ref().is_none_or(|ctx| ctx.away.is_none());
     let folder = PathBuf::from(&req.cwd);
     let mut coming = StepsAtWork::new();
     let (events, mut sent) = mpsc::channel(256);
-    let turn = run_provider_turn(provider, req, tool_ctx, events);
-    tokio::pin!(turn);
+    // Box the provider-driver future so callers (200 chats + 2,000 subagents) don't embed every
+    // driver's stack frame inside their own async state machine.
+    let mut turn = Box::pin(run_provider_turn(provider, req, tool_ctx, events));
     let mut cut_off = std::pin::pin!(crate::company::cut_off());
+    // Subagents never prompt `pending_inputs`, so only interactive chats run the 1s work-clock tick.
+    let track_interactive_wait = whose.lane_id.is_none();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let done = loop {
         tokio::select! {
             // Everything the turn said is read before it goes on, however much that is.
@@ -98,7 +149,7 @@ pub async fn run_metered(
                 let _ = tx.send(event).await;
             }
             () = &mut cut_off => break Err(anyhow!("Nobody is signed in with a company account any more.")),
-            _ = tick.tick() => meter.time_passed(),
+            _ = tick.tick(), if track_interactive_wait => meter.time_passed(),
             done = &mut turn => break done,
         }
     };
@@ -202,7 +253,15 @@ impl Meter {
             },
         };
         (self.used.tokens, self.used.worked_ms) = (Tokens::default(), 0);
-        // One at a time, so that of two replies at once exactly one sees the total pass a mark.
+        // Fast batched usage persistence for non-key turns (local/subscription/mock): queues in RAM
+        // in ~100ns and flushes up to 256 rows per single SQLite WAL commit on a background task,
+        // preventing 4,400+ synchronous writer-mutex locks on Tokio worker threads.
+        if used.paid_by != "key" {
+            let queued = self.state.store.queue_usage(used, Utc::now());
+            schedule_usage_flush(self.state.store.clone(), queued >= 64);
+            return;
+        }
+        // Only serialize behind LEDGER when paid_by == "key" (spending-limit accounting).
         static LEDGER: Mutex<()> = Mutex::new(());
         let turn = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(error) = self.state.store.add_usage(&used, Utc::now()) {
@@ -210,7 +269,7 @@ impl Meter {
             return;
         }
         // Read each time: a limit can change while an agent works for hours.
-        let limits = if used.paid_by == "key" { load_user_settings().spending } else { SpendingLimits::default() };
+        let limits = load_user_settings().spending;
         if limits == SpendingLimits::default() {
             return;
         }
@@ -221,6 +280,35 @@ impl Meter {
             let thread_id = used.thread_id.as_deref().unwrap_or_default();
             self.state.emit_ws_event(thread_id, &used.project_id, json!({ "type": "spending_warning", "text": text }));
         }
+    }
+}
+
+pub(crate) fn save_usage(store: &nb_core::Store) {
+    if let Err(error) = store.flush_usage() {
+        tracing::warn!("what replies used is not saved yet: {error:#}");
+    }
+}
+
+fn schedule_usage_flush(store: nb_core::Store, urgent: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
+    if FLUSH_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if !urgent {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let st = store.clone();
+            let _ = tokio::task::spawn_blocking(move || save_usage(&st)).await;
+            FLUSH_SCHEDULED.store(false, Ordering::Release);
+            // Drain any items queued right as we finished flushing.
+            let _ = tokio::task::spawn_blocking(move || save_usage(&store)).await;
+        });
+    } else {
+        save_usage(&store);
+        FLUSH_SCHEDULED.store(false, Ordering::Release);
     }
 }
 

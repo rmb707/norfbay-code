@@ -4,11 +4,6 @@ import { isRunning, liveActivity, needsYou, runningThreads, threadStatus, topSta
 import { writtenByPerson } from "../threadTimeline";
 import type { LiveActivityItem, ProjectTreeNode, ThreadLiveStatus, ThreadTreeNode, TimelineItem } from "../types";
 
-// The sidebar asks once, while it loads, what kind of screen this is.
-Object.assign(globalThis, {
-  window: { matchMedia: () => ({ matches: false }), addEventListener() {} },
-  document: { addEventListener() {} },
-});
 const { inTriage, projectThreads } = await import("../components/SidebarProject");
 
 const thread = (id: string, live_status: ThreadLiveStatus, more: object = {}): ThreadTreeNode =>

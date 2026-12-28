@@ -255,6 +255,45 @@ async fn threads_refused_together_come_back_one_after_another() {
 }
 
 #[tokio::test]
+async fn threads_refused_on_different_providers_come_back_together() {
+    let app = app().await;
+    // Register a second provider account pointing at the same scripted mock server.
+    {
+        let mut providers = app.state.providers.write().unwrap();
+        let mut second = providers.iter().find(|p| p.id == "scripted").expect("scripted provider").clone();
+        second.id = "scripted-b".into();
+        second.display_name = "Scripted B".into();
+        providers.push(second);
+    }
+    let make = |provider: &str| {
+        app.state
+            .store
+            .create_thread(&app.project_id, nb_core::ThreadKind::Task, provider.into(), Some(provider.into()), Some("m".into()), None, None)
+            .unwrap()
+            .id
+    };
+    let a1 = app.thread_id.clone();
+    let a2 = make("scripted");
+    let b1 = make("scripted-b");
+    let b2 = make("scripted-b");
+    for id in [&a1, &a2, &b1, &b2] {
+        app.model.refuse("Half", BUSY);
+        app.post(&format!("/api/threads/{id}/send"), json!({ "content": "one" })).await;
+    }
+    app.until("all four wait", |a| a.state.store.waiting_retries().unwrap().len() == 4).await;
+
+    // One tick brings back one thread per provider account (2 total), keeping the second on each waiting.
+    app.later().await;
+    app.until_asked(6).await;
+    assert_eq!(app.state.store.waiting_retries().unwrap().len(), 2);
+
+    // Next tick brings back the remaining two (one per provider).
+    app.later().await;
+    app.until_asked(8).await;
+    assert!(app.state.store.waiting_retries().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_goal_goes_on_with_its_refused_turn() {
     let app = app().await;
     app.model.refuse("Half", BUSY);

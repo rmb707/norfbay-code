@@ -113,7 +113,7 @@ async fn outside_a_conversation<T>(launch: Launch<'_>, job: impl AsyncFnOnce(&mu
             acp.leave(true).await;
             Ok(done)
         }
-        Err(error) => Err(anyhow!(failure(&launch, &error, &acp.cli.last_notes().await).1)),
+        Err(error) => Err(anyhow!(failure(&launch, &error, &acp.last_notes().await).1)),
     }
 }
 
@@ -291,6 +291,7 @@ pub async fn sign_in(agent: &AddedAgent, method: &SignIn, on_link: impl Fn(Strin
     });
     let facts = signed_in.await?;
     edit_agent(&agent.id, |agent| agent.sign_in = method.id.clone())?;
+    crate::acp::drain_provider(&agent.id);
     remember(&agent.id, Ok(facts))
 }
 
@@ -314,7 +315,9 @@ pub async fn sign_out(agent: &AddedAgent) -> Result<()> {
         acp.setup("logout", json!({})).await?.map_err(refused)?;
         Ok(())
     })
-    .await
+    .await?;
+    crate::acp::drain_provider(&agent.id);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -911,6 +914,41 @@ mod tests {
             let sessions = std::fs::read_to_string(fake.dir.join(".stand-in-agent/sessions.json")).unwrap();
             assert!(text.ends_with("Also: only the header.") || sessions.contains("only the header"), "{message}: {text}");
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_message_sent_with_the_approval_is_heard_while_the_agent_says_nothing() {
+        // Its command goes on without a word until the person sends something.
+        let silent = r#"
+hear() { read -r line || exit 0; id=${line#*'"id":'}; id=${id%%,*}; }
+reply() { echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+while hear; do
+  case "$line" in
+    *'"method":"initialize"'*) reply '{"protocolVersion":1,"agentCapabilities":{}}' ;;
+    *'"method":"session/new"'*) reply '{"sessionId":"s1"}' ;;
+    *'"method":"session/prompt"'*)
+      if [ -z "$first" ]; then
+        first=$id
+        echo '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1","title":"npm test","kind":"execute","rawInput":{"command":"npm test"}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}'
+      else
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Only the header."}}}}'
+        reply '{"stopReason":"end_turn"}'; id=$first; reply '{"stopReason":"end_turn"}'
+      fi ;;
+    *'"method":'*) reply '{}' ;;
+  esac
+done"#;
+        let fake = crate::cli_bridges::tests::Fake::new(ProviderDriverKind::AntigravityAcp, silent);
+        let inbox = new_steering_inbox();
+        let (mut ctx, _) = turn(AutonomyPolicy::Propose, None);
+        let sent = inbox.clone();
+        ctx.ask_user = Some(std::sync::Arc::new(move |_, _, _| {
+            sent.lock().unwrap().push("m1", "only the header".into());
+            Box::pin(async { Ok("Allow".into()) })
+        }));
+        let req = ModelRequest { steering_inbox: Some(inbox), ..crate::cli_bridges::tests::request("run the tests") };
+        let heard = tokio::time::timeout(Duration::from_secs(20), fake.run(req, Some(ctx))).await.expect("nothing looks again");
+        assert_eq!(heard.0.unwrap().assistant_text, "Only the header.");
     }
 
     #[tokio::test]

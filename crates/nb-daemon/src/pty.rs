@@ -234,8 +234,15 @@ fn start(
     Ok(shell)
 }
 
-/// The shell with this key and whether it was already running.
-fn open_shell(key: &ShellKey, cmd: Option<CommandBuilder>, cwd: &Path, size: PtySize) -> Result<(Arc<Shell>, bool)> {
+/// The shell with this key and whether it was already running. Nobody can look at the shells between `may_start` and the
+/// start of a new one.
+fn open_shell(
+    key: &ShellKey,
+    cmd: Option<CommandBuilder>,
+    cwd: &Path,
+    size: PtySize,
+    may_start: impl FnOnce() -> Result<()>,
+) -> Result<(Arc<Shell>, bool)> {
     let mut shells = lock(&SHELLS);
     if let Some(shell) = shells.get(key) {
         return Ok((shell.clone(), true));
@@ -243,6 +250,7 @@ fn open_shell(key: &ShellKey, cmd: Option<CommandBuilder>, cwd: &Path, size: Pty
     if is_action(key) {
         bail!("Its output isn't kept any more. Run it again to see it.");
     }
+    may_start()?;
     Ok((start(&mut shells, key, plainly(cmd.unwrap_or_else(shell_command), cwd), cwd, size)?, false))
 }
 
@@ -264,6 +272,12 @@ pub fn run_program(key: &ShellKey, cmd: CommandBuilder, cwd: &Path) -> Result<im
         };
         (code, shell.watch().0.into())
     })
+}
+
+/// What the person types in a terminal.
+#[cfg(test)]
+pub fn type_in(key: &ShellKey, text: &str) {
+    lock(&SHELLS)[key].input.send(text.into()).unwrap();
 }
 
 /// Shows a program that was started before, if it still runs.
@@ -420,21 +434,35 @@ pub fn close_shell(project_id: &str, id: &str) {
     }
 }
 
-/// Whether a terminal is open in this folder or below it. An action that has ended only shows what it printed.
+/// Whether something runs in a tab in this folder or below it. An action that has ended only shows what it printed.
 pub fn has_shell_in(folder: &Path) -> bool {
     lock(&SHELLS).values().any(|shell| shell.cwd.starts_with(folder) && lock(&shell.ended).is_none())
+}
+
+/// The number of what runs in each tab in this folder or below it, which is also that of its session.
+pub fn sessions_in(folder: &Path) -> Vec<u32> {
+    let shells = lock(&SHELLS);
+    let open = shells.values().filter(|shell| shell.cwd.starts_with(folder) && lock(&shell.ended).is_none());
+    open.filter_map(|shell| shell.pid).collect()
+}
+
+/// Whether the person has a terminal open in this folder or below it.
+pub fn has_open_in(folder: &Path) -> bool {
+    lock(&SHELLS).iter().any(|(key, shell)| !is_action(key) && shell.cwd.starts_with(folder))
 }
 
 /// Ends the shells the person has open in this folder or below it, and waits a moment until they have.
 pub async fn close_shells_in(folder: &Path) {
     let open: Vec<_> = lock(&SHELLS)
         .iter()
-        .filter(|(key, shell)| !is_action(key) && shell.cwd.starts_with(folder) && lock(&shell.ended).is_none())
+        .filter(|(key, shell)| !is_action(key) && shell.cwd.starts_with(folder))
         .map(|(_, shell)| shell.clone())
         .collect();
     open.iter().for_each(|shell| shell.end());
+    // A shell is forgotten when it ends.
+    let is_there = || lock(&SHELLS).values().any(|shell| open.iter().any(|one| Arc::ptr_eq(one, shell)));
     for _ in 0..40 {
-        if open.iter().all(|shell| lock(&shell.ended).is_some()) {
+        if !is_there() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -477,10 +505,11 @@ pub async fn handle_pty_socket(
     elsewhere: Option<CommandBuilder>,
     cwd: PathBuf,
     first_size: PtySize,
+    may_start: impl FnOnce() -> Result<()> + Send + 'static,
     ended: impl Future<Output = ()>,
 ) {
     let action = is_action(&key);
-    let opened = tokio::task::spawn_blocking(move || open_shell(&key, elsewhere, &cwd, first_size)).await;
+    let opened = tokio::task::spawn_blocking(move || open_shell(&key, elsewhere, &cwd, first_size, may_start)).await;
     match opened {
         Ok(Ok((shell, resumed))) => show(socket, shell, action, resumed, ended).await,
         Ok(Err(error)) => {
@@ -618,16 +647,23 @@ mod tests {
         shell.input.send(format!("unset HISTFILE; {line}\r").into_bytes()).unwrap();
     }
 
+    #[test]
+    fn a_terminal_that_may_not_start_any_more_leaves_nothing_behind() {
+        let refused = open_shell(&key("refused"), None, &std::env::temp_dir(), size(80, 24), || bail!("It moved."));
+        assert_eq!(refused.err().unwrap().to_string(), "It moved.");
+        assert!(!lock(&SHELLS).contains_key(&key("refused")));
+    }
+
     #[tokio::test]
     async fn a_page_that_comes_back_finds_its_shell_and_what_it_printed() {
         let dir = std::env::temp_dir();
-        let (shell, resumed) = open_shell(&key("back"), None, &dir, size(80, 24)).unwrap();
+        let (shell, resumed) = open_shell(&key("back"), None, &dir, size(80, 24), || Ok(())).unwrap();
         assert!(!resumed);
         type_line(&shell, "echo answer-$((40+2))");
         wait_until("the command printed", || printed(&shell).contains("answer-42")).await;
         drop(shell);
 
-        let (shell, resumed) = open_shell(&key("back"), None, &dir, size(80, 24)).unwrap();
+        let (shell, resumed) = open_shell(&key("back"), None, &dir, size(80, 24), || Ok(())).unwrap();
         assert!(resumed);
         let (kept, _) = shell.watch();
         assert!(String::from_utf8_lossy(&kept).contains("answer-42"));
@@ -637,7 +673,7 @@ mod tests {
 
     #[tokio::test]
     async fn exit_ends_the_shell_and_says_so() {
-        let (shell, _) = open_shell(&key("exit"), None, &std::env::temp_dir(), size(80, 24)).unwrap();
+        let (shell, _) = open_shell(&key("exit"), None, &std::env::temp_dir(), size(80, 24), || Ok(())).unwrap();
         let mut live = shell.live.subscribe();
         type_line(&shell, "exit 3");
         // A busy computer takes long to start a shell.
@@ -654,7 +690,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_tab_ends_the_program_in_front() {
-        let (shell, _) = open_shell(&key("close"), None, &std::env::temp_dir(), size(80, 24)).unwrap();
+        let (shell, _) = open_shell(&key("close"), None, &std::env::temp_dir(), size(80, 24), || Ok(())).unwrap();
         assert_eq!(list_shells("terminal-test").await.iter().find(|info| info.id == "close").unwrap().running, None);
         type_line(&shell, "sleep 7654");
         // What the shell runs while it starts is in front for a moment too.
@@ -680,7 +716,7 @@ mod tests {
 
     #[test]
     fn kept_output_is_cut_at_a_line_end() {
-        let (shell, _) = open_shell(&key("cut"), None, &std::env::temp_dir(), size(80, 24)).unwrap();
+        let (shell, _) = open_shell(&key("cut"), None, &std::env::temp_dir(), size(80, 24), || Ok(())).unwrap();
         for _ in 0..40 {
             shell.record("é wide line of output\r\n".repeat(1000).as_bytes());
         }

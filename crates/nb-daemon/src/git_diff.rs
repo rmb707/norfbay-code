@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,17 +38,27 @@ type GitTimes = [Option<SystemTime>; 3];
 /// within this time, and a commit with the next look.
 const SELDOM: Duration = Duration::from_secs(300);
 const SOON: Duration = Duration::from_secs(15);
+/// For a folder that is on screen when a window comes back into view. It is counted once then, so this only holds back
+/// someone who goes to and fro.
+const AT_ONCE: Duration = Duration::from_secs(2);
+const MAX_COUNTED_FOLDERS: usize = 256;
 
 static COUNTED: LazyLock<Mutex<HashMap<String, Counted>>> = LazyLock::new(Mutex::default);
-static DIFF_EVENT_TX: OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = OnceLock::new();
+static DIFF_EVENT_TX: OnceLock<tokio::sync::broadcast::Sender<Arc<serde_json::Value>>> = OnceLock::new();
+static DIFF_STATS_VERSION: AtomicU64 = AtomicU64::new(1);
 
-pub fn set_diff_event_tx(tx: tokio::sync::broadcast::Sender<serde_json::Value>) {
+pub fn diff_stats_version() -> u64 {
+    DIFF_STATS_VERSION.load(Ordering::Acquire)
+}
+
+pub fn set_diff_event_tx(tx: tokio::sync::broadcast::Sender<Arc<serde_json::Value>>) {
     let _ = DIFF_EVENT_TX.set(tx);
 }
 
 /// Also ends the wait for a count that is under way, which may have read the files before they changed.
 pub fn invalidate_diff_cache(root: &Path) {
     COUNTED.lock().expect("counted folders").remove(&*root.to_string_lossy());
+    DIFF_STATS_VERSION.fetch_add(1, Ordering::Release);
 }
 
 fn git_times(root: &Path) -> GitTimes {
@@ -96,11 +107,13 @@ async fn compute_diff_stats(root: &Path) -> Option<DiffStatSummary> {
 }
 
 async fn count(root: PathBuf, key: String, began: Instant) {
+    let _permit = crate::governor::acquire_git_op().await;
     let stats = compute_diff_stats(&root).await;
-    let is_new = {
+    let (is_new, stats_changed) = {
         let mut folders = COUNTED.lock().expect("counted folders");
         let Some(folder) = folders.get_mut(&key).filter(|folder| folder.counting == Some(began)) else { return };
         let is_first = folder.at.is_none();
+        let changed = stats.is_some_and(|stats| stats != folder.stats);
         let is_new = stats.is_some_and(|stats| is_first || stats != folder.stats);
         folder.counting = None;
         folder.read = Some(began);
@@ -108,20 +121,23 @@ async fn count(root: PathBuf, key: String, began: Instant) {
         // Without an answer from Git the last numbers stay, and it is asked again soon.
         folder.moving |= stats.is_none() || is_new && !is_first;
         folder.stats = stats.unwrap_or(folder.stats);
-        is_new
+        (is_new, changed)
     };
-    if let Some(stats) = stats.filter(|_| is_new)
-        && let Some(tx) = DIFF_EVENT_TX.get()
-    {
-        let _ = tx.send(serde_json::json!({
-            "event": {
-                "type": "workspace_diff_updated",
-                "root": key,
-                "additions": stats.additions,
-                "deletions": stats.deletions,
-                "files": stats.files,
-            }
-        }));
+    if let Some(stats) = stats.filter(|_| is_new) {
+        if stats_changed {
+            DIFF_STATS_VERSION.fetch_add(1, Ordering::Release);
+        }
+        if let Some(tx) = DIFF_EVENT_TX.get() {
+            let _ = tx.send(Arc::new(serde_json::json!({
+                "event": {
+                    "type": "workspace_diff_updated",
+                    "root": key,
+                    "additions": stats.additions,
+                    "deletions": stats.deletions,
+                    "files": stats.files,
+                }
+            })));
+        }
     }
 }
 
@@ -135,13 +151,20 @@ pub async fn cached_diff_stats(root: &Path, in_use: bool, returned: Option<Insta
     let git = git_times(root);
     let key = root.to_string_lossy().into_owned();
     let mut folders = COUNTED.lock().expect("counted folders");
+    if folders.len() >= MAX_COUNTED_FOLDERS
+        && !folders.contains_key(&key)
+        && let Some(oldest_key) = folders.iter().filter(|(_, c)| c.counting.is_none()).min_by_key(|(_, c)| c.at).map(|(k, _)| k.clone())
+    {
+        folders.remove(&oldest_key);
+    }
     let folder = folders.entry(key.clone()).or_default();
     // Kept until the next count, so that there is one more after the work has ended.
     folder.moving |= in_use;
     let is_due = folder.at.is_none_or(|at| {
         let age = at.elapsed();
         let is_from_before = folder.read < returned;
-        age >= SELDOM || age >= SOON && (folder.moving || folder.git != git || is_from_before)
+        let soon = age >= SOON && (folder.moving || folder.git != git || is_from_before);
+        age >= SELDOM || soon || age >= AT_ONCE && in_use && is_from_before
     });
     if is_due && folder.counting.is_none() {
         let began = Instant::now();
@@ -304,34 +327,50 @@ pub(crate) async fn git_run_checked(root: &Path, args: &[&str], timeout_secs: u6
 /// Reads what git prints, up to `MAX_GIT_OUTPUT`.
 pub(crate) async fn git_read(root: &Path, args: &[&str]) -> Result<String> {
     use tokio::io::AsyncReadExt;
-    let mut child = nb_core::git::command(root, args)
-        .await
-        .and_then(|mut cmd| nb_core::running::start(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())))
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound if root.is_dir() => anyhow::anyhow!("Git isn't installed on this computer."),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                anyhow::anyhow!("The folder {} doesn't exist anymore.", root.display())
-            }
-            std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidData | std::io::ErrorKind::PermissionDenied => error.into(),
-            _ => anyhow::anyhow!("Git could not start: {error}"),
-        })?;
-    let (mut out, mut err) = (Vec::new(), String::new());
-    let mut stdout = child.stdout.take().context("git has no output")?.take(MAX_GIT_OUTPUT as u64);
-    let mut stderr = child.stderr.take().context("git has no error output")?.take(8 * 1024);
-    let reading = async {
-        let (read, _) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_string(&mut err));
-        read?;
-        if out.len() == MAX_GIT_OUTPUT {
-            return Ok(true);
+    let not_started = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound if root.is_dir() => anyhow::anyhow!("Git isn't installed on this computer."),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            anyhow::anyhow!("The folder {} doesn't exist anymore.", root.display())
         }
-        Ok::<_, anyhow::Error>(child.wait().await?.success())
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidData | std::io::ErrorKind::PermissionDenied => error.into(),
+        _ => anyhow::anyhow!("Git could not start: {error}"),
     };
-    let ok =
-        tokio::time::timeout(Duration::from_secs(20), reading).await.context("Git took longer than 20 seconds to list the changes.")??;
-    if !ok {
-        bail!("{}", err.trim());
+    let mut git = nb_core::git::command(root, args).await.map_err(not_started)?;
+    git.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut tries = nb_core::running::Tries::default();
+    loop {
+        let mut child = nb_core::running::start(&mut git).map_err(not_started)?;
+        let mut out = Vec::new();
+        let mut stdout = child.stdout.take().context("git has no output")?.take(MAX_GIT_OUTPUT as u64);
+        let problems = nb_core::running::beginning(child.stderr.take().context("git has no error output")?, 8 * 1024);
+        let reading = async {
+            let listing = async {
+                stdout.read_to_end(&mut out).await?;
+                Ok::<_, anyhow::Error>(if out.len() == MAX_GIT_OUTPUT { None } else { Some(child.wait().await?) })
+            };
+            tokio::pin!(listing, problems);
+            tokio::select! {
+                // With more to list than is read, Git never gets to its end, and doesn't close what it complains on either.
+                ended = &mut listing => match ended? {
+                    Some(status) => Ok(Some((status, problems.await?))),
+                    None => Ok(None),
+                },
+                said = &mut problems => {
+                    let said = said?;
+                    Ok::<_, anyhow::Error>(listing.await?.map(|status| (status, said)))
+                }
+            }
+        };
+        let late = "Git took longer than 20 seconds to list the changes.";
+        let ended = tokio::time::timeout(Duration::from_secs(20), reading).await.context(late)??;
+        let Some((status, stderr)) = ended.filter(|(status, _)| !status.success()) else {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        };
+        let done = std::process::Output { status, stdout: out, stderr };
+        if !tries.again(&git, &done).await {
+            bail!("{}", String::from_utf8_lossy(&done.stderr).trim());
+        }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Top folder of the repository. Git names files relative to it, wherever inside it a project is.
@@ -1255,6 +1294,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_that_comes_back_hears_of_an_edit_right_after_the_last_count() {
+        let repo = settled_repo("back");
+        let root = &repo.path;
+        write_old(root, "one\ntwo\n");
+        assert_eq!(look(root, NOW, true).await, Some((1, 0, 1)));
+        write_old(root, "one\ntwo\nthree\n");
+        let back = Some(Instant::now());
+        cached_diff_stats(root, true, back).await;
+        assert!(!is_counting(root), "it was counted a moment ago");
+        later(root, AT_ONCE);
+        cached_diff_stats(root, false, back).await;
+        assert!(!is_counting(root), "a folder that nobody sees can wait");
+        cached_diff_stats(root, true, None).await;
+        assert!(!is_counting(root), "and so can one that was on screen all the time");
+        cached_diff_stats(root, true, back).await;
+        assert!(is_counting(root), "whoever comes back sees what was done meanwhile");
+        while is_counting(root) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        later(root, AT_ONCE);
+        assert_eq!(cached_diff_stats(root, true, back).await.additions, 2);
+        assert!(!is_counting(root), "once for each time");
+    }
+
+    #[tokio::test]
     async fn a_count_from_before_a_change_is_not_kept() {
         let repo = settled_repo("overtaken");
         let key = repo.path.to_string_lossy().into_owned();
@@ -1459,6 +1523,19 @@ index 1111111..2222222 100644
         }
         repo.run_git(&["add", "-A"]);
         repo.run_git(&["commit", "-qm", "init"]);
+        repo
+    }
+
+    /// A repository in which Git has a warning for each of its thousand changed files, more than fits into a pipe.
+    pub(crate) fn repo_with_warnings(label: &str) -> TempGitRepo {
+        let paths: Vec<_> = (0..1000).map(|at| format!("{}/{at}.txt", "a-long-name-".repeat(7))).collect();
+        let repo = repo_with(label, &paths.iter().map(|path| (path.as_str(), "one\n")).collect::<Vec<_>>());
+        repo.run_git(&["config", "core.autocrlf", "true"]);
+        for path in &paths {
+            repo.write(path, "one\nneedle\n");
+        }
+        let said = std::process::Command::new("git").args(["diff", "HEAD"]).current_dir(&repo.path).output().unwrap().stderr;
+        assert!(said.len() > 100_000, "{}", said.len());
         repo
     }
 
@@ -1789,6 +1866,22 @@ index 1111111..2222222 100644
         assert!(big.truncated && big.additions == 5000 && big.hunks.len() > 100);
         stage_hunk(&repo.path, &big.hunks.last().unwrap().patch_text, "big.txt", false).await.unwrap();
         assert!(file(&diff, "dump.sql").truncated);
+    }
+
+    #[tokio::test]
+    async fn many_warnings_do_not_stop_the_list_of_changes() {
+        let repo = repo_with_warnings("warnings");
+        let diff = collect_workspace_diff(&repo.path).await;
+        assert_eq!((diff.problem, diff.file_count, diff.files.len()), (None, 1000, MAX_FILES));
+    }
+
+    #[tokio::test]
+    async fn more_than_is_read_is_cut_off_at_once() {
+        let repo = repo_with("endless", &[("a.txt", "one\n")]);
+        repo.write("a.txt", &"a line of a huge file\n".repeat(MAX_GIT_OUTPUT / 15));
+        let started = std::time::Instant::now();
+        assert_eq!(git_read(&repo.path, &["diff", "HEAD"]).await.unwrap().len(), MAX_GIT_OUTPUT);
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
     }
 
     #[tokio::test]

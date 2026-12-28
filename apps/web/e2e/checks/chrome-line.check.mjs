@@ -68,8 +68,8 @@ export default async function ({ sandbox, check }) {
     process.kill(sandbox.pid, "SIGKILL");
     check("no Chrome stays behind when NB Code crashes", await poll(() => !running().length, 10_000), running());
 
-    // One that version 0.13 left open, with a port.
-    spawnSync("/bin/sh", ["-c", '"$0" --remote-debugging-port=0 "--user-data-dir=$1" about:blank > /dev/null 2>&1 &', hidden, folder]);
+    // One that version 0.13 left open, with a port. It named the folder before the size of its window.
+    spawnSync("/bin/sh", ["-c", '"$0" --remote-debugging-port=0 "--user-data-dir=$1" --window-size=1,1 about:blank > /dev/null 2>&1 &', hidden, folder]);
     const inFolder = () => chromes(folder).map(({ pid }) => pid);
     const listens = await poll(() => listening(inFolder()).length, 15_000);
     const older = inFolder();

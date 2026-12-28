@@ -247,7 +247,8 @@ export function ThreadCard({ branch }: { branch: ThreadBranch }) {
       )}
 
       {unfolded && (
-        <div className="ml-3 border-l border-[var(--border)] pl-1.5">
+        // What opened by itself folds once all is done, but not away from under someone who uses it.
+        <div onClickCapture={() => chosen === null && choose(true)} className="ml-3 border-l border-[var(--border)] pl-1.5">
           {tn.lanes.length > 0 && (
             <ul aria-label={`Agents of ${t.title}`}>
               {tn.lanes.map((lane) => (

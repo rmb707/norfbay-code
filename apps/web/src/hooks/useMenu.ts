@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { closeOnBack } from "../backButton";
+import { dialogsOpen } from "./useModalDialog";
 
 /** A button that opens a menu: focus moves in, arrows walk the items, Escape or a click outside closes it. */
 export function useMenu() {
@@ -18,10 +19,13 @@ export function useMenu() {
     if (!open) return;
     const close = () => setOpen(false);
     const closed = closeOnBack(close);
+    const dialogs = dialogsOpen();
     const onDown = (e: MouseEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) close();
     };
     const onKey = (e: KeyboardEvent) => {
+      // A question that something in the menu asks has the keys.
+      if (dialogsOpen() > dialogs) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

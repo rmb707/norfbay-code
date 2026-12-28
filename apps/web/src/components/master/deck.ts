@@ -9,7 +9,7 @@ export interface DeckActions {
   onOpen: (thread: Thread) => void;
   onStop: (threadIds: string[]) => void;
   /** False when the answer didn't arrive. */
-  onAnswer: (threadId: string, requestId: string | undefined, answer: string) => Promise<boolean>;
+  onAnswer: (threadId: string, to: { requestId?: string; replyId?: string }, answer: string) => Promise<boolean>;
   onDecide: (approvalId: string, approve: boolean) => Promise<void>;
   onRoute: (thread: Thread, route: ModelRoute) => void;
   /** Lets a thread stand on its own. */

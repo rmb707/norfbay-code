@@ -8,6 +8,10 @@ export type RunStatus = "waiting" | "running" | "ok" | "failed" | "stopped" | "s
 export interface ActionRun {
   /** Also names its terminal tab. */
   id: string;
+  /** Names this one run. The next run of the action has another. */
+  execution: string;
+  /** NB Code ended while it ran, so nobody knows how far it came. */
+  interrupted: boolean;
   project_id: string;
   /** The thread whose separate copy it runs in. Null in the project folder. */
   thread_id: string | null;
@@ -72,8 +76,12 @@ const send = (method: string, body: object) => ({ method, body: JSON.stringify(b
 export const projectActions = {
   list: (projectId: string, threadId: string | null) =>
     jsonFetch<ActionList>(`/api/projects/${projectId}/actions${threadId ? `?thread_id=${encodeURIComponent(threadId)}` : ""}`),
-  run: (projectId: string, threadId: string | null, action: string, digest?: string) =>
-    jsonFetch<{ run: ActionRun }>(`/api/projects/${projectId}/actions/run`, send("POST", { thread_id: threadId, action, digest })),
+  /** `shown` is the run on this page, which the new one replaces. When there is another by now, that is the answer. */
+  run: (projectId: string, threadId: string | null, action: string, shown: ActionRun | null, digest?: string) =>
+    jsonFetch<{ run: ActionRun }>(
+      `/api/projects/${projectId}/actions/run`,
+      send("POST", { thread_id: threadId, action, instead_of: shown?.execution ?? "", digest }),
+    ),
   save: (projectId: string, threadId: string | null, version: string | null, actions: EditedAction[], copy: string[]) =>
     jsonFetch<ActionList>(`/api/projects/${projectId}/actions/file`, send("PUT", { thread_id: threadId, version, actions, copy })),
   read: (runId: string) => jsonFetch<{ run: ActionRun }>(`/api/action-runs/${runId}`),
@@ -130,7 +138,7 @@ export const openAddress = (url: string) => tell("nb-open-address", url);
 /** Runs it and shows its output. One the owner hasn't agreed to is shown to them first. */
 export async function runAction(projectId: string, threadId: string | null, action: ProjectAction) {
   if (!action.agreed) return openActions({ projectId, threadId, action: action.id });
-  const { run } = await projectActions.run(projectId, threadId, action.id);
+  const { run } = await projectActions.run(projectId, threadId, action.id, action.run);
   startedHere.add(run.id);
   showOutput(run);
 }
@@ -155,7 +163,7 @@ export function describeRun(run: ActionRun): string {
     case "failed":
       return `Failed with code ${run.exit_code ?? "unknown"}${when}`;
     case "stopped":
-      return `Stopped${when}`;
+      return run.interrupted ? "Interrupted" : `Stopped${when}`;
     case "skipped":
       return "Skipped";
   }

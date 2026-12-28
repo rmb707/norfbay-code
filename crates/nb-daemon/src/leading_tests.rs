@@ -194,6 +194,10 @@ async fn a_question_of_a_thread_can_be_answered_where_its_leader_is() {
         app.until("the leader is through", |a| !a.state.is_busy(&a.thread_id)).await;
         crate::leading::changed(&app.state, &page);
         app.nobody_is_asked(1).await;
+        // Given to what an earlier reply asked at its end, and late: it is not for this question.
+        let late = json!({ "answer": "Light", "reply_id": "an_earlier_one" });
+        assert_eq!(app.post(&format!("/api/threads/{page}/input"), late).await.0, StatusCode::CONFLICT);
+        assert_eq!(app.listed(&page).await["asks"]["request_id"], listed["asks"]["request_id"]);
         let reply = json!({ "answer": "Dark", "request_id": listed["asks"]["request_id"] });
         assert_eq!(app.post(&format!("/api/threads/{page}/input"), reply).await.0, StatusCode::OK);
     };
@@ -252,6 +256,25 @@ async fn a_thread_is_not_done_while_the_message_of_its_own_one_is_on_the_way() {
     crate::leading::pass_on(&app.state, vec![shop.clone()]).await;
     app.until_asked(3).await;
     assert!(app.prompt(2).contains("[@Cart]") && !app.prompt(2).contains("[@Shop]"), "{}", app.prompt(2));
+}
+
+#[tokio::test]
+async fn a_thread_is_not_done_while_its_next_message_goes_out() {
+    let app = app().await;
+    let page = app.opens("The page").await;
+    app.asks_for(&page, "[From [@T](nb-thread://t)]: Build it").await;
+    app.until_asked(1).await;
+    app.model.say("Finished.");
+    app.until("it is through", |a| !a.state.is_busy(&page) && a.state.sending_queues.read().unwrap().is_empty()).await;
+    // A message that came as the reply ended is sent once the files are saved.
+    let sending = crate::api::SendingQueue::of(&app.state, &page);
+    app.state.store.enqueue_thought(&app.project_id, &page, "And the footer").unwrap();
+    app.leads();
+    app.nobody_is_asked(1).await;
+    // It could not go out, so nothing is left to wait for.
+    drop(sending);
+    app.until_asked(2).await;
+    assert!(app.prompt(1).contains("[@The page]") && app.prompt(1).contains("Finished."), "{}", app.prompt(1));
 }
 
 #[tokio::test]
@@ -318,6 +341,20 @@ async fn a_thread_that_an_update_stopped_is_not_done() {
     app.post(&format!("/api/threads/{page}/stop"), json!({})).await;
     app.until("its leader hears what became of it", |a| !told(a).is_empty()).await;
     assert!(told(&app)[0].contains("The person stopped me"), "{:?}", told(&app));
+}
+
+#[tokio::test]
+async fn nobody_is_told_that_a_thread_is_done_while_an_update_closes_the_app() {
+    let _file = PENDING_UPDATE.lock().await;
+    let app = app().await;
+    app.leads();
+    let page = app.opens("The page").await;
+    app.asks_for(&page, "Build the page").await;
+    app.until_asked(1).await;
+    app.state.snapshot_and_pause_for_update("9.9.9");
+    app.nobody_is_asked(1).await;
+    assert!(!app.said().iter().any(|text| text.contains("[@The page]")), "{:?}", app.said());
+    let _ = std::fs::remove_file(crate::orchestrator::pending_update_resume_path());
 }
 
 #[tokio::test]
@@ -824,7 +861,7 @@ async fn one_message_reaches_the_threads_a_leader_has_and_no_others() {
 }
 
 /// What was sent to the open pages since the last look: `turn_complete` rings, `turn_waits` doesn't.
-fn rings(events: &mut tokio::sync::broadcast::Receiver<Value>, thread: &str) -> Vec<String> {
+fn rings(events: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>, thread: &str) -> Vec<String> {
     let ends = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| event["thread_id"] == thread);
     ends.filter_map(|event| event["event"]["type"].as_str().map(String::from)).filter(|kind| kind.starts_with("turn_")).collect()
 }

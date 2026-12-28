@@ -65,7 +65,7 @@ pub enum Command {
 }
 
 pub fn command(message: &str) -> Option<Command> {
-    let rest = message.trim_start().strip_prefix("/goal")?;
+    let rest = crate::references::without_shown(message).0.trim_start().strip_prefix("/goal")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -101,7 +101,8 @@ pub fn words_for_agent(message: &str) -> String {
             "Work towards this goal until it is met:\n\n{text}\n\nAfter each of your replies the goal is checked against \
              what this conversation shows, and you are sent on while it is not met. So do the work now, run the real \
              commands and leave what they print as evidence. Ask only when the person alone can bring it further. If \
-             the goal can't be reached, say why."
+             the goal can't be reached, say why.{}",
+            crate::references::without_shown(message).1
         ),
         _ => message.into(),
     }

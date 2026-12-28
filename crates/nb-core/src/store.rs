@@ -1,16 +1,17 @@
 use crate::backup::{self, Recovery};
-use crate::blobs::Blobs;
+use crate::blobs::{Ahead, Blobs, Prepared};
 use crate::domain::*;
 use crate::organize::{BY_PERSON, ThreadPlace};
 use crate::outside::Sandbox;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Stored in the file as `user_version`. An app refuses a file with a higher number than its own, so
 /// raise it only when older versions would damage what this one writes: after a failed update the
@@ -18,7 +19,251 @@ use std::time::Duration;
 const SCHEMA_VERSION: i64 = 1;
 
 /// How long to wait for another program that uses the file.
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounded warm pool of `SQLITE_OPEN_READ_ONLY` connections on WAL-mode file databases,
+/// sized by host RAM so an 8 GB M1 stays under ~16 MiB total SQLite cache while larger hosts
+/// scale up cleanly to 16 parallel readers.
+fn host_ram_gb() -> u64 {
+    crate::all_memory().map(|b| (b >> 30).max(4)).unwrap_or(16)
+}
+
+fn read_pool_profile() -> (usize, usize, i64, i64) {
+    // (max_conns, prewarm, cache_size_kib_neg, mmap_bytes)
+    let ram = host_ram_gb();
+    if ram <= 12 {
+        (8, 2, -1_000, 16_777_216)
+    } else if ram <= 24 {
+        (12, 3, -1_500, 33_554_432)
+    } else {
+        (16, 4, -2_000, 67_108_864)
+    }
+}
+
+fn writer_cache_profile() -> (i64, i64) {
+    // (cache_size_kib_neg, mmap_bytes)
+    let ram = host_ram_gb();
+    if ram <= 12 {
+        (-8_192, 33_554_432)
+    } else if ram <= 24 {
+        (-16_384, 67_108_864)
+    } else {
+        (-32_768, 134_217_728)
+    }
+}
+
+thread_local! {
+    /// Optional thread-local pinned read connection scoped by `Store::with_pinned_read`,
+    /// eliminating 15+ mutex checkouts on multi-query endpoints like `thread_state_api`.
+    static PINNED_READ_CONN: std::cell::RefCell<Option<(PathBuf, Connection)>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ReadPoolState {
+    idle: Vec<Connection>,
+    opened: usize,
+}
+
+pub(crate) struct ReadPool {
+    path: PathBuf,
+    max_conns: AtomicUsize,
+    cache_size_kib_neg: i64,
+    mmap_bytes: i64,
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
+}
+
+impl ReadPool {
+    fn new(path: PathBuf) -> Self {
+        let (max_conns, prewarm, cache_size_kib_neg, mmap_bytes) = read_pool_profile();
+        let pool = Self {
+            path,
+            max_conns: AtomicUsize::new(max_conns),
+            cache_size_kib_neg,
+            mmap_bytes,
+            state: Mutex::new(ReadPoolState { idle: Vec::with_capacity(max_conns), opened: 0 }),
+            available: Condvar::new(),
+        };
+        let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..prewarm {
+            if let Ok(conn) = pool.open_conn() {
+                st.idle.push(conn);
+                st.opened += 1;
+            }
+        }
+        drop(st);
+        pool
+    }
+
+    fn set_max_conns(&self, max: usize) {
+        let max = max.max(1);
+        self.max_conns.store(max, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.idle.len() > max {
+            st.idle.pop();
+            st.opened = st.opened.saturating_sub(1);
+        }
+        self.available.notify_all();
+    }
+
+    fn open_conn(&self) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "cache_size", self.cache_size_kib_neg)?;
+        conn.pragma_update(None, "mmap_size", self.mmap_bytes)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        Ok(conn)
+    }
+
+    fn checkout(&self) -> rusqlite::Result<Connection> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(conn) = st.idle.pop() {
+                return Ok(conn);
+            }
+            if st.opened < self.max_conns.load(Ordering::Acquire) {
+                st.opened += 1;
+                drop(st);
+                match self.open_conn() {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => {
+                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.opened = st.opened.saturating_sub(1);
+                        self.available.notify_one();
+                        return Err(e);
+                    }
+                }
+            }
+            st = self.available.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn checkin(&self, conn: Connection) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if conn.is_autocommit() && st.idle.len() < self.max_conns.load(Ordering::Acquire) {
+            st.idle.push(conn);
+        } else {
+            st.opened = st.opened.saturating_sub(1);
+        }
+        self.available.notify_one();
+    }
+
+    fn clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let dropped = st.idle.len();
+        st.idle.clear();
+        st.opened = st.opened.saturating_sub(dropped);
+        self.available.notify_all();
+    }
+}
+
+/// Guard around the single SQLite writer connection that automatically bumps `data_version` on drop
+/// so every read cache in `nb-daemon` invalidates with zero risk of missing a mutation path.
+pub(crate) struct WriteGuard<'a> {
+    guard: MutexGuard<'a, Connection>,
+    data_version: &'a AtomicU64,
+}
+
+impl Deref for WriteGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl DerefMut for WriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.guard
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.data_version.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) enum ReadGuard<'a> {
+    Pinned { pool: &'a ReadPool, conn: Option<Connection> },
+    Pooled { pool: &'a ReadPool, conn: Option<Connection> },
+    Shared(MutexGuard<'a, Connection>),
+}
+
+impl Deref for ReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Pinned { conn, .. } | Self::Pooled { conn, .. } => conn.as_ref().expect("pooled connection present"),
+            Self::Shared(guard) => guard,
+        }
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        match self {
+            Self::Pinned { pool, conn } => {
+                if let Some(conn) = conn.take() {
+                    let returned = PINNED_READ_CONN.try_with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some((pool.path.clone(), conn));
+                            None
+                        } else {
+                            Some(conn)
+                        }
+                    });
+                    match returned {
+                        Ok(None) => {}
+                        Ok(Some(conn)) => pool.checkin(conn),
+                        Err(_) => {}
+                    }
+                }
+            }
+            Self::Pooled { pool, conn } => {
+                if let Some(conn) = conn.take() {
+                    pool.checkin(conn);
+                }
+            }
+            Self::Shared(_) => {}
+        }
+    }
+}
+
+/// Short-TTL cache for project root filesystem mtime probes used in `list_workspace_tree`.
+const ROOT_TOUCH_TTL: Duration = Duration::from_secs(10);
+static ROOT_TOUCH_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Option<DateTime<Utc>>)>>> = LazyLock::new(Mutex::default);
+
+fn cached_root_mtime(workspace_root: &str) -> Option<DateTime<Utc>> {
+    {
+        let cache = ROOT_TOUCH_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, dt)) = cache.get(workspace_root)
+            && at.elapsed() < ROOT_TOUCH_TTL
+        {
+            return *dt;
+        }
+    }
+    let root_path = Path::new(workspace_root);
+    let mut latest: Option<DateTime<Utc>> = None;
+    for probe in [root_path.join(".git/index"), root_path.join(".git/logs/HEAD"), root_path.to_path_buf()] {
+        if let Ok(meta) = std::fs::metadata(&probe)
+            && let Ok(mod_t) = meta.modified()
+        {
+            let dt: DateTime<Utc> = mod_t.into();
+            if latest.is_none_or(|prev| dt > prev) {
+                latest = Some(dt);
+            }
+        }
+    }
+    let mut cache = ROOT_TOUCH_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= 512 {
+        cache.retain(|_, (at, _)| at.elapsed() < ROOT_TOUCH_TTL);
+    }
+    cache.insert(workspace_root.to_string(), (Instant::now(), latest));
+    latest
+}
 
 /// Columns added after a table first shipped: table, column, definition.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -158,12 +403,341 @@ pub(crate) fn note_copy_branch(conn: &Connection, root: Option<&str>, branch: Op
     Ok(())
 }
 
-/// Deep persistence module backed by SQLite WAL + FTS5.
-/// All queries are indexed and bounded; unlike T3's multi-GB event store,
-/// NB Code keeps active state lean and archives epochs to the training lake.
+/// Bounded group-commit writer for high-frequency async SQLite mutations (`CreateLane`,
+/// `FinishLane`, `AppendTimeline`, `SendQueuedThoughts`).
+/// Drains up to 64 concurrently waiting writes into ONE `BEGIN IMMEDIATE ... COMMIT` WAL
+/// transaction with zero artificial delay, falling back to per-op replay only on error so
+/// every caller receives exact individual semantics and full crash durability.
+const BATCH_MAX_OPS: usize = 64;
+const BLOB_INLINE_THRESHOLD: usize = 16 * 1024;
+
+enum BatchWriteOp {
+    CreateLane {
+        lane: Box<SubagentLane>,
+        prompt_item: Box<TimelineItem>,
+        saved: Prepared,
+        gates_json: String,
+        receipt_json: Option<String>,
+        is_auto: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    FinishLane {
+        lane_id: String,
+        status: String,
+        activity_detail: Option<String>,
+        gates_json: String,
+        receipt_json: String,
+        now: String,
+        items: Vec<(TimelineItem, Prepared)>,
+        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+    },
+    AppendTimeline {
+        items: Vec<(TimelineItem, Prepared)>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    SendQueuedThoughts {
+        ids: Vec<String>,
+        message: Box<TimelineItem>,
+        saved: Prepared,
+        running_turn: Option<(String, String)>,
+        clear_retry_id: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+    },
+}
+
+enum BatchOutcome {
+    Unit,
+    Bool(bool),
+}
+
+struct BatchWriterInner {
+    tx: Option<std::sync::mpsc::Sender<BatchWriteOp>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+struct BatchWriter {
+    conn: Arc<Mutex<Connection>>,
+    data_version: Arc<AtomicU64>,
+    inner: Mutex<Option<BatchWriterInner>>,
+}
+
+impl BatchWriter {
+    fn new(conn: Arc<Mutex<Connection>>, data_version: Arc<AtomicU64>) -> Self {
+        Self { conn, data_version, inner: Mutex::new(None) }
+    }
+
+    fn submit(&self, op: BatchWriteOp) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // One that failed must not take everything after it along.
+        if guard.as_ref().and_then(|writer| writer.handle.as_ref()).is_none_or(std::thread::JoinHandle::is_finished) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let conn = self.conn.clone();
+            let data_version = self.data_version.clone();
+            let handle = std::thread::Builder::new()
+                .name("nb-sqlite-commit".into())
+                .spawn(move || run_batch_writer(rx, conn, data_version))
+                .context("failed to spawn sqlite group-commit thread")?;
+            *guard = Some(BatchWriterInner { tx: Some(tx), handle: Some(handle) });
+        }
+        let tx =
+            guard.as_ref().and_then(|inner| inner.tx.as_ref()).ok_or_else(|| anyhow::anyhow!("sqlite group-commit writer is shut down"))?;
+        tx.send(op).map_err(|_| anyhow::anyhow!("sqlite group-commit writer channel closed"))
+    }
+}
+
+impl Drop for BatchWriter {
+    fn drop(&mut self) {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(mut inner) = inner {
+            drop(inner.tx.take());
+            if let Some(handle) = inner.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn lock_writer_conn(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    conn.lock().unwrap_or_else(|poisoned| {
+        let guard = poisoned.into_inner();
+        if !guard.is_autocommit() {
+            let _ = guard.execute_batch("ROLLBACK");
+        }
+        conn.clear_poison();
+        guard
+    })
+}
+
+fn run_batch_writer(rx: std::sync::mpsc::Receiver<BatchWriteOp>, conn: Arc<Mutex<Connection>>, data_version: Arc<AtomicU64>) {
+    let mut batch: Vec<BatchWriteOp> = Vec::with_capacity(BATCH_MAX_OPS);
+    while let Ok(first) = rx.recv() {
+        batch.clear();
+        batch.push(first);
+        while batch.len() < BATCH_MAX_OPS {
+            match rx.try_recv() {
+                Ok(op) => batch.push(op),
+                Err(_) => break,
+            }
+        }
+        execute_batch(&conn, &data_version, &mut batch);
+    }
+}
+
+fn apply_create_lane_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    lane: &SubagentLane,
+    prompt_item: &TimelineItem,
+    saved: &Prepared,
+    gates_json: &str,
+    receipt_json: Option<&str>,
+    is_auto: bool,
+) -> Result<()> {
+    let [folder, branch, own_folder, own_branch] = lane.copy_columns();
+    insert_timeline_prepared(tx, prompt_item, saved)?;
+    tx.prepare_cached(
+        "INSERT INTO subagent_lanes
+         (id, project_id, parent_epoch_id, parent_thread_id, parent_lane_id, depth,
+          agent_role, title, prompt, provider_id, model, effort, worktree_path, branch,
+          status, activity_detail, gates_json, receipt_json, created_at, updated_at, crew_id, start_commit, start_tree,
+          own_folder, own_branch, by_agent, auto_route)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+          ?26, ?27)",
+    )?
+    .execute(params![
+        lane.id,
+        lane.project_id,
+        lane.parent_epoch_id,
+        lane.parent_thread_id,
+        lane.parent_lane_id,
+        lane.depth as i64,
+        lane.agent_role.as_str(),
+        lane.title,
+        lane.prompt,
+        lane.provider_id,
+        lane.model,
+        lane.effort,
+        folder,
+        branch,
+        lane.status,
+        lane.activity_detail,
+        gates_json,
+        receipt_json,
+        lane.created_at.to_rfc3339(),
+        lane.updated_at.to_rfc3339(),
+        lane.crew_id,
+        lane.start_commit,
+        lane.start_tree,
+        own_folder,
+        own_branch,
+        lane.by_agent,
+        is_auto,
+    ])?;
+    Ok(())
+}
+
+fn apply_finish_lane_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    lane_id: &str,
+    status: &str,
+    activity_detail: Option<&str>,
+    gates_json: &str,
+    receipt_json: &str,
+    now: &str,
+    items: &[(TimelineItem, Prepared)],
+) -> Result<bool> {
+    let changed = tx
+        .prepare_cached(
+            "UPDATE subagent_lanes
+             SET status = ?1,
+                 activity_detail = ?2,
+                 gates_json = ?3,
+                 receipt_json = ?4,
+                 updated_at = ?5
+             WHERE id = ?6 AND status != 'cancelled'",
+        )?
+        .execute(params![status, activity_detail, gates_json, receipt_json, now, lane_id])?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let _ = tx.prepare_cached("DELETE FROM retries WHERE id = ?1")?.execute(params![lane_id]);
+    let _ = tx.prepare_cached("DELETE FROM team_leases WHERE lane_id = ?1 AND is_local = 1")?.execute(params![lane_id]);
+    if !matches!(status, "running" | "queued" | "awaiting_approval") {
+        crate::swarm::free_caller(tx, lane_id)?;
+    }
+    for (item, saved) in items {
+        insert_timeline_prepared(tx, item, saved)?;
+    }
+    Ok(true)
+}
+
+fn apply_batch_op(tx: &mut rusqlite::Transaction<'_>, op: &BatchWriteOp) -> Result<BatchOutcome> {
+    match op {
+        BatchWriteOp::CreateLane { lane, prompt_item, saved, gates_json, receipt_json, is_auto, .. } => {
+            apply_create_lane_in_tx(tx, lane, prompt_item, saved, gates_json, receipt_json.as_deref(), *is_auto)?;
+            Ok(BatchOutcome::Unit)
+        }
+        BatchWriteOp::FinishLane { lane_id, status, activity_detail, gates_json, receipt_json, now, items, .. } => {
+            let ok = apply_finish_lane_in_tx(tx, lane_id, status, activity_detail.as_deref(), gates_json, receipt_json, now, items)?;
+            Ok(BatchOutcome::Bool(ok))
+        }
+        BatchWriteOp::AppendTimeline { items, .. } => {
+            for (item, saved) in items {
+                insert_timeline_prepared(tx, item, saved)?;
+            }
+            Ok(BatchOutcome::Unit)
+        }
+        BatchWriteOp::SendQueuedThoughts { ids, message, saved, running_turn, clear_retry_id, .. } => {
+            if !ids.is_empty() {
+                let sp = tx.savepoint()?;
+                for id in ids {
+                    let taken = sp
+                        .prepare_cached("UPDATE thought_queue SET status = 'absorbed' WHERE id = ?1 AND status = 'queued'")?
+                        .execute(params![id])?;
+                    if taken == 0 {
+                        // Dropping `sp` rolls back any earlier absorbed rows cleanly without aborting the batch.
+                        return Ok(BatchOutcome::Bool(false));
+                    }
+                }
+                if let Some((tid, snap)) = running_turn {
+                    sp.prepare_cached(
+                        "INSERT INTO running_turns (thread_id, snapshot_json) VALUES (?1, ?2)
+                         ON CONFLICT(thread_id) DO UPDATE SET snapshot_json = excluded.snapshot_json",
+                    )?
+                    .execute(params![tid, snap])?;
+                }
+                insert_timeline_prepared(&sp, message, saved)?;
+                if let Some(retry_tid) = clear_retry_id {
+                    let _ = sp.prepare_cached("DELETE FROM retries WHERE id = ?1")?.execute(params![retry_tid]);
+                }
+                sp.commit()?;
+            } else {
+                if let Some((tid, snap)) = running_turn {
+                    tx.prepare_cached(
+                        "INSERT INTO running_turns (thread_id, snapshot_json) VALUES (?1, ?2)
+                         ON CONFLICT(thread_id) DO UPDATE SET snapshot_json = excluded.snapshot_json",
+                    )?
+                    .execute(params![tid, snap])?;
+                }
+                insert_timeline_prepared(tx, message, saved)?;
+                if let Some(retry_tid) = clear_retry_id {
+                    let _ = tx.prepare_cached("DELETE FROM retries WHERE id = ?1")?.execute(params![retry_tid]);
+                }
+            }
+            Ok(BatchOutcome::Bool(true))
+        }
+    }
+}
+
+fn deliver_outcome(op: BatchWriteOp, outcome: Result<BatchOutcome>) {
+    match op {
+        BatchWriteOp::CreateLane { reply, .. } | BatchWriteOp::AppendTimeline { reply, .. } => {
+            let _ = reply.send(outcome.map(|_| ()));
+        }
+        BatchWriteOp::FinishLane { reply, .. } | BatchWriteOp::SendQueuedThoughts { reply, .. } => {
+            let _ = reply.send(outcome.map(|o| matches!(o, BatchOutcome::Bool(true))));
+        }
+    }
+}
+
+fn execute_batch(conn: &Mutex<Connection>, data_version: &AtomicU64, batch: &mut Vec<BatchWriteOp>) {
+    let mut guard = lock_writer_conn(conn);
+    let fast_result: Result<Vec<BatchOutcome>> = (|| {
+        let mut tx = guard.transaction()?;
+        let mut outcomes = Vec::with_capacity(batch.len());
+        for op in batch.iter() {
+            outcomes.push(apply_batch_op(&mut tx, op)?);
+        }
+        tx.commit()?;
+        Ok(outcomes)
+    })();
+
+    if let Ok(outcomes) = fast_result {
+        drop(guard);
+        data_version.fetch_add(1, Ordering::Release);
+        for (op, outcome) in batch.drain(..).zip(outcomes) {
+            deliver_outcome(op, Ok(outcome));
+        }
+        return;
+    }
+
+    // Rare error path: replay each op in its own transaction so healthy ops still commit cleanly
+    // and only the failing op receives its exact error.
+    let mut results = Vec::with_capacity(batch.len());
+    for op in batch.iter() {
+        let res = (|| -> Result<BatchOutcome> {
+            let mut tx = guard.transaction()?;
+            let out = apply_batch_op(&mut tx, op)?;
+            tx.commit()?;
+            Ok(out)
+        })();
+        results.push(res);
+    }
+    drop(guard);
+    data_version.fetch_add(1, Ordering::Release);
+    for (op, res) in batch.drain(..).zip(results) {
+        deliver_outcome(op, res);
+    }
+}
+
+/// Deep persistence module backed by SQLite WAL + FTS5 with a warm read-only connection pool.
+/// All queries are indexed and bounded; concurrent readers never block on the writer mutex.
+/// NOTE: Drop order is critical: `batch_writer` MUST be declared first (joins its writer thread),
+/// then `read_pool` (closes all read-only WAL handles), then `conn` last (allows SQLite to
+/// cleanly checkpoint and remove `-wal`/`-shm`).
 #[derive(Clone)]
 pub struct Store {
+    batch_writer: Arc<BatchWriter>,
+    read_pool: Option<Arc<ReadPool>>,
     conn: Arc<Mutex<Connection>>,
+    data_version: Arc<AtomicU64>,
+    activity_version: Arc<AtomicU64>,
+    /// The version of the data it was counted in, and the count.
+    running_lanes_cache: Arc<Mutex<(u64, usize)>>,
+    swarm_presence_cache: Arc<Mutex<(u64, HashMap<String, bool>)>>,
+    live_lane_activity: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    pub(crate) pending_usage: Arc<Mutex<Vec<(crate::usage_log::Used, DateTime<Utc>)>>>,
+    /// Held by whoever saves what waits there.
+    pub(crate) flushing_usage: Arc<Mutex<()>>,
     pub(crate) indexing: Arc<AtomicBool>,
     /// How often a rewrite of the search index was asked for.
     pub(crate) rewrites: Arc<AtomicU64>,
@@ -204,17 +778,33 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         // On macOS a plain fsync stays in the drive's cache, so a power cut could damage the file.
         conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
+        // Writer page cache & mmap sized to host RAM; 64 MiB WAL auto-checkpoint prevents mid-burst stalls
+        // while preserving fullfsync durability.
+        let (writer_cache, writer_mmap) = writer_cache_profile();
+        conn.pragma_update(None, "cache_size", writer_cache)?;
+        conn.pragma_update(None, "mmap_size", writer_mmap)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "wal_autocheckpoint", 16_384)?;
         // A large import would otherwise leave its write-ahead log at full size for good.
         conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
         let store = Self::with(conn).with_context(|| format!("could not prepare the database at {}", path.display()))?;
+        let store = Self { blobs: Blobs::next_to(path), read_pool: Some(Arc::new(ReadPool::new(path.to_path_buf()))), ..store };
         store.remember_outside_copies(Some(path))?;
         crate::outside::allowed_before(&store.connection())?;
         store.tell_who_is_sandboxed()?;
-        Ok(Self { blobs: Blobs::next_to(path), ..store })
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         Self::with(Connection::open_in_memory()?)
+    }
+
+    /// Caps the read-only WAL connection pool to `max_conns` (at least 1). Used in tests to prove
+    /// `with_pinned_read` and multi-query routes never deadlock by checking out a second connection.
+    pub fn set_read_pool_cap(&self, max_conns: usize) {
+        if let Some(pool) = &self.read_pool {
+            pool.set_max_conns(max_conns);
+        }
     }
 
     pub(crate) fn with(mut conn: Connection) -> Result<Self> {
@@ -225,8 +815,20 @@ impl Store {
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Self::migrate(&mut conn)?;
         let indexing = crate::search::is_unfinished(&conn)?;
+        let conn = Arc::new(Mutex::new(conn));
+        let data_version = Arc::new(AtomicU64::new(1));
+        let batch_writer = Arc::new(BatchWriter::new(conn.clone(), data_version.clone()));
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            batch_writer,
+            read_pool: None,
+            conn,
+            data_version,
+            activity_version: Arc::new(AtomicU64::new(1)),
+            running_lanes_cache: Arc::default(),
+            swarm_presence_cache: Arc::default(),
+            live_lane_activity: Arc::default(),
+            pending_usage: Arc::default(),
+            flushing_usage: Arc::default(),
             indexing: Arc::new(AtomicBool::new(indexing)),
             rewrites: Arc::default(),
             rewriting: Arc::default(),
@@ -236,7 +838,119 @@ impl Store {
         })
     }
 
-    pub(crate) fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+    /// Monotonic version counter bumped automatically after every SQLite write.
+    pub fn data_version(&self) -> u64 {
+        self.data_version.load(Ordering::Acquire)
+    }
+
+    /// Monotonic version counter bumped on transient in-memory lane activity updates (separate from
+    /// `data_version` so streaming subagent labels never falsely invalidate SQLite read caches).
+    pub fn activity_version(&self) -> u64 {
+        self.activity_version.load(Ordering::Acquire)
+    }
+
+    /// Updates a running lane's transient activity text in RAM without issuing a SQLite WAL write
+    /// or invalidating SQLite read caches.
+    pub fn set_live_lane_activity(&self, lane_id: &str, detail: impl Into<String>) {
+        self.live_lane_activity.write().unwrap_or_else(|e| e.into_inner()).insert(lane_id.to_string(), detail.into());
+        self.activity_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Clears a lane's transient RAM activity text once it finishes or pauses.
+    pub fn clear_live_lane_activity(&self, lane_id: &str) {
+        if self.live_lane_activity.write().unwrap_or_else(|e| e.into_inner()).remove(lane_id).is_some() {
+            self.activity_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Fast cached check for whether a project has any active swarm notes, claims, tasks, or landed items.
+    /// Lets 2,000 subagents on quiet projects skip FTS5 `swarm_brief` queries completely.
+    pub fn has_swarm_entries(&self, project_id: &str) -> bool {
+        let ver = self.data_version();
+        {
+            let guard = self.swarm_presence_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.0 == ver
+                && let Some(&present) = guard.1.get(project_id)
+            {
+                return present;
+            }
+        }
+        let present = {
+            let conn = self.read_conn();
+            let exists = |sql: &str| -> bool {
+                conn.prepare_cached(sql).and_then(|mut s| s.query_row(params![project_id], |r| r.get::<_, bool>(0))).unwrap_or(true)
+            };
+            exists("SELECT EXISTS(SELECT 1 FROM swarm_announce WHERE project_id = ?1 LIMIT 1)")
+                || exists("SELECT EXISTS(SELECT 1 FROM swarm_claims WHERE project_id = ?1 LIMIT 1)")
+                || exists("SELECT EXISTS(SELECT 1 FROM swarm_notes WHERE project_id = ?1 LIMIT 1)")
+                || exists("SELECT EXISTS(SELECT 1 FROM swarm_subtasks WHERE project_id = ?1 LIMIT 1)")
+                || exists("SELECT EXISTS(SELECT 1 FROM swarm_landed WHERE project_id = ?1 LIMIT 1)")
+        };
+        let mut guard = self.swarm_presence_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.0 != ver {
+            guard.0 = ver;
+            guard.1.clear();
+        }
+        guard.1.insert(project_id.to_string(), present);
+        present
+    }
+
+    /// Executes `f` while pinning ONE pooled read-only connection on the current thread so multi-query
+    /// handlers (`thread_state_api`, lane startup) perform 1 pool checkout instead of 16.
+    pub fn with_pinned_read<T>(&self, f: impl FnOnce() -> T) -> T {
+        let Some(pool) = &self.read_pool else {
+            return f();
+        };
+        let already_pinned =
+            PINNED_READ_CONN.try_with(|cell| cell.borrow().as_ref().is_some_and(|(p, _)| *p == pool.path)).unwrap_or(false);
+        if already_pinned {
+            return f();
+        }
+        let Ok(conn) = pool.checkout() else {
+            return f();
+        };
+        let prev = PINNED_READ_CONN.with(|cell| cell.borrow_mut().replace((pool.path.clone(), conn)));
+        struct PinRelease<'a> {
+            pool: &'a ReadPool,
+            prev: Option<(PathBuf, Connection)>,
+        }
+        impl Drop for PinRelease<'_> {
+            fn drop(&mut self) {
+                let _ = PINNED_READ_CONN.try_with(|cell| {
+                    let cur = std::mem::replace(&mut *cell.borrow_mut(), self.prev.take());
+                    if let Some((_, conn)) = cur {
+                        self.pool.checkin(conn);
+                    }
+                });
+            }
+        }
+        let _guard = PinRelease { pool, prev };
+        f()
+    }
+
+    fn overlay_lane(&self, lane: &mut SubagentLane) {
+        if lane.status == "running"
+            && let Some(detail) = self.live_lane_activity.read().unwrap_or_else(|e| e.into_inner()).get(&lane.id)
+        {
+            lane.activity_detail = Some(detail.clone());
+        }
+    }
+
+    fn overlay_lanes(&self, lanes: &mut [SubagentLane]) {
+        let live = self.live_lane_activity.read().unwrap_or_else(|e| e.into_inner());
+        if live.is_empty() {
+            return;
+        }
+        for lane in lanes {
+            if lane.status == "running"
+                && let Some(detail) = live.get(&lane.id)
+            {
+                lane.activity_detail = Some(detail.clone());
+            }
+        }
+    }
+
+    fn raw_connection(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|poisoned| {
             // One request that crashed must not keep every later one from the chats. What it had only half
             // written is taken back.
@@ -247,6 +961,38 @@ impl Store {
             self.conn.clear_poison();
             conn
         })
+    }
+
+    pub(crate) fn connection(&self) -> WriteGuard<'_> {
+        WriteGuard { guard: self.raw_connection(), data_version: &self.data_version }
+    }
+
+    /// Borrows a warm read-only WAL connection (no writer mutex contention); reuses a thread-local
+    /// pinned connection inside `with_pinned_read`, and falls back to the primary connection for `:memory:`.
+    pub(crate) fn read_conn(&self) -> ReadGuard<'_> {
+        if let Some(pool) = &self.read_pool {
+            let pinned = PINNED_READ_CONN
+                .try_with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.as_ref().is_some_and(|(p, _)| *p == pool.path) { slot.take().map(|(_, conn)| conn) } else { None }
+                })
+                .ok()
+                .flatten();
+            if let Some(conn) = pinned {
+                return ReadGuard::Pinned { pool, conn: Some(conn) };
+            }
+            if let Ok(conn) = pool.checkout() {
+                return ReadGuard::Pooled { pool, conn: Some(conn) };
+            }
+        }
+        ReadGuard::Shared(self.raw_connection())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_read_pool(&self) {
+        if let Some(pool) = &self.read_pool {
+            pool.clear();
+        }
     }
 
     /// Brings a file of any earlier version up to date, completely or not at all.
@@ -559,10 +1305,20 @@ impl Store {
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_lanes_parent_lane ON subagent_lanes(parent_lane_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_lanes_parent_thread ON subagent_lanes(parent_thread_id, created_at DESC);
              CREATE INDEX IF NOT EXISTS idx_lanes_crew ON subagent_lanes(crew_id, created_at) WHERE crew_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_lanes_running ON subagent_lanes(status) WHERE status IN ('running', 'queued');
+             CREATE INDEX IF NOT EXISTS idx_lanes_active_thread ON subagent_lanes(status, parent_thread_id, project_id) WHERE status IN ('running', 'queued', 'awaiting_approval');
+             CREATE INDEX IF NOT EXISTS idx_threads_led_by ON threads(led_by) WHERE led_by IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_approvals_digest ON approvals(call_digest, status);
-             CREATE INDEX IF NOT EXISTS idx_timeline_thread ON timeline_items(thread_id, created_at);",
+             CREATE INDEX IF NOT EXISTS idx_approvals_thread ON approvals(thread_id, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_checkpoints_msg ON turn_checkpoints(timeline_item_id);
+             CREATE INDEX IF NOT EXISTS idx_swarm_claims_caller ON swarm_claims(caller);
+             CREATE INDEX IF NOT EXISTS idx_swarm_subtasks_caller ON swarm_subtasks(status, caller);
+             CREATE INDEX IF NOT EXISTS idx_team_leases_expires ON team_leases(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_timeline_thread ON timeline_items(thread_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_timeline_thread_order ON timeline_items(thread_id, lane_id, created_at DESC);",
         )?;
         conn.execute_batch(&crate::search::schema())?;
         crate::usage_log::prepare(&conn)?;
@@ -702,13 +1458,40 @@ impl Store {
         self.projects_where(false)
     }
 
+    /// Lightweight list of active projects plus their checkout paths (2 KB instead of 350 KB `workspace_tree`).
+    pub fn list_projects_with_checkouts(&self) -> Result<Vec<(Project, Vec<String>)>> {
+        let conn = self.read_conn();
+        let mut p_stmt = conn.prepare_cached(
+            "SELECT id, title, workspace_root, default_provider, default_model, default_effort,
+                    autonomy_policy, master_enabled, pinned, group_name, obsidian_note,
+                    sweep_interval_secs, imported_from_t3, active_epoch_id, created_at, updated_at, profile_id, icon_path,
+                    sandbox_mode, sandbox_ports
+             FROM projects WHERE COALESCE(archived, 0) = 0
+             ORDER BY pinned DESC, master_enabled DESC, updated_at DESC",
+        )?;
+        let projects: Vec<Project> = p_stmt.query_map([], map_project)?.collect::<rusqlite::Result<_>>()?;
+        let mut chk_stmt = conn.prepare_cached("SELECT project_id, workspace_root FROM project_checkouts")?;
+        let mut roots_by_project: HashMap<String, Vec<String>> = HashMap::new();
+        for row in chk_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (pid, root) = row?;
+            roots_by_project.entry(pid).or_default().push(root);
+        }
+        Ok(projects
+            .into_iter()
+            .map(|p| {
+                let roots = roots_by_project.remove(&p.id).unwrap_or_default();
+                (p, roots)
+            })
+            .collect())
+    }
+
     pub fn list_hidden_projects(&self) -> Result<Vec<Project>> {
         self.projects_where(true)
     }
 
     fn projects_where(&self, archived: bool) -> Result<Vec<Project>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, title, workspace_root, default_provider, default_model, default_effort,
                     autonomy_policy, master_enabled, pinned, group_name, obsidian_note,
                     sweep_interval_secs, imported_from_t3, active_epoch_id, created_at, updated_at, profile_id, icon_path,
@@ -851,8 +1634,8 @@ impl Store {
     }
 
     pub fn list_all_project_checkouts(&self) -> Result<Vec<crate::organizer::ProjectCheckout>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, host, workspace_root, role, git_remote, branch, dirty_files, last_commit_ago, last_seen_at
              FROM project_checkouts ORDER BY project_id, host",
         )?;
@@ -1089,16 +1872,15 @@ impl Store {
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
-        let conn = self.connection();
-        conn.query_row(
+        let conn = self.read_conn();
+        conn.prepare_cached(
             "SELECT id, title, workspace_root, default_provider, default_model, default_effort,
                     autonomy_policy, master_enabled, pinned, group_name, obsidian_note,
                     sweep_interval_secs, imported_from_t3, active_epoch_id, created_at, updated_at, profile_id, icon_path,
                     sandbox_mode, sandbox_ports
              FROM projects WHERE id = ?1",
-            params![id],
-            map_project,
-        )
+        )?
+        .query_row(params![id], map_project)
         .optional()
         .map_err(Into::into)
     }
@@ -1399,31 +2181,56 @@ impl Store {
         if items.is_empty() {
             return Ok(0);
         }
+        let prepared: Vec<Prepared> = items.iter().map(|item| self.blobs.prepare(item)).collect();
         let mut conn = self.connection();
         let tx = conn.transaction()?;
         let mut inserted = 0usize;
-        for item in items {
-            inserted += usize::from(add_message(&tx, item, &self.blobs)?);
+        for (item, saved) in items.iter().zip(&prepared) {
+            inserted += usize::from(add_message_prepared(&tx, item, saved)?);
         }
         tx.commit()?;
         Ok(inserted)
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<Thread>> {
-        let conn = self.connection();
-        conn.query_row(&format!("{} WHERE id = ?1", select_threads()), params![thread_id], map_thread).optional().map_err(Into::into)
+        let conn = self.read_conn();
+        conn.prepare_cached(&format!("{} WHERE id = ?1", select_threads()))?
+            .query_row(params![thread_id], map_thread)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Bulk-fetches threads by ID on a single pooled read connection (eliminates N+1 loops in live activity).
+    pub fn get_threads_by_ids(&self, ids: &[String]) -> Result<Vec<Thread>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_conn();
+        let mut out = Vec::with_capacity(ids.len());
+        // Chunk by 500 to stay safely below SQLite's variable limit.
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!("{} WHERE id IN ({placeholders})", select_threads());
+            let mut stmt = conn.prepare(&sql)?;
+            let params: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            for row in stmt.query_map(params.as_slice(), map_thread)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// The provider and model of the thread that was used last.
     pub fn latest_thread_route(&self) -> Result<Option<(String, String)>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         Ok(conn
-            .query_row("SELECT provider_id, model FROM threads ORDER BY updated_at DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached("SELECT provider_id, model FROM threads ORDER BY updated_at DESC LIMIT 1")?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?)
     }
 
     pub fn list_threads(&self, project_id: &str, include_archived: bool) -> Result<Vec<Thread>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let shown = if include_archived { "" } else { "AND status != 'archived'" };
         let mut stmt = conn.prepare_cached(&format!(
             "{} WHERE project_id = ?1 {shown}
@@ -1438,6 +2245,22 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// The threads of all projects that are still in the list, the one that changed last first, each with the name of
+    /// its project.
+    pub fn list_recent_threads(&self, limit: usize) -> Result<Vec<(Thread, String)>> {
+        let conn = self.connection();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT recent.*, projects.title AS project_title
+             FROM ({}) AS recent JOIN projects ON projects.id = recent.project_id
+             WHERE recent.status != 'archived' AND COALESCE(projects.archived, 0) = 0
+             ORDER BY recent.updated_at DESC LIMIT ?1",
+            select_threads()
+        ))?;
+        let threads =
+            stmt.query_map([limit as i64], |r| Ok((map_thread(r)?, r.get("project_title")?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(threads)
     }
 
     pub fn update_thread(
@@ -1470,49 +2293,120 @@ impl Store {
             params![title, status, provider_id, model, effort, target_host, Utc::now().to_rfc3339(), thread_id],
         )?;
         if status == Some("archived") {
-            crate::swarm::free_what_nobody_uses(&conn)?;
+            crate::swarm::free_caller(&conn, thread_id)?;
         }
         drop(conn);
         self.get_thread(thread_id)
     }
 
     /// Returns the full `Projects > Threads > Subagent Lanes` sidebar tree with live status hooks.
+    /// Executes 5 bulk queries on one pooled read connection (zero writer contention, zero N+1).
     pub fn list_workspace_tree(&self) -> Result<Vec<ProjectTreeNode>> {
-        let projects = self.list_projects()?;
-        let all_checkouts = self.list_all_project_checkouts().unwrap_or_default();
-        let mut slug_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for p in &projects {
-            let slug = crate::organizer::clean_project_title(&p.title).to_lowercase();
-            *slug_counts.entry(slug).or_insert(0) += 1;
-        }
-        // Helpers sit under the chat that asked for them, even when they work in another project.
-        let mut lanes_by_chat: std::collections::HashMap<String, Vec<SubagentLane>> = Default::default();
-        let mut unasked_lanes: std::collections::HashMap<String, Vec<SubagentLane>> = Default::default();
-        for project in &projects {
-            for mut lane in self.list_lanes(&project.id)? {
-                // Long texts that are read where the agent itself is shown.
-                lane.prompt.clear();
-                lane.receipt = None;
+        let (projects, all_checkouts, mut threads_by_project, findings_by_project, mut lanes_by_chat, mut unasked_lanes) = {
+            let conn = self.read_conn();
+
+            let mut p_stmt = conn.prepare_cached(
+                "SELECT id, title, workspace_root, default_provider, default_model, default_effort,
+                        autonomy_policy, master_enabled, pinned, group_name, obsidian_note,
+                        sweep_interval_secs, imported_from_t3, active_epoch_id, created_at, updated_at, profile_id, icon_path,
+                        sandbox_mode, sandbox_ports
+                 FROM projects WHERE COALESCE(archived, 0) = 0
+                 ORDER BY pinned DESC, master_enabled DESC, updated_at DESC",
+            )?;
+            let projects: Vec<Project> = p_stmt.query_map([], map_project)?.collect::<rusqlite::Result<_>>()?;
+
+            let mut chk_stmt = conn.prepare_cached(
+                "SELECT id, project_id, host, workspace_root, role, git_remote, branch, dirty_files, last_commit_ago, last_seen_at
+                 FROM project_checkouts ORDER BY project_id, host",
+            )?;
+            let mut checkouts_by_project: HashMap<String, Vec<crate::organizer::ProjectCheckout>> = HashMap::new();
+            for row in chk_stmt.query_map([], |r| {
+                Ok(crate::organizer::ProjectCheckout {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    host: r.get(2)?,
+                    workspace_root: r.get(3)?,
+                    role: r.get(4)?,
+                    git_remote: r.get(5)?,
+                    branch: r.get(6)?,
+                    dirty_files: r.get::<_, i64>(7).unwrap_or(0) as usize,
+                    last_commit_ago: r.get(8)?,
+                    last_seen_at: r.get(9)?,
+                })
+            })? {
+                let checkout = row?;
+                checkouts_by_project.entry(checkout.project_id.clone()).or_default().push(checkout);
+            }
+
+            let mut t_stmt = conn.prepare_cached(&format!(
+                "{} WHERE status != 'archived'
+                 ORDER BY CASE WHEN kind = 'master' THEN 0 ELSE 1 END,
+                          CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+                          updated_at DESC",
+                select_threads()
+            ))?;
+            let mut threads_by_project: HashMap<String, Vec<Thread>> = HashMap::with_capacity(projects.len());
+            for row in t_stmt.query_map([], map_thread)? {
+                let thread = row?;
+                threads_by_project.entry(thread.project_id.clone()).or_default().push(thread);
+            }
+
+            let mut f_stmt = conn.prepare_cached("SELECT project_id, COUNT(*) FROM findings WHERE status = 'open' GROUP BY project_id")?;
+            let mut findings_by_project: HashMap<String, usize> = HashMap::new();
+            for row in f_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (pid, cnt) = row?;
+                findings_by_project.insert(pid, cnt.max(0) as usize);
+            }
+
+            // Fetch ALL active lanes (no silent 120-row truncation at 2,000 subagents!) plus up to 60 recent
+            // completed lanes per project, skipping heavy prompt & receipt_json payloads that tree clears anyway.
+            let mut l_stmt = conn.prepare_cached(
+                "SELECT id, project_id, parent_epoch_id, parent_thread_id, agent_role, title, '', provider_id, model,
+                        effort, COALESCE(own_folder, worktree_path), COALESCE(own_branch, branch), status, activity_detail,
+                        gates_json, NULL, created_at, updated_at, parent_lane_id, COALESCE(depth, 0), crew_id, start_commit,
+                        start_tree, by_agent
+                 FROM (
+                     SELECT *, ROW_NUMBER() OVER (
+                         PARTITION BY project_id
+                         ORDER BY CASE WHEN status IN ('running', 'queued', 'awaiting_approval') THEN 0 ELSE 1 END, created_at DESC
+                     ) AS rn
+                     FROM subagent_lanes
+                 )
+                 WHERE status IN ('running', 'queued', 'awaiting_approval') OR rn <= 60
+                 ORDER BY created_at DESC",
+            )?;
+            let mut lanes_by_chat: HashMap<String, Vec<SubagentLane>> = HashMap::new();
+            let mut unasked_lanes: HashMap<String, Vec<SubagentLane>> = HashMap::new();
+            let live_activity = self.live_lane_activity.read().unwrap_or_else(|e| e.into_inner());
+            for row in l_stmt.query_map([], lane_from_row)? {
+                let mut lane = row?;
+                if lane.status == "running"
+                    && let Some(detail) = live_activity.get(&lane.id)
+                {
+                    lane.activity_detail = Some(detail.clone());
+                }
                 match &lane.parent_thread_id {
                     Some(chat) => lanes_by_chat.entry(chat.clone()).or_default().push(lane),
                     None => unasked_lanes.entry(lane.project_id.clone()).or_default().push(lane),
                 }
             }
+            (projects, checkouts_by_project, threads_by_project, findings_by_project, lanes_by_chat, unasked_lanes)
+        };
+
+        let mut slug_counts: HashMap<String, usize> = HashMap::with_capacity(projects.len());
+        for p in &projects {
+            let slug = crate::organizer::clean_project_title(&p.title).to_lowercase();
+            *slug_counts.entry(slug).or_insert(0) += 1;
         }
+
         let mut nodes = Vec::with_capacity(projects.len());
         for project in projects {
-            let checkouts: Vec<crate::organizer::ProjectCheckout> =
-                all_checkouts.iter().filter(|c| c.project_id == project.id).cloned().collect();
+            let checkouts = all_checkouts.get(&project.id).cloned().unwrap_or_default();
             let slug = crate::organizer::clean_project_title(&project.title).to_lowercase();
             let dup_count = slug_counts.get(&slug).copied().unwrap_or(1).saturating_sub(1);
             let (is_sprawl, _) = crate::organizer::is_sprawl_or_worktree_path(&project.workspace_root);
-            let raw_threads = self.list_threads(&project.id, false)?;
-            let conn = self.connection();
-            let open_findings: i64 =
-                conn.query_row("SELECT COUNT(*) FROM findings WHERE project_id = ?1 AND status = 'open'", params![project.id], |r| {
-                    r.get(0)
-                })?;
-            drop(conn);
+            let raw_threads = threads_by_project.remove(&project.id).unwrap_or_default();
+            let open_findings = findings_by_project.get(&project.id).copied().unwrap_or(0);
 
             let master_id = raw_threads.iter().find(|t| t.kind == ThreadKind::Master).map(|t| t.id.clone());
 
@@ -1554,23 +2448,16 @@ impl Store {
             let running_lanes = lanes().filter(|l| l.status == "running" || l.status == "queued").count();
             let mut last_touched =
                 threads.iter().map(|t| t.thread.updated_at).chain(lanes().map(|l| l.updated_at)).fold(project.updated_at, Ord::max);
-            // Fast microsecond check of actual filesystem / git activity on disk
-            let root_path = std::path::Path::new(&project.workspace_root);
-            for probe in [root_path.join(".git/index"), root_path.join(".git/logs/HEAD"), root_path.to_path_buf()] {
-                if let Ok(meta) = std::fs::metadata(&probe)
-                    && let Ok(mod_t) = meta.modified()
-                {
-                    let dt: DateTime<Utc> = mod_t.into();
-                    if dt > last_touched {
-                        last_touched = dt;
-                    }
-                }
+            if let Some(dt) = cached_root_mtime(&project.workspace_root)
+                && dt > last_touched
+            {
+                last_touched = dt;
             }
 
             nodes.push(ProjectTreeNode {
                 project,
                 threads,
-                open_findings: open_findings.max(0) as usize,
+                open_findings,
                 running_lanes,
                 active_threads: 0,
                 checkouts,
@@ -1652,6 +2539,20 @@ impl Store {
 
     /// Git asks for it before it starts a program that a project names.
     fn tell_who_is_sandboxed(&self) -> Result<()> {
+        // Fast path: when nothing is currently registered as sandboxed and no project or thread uses
+        // an active sandbox mode, avoid the full 3-way UNION + 2N queries + disk canonicalize sweep.
+        if !crate::outside::has_active_sandboxes() {
+            let conn = self.read_conn();
+            let any_active: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE sandbox_mode IS NOT NULL AND sandbox_mode <> 'off' LIMIT 1)
+                 OR EXISTS(SELECT 1 FROM threads WHERE sandbox_mode IS NOT NULL AND sandbox_mode <> 'off' LIMIT 1)",
+                )?
+                .query_row([], |r| r.get(0))?;
+            if !any_active {
+                return Ok(());
+            }
+        }
         let mut folders = BTreeMap::new();
         for (id, folder, mode) in self.sandboxes()? {
             let (_, strictest) = folders.entry(folder).or_insert((id, mode));
@@ -1659,9 +2560,9 @@ impl Store {
         }
         let mut all = Vec::new();
         {
-            let conn = self.connection();
-            let mut ports = conn.prepare("SELECT sandbox_ports FROM projects WHERE id = ?1")?;
-            let mut copies = conn.prepare(
+            let conn = self.read_conn();
+            let mut ports = conn.prepare_cached("SELECT sandbox_ports FROM projects WHERE id = ?1")?;
+            let mut copies = conn.prepare_cached(
                 "SELECT worktree_path FROM threads WHERE project_id = ?1 AND worktree_path IS NOT NULL
                  UNION SELECT worktree_path FROM subagent_lanes WHERE project_id = ?1 AND worktree_path IS NOT NULL",
             )?;
@@ -1677,6 +2578,22 @@ impl Store {
     }
 
     pub fn get_active_epoch(&self, project_id: &str) -> Result<Epoch> {
+        // Read-first fast path on pooled read connection so reads never acquire the writer lock or bump data_version.
+        {
+            let rconn = self.read_conn();
+            let existing: Option<Epoch> = rconn
+                .prepare_cached(
+                    "SELECT id, project_id, epoch_number, status, token_estimate, prefix_hash,
+                            summary_card, created_at, compacted_at
+                     FROM epochs WHERE project_id = ?1 AND status = 'active'
+                     ORDER BY epoch_number DESC LIMIT 1",
+                )?
+                .query_row(params![project_id], map_epoch)
+                .optional()?;
+            if let Some(ep) = existing {
+                return Ok(ep);
+            }
+        }
         let conn = self.connection();
         let existing: Option<Epoch> = conn
             .query_row(
@@ -1719,8 +2636,8 @@ impl Store {
     }
 
     pub fn list_epochs(&self, project_id: &str) -> Result<Vec<Epoch>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, epoch_number, status, token_estimate, prefix_hash,
                     summary_card, created_at, compacted_at
              FROM epochs WHERE project_id = ?1 ORDER BY epoch_number DESC",
@@ -1797,14 +2714,78 @@ impl Store {
     }
 
     /// Saves messages that belong together, all of them or none.
+    /// Pre-writes any >=16 KB blobs to disk BEFORE acquiring the SQLite writer lock so `fsync`
+    /// never blocks other writers or transactions.
     pub fn append_together(&self, items: &[TimelineItem]) -> Result<()> {
+        self.append_with(items, |_| Ok(()))
+    }
+
+    /// Saves the first part of a running turn together with a copy of what is left of it, so a crash finds each word once.
+    pub fn append_part(&self, items: &[TimelineItem], thread_id: &str, rest_json: &str) -> Result<()> {
+        self.append_with(items, |tx| crate::turns::copy_running_turn(tx, thread_id, rest_json))
+    }
+
+    pub(crate) fn append_with(&self, items: &[TimelineItem], also: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        let prepared: Vec<Prepared> = items.iter().map(|item| self.blobs.prepare(item)).collect();
         let mut conn = self.connection();
         let tx = conn.transaction()?;
-        for item in items {
-            insert_timeline(&tx, item, &self.blobs)?;
+        for (item, saved) in items.iter().zip(&prepared) {
+            insert_timeline_prepared(&tx, item, saved)?;
         }
+        also(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    async fn prepare_items_async(&self, items: Vec<TimelineItem>) -> Result<Vec<(TimelineItem, Prepared)>> {
+        let needs_io = items.iter().any(|i| i.content.len() >= BLOB_INLINE_THRESHOLD || i.metadata_json.len() >= BLOB_INLINE_THRESHOLD);
+        let blobs = self.blobs.clone();
+        let prepare = move || {
+            let with_saved = |item| {
+                let saved = blobs.prepare(&item);
+                (item, saved)
+            };
+            items.into_iter().map(with_saved).collect()
+        };
+        if !needs_io {
+            return Ok(prepare());
+        }
+        tokio::task::spawn_blocking(prepare).await.context("blob preparation task cancelled")
+    }
+
+    /// Async group-committed version of `append_together`: coalesces concurrent replies into a
+    /// single WAL transaction without spawning a blocking thread per call.
+    pub async fn append_together_async(&self, items: Vec<TimelineItem>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let prepared = self.prepare_items_async(items).await?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.batch_writer.submit(BatchWriteOp::AppendTimeline { items: prepared, reply })?;
+        rx.await.context("sqlite group-commit writer dropped reply")?
+    }
+
+    /// Async group-committed turn start: absorbs queued thoughts, writes the initial `running_turns`
+    /// snapshot, appends the user message, and optionally clears a pending retry in ONE atomic WAL commit.
+    pub async fn send_queued_thoughts_async(
+        &self,
+        ids: Vec<String>,
+        message: TimelineItem,
+        running_turn: Option<(String, String)>,
+        clear_retry_id: Option<String>,
+    ) -> Result<bool> {
+        let mut prepared = self.prepare_items_async(vec![message]).await?;
+        let (message, saved) = prepared.pop().expect("single prepared item");
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.batch_writer.submit(BatchWriteOp::SendQueuedThoughts {
+            ids,
+            message: Box::new(message),
+            saved,
+            running_turn,
+            clear_retry_id,
+            reply,
+        })?;
+        rx.await.context("sqlite group-commit writer dropped reply")?
     }
 
     pub fn list_thread_timeline(&self, thread_id: &str, limit: usize) -> Result<Vec<TimelineItem>> {
@@ -1851,11 +2832,10 @@ impl Store {
         Ok(())
     }
 
-    /// Reads a file on a connection of its own, so nobody waits for something that goes through all messages.
+    /// Reads a file on a pooled read-only connection, so nobody waits for something that goes through all messages.
     /// Everything `read` finds is from one moment, whatever is saved meanwhile.
     pub(crate) fn read_aside<T>(&self, read: impl Fn(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        let Some(file) = self.file() else { return Ok(read(&self.connection())?) };
-        let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = self.read_conn();
         let moment = conn.unchecked_transaction()?;
         Ok(read(&moment)?)
     }
@@ -1872,14 +2852,23 @@ impl Store {
     }
 
     fn query_timeline(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<TimelineItem>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, project_id, epoch_id, thread_id, lane_id, role, content, metadata_json,
-                    tokens_in, tokens_out, cached_tokens, provider_id, model, node, latency_ms, created_at
-             FROM timeline_items WHERE {filter}"
-        ))?;
-        let rows = stmt.query_map(args, |r| map_timeline(r, &self.blobs))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut items = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT id, project_id, epoch_id, thread_id, lane_id, role, content, metadata_json,
+                        tokens_in, tokens_out, cached_tokens, provider_id, model, node, latency_ms, created_at
+                 FROM timeline_items WHERE {filter}"
+            ))?;
+            let rows = stmt.query_map(args, map_timeline_raw)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        // Resolve external blob files AFTER releasing the SQLite read connection.
+        for item in &mut items {
+            let (content, metadata_json) = self.blobs.message(std::mem::take(&mut item.content), std::mem::take(&mut item.metadata_json));
+            item.content = content;
+            item.metadata_json = metadata_json;
+        }
+        Ok(items)
     }
 
     /// Up to `limit` rows older than `before_id`, oldest first.
@@ -1904,7 +2893,7 @@ impl Store {
 
     /// How many rows of a thread come after a message.
     pub fn count_after_message(&self, thread_id: &str, message_id: &str) -> Result<i64> {
-        Ok(self.connection().query_row(
+        Ok(self.read_conn().query_row(
             &format!(
                 "SELECT COUNT(*) FROM timeline_items WHERE thread_id = ?1 AND role IN ('user', 'assistant')
                  AND ({PLACE}) > (SELECT {PLACE} FROM timeline_items WHERE id = ?2)"
@@ -1929,7 +2918,7 @@ impl Store {
     /// What a message that NB Code wrote is called, such as `update_resume`.
     pub fn message_kind(&self, item_id: &str) -> Result<Option<String>> {
         let sql = "SELECT json_extract(metadata_json, '$.kind') FROM timeline_items WHERE id = ?1 AND json_valid(metadata_json)";
-        Ok(self.connection().query_row(sql, [item_id], |r| r.get(0)).optional()?.flatten())
+        Ok(self.read_conn().prepare_cached(sql)?.query_row([item_id], |r| r.get(0)).optional()?.flatten())
     }
 
     /// Replaces the given fields in what is saved about a message.
@@ -1942,7 +2931,8 @@ impl Store {
             .query_row("SELECT json_patch(?1, ?2) WHERE json_valid(?1)", params![details, changes.to_string()], |r| r.get(0))
             .optional()?;
         if let Some(changed) = changed {
-            let changed = self.blobs.put_details(&changed);
+            let mut files = Ahead::default();
+            let changed = self.blobs.put_details(&changed, &mut files);
             conn.execute("UPDATE timeline_items SET metadata_json = ?1 WHERE id = ?2", params![changed, item_id])?;
         }
         Ok(())
@@ -1955,13 +2945,14 @@ impl Store {
 
     /// The same without what was there before, such as the messages that a branch took along.
     pub fn thread_usage_since(&self, thread_id: &str, since: DateTime<Utc>) -> Result<(i64, i64, i64, i64)> {
-        Ok(self.connection().query_row(
-            "SELECT COALESCE(SUM(role = 'assistant'), 0), COALESCE(SUM(tokens_in), 0),
+        Ok(self
+            .read_conn()
+            .prepare_cached(
+                "SELECT COALESCE(SUM(role = 'assistant'), 0), COALESCE(SUM(tokens_in), 0),
                     COALESCE(SUM(tokens_out), 0), COALESCE(SUM(cached_tokens), 0)
              FROM timeline_items WHERE thread_id = ?1 AND lane_id IS NULL AND created_at >= ?2",
-            params![thread_id, since.to_rfc3339()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?)
+            )?
+            .query_row(params![thread_id, since.to_rfc3339()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?)
     }
 
     /// Forgets the provider's own session so the next turn starts from NB Code's history.
@@ -2026,8 +3017,8 @@ impl Store {
     }
 
     pub fn list_findings(&self, project_id: &str) -> Result<Vec<Finding>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, source, severity, title, detail, suggested_role, suggested_prompt, status, lane_id, created_at
              FROM findings WHERE project_id = ?1 ORDER BY created_at DESC LIMIT 100",
         )?;
@@ -2107,10 +3098,131 @@ impl Store {
             ],
         )?;
         drop(conn);
-        self.tell_who_is_sandboxed()
+        if lane.worktree_path.is_some() || crate::outside::has_active_sandboxes() {
+            self.tell_who_is_sandboxed()?;
+        }
+        Ok(())
+    }
+
+    /// Atomic single-transaction lane spawn: persists initial prompt timeline item, lane row, and
+    /// `auto_route` flag in ONE WAL commit instead of 3 separate commits (3x fewer write locks at 2,000 lanes).
+    pub fn create_lane_with_prompt_and_route(&self, lane: &SubagentLane, prompt_item: &TimelineItem, is_auto: bool) -> Result<()> {
+        let saved = self.blobs.prepare(prompt_item);
+        let gates_json = serde_json::to_string(&lane.gates)?;
+        let receipt_json = lane.receipt.as_ref().map(serde_json::to_string).transpose()?;
+        {
+            let mut conn = self.connection();
+            let tx = conn.transaction()?;
+            apply_create_lane_in_tx(&tx, lane, prompt_item, &saved, &gates_json, receipt_json.as_deref(), is_auto)?;
+            tx.commit()?;
+        }
+        if lane.worktree_path.is_some() || crate::outside::has_active_sandboxes() {
+            self.tell_who_is_sandboxed()?;
+        }
+        Ok(())
+    }
+
+    /// Async group-committed lane spawn: coalesces bursts of up to 64 concurrent subagent spawns
+    /// into a single SQLite WAL commit without spawning a blocking thread per lane.
+    pub async fn create_lane_with_prompt_and_route_async(
+        &self,
+        lane: SubagentLane,
+        prompt_item: TimelineItem,
+        is_auto: bool,
+    ) -> Result<()> {
+        let has_worktree = lane.worktree_path.is_some();
+        let gates_json = serde_json::to_string(&lane.gates)?;
+        let receipt_json = lane.receipt.as_ref().map(serde_json::to_string).transpose()?;
+        let mut prepared = self.prepare_items_async(vec![prompt_item]).await?;
+        let (prompt_item, saved) = prepared.pop().expect("single prompt item");
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.batch_writer.submit(BatchWriteOp::CreateLane {
+            lane: Box::new(lane),
+            prompt_item: Box::new(prompt_item),
+            saved,
+            gates_json,
+            receipt_json,
+            is_auto,
+            reply,
+        })?;
+        rx.await.context("sqlite group-commit writer dropped reply")??;
+        if has_worktree || crate::outside::has_active_sandboxes() {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || store.tell_who_is_sandboxed()).await.context("sandbox refresh cancelled")??;
+        }
+        Ok(())
+    }
+
+    /// Atomic single-transaction lane completion: updates lane status/activity/gates/receipt, clears retry
+    /// and local team leases, releases swarm claims, and appends all completion timeline items (reasoning,
+    /// assistant, parent receipt) in ONE WAL commit instead of 7 separate commits.
+    /// Returns `false` if the lane had already been cancelled before finishing.
+    pub fn finish_lane_atomic(
+        &self,
+        lane_id: &str,
+        status: &str,
+        activity_detail: Option<&str>,
+        gates: &[AcceptanceGate],
+        receipt: &LaneReceipt,
+        items: &[TimelineItem],
+    ) -> Result<bool> {
+        let prepared: Vec<(TimelineItem, Prepared)> = items.iter().map(|item| (item.clone(), self.blobs.prepare(item))).collect();
+        let now = Utc::now().to_rfc3339();
+        let gates_json = serde_json::to_string(gates)?;
+        let receipt_json = serde_json::to_string(receipt)?;
+        let ok = {
+            let mut conn = self.connection();
+            let tx = conn.transaction()?;
+            let ok = apply_finish_lane_in_tx(&tx, lane_id, status, activity_detail, &gates_json, &receipt_json, &now, &prepared)?;
+            tx.commit()?;
+            ok
+        };
+        if status != "running" {
+            self.clear_live_lane_activity(lane_id);
+        }
+        Ok(ok)
+    }
+
+    /// Async group-committed lane completion: coalesces up to 64 concurrent subagent completions
+    /// into ONE WAL commit without spawning a blocking thread per lane.
+    pub async fn finish_lane_atomic_async(
+        &self,
+        lane_id: String,
+        status: String,
+        activity_detail: Option<String>,
+        gates: Vec<AcceptanceGate>,
+        receipt: LaneReceipt,
+        items: Vec<TimelineItem>,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let gates_json = serde_json::to_string(&gates)?;
+        let receipt_json = serde_json::to_string(&receipt)?;
+        let prepared = self.prepare_items_async(items).await?;
+        let clear_after = status != "running";
+        let lane_id_clear = lane_id.clone();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.batch_writer.submit(BatchWriteOp::FinishLane {
+            lane_id,
+            status,
+            activity_detail,
+            gates_json,
+            receipt_json,
+            now,
+            items: prepared,
+            reply,
+        })?;
+        let ok = rx.await.context("sqlite group-commit writer dropped reply")??;
+        if clear_after {
+            self.clear_live_lane_activity(&lane_id_clear);
+        }
+        Ok(ok)
     }
 
     pub fn update_lane_activity(&self, lane_id: &str, detail: Option<&str>) -> Result<()> {
+        match detail {
+            Some(d) => self.set_live_lane_activity(lane_id, d),
+            None => self.clear_live_lane_activity(lane_id),
+        }
         let conn = self.connection();
         conn.execute(
             "UPDATE subagent_lanes SET activity_detail = ?1, updated_at = ?2 WHERE id = ?3",
@@ -2130,8 +3242,8 @@ impl Store {
     }
 
     /// The same at the end of a reply. False when somebody stopped the helper while that was saved: it stays stopped.
-    pub fn end_lane(&self, lane_id: &str, status: &str, gates: &[AcceptanceGate], receipt: &LaneReceipt) -> Result<bool> {
-        self.change_lane_state(lane_id, status, Some(gates), Some(receipt), true)
+    pub fn end_lane(&self, lane_id: &str, status: &str, gates: Option<&[AcceptanceGate]>, receipt: &LaneReceipt) -> Result<bool> {
+        self.change_lane_state(lane_id, status, gates, Some(receipt), true)
     }
 
     fn change_lane_state(
@@ -2142,6 +3254,9 @@ impl Store {
         receipt: Option<&LaneReceipt>,
         unless_stopped: bool,
     ) -> Result<bool> {
+        if status != "running" {
+            self.clear_live_lane_activity(lane_id);
+        }
         let conn = self.connection();
         let now = Utc::now().to_rfc3339();
         let gates_json = gates.map(serde_json::to_string).transpose()?;
@@ -2156,21 +3271,85 @@ impl Store {
              WHERE id = ?5 AND NOT (?6 AND status = 'cancelled')",
             params![status, gates_json, receipt_json, now, lane_id, unless_stopped],
         )?;
-        crate::swarm::free_what_nobody_uses(&conn)?;
+        if !matches!(status, "running" | "queued" | "awaiting_approval") {
+            crate::swarm::free_caller(&conn, lane_id)?;
+        }
         Ok(changed > 0)
     }
 
     /// Without those that wait for another try: they do so while NB Code is closed too.
+    /// Cached by `data_version` so `/api/health` polls perform 0 SQLite queries when state is unchanged.
     pub fn count_running_lanes(&self) -> usize {
-        let conn = self.connection();
+        let ver = self.data_version();
+        let kept = || self.running_lanes_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let (counted_at, count) = *kept();
+        if counted_at == ver {
+            return count;
+        }
+        let conn = self.read_conn();
         let sql = "SELECT COUNT(*) FROM subagent_lanes
                    WHERE status IN ('running', 'queued') AND id NOT IN (SELECT id FROM retries WHERE at_ms IS NOT NULL)";
-        conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as usize
+        let cnt = conn.prepare_cached(sql).and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0))).unwrap_or(0).max(0) as usize;
+        let mut kept = kept();
+        if kept.0 < ver {
+            *kept = (ver, cnt);
+        }
+        cnt
+    }
+
+    /// Single indexed query returning all active/queued/awaiting_approval lanes across ALL projects (replaces N-project loops).
+    pub fn list_active_lanes_all(&self) -> Result<Vec<SubagentLane>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {LANE_COLUMNS}
+             FROM subagent_lanes
+             WHERE status IN ('running', 'queued', 'awaiting_approval')
+             ORDER BY created_at DESC"
+        ))?;
+        let mut lanes: Vec<SubagentLane> = stmt.query_map([], lane_from_row)?.collect::<rusqlite::Result<_>>()?;
+        self.overlay_lanes(&mut lanes);
+        Ok(lanes)
+    }
+
+    /// Lightweight snapshot of every active (`running`/`queued`) lane in a project for atomic
+    /// admission & duplicate enforcement inside `spawn_lane`.
+    pub fn active_lanes_for_admission(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<(String, Option<String>, Option<String>, Option<String>, String)>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, parent_thread_id, parent_lane_id, crew_id, title
+             FROM subagent_lanes
+             WHERE project_id = ?1 AND status IN ('running', 'queued')",
+        )?;
+        let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Bulk-loads specific subagent lanes by ID on a pooled read connection (for event-driven `wait_subagents`).
+    pub fn get_lanes_by_ids(&self, ids: &[String]) -> Result<Vec<SubagentLane>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_conn();
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT {LANE_COLUMNS} FROM subagent_lanes WHERE id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), lane_from_row)?;
+            while let Some(lane) = rows.next().transpose()? {
+                out.push(lane);
+            }
+        }
+        self.overlay_lanes(&mut out);
+        Ok(out)
     }
 
     /// The threads with a helper at work.
     pub fn threads_with_live_lanes(&self) -> Result<Vec<String>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut found = conn.prepare_cached(
             "SELECT DISTINCT parent_thread_id FROM subagent_lanes WHERE status IN ('running', 'queued') AND parent_thread_id IS NOT NULL",
         )?;
@@ -2179,74 +3358,97 @@ impl Store {
     }
 
     pub fn list_lanes(&self, project_id: &str) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(&format!(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {LANE_COLUMNS}
-             FROM subagent_lanes WHERE project_id = ?1 ORDER BY created_at DESC LIMIT 120"
+             FROM subagent_lanes WHERE project_id = ?1
+             ORDER BY CASE WHEN status IN ('running', 'queued', 'awaiting_approval') THEN 0 ELSE 1 END, created_at DESC LIMIT 200"
         ))?;
         let rows = stmt.query_map(params![project_id], lane_from_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
+        self.overlay_lanes(&mut out);
         Ok(out)
     }
 
     /// The project's helpers, plus any this chat started in other projects.
+    /// Uses two indexed queries merged in Rust instead of an unindexed `UNION` sort.
     pub fn list_lanes_for_thread(&self, project_id: &str, thread_id: &str) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(&format!(
+        let conn = self.read_conn();
+        let mut by_proj = conn.prepare_cached(&format!(
             "SELECT {LANE_COLUMNS}
-             FROM subagent_lanes WHERE project_id = ?1 OR parent_thread_id = ?2
-             ORDER BY created_at DESC LIMIT 120"
+             FROM subagent_lanes WHERE project_id = ?1
+             ORDER BY CASE WHEN status IN ('running', 'queued', 'awaiting_approval') THEN 0 ELSE 1 END, created_at DESC LIMIT 200"
         ))?;
-        let lanes = stmt.query_map(params![project_id, thread_id], lane_from_row)?.collect::<rusqlite::Result<_>>()?;
+        let mut lanes: Vec<SubagentLane> = by_proj.query_map(params![project_id], lane_from_row)?.collect::<rusqlite::Result<_>>()?;
+        let mut by_thr = conn.prepare_cached(&format!(
+            "SELECT {LANE_COLUMNS}
+             FROM subagent_lanes WHERE parent_thread_id = ?1 AND project_id != ?2
+             ORDER BY CASE WHEN status IN ('running', 'queued', 'awaiting_approval') THEN 0 ELSE 1 END, created_at DESC LIMIT 200"
+        ))?;
+        let extra: Vec<SubagentLane> = by_thr.query_map(params![thread_id, project_id], lane_from_row)?.collect::<rusqlite::Result<_>>()?;
+        if !extra.is_empty() {
+            lanes.extend(extra);
+            lanes.sort_by(|a, b| {
+                let a_live = matches!(a.status.as_str(), "running" | "queued" | "awaiting_approval");
+                let b_live = matches!(b.status.as_str(), "running" | "queued" | "awaiting_approval");
+                b_live.cmp(&a_live).then_with(|| b.created_at.cmp(&a.created_at))
+            });
+            lanes.truncate(200);
+        }
+        self.overlay_lanes(&mut lanes);
         Ok(lanes)
     }
 
     pub fn list_child_lanes(&self, parent_lane_id: &str) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(&format!(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {LANE_COLUMNS}
-             FROM subagent_lanes WHERE parent_lane_id = ?1 ORDER BY created_at ASC LIMIT 50"
+             FROM subagent_lanes WHERE parent_lane_id = ?1 ORDER BY created_at ASC LIMIT 200"
         ))?;
         let rows = stmt.query_map(params![parent_lane_id], lane_from_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
+        self.overlay_lanes(&mut out);
         Ok(out)
     }
 
     pub fn list_lanes_by_parent_thread(&self, project_id: &str, parent_thread_id: &str) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(&format!(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {LANE_COLUMNS}
              FROM subagent_lanes
-             WHERE project_id = ?1 AND parent_thread_id = ?2 AND parent_lane_id IS NULL
-             ORDER BY created_at DESC LIMIT 60"
+             WHERE parent_thread_id = ?2 AND project_id = ?1 AND parent_lane_id IS NULL
+             ORDER BY CASE WHEN status IN ('running', 'queued', 'awaiting_approval') THEN 0 ELSE 1 END, created_at DESC LIMIT 200"
         ))?;
         let rows = stmt.query_map(params![project_id, parent_thread_id], lane_from_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
+        self.overlay_lanes(&mut out);
         Ok(out)
     }
 
     /// Every helper that works for this thread, in whatever project and however deep. Newest first.
     pub fn lanes_of_thread(&self, thread_id: &str) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
-        let mut found =
-            conn.prepare(&format!("SELECT {LANE_COLUMNS} FROM subagent_lanes WHERE parent_thread_id = ?1 ORDER BY created_at DESC"))?;
-        let lanes = found.query_map([thread_id], lane_from_row)?.collect::<rusqlite::Result<_>>()?;
+        let conn = self.read_conn();
+        let mut found = conn
+            .prepare_cached(&format!("SELECT {LANE_COLUMNS} FROM subagent_lanes WHERE parent_thread_id = ?1 ORDER BY created_at DESC"))?;
+        let mut lanes: Vec<SubagentLane> = found.query_map([thread_id], lane_from_row)?.collect::<rusqlite::Result<_>>()?;
+        self.overlay_lanes(&mut lanes);
         Ok(lanes)
     }
 
     /// What a thread and each of its helpers used: tokens in, tokens out and the price. The thread's own part has no lane.
     pub fn usage_by_lane(&self, thread_id: &str) -> Result<Vec<(Option<String>, i64, i64, f64)>> {
-        let conn = self.connection();
-        let mut found = conn.prepare(
+        let _ = self.flush_usage();
+        let conn = self.read_conn();
+        let mut found = conn.prepare_cached(
             "SELECT lane_id, SUM(tokens_in), SUM(tokens_out), COALESCE(SUM(price_usd), 0.0)
              FROM usage_log WHERE thread_id = ?1 GROUP BY lane_id",
         )?;
@@ -2255,17 +3457,18 @@ impl Store {
     }
 
     pub fn get_lane(&self, lane_id: &str) -> Result<Option<SubagentLane>> {
-        let conn = self.connection();
-        conn.query_row(
-            &format!(
+        let conn = self.read_conn();
+        let mut lane = conn
+            .prepare_cached(&format!(
                 "SELECT {LANE_COLUMNS}
-             FROM subagent_lanes WHERE id = ?1"
-            ),
-            params![lane_id],
-            lane_from_row,
-        )
-        .optional()
-        .map_err(Into::into)
+                 FROM subagent_lanes WHERE id = ?1"
+            ))?
+            .query_row(params![lane_id], lane_from_row)
+            .optional()?;
+        if let Some(ref mut l) = lane {
+            self.overlay_lane(l);
+        }
+        Ok(lane)
     }
 
     /// Notes an action and its state, so that it isn't done twice after a restart.
@@ -2386,20 +3589,19 @@ impl Store {
 
     /// What became of the last request the agent of this thread made itself: whether the person said yes. `None` while it is open.
     pub fn last_answer(&self, thread_id: &str) -> Result<Option<bool>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let status: Option<String> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT status FROM approvals WHERE thread_id = ?1 AND lane_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![thread_id],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![thread_id], |row| row.get(0))
             .optional()?;
         Ok(status.filter(|status| status != "pending").map(|status| status != "denied"))
     }
 
     pub fn list_pending_approvals(&self) -> Result<Vec<ApprovalRequest>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, lane_id, tool_name, canonical_args_json, observation_digest,
                     call_digest, reason, status, created_at, decided_at, thread_id
              FROM approvals WHERE status = 'pending' ORDER BY created_at DESC",
@@ -2469,27 +3671,26 @@ impl Store {
     }
 
     pub fn get_master_board(&self, project_id: &str) -> Result<MasterBoard> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let row = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT project_id, focus, thoughts_json, next_up_json, learned_json, updated_at
                  FROM master_boards WHERE project_id = ?1",
-                params![project_id],
-                |r| {
-                    let t_s: String = r.get(2)?;
-                    let n_s: String = r.get(3)?;
-                    let l_s: String = r.get(4)?;
-                    let u_s: String = r.get(5)?;
-                    Ok(MasterBoard {
-                        project_id: r.get(0)?,
-                        focus: r.get(1)?,
-                        thoughts: serde_json::from_str(&t_s).unwrap_or_default(),
-                        next_up: serde_json::from_str(&n_s).unwrap_or_default(),
-                        learned: serde_json::from_str(&l_s).unwrap_or_default(),
-                        updated_at: parse_dt(&u_s),
-                    })
-                },
-            )
+            )?
+            .query_row(params![project_id], |r| {
+                let t_s: String = r.get(2)?;
+                let n_s: String = r.get(3)?;
+                let l_s: String = r.get(4)?;
+                let u_s: String = r.get(5)?;
+                Ok(MasterBoard {
+                    project_id: r.get(0)?,
+                    focus: r.get(1)?,
+                    thoughts: serde_json::from_str(&t_s).unwrap_or_default(),
+                    next_up: serde_json::from_str(&n_s).unwrap_or_default(),
+                    learned: serde_json::from_str(&l_s).unwrap_or_default(),
+                    updated_at: parse_dt(&u_s),
+                })
+            })
             .optional()?;
         Ok(row.unwrap_or_else(|| MasterBoard {
             project_id: project_id.to_string(),
@@ -2544,8 +3745,8 @@ impl Store {
     }
 
     pub fn list_queued_thoughts(&self, project_id: &str) -> Result<Vec<QueuedThought>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, thread_id, content, status, created_at
              FROM thought_queue WHERE project_id = ?1 AND status = 'queued'
              ORDER BY created_at ASC LIMIT 40",
@@ -2569,8 +3770,8 @@ impl Store {
     }
 
     pub fn list_queued_thoughts_for_thread(&self, project_id: &str, thread_id: &str) -> Result<Vec<QueuedThought>> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, thread_id, content, status, created_at
              FROM thought_queue
              WHERE project_id = ?1 AND thread_id = ?2 AND status = 'queued'
@@ -2738,20 +3939,27 @@ fn conversation_index(lane_id: Option<&str>) -> &'static str {
 }
 
 pub(crate) fn insert_timeline(conn: &Connection, item: &TimelineItem, blobs: &Blobs) -> Result<()> {
-    if !add_message(conn, item, blobs)? {
+    insert_timeline_prepared(conn, item, &blobs.prepare(item))
+}
+
+fn insert_timeline_prepared(conn: &Connection, item: &TimelineItem, saved: &Prepared) -> Result<()> {
+    if !add_message_prepared(conn, item, saved)? {
         bail!("message {} is already saved", item.id);
     }
     let approx_delta = ((item.content.len() as i64) / 4).max(1) + item.tokens_out;
-    conn.execute("UPDATE epochs SET token_estimate = token_estimate + ?1 WHERE id = ?2", params![approx_delta, item.epoch_id])?;
-    conn.execute("UPDATE projects SET updated_at = ?1 WHERE id = ?2", params![item.created_at.to_rfc3339(), item.project_id])?;
+    conn.prepare_cached("UPDATE epochs SET token_estimate = token_estimate + ?1 WHERE id = ?2")?
+        .execute(params![approx_delta, item.epoch_id])?;
+    conn.prepare_cached("UPDATE projects SET updated_at = ?1 WHERE id = ?2")?
+        .execute(params![item.created_at.to_rfc3339(), item.project_id])?;
     if let Some(tid) = &item.thread_id {
-        conn.execute("UPDATE threads SET updated_at = ?1 WHERE id = ?2", params![item.created_at.to_rfc3339(), tid])?;
+        conn.prepare_cached("UPDATE threads SET updated_at = ?1 WHERE id = ?2")?.execute(params![item.created_at.to_rfc3339(), tid])?;
     }
     Ok(())
 }
 
-/// Saves a message together with its words for search. `false` when it was saved before.
-fn add_message(conn: &Connection, item: &TimelineItem, blobs: &Blobs) -> Result<bool> {
+/// Saves a message together with its words for search using pre-encoded blob placeholders.
+/// `false` when it was saved before.
+fn add_message_prepared(conn: &Connection, item: &TimelineItem, saved: &Prepared) -> Result<bool> {
     let index = conversation_index(item.lane_id.as_deref());
     let created_at = item.created_at.to_rfc3339();
     let last_of_this_moment = || -> rusqlite::Result<Option<Option<i64>>> {
@@ -2782,8 +3990,8 @@ fn add_message(conn: &Connection, item: &TimelineItem, blobs: &Blobs) -> Result<
             item.thread_id,
             item.lane_id,
             item.role,
-            blobs.put_text(&item.content),
-            blobs.put_details(&item.metadata_json),
+            saved.content,
+            saved.details,
             item.tokens_in,
             item.tokens_out,
             item.cached_tokens,
@@ -2906,9 +4114,8 @@ fn map_epoch(r: &rusqlite::Row<'_>) -> rusqlite::Result<Epoch> {
     })
 }
 
-fn map_timeline(r: &rusqlite::Row<'_>, blobs: &Blobs) -> rusqlite::Result<TimelineItem> {
+fn map_timeline_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineItem> {
     let c: String = r.get(15)?;
-    let (content, metadata_json) = blobs.message(r.get(6)?, r.get(7)?);
     Ok(TimelineItem {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -2916,8 +4123,8 @@ fn map_timeline(r: &rusqlite::Row<'_>, blobs: &Blobs) -> rusqlite::Result<Timeli
         thread_id: r.get(3)?,
         lane_id: r.get(4)?,
         role: r.get(5)?,
-        content,
-        metadata_json,
+        content: r.get(6)?,
+        metadata_json: r.get(7)?,
         tokens_in: r.get(8)?,
         tokens_out: r.get(9)?,
         cached_tokens: r.get(10)?,
@@ -3413,17 +4620,18 @@ impl Store {
     }
 
     pub fn led_threads(&self, leader: &str) -> Result<Vec<Thread>> {
-        let conn = self.connection();
-        let mut found = conn.prepare(&format!("{} WHERE led_by = ?1 AND status != 'archived' ORDER BY created_at", select_threads()))?;
+        let conn = self.read_conn();
+        let mut found =
+            conn.prepare_cached(&format!("{} WHERE led_by = ?1 AND status != 'archived' ORDER BY created_at", select_threads()))?;
         let threads = found.query_map([leader], map_thread)?.collect::<rusqlite::Result<_>>()?;
         Ok(threads)
     }
 
     /// Every thread that has a leader which is still there.
     pub fn threads_with_a_leader(&self) -> Result<Vec<Thread>> {
-        let conn = self.connection();
-        let one = "WHERE status != 'archived' AND led_by IN (SELECT id FROM threads WHERE status != 'archived')";
-        let mut found = conn.prepare(&format!("{} {one}", select_threads()))?;
+        let conn = self.read_conn();
+        let one = "WHERE status != 'archived' AND led_by IS NOT NULL AND led_by IN (SELECT id FROM threads WHERE status != 'archived')";
+        let mut found = conn.prepare_cached(&format!("{} {one}", select_threads()))?;
         let threads = found.query_map([], map_thread)?.collect::<rusqlite::Result<_>>()?;
         Ok(threads)
     }
@@ -3527,9 +4735,9 @@ impl Store {
     }
 
     pub fn list_checkpoints(&self, thread_id: &str, limit: usize) -> Result<Vec<TurnCheckpoint>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let lim = limit.clamp(1, 200) as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, thread_id, project_id, timeline_item_id, workspace_path,
                     tree_sha, head_sha, branch, dirty_files, label, created_at
              FROM turn_checkpoints
@@ -3562,37 +4770,37 @@ impl Store {
     /// The files as they were right before a message went out.
     pub fn checkpoint_of_message(&self, message_id: &str) -> Result<Option<TurnCheckpoint>> {
         let id: Option<String> = self
-            .connection()
-            .query_row("SELECT id FROM turn_checkpoints WHERE timeline_item_id = ?1", params![message_id], |r| r.get(0))
+            .read_conn()
+            .prepare_cached("SELECT id FROM turn_checkpoints WHERE timeline_item_id = ?1")?
+            .query_row(params![message_id], |r| r.get(0))
             .optional()?;
         id.map_or(Ok(None), |id| self.get_checkpoint(&id))
     }
 
     pub fn get_checkpoint(&self, checkpoint_id: &str) -> Result<Option<TurnCheckpoint>> {
-        let conn = self.connection();
-        conn.query_row(
+        let conn = self.read_conn();
+        conn.prepare_cached(
             "SELECT id, thread_id, project_id, timeline_item_id, workspace_path,
                     tree_sha, head_sha, branch, dirty_files, label, created_at
              FROM turn_checkpoints
              WHERE id = ?1",
-            params![checkpoint_id],
-            |r| {
-                let created: String = r.get(10)?;
-                Ok(TurnCheckpoint {
-                    id: r.get(0)?,
-                    thread_id: r.get(1)?,
-                    project_id: r.get(2)?,
-                    timeline_item_id: r.get(3)?,
-                    workspace_path: r.get(4)?,
-                    tree_sha: r.get(5)?,
-                    head_sha: r.get(6)?,
-                    branch: r.get(7)?,
-                    dirty_files: r.get::<_, i64>(8)?.max(0) as usize,
-                    label: r.get(9)?,
-                    created_at: parse_dt(&created),
-                })
-            },
-        )
+        )?
+        .query_row(params![checkpoint_id], |r| {
+            let created: String = r.get(10)?;
+            Ok(TurnCheckpoint {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                project_id: r.get(2)?,
+                timeline_item_id: r.get(3)?,
+                workspace_path: r.get(4)?,
+                tree_sha: r.get(5)?,
+                head_sha: r.get(6)?,
+                branch: r.get(7)?,
+                dirty_files: r.get::<_, i64>(8)?.max(0) as usize,
+                label: r.get(9)?,
+                created_at: parse_dt(&created),
+            })
+        })
         .optional()
         .map_err(Into::into)
     }
@@ -3658,6 +4866,24 @@ pub(crate) mod tests {
         assert_eq!(store.get_thread(&thread.id).unwrap().unwrap().title, thread.title);
         store.update_thread(&thread.id, Some("later"), None, None, None, None, None).unwrap();
         assert_eq!(store.get_thread(&thread.id).unwrap().unwrap().title, "later");
+    }
+
+    #[test]
+    fn recent_threads_come_from_all_projects_and_name_theirs() {
+        let (store, thread, _) = thread_with(&[]);
+        let project = store.get_project(&thread.project_id).unwrap().unwrap();
+        let other = Project { id: "proj_other".into(), title: "Other".into(), workspace_root: "/tmp/other".into(), ..project.clone() };
+        store.upsert_project(&other).unwrap();
+        let newest = store.create_thread(&other.id, ThreadKind::Task, "Newest".into(), None, None, None, None).unwrap();
+        let titles = |limit: usize| -> Vec<(String, String)> {
+            store.list_recent_threads(limit).unwrap().into_iter().map(|(thread, project)| (thread.title, project)).collect()
+        };
+        assert_eq!(titles(1), [("Newest".to_string(), "Other".to_string())]);
+        assert!(titles(50).contains(&(thread.title.clone(), project.title.clone())));
+        store.update_thread(&newest.id, None, Some("archived"), None, None, None, None).unwrap();
+        assert!(titles(50).iter().all(|(title, _)| title != "Newest"));
+        store.set_project_archived(&project.id, true).unwrap();
+        assert!(titles(50).iter().all(|(_, name)| *name != project.title), "nothing from a project that was put away");
     }
 
     #[test]
@@ -4486,5 +5712,279 @@ pub(crate) mod tests {
         assert_eq!(with_thread, SandboxMode::WorkspaceWrite, "stranger's project with a thread lacking worktree_path must be sandboxed");
         assert_eq!(own_no_thread, SandboxMode::Off);
         assert_eq!(own_with_thread, SandboxMode::Off);
+    }
+
+    #[test]
+    fn group_commit_writer_batches_isolates_errors_and_checkpoints_wal_on_drop() {
+        let dir = std::env::temp_dir().join(format!("nb-batch-writer-{}", new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("nb.sqlite");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let now = Utc::now();
+            let proj = store
+                .upsert_project(&Project {
+                    id: new_id("proj"),
+                    title: "BatchTest".into(),
+                    workspace_root: dir.to_string_lossy().into_owned(),
+                    default_provider: "mock".into(),
+                    default_model: "mock".into(),
+                    default_effort: "medium".into(),
+                    autonomy_policy: AutonomyPolicy::Propose,
+                    master_enabled: false,
+                    pinned: false,
+                    group_name: None,
+                    profile_id: None,
+                    icon_path: None,
+                    sandbox_mode: SandboxMode::Off,
+                    sandbox_ports: vec![],
+                    obsidian_note: None,
+                    sweep_interval_secs: 1800,
+                    imported_from_t3: false,
+                    active_epoch_id: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+            let epoch = store.get_active_epoch(&proj.id).unwrap();
+            let thread = store
+                .create_thread(
+                    &proj.id,
+                    ThreadKind::Task,
+                    "T1".into(),
+                    Some("mock".into()),
+                    Some("mock".into()),
+                    Some("medium".into()),
+                    None,
+                )
+                .unwrap();
+
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                // 1. Seed a message id we will intentionally collide with in a concurrent batch.
+                let dup_id = new_id("msg");
+                let mk_msg = |id: String, text: &str| TimelineItem {
+                    id,
+                    project_id: proj.id.clone(),
+                    epoch_id: epoch.id.clone(),
+                    thread_id: Some(thread.id.clone()),
+                    lane_id: None,
+                    role: "user".into(),
+                    content: text.into(),
+                    metadata_json: "{}".into(),
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cached_tokens: 0,
+                    provider_id: None,
+                    model: None,
+                    node: None,
+                    latency_ms: None,
+                    created_at: Utc::now(),
+                };
+                store.append_together_async(vec![mk_msg(dup_id.clone(), "seed")]).await.unwrap();
+
+                // 2. Fire 16 concurrent writes where one collides on `dup_id`: healthy siblings MUST succeed,
+                // while the duplicate MUST fail cleanly.
+                let mut futs = Vec::new();
+                for i in 0..16 {
+                    let s = store.clone();
+                    let id = if i == 7 { dup_id.clone() } else { new_id("msg") };
+                    let item = mk_msg(id, &format!("msg-{i}"));
+                    futs.push(tokio::spawn(async move { (i, s.append_together_async(vec![item]).await) }));
+                }
+                let mut ok_count = 0;
+                let mut dup_err = false;
+                for f in futs {
+                    let (i, res) = f.await.unwrap();
+                    if i == 7 {
+                        assert!(res.is_err(), "duplicate id must return Err even inside a group commit");
+                        dup_err = true;
+                    } else {
+                        res.unwrap();
+                        ok_count += 1;
+                    }
+                }
+                assert!(dup_err);
+                assert_eq!(ok_count, 15);
+                assert_eq!(store.list_thread_timeline(&thread.id, 50).unwrap().len(), 16);
+
+                // 3. Concurrent lane spawn + finish + cancelled-lane negative case.
+                let lane_ok_id = new_id("lane");
+                let lane_cancel_id = new_id("lane");
+                let mk_lane = |id: &str, title: &str| SubagentLane {
+                    id: id.into(),
+                    project_id: proj.id.clone(),
+                    parent_epoch_id: epoch.id.clone(),
+                    parent_thread_id: Some(thread.id.clone()),
+                    parent_lane_id: None,
+                    depth: 0,
+                    crew_id: None,
+                    by_agent: false,
+                    agent_role: AgentRole::Scout,
+                    title: title.into(),
+                    prompt: "go".into(),
+                    provider_id: "mock".into(),
+                    model: "mock".into(),
+                    effort: "medium".into(),
+                    worktree_path: None,
+                    branch: None,
+                    start_commit: None,
+                    start_tree: None,
+                    status: "running".into(),
+                    activity_detail: Some("Starting".into()),
+                    gates: vec![],
+                    receipt: None,
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                };
+                let mk_prompt = |lid: &str| TimelineItem {
+                    id: new_id("msg"),
+                    project_id: proj.id.clone(),
+                    epoch_id: epoch.id.clone(),
+                    thread_id: None,
+                    lane_id: Some(lid.into()),
+                    role: "user".into(),
+                    content: "go".into(),
+                    metadata_json: "{}".into(),
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cached_tokens: 0,
+                    provider_id: None,
+                    model: None,
+                    node: None,
+                    latency_ms: None,
+                    created_at: Utc::now(),
+                };
+                tokio::try_join!(
+                    store.create_lane_with_prompt_and_route_async(mk_lane(&lane_ok_id, "L1"), mk_prompt(&lane_ok_id), true),
+                    store.create_lane_with_prompt_and_route_async(mk_lane(&lane_cancel_id, "L2"), mk_prompt(&lane_cancel_id), false),
+                )
+                .unwrap();
+                store.update_lane_state(&lane_cancel_id, "cancelled", None, None).unwrap();
+
+                let receipt = LaneReceipt {
+                    status: "completed".into(),
+                    summary: "done".into(),
+                    changed_files: vec![],
+                    commits: vec![],
+                    checks: vec![],
+                    blocker: None,
+                    next_step: None,
+                    tokens_in: 1,
+                    tokens_out: 1,
+                    elapsed_ms: 1,
+                };
+                let (ok1, ok2) = tokio::try_join!(
+                    store.finish_lane_atomic_async(
+                        lane_ok_id.clone(),
+                        "completed".into(),
+                        Some("Done".into()),
+                        vec![],
+                        receipt.clone(),
+                        vec![]
+                    ),
+                    store.finish_lane_atomic_async(
+                        lane_cancel_id.clone(),
+                        "completed".into(),
+                        Some("Done".into()),
+                        vec![],
+                        receipt,
+                        vec![]
+                    ),
+                )
+                .unwrap();
+                assert!(ok1, "active lane must finish");
+                assert!(!ok2, "cancelled lane must return Ok(false) and stay cancelled");
+                assert_eq!(store.get_lane(&lane_ok_id).unwrap().unwrap().status, "completed");
+                assert_eq!(store.get_lane(&lane_cancel_id).unwrap().unwrap().status, "cancelled");
+
+                // 4. send_queued_thoughts_async negative case: non-existent queued id returns Ok(false) and does not save message.
+                let bad_id = new_id("msg");
+                let sent = store
+                    .send_queued_thoughts_async(
+                        vec!["missing_thought_id".into()],
+                        mk_msg(bad_id.clone(), "should not save"),
+                        Some((thread.id.clone(), r#"{"a":1}"#.into())),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!sent);
+                assert!(store.get_message(&bad_id).unwrap().is_none());
+                assert!(store.list_running_turns().unwrap().is_empty());
+            });
+        }
+        // After Store drops, BatchWriter must have joined and WAL must have cleanly checkpointed away.
+        assert!(!dir.join("nb.sqlite-wal").exists(), "WAL file must be cleanly removed after Store drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_pinned_read_reuses_single_connection_handles_nesting_and_panic() {
+        let dir = std::env::temp_dir().join(format!("nb-pinned-read-{}", new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("nb.sqlite");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let now = Utc::now();
+            let proj = store
+                .upsert_project(&Project {
+                    id: new_id("proj"),
+                    title: "PinTest".into(),
+                    workspace_root: dir.to_string_lossy().into_owned(),
+                    default_provider: "mock".into(),
+                    default_model: "mock".into(),
+                    default_effort: "medium".into(),
+                    autonomy_policy: AutonomyPolicy::Propose,
+                    master_enabled: false,
+                    pinned: false,
+                    group_name: None,
+                    profile_id: None,
+                    icon_path: None,
+                    sandbox_mode: SandboxMode::Off,
+                    sandbox_ports: vec![],
+                    obsidian_note: None,
+                    sweep_interval_secs: 1800,
+                    imported_from_t3: false,
+                    active_epoch_id: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+            let thread = store
+                .create_thread(
+                    &proj.id,
+                    ThreadKind::Task,
+                    "PinT1".into(),
+                    Some("mock".into()),
+                    Some("mock".into()),
+                    Some("medium".into()),
+                    None,
+                )
+                .unwrap();
+
+            // Sequential + nested reads inside `with_pinned_read` all succeed cleanly.
+            let (found_proj, found_thr, has_swarm) = store.with_pinned_read(|| {
+                let p = store.get_project(&proj.id).unwrap().unwrap();
+                let t = store.with_pinned_read(|| store.get_thread(&thread.id).unwrap().unwrap());
+                let swarm = store.has_swarm_entries(&proj.id);
+                (p, t, swarm)
+            });
+            assert_eq!(found_proj.id, proj.id);
+            assert_eq!(found_thr.id, thread.id);
+            assert!(!has_swarm);
+
+            // Panic inside `with_pinned_read` must cleanly return the connection to the pool without poisoning.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.with_pinned_read(|| {
+                    let _ = store.get_project(&proj.id).unwrap();
+                    panic!("intentional unwind inside pinned read");
+                });
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(store.get_thread(&thread.id).unwrap().unwrap().id, thread.id);
+        }
+        assert!(!dir.join("nb.sqlite-wal").exists(), "WAL must cleanly remove after pinned reads drop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

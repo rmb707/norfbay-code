@@ -1,12 +1,30 @@
 /** What a new page opens on. Shown as an empty address. */
 export const BLANK_PAGE = "about:blank";
 
-/** "example.com" means https, a local address means http. */
+const SEARCH = "https://www.google.com/search?q=";
+/** Where a search for this text goes. */
+export const searchUrl = (text: string) => SEARCH + encodeURIComponent(text.trim());
+
+/** "example.com" means https, a local address means http, and what is no address is searched for. A password never is. */
 export function toUrl(typed: string): string {
   const text = typed.trim();
   if (!text || /^([a-z][a-z0-9+.-]*:\/\/|about:|data:)/i.test(text)) return text;
-  const local = /^(localhost|127\.|10\.|192\.168\.|100\.|\[::1\])/i.test(text) || /^[^/.]+:\d+/.test(text);
+  if (/\s/.test(text)) return searchUrl(text);
+  const place = text.replace(/^[^/?#@:]+:[^/?#]*@/, ""); // without the name and password that can be before it
+  const local = /^(localhost|127\.|10\.|192\.168\.|100\.|\[::1\])/i.test(place) || /^[^/.]+:\d+/.test(place);
+  const named = /^[^/?#@]+\.[^\d\s/?#.:][^\s/?#.:]+\.?(:\d+)?([/?#]|$)/.test(place) || /^\d+(\.\d+){3}(:\d+)?([/?#]|$)/.test(place) || /^[^/?#]+\/$/.test(place);
+  const hasPassword = /^[^/?#@:]+:.*@/.test(text);
+  if (!local && !named && !hasPassword) return searchUrl(text);
   return `${local ? "http" : "https"}://${text}`;
+}
+
+/** As anyone may see it, without the name and password that can be in it. */
+export function withoutPassword(url: string): string {
+  if (!URL.canParse(url)) return url;
+  const bare = new URL(url);
+  if (!bare.username && !bare.password) return url;
+  bare.username = bare.password = "";
+  return bare.href;
 }
 
 export const shown = (url?: string) => (url && url !== BLANK_PAGE ? url : "");

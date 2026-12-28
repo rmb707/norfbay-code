@@ -76,6 +76,19 @@ pub fn engine_label_for_provider(provider_id: &str) -> String {
 }
 
 fn quick_git_head_and_branch(workspace_root: &str) -> (String, String) {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+    static HEAD_CACHE: LazyLock<Mutex<HashMap<String, (Instant, (String, String))>>> = LazyLock::new(Mutex::default);
+    const HEAD_TTL: Duration = Duration::from_secs(5);
+    {
+        let cache = HEAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, val)) = cache.get(workspace_root)
+            && at.elapsed() < HEAD_TTL
+        {
+            return val.clone();
+        }
+    }
     let root = Path::new(workspace_root);
     if !root.join(".git").exists() {
         return ("workspace".into(), "none".into());
@@ -92,7 +105,13 @@ fn quick_git_head_and_branch(workspace_root: &str) -> (String, String) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unborn".into());
-    (branch, sha)
+    let res = (branch, sha);
+    let mut cache = HEAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 256 {
+        cache.retain(|_, (at, _)| at.elapsed() < HEAD_TTL);
+    }
+    cache.insert(workspace_root.to_string(), (Instant::now(), res.clone()));
+    res
 }
 
 /// Updates this machine's local presence record for a project so peers see live branch/intent/status.

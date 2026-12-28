@@ -1,0 +1,22 @@
+{
+  "name": "nb-code",
+  "version": "@VERSION@",
+  "description": "Installs and opens NB Code, a desktop workspace for coding agents",
+  "license": "MIT",
+  "homepage": "https://github.com/rmb707/norfbay-code#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rmb707/norfbay-code.git"
+  },
+  "bin": {
+    "nb-code": "cli.js"
+  },
+  "files": [
+    "cli.js",
+    "install.sh",
+    "install.ps1"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

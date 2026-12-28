@@ -340,7 +340,12 @@ mod tests {
     fn the_worker_keeps_its_promises() {
         let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/native/windows-screen/test_nb_screen.py");
         let python = if cfg!(windows) { "python" } else { "python3" };
-        let run = std::process::Command::new(python).args(["-B", tests]).output().unwrap();
+        let run = match std::process::Command::new(python).args(["-B", tests]).output() {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
+                return eprintln!("skipped: this computer has no Python");
+            }
+            run => run.unwrap(),
+        };
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     }
 

@@ -609,10 +609,21 @@ pub fn parse_account_pools(val: &Value, now: DateTime<Utc>) -> Vec<PoolQuota> {
         pools.push(PoolQuota { subscriptions, ..pool });
     }
     // What the server says about its own readings. So far these are all from the hub.
-    let hub_error = text_of(val, &["hubError"]).map(|why| serde_json::json!({ "error": why }));
+    let hub_stale = val["hubStale"].as_bool().unwrap_or(false);
+    let hub_error = text_of(val, &["hubError"]);
+    let hub_note = (hub_error.is_some() || hub_stale).then(|| {
+        let mut obj = serde_json::Map::new();
+        if let Some(why) = hub_error {
+            obj.insert("error".into(), Value::String(why));
+        }
+        if hub_stale {
+            obj.insert("stale".into(), Value::Bool(true));
+        }
+        Value::Object(obj)
+    });
     for pool in &mut pools {
         // What it says about this one comes last, because it says more.
-        for said in hub_error.iter().chain(said_of.get(&pool.pool).copied()) {
+        for said in hub_note.iter().chain(said_of.get(&pool.pool).copied()) {
             note_reading(pool, said);
         }
     }
@@ -720,8 +731,26 @@ fn fill_in_pools(last: &mut LastGood<PoolQuota>, pools: &mut Vec<PoolQuota>, fai
     let names: BTreeSet<String> = last.keys().cloned().chain(pools.iter().map(|pool| pool.pool.clone())).collect();
     for name in names {
         let at = pools.iter().position(|pool| pool.pool == name);
-        if let Some(new) = at.map(|at| &pools[at]).filter(|pool| pool.has_figures()) {
-            last.insert(name, (now, new.clone()));
+        if let Some(at) = at
+            && pools[at].has_figures()
+        {
+            if pools[at].status != "stale" {
+                last.insert(name, (now, pools[at].clone()));
+                continue;
+            }
+            // A reading the program itself marked stale must not renew its 24h window or outlive its reset.
+            let taken = last.get(&name).map(|(taken, _)| *taken).or_else(|| {
+                pools[at].observed_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|dt| dt.with_timezone(&Utc))
+            });
+            if taken.is_some_and(|taken| now - taken >= TimeDelta::hours(24)) {
+                pools.remove(at);
+                continue;
+            }
+            if has_reset(&pools[at]) {
+                let observed_at = pools[at].observed_at.clone();
+                let error = pools[at].error.clone().or_else(|| failure.map(String::from));
+                pools[at] = PoolQuota { pool: name, status: "error".into(), error, observed_at, ..Default::default() };
+            }
             continue;
         }
         let Some((taken, old)) = last.get(&name) else { continue };
@@ -791,12 +820,10 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
         probe_copilot_limits(providers),
     );
     let now = Utc::now();
-    let (sub_json, mut failure) = match sub_answer {
-        Some(Ok(answer)) => (Some(answer), None),
-        Some(Err(why)) => (None, Some(why)),
+    let (sub_json, failure) = match sub_answer {
+        Some(answer) => (answer.json, answer.failure),
         None => (None, None),
     };
-    failure = failure.or_else(|| sub_json.as_ref().and_then(|v| text_of(v, &["hubError"])));
     let observed_pacific = sub_json.as_ref().and_then(|v| v.get("observedPacific")).and_then(Value::as_str).map(String::from);
     let mut pools = sub_json.as_ref().map(|val| parse_account_pools(val, now)).unwrap_or_default();
 
@@ -896,17 +923,52 @@ fn account_program(command: Option<&str>, home: Option<&Path>, fresh: bool) -> O
     Some((program, args))
 }
 
+struct ProgramAnswer {
+    json: Option<Value>,
+    failure: Option<String>,
+}
+
+fn stderr_summary(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    let redacted = nb_core::redact_text(line);
+    let summary: String = redacted.chars().take(240).collect();
+    (!summary.is_empty()).then_some(summary)
+}
+
 /// What that program says. It asks every account, which can take a while.
-async fn run_account_program(program: Option<(PathBuf, Vec<String>)>, limit: Duration) -> Option<Result<Value, String>> {
+/// Programs such as `sub-usage --json` exit non-zero when a remote hub is unreachable while still printing
+/// valid JSON with `hubError`, stale hub pools, and live local providers; keep the JSON and report the real cause.
+async fn run_account_program(program: Option<(PathBuf, Vec<String>)>, limit: Duration) -> Option<ProgramAnswer> {
     let (program, args) = program?;
     let run = Command::new(program).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     let answer = match tokio::time::timeout(limit, run).await {
-        Err(_) => Err(format!("the usage program did not answer within {} seconds", limit.as_secs())),
-        Ok(Err(error)) => Err(format!("the usage program could not start: {error}")),
-        Ok(Ok(out)) if !out.status.success() => Err(format!("the usage program failed ({})", out.status)),
-        Ok(Ok(out)) => serde_json::from_slice(&out.stdout).map_err(|_| "the usage program printed something that isn't JSON".to_string()),
+        Err(_) => {
+            ProgramAnswer { json: None, failure: Some(format!("the usage program did not answer within {} seconds", limit.as_secs())) }
+        }
+        Ok(Err(error)) => ProgramAnswer { json: None, failure: Some(format!("the usage program could not start: {error}")) },
+        Ok(Ok(out)) => {
+            let parsed = serde_json::from_slice::<Value>(&out.stdout).ok();
+            if out.status.success() {
+                match parsed {
+                    Some(val) => {
+                        let hub_err = text_of(&val, &["hubError"]);
+                        ProgramAnswer { json: Some(val), failure: hub_err }
+                    }
+                    None => ProgramAnswer { json: None, failure: Some("the usage program printed something that isn't JSON".to_string()) },
+                }
+            } else {
+                let json = parsed.filter(Value::is_object);
+                let why = json
+                    .as_ref()
+                    .and_then(|val| text_of(val, &["hubError", "error"]))
+                    .or_else(|| stderr_summary(&out.stderr).map(|err| format!("the usage program failed ({}): {err}", out.status)))
+                    .unwrap_or_else(|| format!("the usage program failed ({})", out.status));
+                ProgramAnswer { json, failure: Some(why) }
+            }
+        }
     };
-    if let Err(why) = &answer {
+    if let Some(why) = &answer.failure {
         tracing::warn!("usage: {why}");
     }
     Some(answer)
@@ -1907,13 +1969,39 @@ mod tests {
         std::fs::create_dir_all(&*folder).unwrap();
         let script = |name: &str, body: &str| Some((crate::stand_in::stand_in(&folder.join(name), body), vec![]));
         let limit = Duration::from_secs(5);
-        let missing = run_account_program(Some((folder.join("none"), vec![])), limit).await.unwrap().unwrap_err();
+        let missing = run_account_program(Some((folder.join("none"), vec![])), limit).await.unwrap().failure.unwrap();
         assert!(missing.contains("could not start"), "{missing}");
-        let failed = run_account_program(script("fails", "exit 3"), limit).await.unwrap().unwrap_err();
+        let failed = run_account_program(script("fails", "exit 3"), limit).await.unwrap().failure.unwrap();
         assert!(failed.contains("failed"), "{failed}");
-        let garbled = run_account_program(script("garbles", "echo busy"), limit).await.unwrap().unwrap_err();
+        let with_stderr = run_account_program(
+            script(
+                "stderr",
+                "echo 'Traceback (most recent call last):' >&2\necho 'URLError: host down for ghp_abcdefghijklmnopqrstuvwxyz0123456789' >&2\nexit 1",
+            ),
+            limit,
+        )
+        .await
+        .unwrap();
+        assert!(with_stderr.json.is_none());
+        let stderr_msg = with_stderr.failure.unwrap();
+        assert!(stderr_msg.contains("URLError: host down") && !stderr_msg.contains("ghp_"), "{stderr_msg}");
+        let partial = run_account_program(
+            script(
+                "partial",
+                r#"printf '%s\n' '{"hubError":"hub usage unreachable: timed out","hubStale":true,"directProviders":{"cursor":{"windows":[{"id":"cursor-plan","usedPercent":25,"resetsAt":"2026-12-28T00:00:00Z"}]}}}'
+exit 1"#,
+            ),
+            limit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.failure.as_deref(), Some("hub usage unreachable: timed out"));
+        let partial_pools = parse_account_pools(partial.json.as_ref().unwrap(), Utc.with_ymd_and_hms(2026, 12, 27, 8, 40, 0).unwrap());
+        let partial_cursor = partial_pools.iter().find(|p| p.pool == "cursor").unwrap();
+        assert_eq!((partial_cursor.status.as_str(), partial_cursor.left_percent), ("healthy", Some(75.0)));
+        let garbled = run_account_program(script("garbles", "echo busy"), limit).await.unwrap().failure.unwrap();
         assert!(garbled.contains("isn't JSON"), "{garbled}");
-        let slow = run_account_program(script("hangs", "exec sleep 30"), Duration::from_millis(200)).await.unwrap().unwrap_err();
+        let slow = run_account_program(script("hangs", "exec sleep 30"), Duration::from_millis(200)).await.unwrap().failure.unwrap();
         assert!(slow.contains("did not answer"), "{slow}");
 
         let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
@@ -1977,5 +2065,67 @@ mod tests {
             (muse.status.as_str(), muse.note.as_deref(), muse.error.as_deref()),
             ("healthy", Some("Fresh window — no use yet"), None)
         );
+    }
+
+    #[test]
+    fn stale_program_readings_do_not_renew_ttl_and_drop_figures_after_reset() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+        let live = json!({
+            "observedUtc": "2026-12-23T12:00:00Z",
+            "accounts": [
+                { "provider": "claude", "hub": "claude-hub", "email": "a@example.com", "enabled": true, "windows": [window("seven_day", 30.0, "2026-12-28T00:00:00Z")] },
+                { "provider": "codex", "hub": "codex-hub2", "email": "b@example.com", "enabled": true, "windows": [window("primary", 95.0, "2026-12-23T14:00:00Z")] }
+            ]
+        });
+        let stale_json = json!({
+            "observedUtc": "2026-12-23T12:00:00Z",
+            "hubError": "hub usage unreachable: timed out",
+            "hubStale": true,
+            "accounts": [
+                { "provider": "claude", "hub": "claude-hub", "email": "a@example.com", "enabled": true, "windows": [window("seven_day", 30.0, "2026-12-28T00:00:00Z")] },
+                { "provider": "codex", "hub": "codex-hub2", "email": "b@example.com", "enabled": true, "windows": [window("primary", 95.0, "2026-12-23T14:00:00Z")] }
+            ],
+            "directProviders": {
+                "cursor": { "windows": [window("cursor-plan", 20.0, "2026-12-28T00:00:00Z")] }
+            }
+        });
+        let mut last = LastGood::new();
+        let mut initial = parse_account_pools(&live, t0);
+        fill_in_pools(&mut last, &mut initial, None, t0);
+
+        // Repeated stale reads across 23 hours must not renew the 24h window, and a pool past its reset becomes unknown.
+        for hours in [3, 12, 23] {
+            let now = t0 + TimeDelta::hours(hours);
+            let mut pools = parse_account_pools(&stale_json, now);
+            fill_in_pools(&mut last, &mut pools, Some("hub usage unreachable: timed out"), now);
+            let claude = pools.iter().find(|p| p.pool == "claude-hub").unwrap();
+            assert_eq!((claude.status.as_str(), claude.left_percent), ("stale", Some(70.0)), "at +{hours}h");
+            let codex = pools.iter().find(|p| p.pool == "codex-hub2").unwrap();
+            assert_eq!(
+                (codex.status.as_str(), codex.left_percent, codex.windows.is_empty()),
+                ("error", None, true),
+                "reset at +2h must clear stale figures at +{hours}h"
+            );
+            assert_eq!(codex.error.as_deref(), Some("hub usage unreachable: timed out"));
+            let cursor = pools.iter().find(|p| p.pool == "cursor").unwrap();
+            assert_eq!((cursor.status.as_str(), cursor.left_percent), ("healthy", Some(80.0)));
+        }
+
+        // At +25h, even after repeated stale reads, the stale hub readings expire while live cursor remains.
+        let expired_now = t0 + TimeDelta::hours(25);
+        let mut pools = parse_account_pools(&stale_json, expired_now);
+        fill_in_pools(&mut last, &mut pools, Some("hub usage unreachable: timed out"), expired_now);
+        assert!(pools.iter().all(|p| p.pool != "claude-hub" && p.pool != "codex-hub2"), "{pools:?}");
+        assert!(pools.iter().any(|p| p.pool == "cursor" && p.status == "healthy"));
+
+        // Without prior in-memory cache (e.g. after daemon restart), observedUtc still bounds TTL and clears past-reset pools.
+        let mut fresh_last = LastGood::new();
+        let mut after_reset = parse_account_pools(&stale_json, t0 + TimeDelta::hours(3));
+        fill_in_pools(&mut fresh_last, &mut after_reset, Some("hub usage unreachable: timed out"), t0 + TimeDelta::hours(3));
+        let codex = after_reset.iter().find(|p| p.pool == "codex-hub2").unwrap();
+        assert_eq!((codex.status.as_str(), codex.left_percent), ("error", None));
+        let mut after_day = parse_account_pools(&stale_json, t0 + TimeDelta::hours(25));
+        fill_in_pools(&mut fresh_last, &mut after_day, Some("hub usage unreachable: timed out"), t0 + TimeDelta::hours(25));
+        assert!(after_day.iter().all(|p| p.pool != "claude-hub" && p.pool != "codex-hub2"), "{after_day:?}");
     }
 }

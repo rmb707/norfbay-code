@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Fingerprint, KeyRound, Trash2 } from "lucide-react";
 import { api, errorText } from "../api";
+import { bringPasswords } from "../browser/passwordFile";
 import type { OlderPassword, SavedSignIn } from "../types";
 import { ActionDialog } from "./ActionDialog";
 
@@ -81,11 +82,7 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
       return next ? `Agents can sign in to ${one.site} without asking` : `${one.site} will ask each time again`;
     });
 
-  const bringIn = (file: File) =>
-    work("The passwords could not be imported", async () => {
-      const { saved, skipped } = await api.signInsImport(await file.text());
-      return `${saved} imported${skipped ? `, ${skipped} left out without an address or password` : ""}. Delete ${file.name} now, anyone can read it`;
-    });
+  const bringIn = (file: File) => work("The passwords could not be imported", () => bringPasswords(file));
 
   const move = (one: OlderPassword) =>
     work("The password could not be moved", async () => {

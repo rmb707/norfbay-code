@@ -148,7 +148,7 @@ export function DevServerList({
                   </Tooltip>
                 )}
                 <CopyButton text={server.url} label={`Copy ${server.url}`} iconOnly data-dev-server-copy={String(server.port)} className={ACTION} />
-                <Tooltip label={`Ends ${server.process}`} hint="You start it again yourself" tone="danger" side="top">
+                {server.matches_project && <Tooltip label={`Ends ${server.process}`} hint="You start it again yourself" tone="danger" side="top">
                   <button
                     type="button"
                     data-dev-server-stop={server.pid}
@@ -169,7 +169,7 @@ export function DevServerList({
                     )}
                     {stopping.includes(server.pid) ? "Stopping…" : stopAsked === server.pid ? "Stop now?" : "Stop"}
                   </button>
-                </Tooltip>
+                </Tooltip>}
               </div>
             </li>
           ))}

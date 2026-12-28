@@ -54,6 +54,173 @@ with_links! {
     a_file_in_the_place_of_a_folder_stops_nothing
     a_link_in_the_place_of_a_folder_can_be_discarded
     going_back_changes_nothing_when_a_folder_becomes_a_link_meanwhile
+    a_copy_goes_without_what_the_links_in_it_lead_to
+    a_link_in_the_place_of_a_copy_goes_alone
+    no_way_to_remove_a_folder_goes_through_a_link
+}
+
+/// Everything in a folder, with what is in the files and where the links lead.
+fn all_in(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()) {
+        let kind = entry.symlink_metadata().unwrap();
+        if kind.is_symlink() {
+            all.insert(entry.clone(), entry.read_link().unwrap().into_os_string().into_encoded_bytes());
+        } else if kind.is_dir() {
+            all.extend(all_in(&entry));
+            all.insert(entry, Vec::new());
+        } else {
+            all.insert(entry.clone(), std::fs::read(&entry).unwrap());
+        }
+    }
+    all
+}
+
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+fn read_only(file: &Path) {
+    let mut may = file.metadata().unwrap().permissions();
+    may.set_readonly(true);
+    std::fs::set_permissions(file, may).unwrap();
+}
+
+/// Each way in which a copy goes. Git may be of any version, and some empty the folders behind links.
+async fn a_copy_goes_without_what_the_links_in_it_lead_to(planted: Planted) {
+    use crate::thread_worktrees::{discard_thread_worktree, remove_idle_worktree, remove_merged_worktree};
+    let (project, copies) = (&planted.app.workspace, planted.copy.parent().unwrap());
+    // Git sees nothing new then, so the copy goes without a question.
+    std::fs::write(project.join(".git/info/exclude"), "node_modules\n").unwrap();
+    with_test_worktrees_root(copies.into(), async {
+        for way in ["discarded", "merged", "idle", "unknown", "gone"] {
+            let (copy, note) = (copies.join(way), project.join(".git/worktrees").join(way));
+            planted.app.git(&["worktree", "add", "-b", way, &copy.to_string_lossy()]).await;
+            for folder in [&copy, &copy.join("pkg/app/dist/down"), &note] {
+                std::fs::create_dir_all(folder).unwrap();
+                (planted.link_folder)(&planted.home, &folder.join("node_modules"));
+            }
+            read_only(&copy.join("pkg/app/page.txt"));
+            match way {
+                "merged" => remove_merged_worktree(project, &copy, way).await.unwrap(),
+                "idle" => assert!(remove_idle_worktree(project, &copy, way, |_| false, async {}).await.unwrap()),
+                _ => {
+                    if way == "unknown" {
+                        std::fs::remove_dir_all(&note).unwrap();
+                    } else if way == "gone" {
+                        std::fs::remove_dir_all(&copy).unwrap();
+                    }
+                    discard_thread_worktree(project, &copy, way).await.unwrap();
+                }
+            }
+            assert!(!is_there(&copy) && !is_there(&note), "{way}");
+            planted.is_untouched();
+        }
+    })
+    .await;
+    assert!(planted.copy.join("pkg/app/page.txt").is_file(), "the other copy stays");
+}
+
+/// To the person's folder, to a repository of theirs, to the project and to the copy of another chat.
+async fn a_link_in_the_place_of_a_copy_goes_alone(planted: Planted) {
+    use crate::thread_worktrees::{discard_thread_worktree, remove_idle_worktree, remove_merged_worktree};
+    let (project, copies) = (&planted.app.workspace, planted.copy.parent().unwrap());
+    let theirs = planted.home.with_file_name("theirs");
+    planted.app.git(&["clone", "-q", &project.to_string_lossy(), &theirs.to_string_lossy()]).await;
+    // The copies are in the project, and Git's notes about them too.
+    let changes = [copies.to_path_buf(), project.join(".git")];
+    let all_that_stays = |to: &Path| {
+        let mut all = all_in(to);
+        all.retain(|path, _| to != project || !changes.iter().any(|folder| path.starts_with(folder)));
+        all
+    };
+    with_test_worktrees_root(copies.into(), async {
+        for (number, to) in [&planted.home, &theirs, project, &planted.copy].into_iter().enumerate() {
+            for part in ["", "pkg/app"] {
+                let name = format!("lost{number}{}", part.len());
+                let copy = copies.join(&name);
+                planted.app.git(&["worktree", "add", "-b", &name, &copy.to_string_lossy()]).await;
+                let (folder, to) = if part.is_empty() { (copy.clone(), to.clone()) } else { (copy.join(part), to.join(part)) };
+                let to = if to.is_dir() { to } else { planted.home.clone() };
+                std::fs::remove_dir_all(&folder).unwrap();
+                (planted.link_folder)(&to, &folder);
+                let before = all_that_stays(&to);
+                let what = format!("{} to {}", folder.display(), to.display());
+                let _ = remove_merged_worktree(project, &folder, "").await;
+                let _ = remove_idle_worktree(project, &folder, &name, |_| false, async {}).await;
+                assert_eq!(all_that_stays(&to), before, "{what}");
+                if is_there(&folder) {
+                    discard_thread_worktree(project, &folder, &name).await.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+                }
+                assert!(!is_there(&copy), "{what}");
+                assert_eq!(all_that_stays(&to), before, "{what}");
+            }
+        }
+    })
+    .await;
+    planted.app.git(&["fsck", "--strict"]).await;
+    planted.app.git(&["diff", "--exit-code", "HEAD"]).await;
+    planted.is_untouched();
+}
+
+/// NB Code removes its other folders with these: profiles of browsers, skills, temporary files.
+async fn no_way_to_remove_a_folder_goes_through_a_link(planted: Planted) {
+    let around = planted.home.with_file_name("own");
+    let make = || {
+        std::fs::create_dir_all(around.join("a/b")).unwrap();
+        std::fs::write(around.join("a/b/file"), "x").unwrap();
+        read_only(&around.join("a/b/file"));
+        (planted.link_folder)(&planted.home, &around.join("top"));
+        (planted.link_folder)(&planted.home, &around.join("a/b/deep"));
+    };
+    make();
+    std::fs::remove_dir_all(&around).unwrap();
+    assert!(!is_there(&around));
+    make();
+    tokio::fs::remove_dir_all(&around).await.unwrap();
+    assert!(!is_there(&around));
+    make();
+    drop(nb_core::files::Temporary::at(around.clone()));
+    assert!(!is_there(&around));
+    make();
+    crate::trash::move_there(&around).await.unwrap();
+    assert!(!is_there(&around));
+    (planted.link_folder)(&planted.home, &around);
+    std::fs::remove_dir_all(&around).unwrap();
+    assert!(!is_there(&around));
+    planted.is_untouched();
+}
+
+/// Most programs on Windows open their files so that nobody else can move them.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_copy_that_a_program_uses_stays_as_a_whole() {
+    use crate::thread_worktrees::{discard_thread_worktree, remove_merged_worktree};
+    use std::os::windows::fs::OpenOptionsExt;
+    let planted = with_junctions().await;
+    std::fs::write(planted.app.workspace.join(".git/info/exclude"), "node_modules\n").unwrap();
+    planted.link("node_modules", &planted.home);
+    let (project, copy) = (&planted.app.workspace, &planted.copy);
+    with_test_worktrees_root(copy.parent().unwrap().into(), async {
+        let before = all_in(copy);
+        let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(planted.here.join("page.txt")).unwrap();
+        for stays in [remove_merged_worktree(project, copy, "copy").await, discard_thread_worktree(project, copy, "copy").await] {
+            assert!(stays.as_ref().is_err_and(|why| format!("{why:#}").contains("a program still uses it")), "{stays:?}");
+            assert_eq!(all_in(copy), before);
+        }
+        drop(file);
+        let mut ping = std::process::Command::new("ping");
+        let mut works_there =
+            ping.args(["-n", "60", "127.0.0.1"]).current_dir(&planted.here).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(discard_thread_worktree(project, copy, "copy").await.is_err());
+        assert_eq!(all_in(copy), before);
+        works_there.kill().unwrap();
+        works_there.wait().unwrap();
+        discard_thread_worktree(project, copy, "copy").await.unwrap();
+        assert!(!is_there(copy));
+    })
+    .await;
+    planted.is_untouched();
 }
 
 /// A chat that works in the folder `pkg/app` of a copy, and a folder with a secret next to the copy.
@@ -358,8 +525,25 @@ async fn git_reads_and_writes_nothing_through_a_junction() {
     assert!(restore_workspace_snapshot(&planted.copy, &before.tree_sha).await.is_err());
     assert!(git_discard_files(&planted.copy, &["pkg/app/page.txt".into()]).await.is_err());
     planted.is_untouched();
-    git(&["worktree", "remove", "--force", "."]);
+    // Git by itself can empty the home folder here.
+    crate::thread_worktrees::discard_thread_worktree(&planted.app.workspace, &planted.copy, "copy").await.unwrap();
+    assert!(!planted.copy.exists());
     planted.is_untouched();
+}
+
+/// Git for Windows sees no change here, so the copy goes without a question.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_copy_that_nobody_needs_goes_without_what_a_junction_in_it_leads_to() {
+    let planted = with_junctions().await;
+    std::fs::copy(planted.here.join("page.txt"), planted.home.join("page.txt")).unwrap();
+    let before = std::fs::read(planted.home.join("page.txt")).unwrap();
+    std::fs::remove_file(planted.home.join("secret")).unwrap();
+    std::fs::remove_file(planted.home.join("nb.json")).unwrap();
+    planted.replace_folder();
+    crate::thread_worktrees::remove_merged_worktree(&planted.app.workspace, &planted.copy, "copy").await.unwrap();
+    assert!(!planted.copy.exists());
+    assert_eq!(std::fs::read(planted.home.join("page.txt")).unwrap(), before);
 }
 
 /// Windows signs in on another computer as soon as somebody looks whether a file is there.

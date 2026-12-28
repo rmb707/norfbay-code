@@ -37,7 +37,7 @@ impl App {
 }
 
 /// Everything so far, as every open window hears it.
-fn heard(events: &mut tokio::sync::broadcast::Receiver<Value>) -> Vec<Value> {
+fn heard(events: &mut tokio::sync::broadcast::Receiver<Arc<Value>>) -> Vec<Value> {
     std::iter::from_fn(|| events.try_recv().ok()).map(|event| event["event"].clone()).collect()
 }
 

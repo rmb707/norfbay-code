@@ -417,6 +417,31 @@ const OPTIONAL_FIELDS: [&str; 5] = ["parallel_tool_calls", "stream_options", "ca
 /// How Ollama, OpenRouter, vLLM and others say that a model can't call tools.
 const NO_TOOLS: [&str; 4] = ["support tool", "tools are not supported", "support function calling", "enable-auto-tool-choice"];
 
+/// Tiny bitset of which request keys were sent, kept across `.await` instead of retaining the full
+/// serialized request body (messages + tool schemas) in the async state machine for the whole stream.
+#[derive(Debug, Default, Clone, Copy)]
+struct SentKeys {
+    max_tokens: bool,
+    reasoning_effort: bool,
+    tools: bool,
+    optional: [bool; OPTIONAL_FIELDS.len()],
+}
+
+impl SentKeys {
+    fn from_parts(rest: &Map<String, Value>, has_tools: bool) -> Self {
+        let mut optional = [false; OPTIONAL_FIELDS.len()];
+        for (slot, field) in optional.iter_mut().zip(OPTIONAL_FIELDS.iter()) {
+            *slot = rest.contains_key(*field);
+        }
+        Self {
+            max_tokens: rest.contains_key("max_tokens"),
+            reasoning_effort: rest.contains_key("reasoning_effort"),
+            tools: has_tools || rest.contains_key("tools"),
+            optional,
+        }
+    }
+}
+
 /// What this server has refused so far in the turn.
 struct Accepted {
     effort: String,
@@ -425,29 +450,28 @@ struct Accepted {
 
 impl Accepted {
     /// Changes the next request by what the server said it can't take. False when that wasn't the problem.
-    fn learn(&mut self, failure: &http::Failure, body: &Map<String, Value>, messages: &mut [Value]) -> bool {
+    fn learn(&mut self, failure: &http::Failure, sent: &SentKeys, messages: &mut [Value]) -> bool {
         if !matches!(failure.status, Some(400 | 404 | 413 | 415 | 422 | 500 | 501)) {
             return false;
         }
         let said = failure.body.to_ascii_lowercase();
-        if body.contains_key("max_tokens") && said.contains("max_completion_tokens") {
+        if sent.max_tokens && said.contains("max_completion_tokens") {
             self.without.push("max_tokens");
             return true;
         }
-        if let Some(field) = OPTIONAL_FIELDS.iter().find(|field| body.contains_key(**field) && said.contains(**field)) {
+        if let Some((&field, _)) =
+            OPTIONAL_FIELDS.iter().zip(sent.optional.iter()).find(|(field, was_sent)| **was_sent && said.contains(**field))
+        {
             self.without.push(field);
             return true;
         }
-        if body.contains_key("reasoning_effort") && ["effort", "reasoning", "thinking"].iter().any(|word| said.contains(word)) {
+        if sent.reasoning_effort && ["effort", "reasoning", "thinking"].iter().any(|word| said.contains(word)) {
             // The strongest level is the one servers most often lack.
             self.effort = if self.effort == "xhigh" { "high".into() } else { String::new() };
             return true;
         }
         // Once a call has been answered the server clearly takes tools, and the complaint is another one.
-        if body.contains_key("tools")
-            && NO_TOOLS.iter().any(|sign| said.contains(sign))
-            && !messages.iter().any(|message| message["role"] == "tool")
-        {
+        if sent.tools && NO_TOOLS.iter().any(|sign| said.contains(sign)) && !messages.iter().any(|message| message["role"] == "tool") {
             self.without.extend(["tools", "tool_choice", "parallel_tool_calls"]);
             return true;
         }
@@ -679,6 +703,56 @@ impl Reply {
     }
 }
 
+/// Zero-copy borrowed serializer for an OpenAI function tool entry with exact alphabetical key order
+/// (`function` -> `{description, name, parameters}`, then `type`) matching `serde_json::Map`.
+struct WireOpenAiFn<'a>(&'a crate::types::ToolDef);
+
+impl serde::Serialize for WireOpenAiFn<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("description", &self.0.description)?;
+        map.serialize_entry("name", &self.0.name)?;
+        map.serialize_entry("parameters", &self.0.parameters)?;
+        map.end()
+    }
+}
+
+struct WireOpenAiTool<'a>(&'a crate::types::ToolDef);
+
+impl serde::Serialize for WireOpenAiTool<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("function", &WireOpenAiFn(self.0))?;
+        map.serialize_entry("type", "function")?;
+        map.end()
+    }
+}
+
+enum OpenAiField<'a> {
+    Value(&'a Value),
+    Messages(&'a [Value]),
+    Tools(&'a [std::sync::Arc<crate::types::ToolDef>]),
+}
+
+impl serde::Serialize for OpenAiField<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        match self {
+            Self::Value(v) => v.serialize(serializer),
+            Self::Messages(msgs) => msgs.serialize(serializer),
+            Self::Tools(tools) => {
+                let mut seq = serializer.serialize_seq(Some(tools.len()))?;
+                for tool in *tools {
+                    seq.serialize_element(&WireOpenAiTool(tool))?;
+                }
+                seq.end()
+            }
+        }
+    }
+}
+
 /// About how many tokens a request is. A picture counts by what models charge for one, not by its letters.
 fn rough_tokens(body: &Value) -> i64 {
     match body {
@@ -690,14 +764,109 @@ fn rough_tokens(body: &Value) -> i64 {
     }
 }
 
+/// Exact same token count as `rough_tokens` on a materialized `Value` object for one OpenAI tool entry,
+/// computed directly from `&ToolDef` with zero allocation.
+fn rough_tokens_openai_tool(tool: &crate::types::ToolDef) -> i64 {
+    // Keys & constant values:
+    // "type"(4/4=1) + "function"(8/4=2) + "function"(8/4=2)
+    // + "name"(4/4=1) + name.len()/4
+    // + "description"(11/4=2) + description.len()/4
+    // + "parameters"(10/4=2) + rough_tokens(&parameters)
+    10 + (tool.name.len() as i64 / 4) + (tool.description.len() as i64 / 4) + rough_tokens(&tool.parameters)
+}
+
+fn rough_tokens_wire(body: &std::collections::BTreeMap<&str, OpenAiField<'_>>) -> i64 {
+    body.iter()
+        .map(|(name, field)| {
+            let val_tokens = match field {
+                OpenAiField::Value(v) => rough_tokens(v),
+                OpenAiField::Messages(msgs) => msgs.iter().map(rough_tokens).sum(),
+                OpenAiField::Tools(tools) => tools.iter().map(|t| rough_tokens_openai_tool(t)).sum(),
+            };
+            name.len() as i64 / 4 + val_tokens
+        })
+        .sum()
+}
+
+/// Builds the small scalar/config fields map, zero-copy serialized JSON bytes (identical key order to
+/// `serde_json::Map`), compact `SentKeys`, and exact `rough_tokens` count without cloning `wire_messages` or `req.tools`.
+#[allow(clippy::too_many_arguments)]
+fn build_openai_request_body(
+    provider: &ProviderInstanceConfig,
+    req: &ModelRequest,
+    base: &str,
+    url: &str,
+    model: &str,
+    accepted: &Accepted,
+    wire_messages: &[Value],
+) -> Result<(Map<String, Value>, bool, String, Vec<u8>, SentKeys, i64)> {
+    let mut rest = Map::new();
+    for extra in [&provider.extra_body, &req.extra_body].into_iter().flatten() {
+        match extra {
+            Value::Object(fields) => rest.extend(fields.clone()),
+            Value::String(text) => rest.extend(serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default()),
+            _ => {}
+        }
+    }
+    // Hard privacy lock: confidential.trustedrouter ALWAYS enforces min_privacy="confidential",
+    // zdr=true, and intra-confidential allow_fallbacks=true (overrides weaker extra_body).
+    enforce_confidential_trustedrouter_policy(&mut rest, url);
+    rest.insert("model".into(), json!(model));
+    rest.insert("stream".into(), json!(true));
+    rest.insert("stream_options".into(), json!({ "include_usage": true }));
+    if should_send_cache_prompt(provider, model) {
+        // Keep llama.cpp VRAM + --cache-ram prefix caches warm across multi-turn agent loops
+        rest.insert("cache_prompt".into(), json!(true));
+    }
+    if !accepted.effort.is_empty() {
+        rest.insert("reasoning_effort".into(), json!(accepted.effort));
+    }
+    if speeds(base, model).iter().any(|speed| speed.id == req.speed) {
+        rest.insert("service_tier".into(), json!(req.speed));
+    }
+    if !req.tools.is_empty() {
+        rest.insert("tool_choice".into(), json!("auto"));
+        rest.insert("parallel_tool_calls".into(), json!(true));
+    }
+    let max_tokens = apply_max_output_tokens(&mut rest, provider, req.max_output_tokens);
+    accepted.apply(&mut rest);
+
+    let include_tools = !req.tools.is_empty() && !accepted.without.contains(&"tools");
+    let mut wire_body: std::collections::BTreeMap<&str, OpenAiField<'_>> =
+        rest.iter().map(|(k, v)| (k.as_str(), OpenAiField::Value(v))).collect();
+    wire_body.insert("messages", OpenAiField::Messages(wire_messages));
+    if include_tools {
+        wire_body.insert("tools", OpenAiField::Tools(&req.tools));
+    }
+    let sent_keys = SentKeys::from_parts(&rest, include_tools);
+    let size = rough_tokens_wire(&wire_body);
+    let bytes = serde_json::to_vec(&wire_body).context("failed to serialize OpenAI request body")?;
+    Ok((rest, include_tools, max_tokens, bytes, sent_keys, size))
+}
+
 /// Sends one request and streams its reply. `request` comes with its size in tokens, roughly, and an encrypted one
 /// with what opens the reply.
+#[cfg(test)]
 async fn read_reply(
+    (request, size, opener): (reqwest::RequestBuilder, i64, Option<ReplyOpener>),
+    provider: &ProviderInstanceConfig,
+    model: &str,
+    base: &str,
+    attempt: u32,
+    outcome: &mut TurnOutcome,
+    tx: &mpsc::Sender<StreamEvent>,
+) -> Result<Reply, http::Failure> {
+    read_reply_paced((request, size, opener), provider, model, base, attempt, Duration::ZERO, outcome, tx).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_reply_paced(
     (request, size, mut opener): (reqwest::RequestBuilder, i64, Option<ReplyOpener>),
     provider: &ProviderInstanceConfig,
     model: &str,
     base: &str,
     attempt: u32,
+    pace: Duration,
     outcome: &mut TurnOutcome,
     tx: &mpsc::Sender<StreamEvent>,
 ) -> Result<Reply, http::Failure> {
@@ -725,7 +894,8 @@ async fn read_reply(
             endpoint: Some(base.into()),
         })
         .await;
-    let mut events = http::Events::new(sent?);
+    // Never coalesce encrypted/sealed SSE envelopes; unsealed replies coalesce adjacent token chunks.
+    let mut events = if opener.is_some() || pace.is_zero() { http::Events::new(sent?) } else { http::Events::of_reply(sent?, pace) };
     let _ = tx.send(StreamEvent::CallStarted { read: size }).await;
     // Only the machine knows why an encrypted reply broke off, so the router charges what it had read. One more try, not ten.
     let costs_again = opener.is_some() && attempt > 0;
@@ -823,16 +993,7 @@ pub async fn run_openai_turn(
     .await?;
     let session_key = req.lane_id.clone().unwrap_or_else(|| format!("{}:{}", req.project_id, req.epoch_id));
     let role = if req.lane_id.is_some() { "worker" } else { "steward" };
-    let wire_tools: Vec<Value> = req
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "type": "function",
-                "function": { "name": tool.name, "description": tool.description, "parameters": tool.parameters }
-            })
-        })
-        .collect();
+    let pace = http::pace_of(&req);
 
     let mut outcome = TurnOutcome::default();
     if let Some(window) = about.and_then(|about| about.window) {
@@ -863,39 +1024,6 @@ pub async fn run_openai_turn(
         }
 
         let model = fallback_model.as_ref().or(sticky_model.as_ref()).unwrap_or(&req.model).clone();
-        let mut body = Map::new();
-        for extra in [&provider.extra_body, &req.extra_body].into_iter().flatten() {
-            match extra {
-                Value::Object(fields) => body.extend(fields.clone()),
-                Value::String(text) => body.extend(serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default()),
-                _ => {}
-            }
-        }
-        // Hard privacy lock: confidential.trustedrouter ALWAYS enforces min_privacy="confidential",
-        // zdr=true, and intra-confidential allow_fallbacks=true (overrides weaker extra_body).
-        enforce_confidential_trustedrouter_policy(&mut body, &url);
-        body.insert("model".into(), json!(model));
-        body.insert("messages".into(), json!(wire_messages));
-        body.insert("stream".into(), json!(true));
-        body.insert("stream_options".into(), json!({ "include_usage": true }));
-        if should_send_cache_prompt(provider, &model) {
-            // Keep llama.cpp VRAM + --cache-ram prefix caches warm across multi-turn agent loops
-            body.insert("cache_prompt".into(), json!(true));
-        }
-        if !accepted.effort.is_empty() {
-            body.insert("reasoning_effort".into(), json!(accepted.effort));
-        }
-        if speeds(base, &model).iter().any(|speed| speed.id == req.speed) {
-            body.insert("service_tier".into(), json!(req.speed));
-        }
-        if !wire_tools.is_empty() {
-            body.insert("tools".into(), json!(wire_tools));
-            body.insert("tool_choice".into(), json!("auto"));
-            body.insert("parallel_tool_calls".into(), json!(true));
-        }
-        let max_tokens = apply_max_output_tokens(&mut body, provider, req.max_output_tokens);
-        accepted.apply(&mut body);
-
         let mut proof = Ok(());
         if let Some(machine) = machine_seal::machine(&model).filter(|_| sealed) {
             let source = Source { base: base.into(), key: api_key.clone(), name: provider.display_name.clone(), machine };
@@ -911,37 +1039,58 @@ pub async fn run_openai_turn(
             proof = checked.map(drop);
         }
 
-        let mut request = http::stream_client().post(&url);
-        let mut opener = None;
-        if sealed && proof.is_ok() {
-            match nbrouter::seal_chat(body.clone(), &model) {
-                Ok(chat) => {
-                    request = chat.headers.iter().fold(request, |request, (name, value)| request.header(*name, value)).json(&chat.body);
-                    opener = Some(chat.opener);
+        // Build & serialize the request body inside a tight scope so neither the JSON map nor cloned
+        // tool schemas remain live in the async state machine across `read_reply_paced(...).await`.
+        let (request, sent_keys) = {
+            let (mut rest, include_tools, max_tokens, body_bytes, sent_keys, size) =
+                build_openai_request_body(provider, &req, base, &url, &model, &accepted, &wire_messages)?;
+            let mut request = http::stream_client().post(&url);
+            let mut opener = None;
+            if sealed && proof.is_ok() {
+                rest.insert("messages".into(), json!(wire_messages));
+                if include_tools {
+                    let sealed_tools: Vec<Value> = req
+                        .tools
+                        .iter()
+                        .map(|tool| {
+                            json!({
+                                "type": "function",
+                                "function": { "name": tool.name, "description": tool.description, "parameters": tool.parameters }
+                            })
+                        })
+                        .collect();
+                    rest.insert("tools".into(), json!(sealed_tools));
                 }
-                Err(error) => {
-                    let message = format!("{}: {error}", provider.display_name);
-                    let _ = tx
-                        .send(StreamEvent::Error { code: "encryption_unavailable".into(), message: message.clone(), retryable: false })
-                        .await;
-                    bail!(message);
+                match nbrouter::seal_chat(rest, &model) {
+                    Ok(chat) => {
+                        request = chat.headers.iter().fold(request, |request, (name, value)| request.header(*name, value)).json(&chat.body);
+                        opener = Some(chat.opener);
+                    }
+                    Err(error) => {
+                        let message = format!("{}: {error}", provider.display_name);
+                        let _ = tx
+                            .send(StreamEvent::Error { code: "encryption_unavailable".into(), message: message.clone(), retryable: false })
+                            .await;
+                        bail!(message);
+                    }
+                }
+            } else {
+                request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(body_bytes);
+            }
+            if fleet {
+                request =
+                    request.header("x-fleet-session", &session_key).header("x-fleet-role", role).header("x-fleet-max-tokens", max_tokens);
+                if !req.effort.trim().is_empty() {
+                    request = request.header("x-fleet-effort", req.effort.trim());
                 }
             }
-        } else {
-            request = request.json(&body);
-        }
-        if fleet {
-            request = request.header("x-fleet-session", &session_key).header("x-fleet-role", role).header("x-fleet-max-tokens", max_tokens);
-            if !req.effort.trim().is_empty() {
-                request = request.header("x-fleet-effort", req.effort.trim());
+            if let Some(key) = &api_key {
+                request = request.bearer_auth(key);
             }
-        }
-        if let Some(key) = &api_key {
-            request = request.bearer_auth(key);
-        }
-        let request = (request, rough_tokens(&json!(body)), opener);
+            ((request, size, opener), sent_keys)
+        };
         let answer = match proof {
-            Ok(()) => read_reply(request, provider, &model, base, attempt, &mut outcome, &tx).await,
+            Ok(()) => read_reply_paced(request, provider, &model, base, attempt, pace, &mut outcome, &tx).await,
             Err(failure) => Err(failure),
         };
         let mut reply = match answer {
@@ -959,7 +1108,7 @@ pub async fn run_openai_turn(
                     outcome.think(SHORTENED, &tx).await;
                     continue;
                 }
-                if accepted.learn(&failure, &body, &mut wire_messages) {
+                if accepted.learn(&failure, &sent_keys, &mut wire_messages) {
                     if accepted.without.last() == Some(&"service_tier") {
                         outcome
                             .think(
@@ -1072,7 +1221,8 @@ pub async fn run_openai_turn(
             {
                 KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry((base.into(), req.model.clone())).or_default().window = Some(window);
                 outcome.context.get_or_insert_default().window = window as i64;
-                let instructions = (req.system_prompt.len() + json!(wire_tools).to_string().len()) as u64 / 4;
+                let tools_bytes = serde_json::to_vec(&OpenAiField::Tools(&req.tools)).map_or(0, |v| v.len());
+                let instructions = (req.system_prompt.len() + tools_bytes) as u64 / 4;
                 if window < instructions * 2 {
                     outcome.new_paragraph(&tx).await;
                     outcome.say(&format!("Ollama gives this model room for only {window} tokens, and NB Code's instructions alone take about {instructions}. It may miss part of what you ask. In Ollama's settings, raise the context length to 64K, or as far as your computer's memory allows, and ask again."), &tx).await;
@@ -1799,11 +1949,11 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
             }],
-            tools: vec![ToolDef {
+            tools: vec![std::sync::Arc::new(ToolDef {
                 name: "list_subagents".into(),
                 description: "List subagents".into(),
                 parameters: json!({ "type": "object" }),
-            }],
+            })],
             extra_body: None,
             max_output_tokens: None,
             context_window_override: None,
@@ -2528,6 +2678,103 @@ mod tests {
             let mut outcome = TurnOutcome::default();
             Reply { usage, ..Default::default() }.finish(&mut outcome, &tx).await;
             assert_eq!(outcome.tokens(), Tokens { read, cached: 7_500, cache_writes: 500, written: 250 });
+        }
+    }
+
+    #[test]
+    fn zero_copy_openai_body_and_rough_tokens_match_legacy_value_builder_byte_for_byte() {
+        let mut provider = stub_provider("local-llama", "http://127.0.0.1:8090/v1", "local", true);
+        provider.extra_body = Some(json!({
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "cache_control": { "type": "ephemeral" },
+            "max_tokens": 4096
+        }));
+        let mut req = fake::request("gpt-5.4", "Check this image");
+        req.system_prompt = "System instructions".into();
+        req.effort = "high".into();
+        req.speed = "priority".into();
+        req.max_output_tokens = Some(2048);
+        req.extra_body = Some(json!({ "metadata": { "trace": "abc" }, "seed": 42 }));
+        let all_caps = nb_core::CapabilitySet {
+            can_read_files: true,
+            can_write_files: true,
+            can_run_shell: true,
+            can_run_mutating_shell: true,
+            can_web_search: true,
+            can_dispatch_subagents: true,
+            can_desktop_input: true,
+            requires_worktree: false,
+            requires_observation_binding: false,
+            requires_evidence_gate: false,
+        };
+        req.tools = crate::tools::builtin_tool_defs_shared(&all_caps, false);
+
+        let wire_messages = vec![
+            json!({ "role": "system", "content": req.system_prompt }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Inspect this screenshot" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+                ]
+            }),
+        ];
+
+        for accepted in [
+            Accepted { effort: "high".into(), without: vec![] },
+            Accepted { effort: String::new(), without: vec!["max_tokens", "cache_prompt"] },
+            Accepted { effort: "low".into(), without: vec!["tools", "tool_choice", "parallel_tool_calls"] },
+        ] {
+            let base = "http://127.0.0.1:8090/v1";
+            let url = format!("{base}/chat/completions");
+            let model = "gpt-5.4";
+
+            // Legacy Value-based builder (exact prior implementation)
+            let mut old_body = Map::new();
+            for extra in [&provider.extra_body, &req.extra_body].into_iter().flatten() {
+                if let Value::Object(fields) = extra {
+                    old_body.extend(fields.clone());
+                }
+            }
+            enforce_confidential_trustedrouter_policy(&mut old_body, &url);
+            old_body.insert("model".into(), json!(model));
+            old_body.insert("messages".into(), json!(wire_messages));
+            old_body.insert("stream".into(), json!(true));
+            old_body.insert("stream_options".into(), json!({ "include_usage": true }));
+            if should_send_cache_prompt(&provider, model) {
+                old_body.insert("cache_prompt".into(), json!(true));
+            }
+            if !accepted.effort.is_empty() {
+                old_body.insert("reasoning_effort".into(), json!(accepted.effort));
+            }
+            if speeds(base, model).iter().any(|speed| speed.id == req.speed) {
+                old_body.insert("service_tier".into(), json!(req.speed));
+            }
+            if !req.tools.is_empty() {
+                let wire_tools: Vec<Value> = req
+                    .tools
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "type": "function",
+                            "function": { "name": tool.name, "description": tool.description, "parameters": tool.parameters }
+                        })
+                    })
+                    .collect();
+                old_body.insert("tools".into(), json!(wire_tools));
+                old_body.insert("tool_choice".into(), json!("auto"));
+                old_body.insert("parallel_tool_calls".into(), json!(true));
+            }
+            let _ = apply_max_output_tokens(&mut old_body, &provider, req.max_output_tokens);
+            accepted.apply(&mut old_body);
+            let old_bytes = serde_json::to_vec(&old_body).unwrap();
+            let old_tokens = rough_tokens(&Value::Object(old_body));
+
+            let (_, _, _, new_bytes, _, new_tokens) =
+                build_openai_request_body(&provider, &req, base, &url, model, &accepted, &wire_messages).unwrap();
+            assert_eq!(new_bytes, old_bytes, "OpenAI wire JSON bytes or key order diverged");
+            assert_eq!(new_tokens, old_tokens, "OpenAI rough_tokens diverged");
         }
     }
 }

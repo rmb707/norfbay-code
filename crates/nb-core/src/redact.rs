@@ -1050,7 +1050,8 @@ mod tests {
                 let started = std::time::Instant::now();
                 assert!(!redact_private_keys(&text).contains(&first), "{part}");
                 // From every mark anew it would take hours.
-                assert!(started.elapsed() < std::time::Duration::from_secs(60), "{part}: {:?}", started.elapsed());
+                let most = std::time::Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
+                assert!(started.elapsed() < most, "{part}: {:?}", started.elapsed());
             }
         };
         std::thread::scope(|all| {

@@ -85,8 +85,14 @@ export const onSites = (pages, checksFor) => async ({ sandbox, chrome, check }) 
     ["pressed", "released"].map((kind) => ({ type: "mouse", kind, x: x + w / 2, y: y + h / 2, button: "left", buttons: kind === "pressed" ? 1 : 0, clicks: 1, modifiers: 0 }));
   /** Where things are, also while an agent is at work there and nobody else can look. */
   const placeOf = async (session_id, fits) => (await sandbox.api("GET", `/api/browser/sessions/${session_id}/state`)).observation.elements.find(fits);
-  /** A page that the owner opens themselves, so no agent has it. */
-  const ownPage = async (url, more) => (await sandbox.api("POST", "/api/browser/sessions", { url, ...more })).observation.session_id;
+  /** The owner opens the page beside this chat. It is shared with this agent, which has to look before it acts. */
+  const ownPage = async (url, more) => {
+    const { observation } = await sandbox.api("POST", `/api/browser/sessions?thread=${threads[0].id}`, { url, ...more });
+    const id = observation.session_id;
+    const seen = await look(id);
+    if (seen.failed) throw new Error(seen.text);
+    return id;
+  };
   const passwordIn = async (session_id) => (await sandbox.api("POST", `/api/browser/sessions/${session_id}/evaluate`, { script: "document.querySelector('[type=password]').value" })).result.value;
   const signIn = async (session_id) => {
     const answer = agent.call("computer_sign_in", { session_id });
@@ -265,7 +271,7 @@ export default onSites(PAGES, ({ sandbox, project, threads, page, agent, site, c
     const says = (text) => poll(async () => (await look(session)).data?.page_text.includes(text), 20_000);
     await click(session, "Create a passkey");
     await press("Allow");
-    await says("Passkey saved");
+    check("the new passkey is saved before it is used", await says("Passkey saved"));
     await click(session, "Sign in with a passkey");
     await press("Allow");
     check("one yes gives one signature", await says("Signed 1"), (await look(session)).data?.page_text);

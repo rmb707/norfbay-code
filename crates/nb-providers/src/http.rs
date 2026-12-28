@@ -1,13 +1,18 @@
 //! What the HTTP providers share: one client, retries, and errors a person can act on.
 
 use crate::types::{StreamEvent, TurnOutcome};
+use futures::FutureExt;
 use reqwest::header::{DATE, HeaderMap, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, redirect};
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
+use tokio::time::Instant;
 
 /// How long a server may stay silent in the middle of a reply. Slow local models can take minutes to
 /// read a long conversation before the first word.
@@ -23,11 +28,20 @@ const BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 #[cfg(test)]
 const BACKOFF_MS: [u64; 5] = [5, 10, 15, 20, 25];
 
+/// Keeps up to 256 warm idle connections per provider host (enough for 200 concurrent chats to reuse
+/// TLS/TCP sockets across tool steps without opening new handshakes) while bounding idle pool memory
+/// after 2,200-subagent bursts instead of retaining thousands of idle sockets.
+pub(crate) const STREAM_POOL_MAX_IDLE_PER_HOST: usize = 256;
+
 pub(crate) fn stream_client() -> &'static Client {
     static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-        Client::builder()
+        let client = Client::builder();
+        #[cfg(all(test, unix))]
+        let client = crate::many_turns::trust(client);
+        client
             .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(STREAM_POOL_MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(STALL_LIMIT)
             // The key and the conversation go to the server the user named and to no other.
@@ -251,10 +265,20 @@ pub(crate) async fn send(
     })
 }
 
+/// How often the words of a reply are read. A model sends each by itself, and waking up for every one
+/// costs far more than the words do. Interactive chats flush every 40 ms; helpers gather every 120 ms.
+pub(crate) fn pace_of(req: &crate::types::ModelRequest) -> Duration {
+    Duration::from_millis(if req.lane_id.is_some() { 120 } else { 40 })
+}
+
 /// The JSON events of a streamed reply, as they arrive.
 pub(crate) struct Events {
     pub(crate) response: Response,
     reader: EventReader,
+    /// How long to let words gather after the first word, and since when.
+    pace: Duration,
+    read_at: Option<Instant>,
+    broke: Option<reqwest::Error>,
     ready: VecDeque<Value>,
     closed: bool,
     /// The server said the reply is complete. Without this the connection may just have dropped.
@@ -263,7 +287,23 @@ pub(crate) struct Events {
 
 impl Events {
     pub(crate) fn new(response: Response) -> Self {
-        Self { response, reader: EventReader::default(), ready: VecDeque::new(), closed: false, complete: false }
+        Self {
+            response,
+            reader: EventReader::default(),
+            pace: Duration::ZERO,
+            read_at: None,
+            broke: None,
+            ready: VecDeque::new(),
+            closed: false,
+            complete: false,
+        }
+    }
+
+    /// The events of a model's reply, coalescing adjacent text/reasoning/argument deltas into one event.
+    /// Never use for encrypted/sealed streams where every SSE envelope must be decrypted individually.
+    pub(crate) fn of_reply(response: Response, pace: Duration) -> Self {
+        let reader = EventReader { joins: true, ..Default::default() };
+        Self { pace, reader, ..Self::new(response) }
     }
 
     /// The last line that was a remark about the stream and no event.
@@ -273,18 +313,45 @@ impl Events {
 
     pub(crate) async fn next(&mut self) -> reqwest::Result<Option<Value>> {
         while self.ready.is_empty() && !self.closed {
+            if let Some(error) = self.broke.take() {
+                if self.complete {
+                    // Some servers just hang up after the end.
+                    self.closed = true;
+                    break;
+                }
+                return Err(error);
+            }
+            // The first word shows at once; subsequent words coalesce over `pace` to cut wake-ups & allocs.
+            if self.pace > Duration::ZERO
+                && let Some(read_at) = self.read_at.filter(|_| !self.complete)
+            {
+                tokio::time::sleep_until(read_at + self.pace).await;
+            }
             // Reading to the end lets the connection be used again, but some servers never close it.
             let chunk = if self.complete {
                 tokio::time::timeout(Duration::from_millis(200), self.response.chunk()).await.unwrap_or(Ok(None)).unwrap_or(None)
             } else {
                 self.response.chunk().await?
             };
-            match chunk {
-                Some(bytes) => self.ready.extend(self.reader.push(&bytes)),
-                None => {
+            let mut next = Some(chunk);
+            while let Some(chunk) = next.take() {
+                let Some(bytes) = chunk else {
                     self.ready.extend(self.reader.finish());
                     self.closed = true;
+                    break;
+                };
+                self.ready.extend(self.reader.push(&bytes));
+                if self.reader.joins {
+                    match self.response.chunk().now_or_never() {
+                        Some(Ok(more)) => next = Some(more),
+                        Some(Err(error)) => self.broke = Some(error),
+                        None => {}
+                    }
                 }
+            }
+            self.ready.extend(self.reader.joined());
+            if self.reader.has_words {
+                self.read_at = Some(Instant::now());
             }
             self.complete |= self.reader.done;
         }
@@ -302,6 +369,133 @@ struct EventReader {
     /// The closing `[DONE]` has been seen.
     done: bool,
     remark: String,
+    /// Whether words that follow each other become one event, and those that wait for more.
+    joins: bool,
+    words: Option<Words>,
+    has_words: bool,
+}
+
+/// A piece of text or of a call's arguments. A reply consists of thousands of these.
+#[derive(PartialEq)]
+enum Kind {
+    /// The field of a message, as in OpenAI's API.
+    Message(&'static str),
+    /// The arguments of the call at this place.
+    Arguments(Option<u64>),
+    /// Anthropic's: the block, what kind of piece it is and its field.
+    Block(Option<u64>, &'static str, &'static str),
+}
+
+struct Words {
+    kind: Kind,
+    text: String,
+}
+
+impl Words {
+    fn into_event(self) -> Value {
+        let text = self.text;
+        match self.kind {
+            Kind::Message(field) => json!({ "choices": [{ "delta": { field: text } }] }),
+            Kind::Arguments(index) => {
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": index, "function": { "arguments": text } }] } }] })
+            }
+            Kind::Block(index, kind, field) => {
+                json!({ "type": "content_block_delta", "index": index, "delta": { "type": kind, field: text } })
+            }
+        }
+    }
+}
+
+/// Lightweight borrowed parse to recognize pure delta chunks without allocating a full `serde_json::Value`.
+#[derive(Deserialize)]
+struct Piece<'a> {
+    #[serde(borrow)]
+    choices: Option<[Choice<'a>; 1]>,
+    usage: Option<IgnoredAny>,
+    timings: Option<IgnoredAny>,
+    error: Option<IgnoredAny>,
+    #[serde(borrow, rename = "type")]
+    kind: Option<Text<'a>>,
+    index: Option<u64>,
+    #[serde(borrow)]
+    delta: Option<Delta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Choice<'a> {
+    finish_reason: Option<IgnoredAny>,
+    #[serde(borrow)]
+    delta: Option<Delta<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct Delta<'a> {
+    #[serde(borrow)]
+    content: Option<Text<'a>>,
+    #[serde(borrow)]
+    reasoning_content: Option<Text<'a>>,
+    #[serde(borrow)]
+    reasoning: Option<Text<'a>>,
+    #[serde(borrow)]
+    tool_calls: Option<[Call<'a>; 1]>,
+    #[serde(borrow)]
+    text: Option<Text<'a>>,
+    #[serde(borrow)]
+    thinking: Option<Text<'a>>,
+    #[serde(borrow)]
+    partial_json: Option<Text<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Call<'a> {
+    index: Option<u64>,
+    id: Option<IgnoredAny>,
+    #[serde(borrow)]
+    function: Option<Function<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Function<'a> {
+    name: Option<IgnoredAny>,
+    #[serde(borrow)]
+    arguments: Option<Text<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl<'a> Piece<'a> {
+    /// `None` for any event that carries metadata, finish_reason, usage, errors, or multiple choices.
+    fn words(self) -> Option<(Kind, Cow<'a, str>)> {
+        if self.usage.is_some() || self.timings.is_some() || self.error.is_some() {
+            return None;
+        }
+        let Some([choice]) = self.choices else {
+            let delta = self.delta.filter(|_| self.kind.is_some_and(|kind| kind.0 == "content_block_delta"))?;
+            let block = |kind, field| move |text: Text<'a>| (Kind::Block(self.index, kind, field), text.0);
+            return match (delta.text, delta.thinking, delta.partial_json) {
+                (Some(text), None, None) => Some(block("text_delta", "text")(text)),
+                (None, Some(text), None) => Some(block("thinking_delta", "thinking")(text)),
+                (None, None, Some(text)) => Some(block("input_json_delta", "partial_json")(text)),
+                _ => None,
+            };
+        };
+        let delta = choice.delta.filter(|_| choice.finish_reason.is_none())?;
+        if let Some([call]) = delta.tool_calls {
+            let function = call.function.filter(|function| call.id.is_none() && function.name.is_none())?;
+            let is_alone = [delta.content, delta.reasoning_content, delta.reasoning].into_iter().flatten().all(|text| text.0.is_empty());
+            return function.arguments.filter(|_| is_alone).map(|text| (Kind::Arguments(call.index), text.0));
+        }
+        // Some servers send the same thought in both fields, and the first counts.
+        let filled = |text: &Text| !text.0.is_empty();
+        let thought = delta.reasoning_content.filter(filled).map(|text| ("reasoning_content", text));
+        let thought = thought.or_else(|| delta.reasoning.filter(filled).map(|text| ("reasoning", text)));
+        match (thought, delta.content.filter(filled)) {
+            (Some((field, text)), None) => Some((Kind::Message(field), text.0)),
+            (None, Some(text)) => Some((Kind::Message("content"), text.0)),
+            _ => None,
+        }
+    }
 }
 
 impl EventReader {
@@ -309,7 +503,15 @@ impl EventReader {
         let mut events = Vec::new();
         for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
             self.line.extend_from_slice(piece);
-            if piece.ends_with(b"\n") {
+            if piece.ends_with(b"\n") && !(self.joins && self.join()) {
+                // An empty line and `event:` remarks don't split adjacent word deltas.
+                let is_event = self.line.starts_with(b"data:");
+                if is_event && let Some(words) = self.joined() {
+                    events.push(words);
+                    if self.join() {
+                        continue;
+                    }
+                }
                 events.extend(self.take_line());
             }
         }
@@ -318,7 +520,7 @@ impl EventReader {
 
     /// The events left once the connection has closed. The last line may lack its line break.
     fn finish(&mut self) -> Vec<Value> {
-        let mut events: Vec<Value> = self.take_line().into_iter().collect();
+        let mut events: Vec<Value> = self.joined().into_iter().chain(self.take_line()).collect();
         if !self.streaming
             && let Ok(whole) = serde_json::from_slice(&self.plain)
         {
@@ -342,6 +544,24 @@ impl EventReader {
         self.streaming = true;
         self.done |= data == "[DONE]";
         serde_json::from_str(data).ok()
+    }
+
+    /// Appends the current line to the buffered delta if it is another text/thought/argument piece of the same kind.
+    fn join(&mut self) -> bool {
+        let Some(data) = self.line.strip_prefix(b"data:") else { return false };
+        let Some((kind, text)) = serde_json::from_slice::<Piece>(data).ok().and_then(Piece::words) else { return false };
+        match &mut self.words {
+            Some(words) if words.kind == kind => words.text.push_str(&text),
+            Some(_) => return false,
+            None => self.words = Some(Words { kind, text: text.into_owned() }),
+        }
+        (self.streaming, self.has_words) = (true, true);
+        self.line.clear();
+        true
+    }
+
+    fn joined(&mut self) -> Option<Value> {
+        self.words.take().map(Words::into_event)
     }
 }
 
@@ -446,12 +666,12 @@ pub(crate) mod fake {
         }
     }
 
-    pub(crate) fn tool() -> crate::ToolDef {
-        crate::ToolDef {
+    pub(crate) fn tool() -> std::sync::Arc<crate::ToolDef> {
+        std::sync::Arc::new(crate::ToolDef {
             name: "list_subagents".into(),
             description: "List subagents".into(),
             parameters: serde_json::json!({ "type": "object" }),
-        }
+        })
     }
 }
 
@@ -500,6 +720,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_whole_reply_is_no_failure_when_the_server_just_hangs_up() {
+        let error = async || stream_client().get("http://127.0.0.1:9/").send().await.unwrap_err();
+        for complete in [true, false] {
+            let (url, _) = fake::server(vec![fake::answer(200, "", "")]).await;
+            let mut events = Events::of_reply(stream_client().get(url).send().await.unwrap(), Duration::ZERO);
+            events.ready.push_back(serde_json::json!("the end"));
+            (events.complete, events.broke) = (complete, Some(error().await));
+            assert_eq!(events.next().await.unwrap().unwrap(), "the end");
+            assert_eq!(events.next().await.is_ok_and(|event| event.is_none()), complete);
+        }
+    }
+
+    #[tokio::test]
     async fn a_key_is_not_passed_on_to_another_server() {
         let moved = fake::answer(307, "Location: http://localhost:9/v1/models\r\n", "");
         let (url, _) = fake::server(vec![moved]).await;
@@ -537,5 +770,102 @@ mod tests {
         let mut reader = EventReader::default();
         assert!(reader.push(b"{\n  \"choices\": [1]\n}\n").is_empty());
         assert_eq!(reader.finish(), [serde_json::json!({ "choices": [1] })]);
+    }
+
+    #[test]
+    fn event_reader_joins_adjacent_openai_and_anthropic_deltas_without_dropping_control_events() {
+        let mut reader = EventReader { joins: true, ..Default::default() };
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut out = reader.push(stream.as_bytes());
+        out.extend(reader.finish());
+        assert!(reader.done);
+        assert_eq!(out.len(), 3, "3 word chunks must coalesce into 1 event + stop + usage: {out:?}");
+        assert_eq!(out[0]["choices"][0]["delta"]["content"], "Hello world");
+        assert_eq!(out[1]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(out[2]["usage"]["completion_tokens"], 3);
+
+        let mut ant = EventReader { joins: true, ..Default::default() };
+        let a_stream = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut a_out = ant.push(a_stream.as_bytes());
+        a_out.extend(ant.finish());
+        assert_eq!(a_out.len(), 2, "2 Anthropic text deltas must coalesce into 1 + message_stop: {a_out:?}");
+        assert_eq!(a_out[0]["delta"]["text"], "AB");
+        assert_eq!(a_out[1]["type"], "message_stop");
+    }
+
+    #[tokio::test]
+    async fn stream_client_reuses_connections_across_200_concurrent_chat_steps() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        // Hold all 200 requests of step 1 together at a barrier so all 200 concurrent chats genuinely
+        // occupy 200 simultaneous sockets, then prove step 2 reuses all 200 with 0 new TCP accepts.
+        let step1_barrier = Arc::new(tokio::sync::Barrier::new(200));
+        let step1_count = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                accepts_srv.fetch_add(1, Ordering::Relaxed);
+                let barrier = step1_barrier.clone();
+                let count = step1_count.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if count.fetch_add(1, Ordering::Relaxed) < 200 {
+                            barrier.wait().await;
+                        }
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if sock.write_all(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/step");
+        let client = stream_client();
+        let round = || async {
+            let futs = (0..200).map(|_| async {
+                let text = client.get(&url).send().await.unwrap().text().await.unwrap();
+                assert_eq!(text, "ok");
+            });
+            futures::future::join_all(futs).await;
+        };
+        round().await;
+        let after_round_1 = accepts.load(Ordering::Relaxed);
+        round().await;
+        let after_round_2 = accepts.load(Ordering::Relaxed);
+        server.abort();
+
+        assert_eq!(after_round_1, 200, "step 1 expected 200 simultaneous connections, got {after_round_1}");
+        assert_eq!(
+            after_round_2,
+            after_round_1,
+            "200 chats on step 2 opened {} new connections instead of reusing the idle pool",
+            after_round_2 - after_round_1
+        );
     }
 }

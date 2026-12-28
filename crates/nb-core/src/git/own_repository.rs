@@ -251,7 +251,7 @@ impl Own {
     async fn of(dir: &Path) -> Result<Self> {
         static BUSY: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
         let place = Place::of(dir, USUALLY).await?;
-        let all = parse(place.list(dir, USUALLY)?.kill_on_drop(true).output().await?)?;
+        let all = parse(running::output(&mut place.list(dir, USUALLY)?, LIMIT).await?)?;
         if all.iter().any(|setting| setting.own && (setting.key == "extensions.partialclone" || setting.key.ends_with(".promisor"))) {
             bail!("{PARTIAL}");
         }
@@ -370,15 +370,13 @@ impl Own {
 
     async fn ask(&self, args: &[&str], input: Option<&[u8]>) -> Result<String> {
         let mut git = self.command(args);
-        git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        said(running::start(&mut git)?.output(Some(input.unwrap_or_default()), LIMIT).await, args[0])
+        said(running::output_of(&mut git, Some(input.unwrap_or_default()), LIMIT).await, args[0])
     }
 
     /// Git in the project, in the sandbox.
     async fn in_project(&self, args: &[&str], input: Option<&[u8]>) -> Result<String> {
         let mut git = without_hooks(command(&self.top, args)).await?;
-        git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        said(running::start(&mut git)?.output(Some(input.unwrap_or_default()), LIMIT).await, args[0])
+        said(running::output_of(&mut git, Some(input.unwrap_or_default()), LIMIT).await, args[0])
     }
 
     async fn ask_side(&self, is_project: bool, args: &[&str], input: &[u8]) -> Result<String> {
@@ -430,7 +428,7 @@ impl Own {
         let args = ["pack-objects", "--revs", "--thin", "--stdout", "-q", "--delta-base-offset"];
         let mut packing = if from_project { without_hooks(command(&self.top, &args)).await? } else { self.command(&args) };
         packing.stdin(Stdio::piped()).stdout(pack.try_clone()?).stderr(Stdio::piped());
-        said(running::start(&mut packing)?.output(Some(wanted.as_bytes()), LIMIT).await, "pack-objects")?;
+        said(running::finish(&mut packing, Some(wanted.as_bytes()), LIMIT).await, "pack-objects")?;
 
         let mut start = [0; 12];
         pack.rewind()?;
@@ -450,7 +448,7 @@ impl Own {
         };
         let mut unpacking = if from_project { self.command(args) } else { without_hooks(command(&self.top, args)).await? };
         unpacking.stdin(pack).stdout(Stdio::null()).stderr(Stdio::piped());
-        said(running::start(&mut unpacking)?.output(None, LIMIT).await, "index-pack")?;
+        said(running::finish(&mut unpacking, None, LIMIT).await, "index-pack")?;
         is_there().await.map(drop)
     }
 
@@ -635,7 +633,8 @@ mod tests {
         let way = |remote: &str, is_push| Way::of(&all, Path::new("/work/shop"), remote, is_push, None).addresses;
         assert_eq!(way("origin", false), ["https://one.example/shop"]);
         assert_eq!(way("origin", true), ["ssh://git@push.example/shop"]);
-        assert_eq!(way("both", true), ["https://longer.example/ne", "/work/shop/../here"], "one of its own is not for `pushInsteadOf`");
+        let here = Path::new("/work/shop").join("../here").display().to_string();
+        assert_eq!(way("both", true), ["https://longer.example/ne", &here], "one of its own is not for `pushInsteadOf`");
         assert_eq!(way("users", false), ["users:shop"], "Git itself puts in what the user sets");
         assert_eq!(way("https://github.com/o/r", false), ["https://github.com/o/r"]);
     }

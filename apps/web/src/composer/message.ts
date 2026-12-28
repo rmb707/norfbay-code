@@ -138,6 +138,14 @@ function takeList<Item>(message: string, head: RegExp, item: RegExp, read: (foun
   return items.length ? [[message.slice(0, start.index), rest].filter(Boolean).join("\n\n"), items] : [message, []];
 }
 
+const SHOWN = /(?:^|\n\n)Shown on the screen \(what stands between the lines comes from there\):\n\n/;
+const MARK = /^```\n(Shown \d+)((?:\n[^\n:]+: [^\n]*)*)\n```(?:\n\n|$)/;
+
+/** What the person drew around on the screen, taken out of a message that the daemon wrote (`show.rs`). Its pictures stay,
+ *  and have its name. */
+export const takeShown = (message: string) =>
+  takeList(message, SHOWN, MARK, ([, name, lines]) => ({ name, about: Object.fromEntries(lines.split("\n").slice(1).map((line) => line.split(/: (.*)/))) as Record<string, string | undefined> }));
+
 function noteFrom([, note, demo, url, width, height, inProject, , page, picture]: RegExpExecArray, at: number): PageNote | null {
   const [whole, box, selector, inBox, html, text = "", styles = "", components, elsewhere] = ON_PAGE.exec(page) ?? [];
   if (!whole) return null;
@@ -215,7 +223,7 @@ export function toDraft(message: string): Draft {
 
 /** A message in few words, for a title or a list. */
 export function shortMessage(message: string | Draft, length = 68): string {
-  const draft = typeof message === "string" ? toDraft(message) : message;
+  const draft = typeof message === "string" ? toDraft(takeShown(message)[0]) : message;
   const line = (draft.text || draft.quotes[0]?.note || draft.quotes[0]?.text || draft.comments[0]?.text || draft.notes[0]?.note || draft.snippets[0]?.content || "").trim().split("\n")[0].trim();
   if (line) return line.length > length ? `${line.slice(0, length - 1).trimEnd()}…` : line;
   return draft.attachments.map((a) => a.filename).join(", ").slice(0, length);

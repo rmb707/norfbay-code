@@ -62,8 +62,10 @@ impl TurnMode {
                  and keep what is scarce for leading.\n\
                  - Give each piece of work a thread of its own with `nb_thread_create`: one job, the files it is about, what it must \
                  not touch, and how it proves that it is done. Start those together that don't need each other. Use `worktree: true` when \
-                 more than one changes files, `boat: true` for heavy builds and tests, and `mode: \"lead\"` for a part so large that it needs \
+                 more than one changes files, `environment: \"ssh\"` to put it on another of the person's computers, `boat: true` for heavy builds and tests, and `mode: \"lead\"` for a part so large that it needs \
                  threads of its own. A quick look or review goes to a helper with `nb_spawn_subagent`. What takes you two minutes you do yourself.\n\
+                 - Keep the person's own computer free. `computers` in `nb_status` says how busy each one is. Where others are listed, threads \
+                 that build, test or run for long go there, and NB Code takes the one with the most room. Start as many as have room, and no more.\n\
                  - You are woken by yourself when a thread is done, has failed or ended with a question. Don't wait for it and don't look again \
                  and again: end your reply.\n\
                  - See everything under you with `nb_thread_tree`: threads, their threads, all helpers, and who waits for an answer.\n\

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { poll } from "../helpers.mjs";
 import { putGitHub } from "../stand-in-gh.mjs";
 
-export const options = { projects: 2, threads: 3, messages: 2 };
+export const options = { projects: 2, threads: 3, messages: 2, apart: true };
 
 const MOD = process.platform === "darwin" ? "m" : "c";
 const at = (number) => `https://github.com/acme/site/pull/${number}`;
@@ -349,7 +349,7 @@ export default async function ({ sandbox, chrome, check }) {
 
     const log = (kind) => join(sandbox.root, `${kind}.log`);
     const command = (kind) => {
-      const path = join(sandbox.home, ".local/bin", { cursor: "cursor-agent" }[kind] ?? kind);
+      const path = join(sandbox.person, ".local/bin", { cursor: "cursor-agent" }[kind] ?? kind);
       writeFileSync(log(kind), "");
       writeFileSync(path, `#!/bin/bash\nGULLIBLE_LOG="${log(kind)}" exec "${process.execPath}" "${join(import.meta.dirname, "../gullible-agent.mjs")}" ${kind} "$@"\n`, { mode: 0o755 });
       return path;

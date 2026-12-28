@@ -96,6 +96,51 @@ export default async function ({ sandbox, chrome, check }) {
   check("a new thread that comes late doesn't take the place of the one opened meanwhile", (await page.ev(OPEN)) === next.id);
   check("and is in its project", (await threadsOf(slow.project.id)).length === before + 1);
 
+  // The row under the pointer goes to Settled, and the list must not follow it there.
+  const { project: busy } = home, [first, other, third] = home.threads.slice(2);
+  await page.goto(`/?project=${busy.id}&thread=${third.id}`);
+  await page.until(`document.querySelector(${JSON.stringify(row(third.id))}) && document.querySelector("[data-settled-root-toggle]")`);
+  const placeOf = (id) => page.ev(`(() => { const list = ${NAV}.getBoundingClientRect(), it = document.querySelector(${JSON.stringify(row(id))}).getBoundingClientRect(); return [${NAV}.scrollTop, it.top - list.top].map(Math.round); })()`);
+  const scrollTo = async (id, y) => {
+    await page.ev(`(() => { const list = ${NAV}; list.scrollTop += document.querySelector(${JSON.stringify(row(id))}).getBoundingClientRect().top - list.getBoundingClientRect().top - ${y}; })()`);
+    await page.settled();
+    return placeOf(id);
+  };
+  const pressAt = async (id, button) => {
+    const from = await scrollTo(id, 90);
+    await pressIn(row(id), `[data-${button}-thread="${id}"]`);
+    await page.until(`document.querySelector('[data-${button === "settle" ? "reopen" : "settle"}-thread="${id}"]')`);
+    await page.settled();
+    return { from, to: await placeOf(id) };
+  };
+  // Rows above that go or come can take the list along by as much as they are high.
+  const stays = ({ from, to }) => Math.abs(to[0] - from[0]) < 60;
+  let went = await pressAt(third.id, "settle");
+  check("settling the open thread leaves the list where it is, with Settled folded", stays(went), went);
+  for (const fold of (await tree()).map((node) => `[data-settled-toggle="${node.project.id}"]`)) {
+    if (await page.ev(`document.querySelector(${JSON.stringify(fold)})?.ariaExpanded === "false"`)) await page.click(fold);
+    await page.settled();
+  }
+  await page.click(`${row(first.id)} [data-nav-row]`);
+  await page.until(`${OPEN} === ${JSON.stringify(first.id)}`);
+  await page.settled();
+  for (const [what, id, button] of [["settling another thread", other.id, "settle"], ["settling the open one", first.id, "settle"], ["reopening one", other.id, "reopen"]]) {
+    went = await pressAt(id, button);
+    check(`${what} leaves it there too, with Settled unfolded`, stays(went), went);
+  }
+
+  // A row that stays in its section stays under the pointer.
+  const PROJECTS = "section:not([data-settled-section]) [data-thread-id]";
+  const listed = await page.ev(`[...${NAV}.querySelectorAll(${JSON.stringify(PROJECTS)})].map((it) => it.dataset.threadId)`);
+  const [above, held] = [listed[0], listed.at(-1)];
+  const from = await scrollTo(held, 150);
+  await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 120, y: await page.ev(`(() => { const b = document.querySelector(${JSON.stringify(row(held))}).getBoundingClientRect(); return b.y + b.height / 2; })()`) });
+  await sandbox.api("POST", "/api/threads/organize", { thread_ids: [above], action: "settle" });
+  await page.until(`![...${NAV}.querySelectorAll(${JSON.stringify(PROJECTS)})].some((it) => it.dataset.threadId === ${JSON.stringify(above)})`, 15_000);
+  await page.settled();
+  const to = await placeOf(held);
+  check("a row under the pointer stays there when one above it goes", from[0] > 60 && to[0] < from[0] && Math.abs(to[1] - from[1]) <= 1, { from, to });
+
   // On a phone the list closes first.
   const phone = await chrome.page(sandbox.base, "phone");
   await phone.goto(start);

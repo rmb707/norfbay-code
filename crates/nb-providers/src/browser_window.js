@@ -29,6 +29,8 @@
     waits: false,
     /** It would lose what is filled in, so they say when. Until then nothing is typed where it doesn't show. */
     asks: false,
+    /** They said no to what an agent's script wanted to send, and it can still be here or in a page beside this one. */
+    isClosed: false,
     /** NB Code found something here that hides what is typed, and may load the page again in a moment. */
     looks: false,
     looked: 0,
@@ -39,10 +41,11 @@
     /** How many of those that Chrome counts came here too. */
     heard: null,
 
-    guards(sites) {
+    guards(sites, isClosed) {
       own.sites = sites;
+      own.isClosed = isClosed;
       own.asks = false;
-      if (!sites.length) return;
+      if (!sites.length && !isClosed) return;
       own.waits = false; // an agent went on here
       if (own.heard) return;
       own.heard = counted();
@@ -112,10 +115,11 @@
       own.says(problem);
     },
 
-    asksFirst(shows = own.stops) {
+    asksFirst(shows = own.stops || own.isClosed) {
       own.asks = true;
       own.stops = own.looks = false;
       if (shows && self !== top) nbComes("asks"); // The line shows in the page around this frame.
+      else if (shows && own.isClosed) own.says("An agent's script still runs here after your no, so this page sends nothing until it is loaded again. That also removes what is filled in.", "Load again");
       else if (shows) own.says("An agent ran a script in this page, which could read a password that you type. Loading the page again removes it, and what is filled in too.", "Load again");
     },
 
@@ -123,7 +127,7 @@
       const { hostname, port } = self.origin === "null" ? location : new URL(self.origin); // a frame can have no address
       const host = hostname.replace(/\.$/, "");
       // Only a site on this computer is kept with its port.
-      return own.sites.some((site) => [host, `${host}:${port}`].some((one) => one === site || one.endsWith("." + site)));
+      return own.isClosed || own.sites.some((site) => [host, `${host}:${port}`].some((one) => one === site || one.endsWith("." + site)));
     },
 
     /** What came to the page since the last look, but not here. */
@@ -204,7 +208,7 @@
   listens();
   // `document.open` takes them away.
   new MutationObserver((changes) => {
-    own.anew ||= own.sites.length > 0 && changes.some(({ removedNodes }) => removedNodes.length);
+    own.anew ||= (own.isClosed || own.sites.length > 0) && changes.some(({ removedNodes }) => removedNodes.length);
     listens();
   }).observe(document, { childList: true });
 })();

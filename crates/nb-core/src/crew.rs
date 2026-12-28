@@ -218,7 +218,7 @@ impl Store {
 
     /// Everyone, the oldest first.
     pub fn crew(&self) -> Result<Vec<CrewMember>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut statement = conn.prepare("SELECT body FROM crew ORDER BY created_at, id")?;
         let bodies = statement.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         // One that a newer version wrote must not hide the others. It stays in the database.
@@ -228,7 +228,7 @@ impl Store {
     /// The agent with this id, which can be a draft.
     pub fn crew_member(&self, id: &str) -> Result<Option<CrewMember>> {
         let find = "SELECT body FROM crew WHERE id = ?1 UNION ALL SELECT body FROM crew_drafts WHERE id = ?1";
-        let body: Option<String> = self.connection().query_row(find, params![id], |r| r.get(0)).optional()?;
+        let body: Option<String> = self.read_conn().prepare_cached(find)?.query_row(params![id], |r| r.get(0)).optional()?;
         Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
     }
 
@@ -244,7 +244,7 @@ impl Store {
 
     /// The jobs whose agents the person took out.
     pub fn crew_sent_away(&self) -> Result<Vec<String>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut statement = conn.prepare("SELECT job FROM crew_sent_away")?;
         let jobs = statement.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(jobs)
@@ -260,7 +260,7 @@ impl Store {
 
     /// The newest first.
     pub fn crew_drafts(&self) -> Result<Vec<CrewDraft>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut statement = conn.prepare("SELECT body FROM crew_drafts ORDER BY created_at DESC, id")?;
         let bodies = statement.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(bodies.iter().filter_map(|body| serde_json::from_str(body).ok()).collect())
@@ -278,7 +278,7 @@ impl Store {
 
     /// The tasks an agent got in this project, the newest first.
     pub fn crew_tasks_in(&self, project_id: &str, crew_id: &str, most: usize) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut statement = conn.prepare(&format!(
             "SELECT {LANE_COLUMNS} FROM subagent_lanes WHERE crew_id = ?1 AND project_id = ?2 ORDER BY created_at DESC LIMIT ?3"
         ))?;
@@ -288,7 +288,7 @@ impl Store {
 
     /// The tasks an agent got, the newest first.
     pub fn crew_tasks(&self, crew_id: &str, most: usize) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut statement =
             conn.prepare(&format!("SELECT {LANE_COLUMNS} FROM subagent_lanes WHERE crew_id = ?1 ORDER BY created_at DESC LIMIT ?2"))?;
         let lanes = statement.query_map(params![crew_id, most as i64], lane_from_row)?.collect::<rusqlite::Result<_>>()?;

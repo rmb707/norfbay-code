@@ -85,11 +85,23 @@ impl Drop for Project {
     }
 }
 
+/// The scripted servers are written in Python. Windows has a `python3` that only opens the Store.
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
+/// Only Windows comes without it.
+fn has_python() -> bool {
+    let runs = !cfg!(windows) || std::process::Command::new(PYTHON).arg("--version").output().is_ok_and(|done| done.status.success());
+    if !runs {
+        eprintln!("skipped: this computer has no Python for the scripted servers");
+    }
+    runs
+}
+
 fn spec(name: &str, code: &str, args: &[&str]) -> Spec {
     Spec {
         language: "rust".into(),
         server: name.into(),
-        command: "python3".into(),
+        command: PYTHON.into(),
         args: ["-c", code].into_iter().chain(args.iter().copied()).map(String::from).collect(),
         extensions: vec!["rs".into()],
         options: Value::Null,
@@ -103,6 +115,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 #[tokio::test]
 async fn problems_follow_the_files_on_disk_whoever_changes_them() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "first BROKEN\n"), ("src/b.rs", "fine\n"), ("notes.txt", "BROKEN")]);
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
 
@@ -133,6 +148,9 @@ async fn problems_follow_the_files_on_disk_whoever_changes_them() {
 
 #[tokio::test]
 async fn only_what_a_write_added_is_new() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "old BROKEN\n")]);
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     assert_eq!(manager.check(&project.0, Off, Some("src/a.rs"), PATIENCE).await.error_count, 1);
@@ -145,6 +163,9 @@ async fn only_what_a_write_added_is_new() {
 
 #[tokio::test]
 async fn a_server_that_is_still_reading_the_project_is_not_taken_for_all_clear() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "first BROKEN\n")]);
     let mut slow = spec("slow", SERVER, &["asked"]);
     slow.says_when_indexed = true;
@@ -174,6 +195,9 @@ async fn without_a_server_it_says_so() {
 
 #[tokio::test]
 async fn a_server_that_crashes_is_reported_and_the_next_one_is_tried() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "first BROKEN\n")]);
     let crashes = spec("crashes", "import sys; sys.exit(3)", &[]);
     let manager = LspManager::with(vec![crashes.clone()]);
@@ -193,6 +217,9 @@ async fn a_server_that_crashes_is_reported_and_the_next_one_is_tried() {
 
 #[tokio::test]
 async fn a_server_that_runs_project_programs_waits_until_they_are_allowed() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "first BROKEN\n"), ("inner/.cargo/config.toml", "")]);
     let mut careful = spec("careful", SERVER, &[]);
     careful.project_code = vec![".cargo/config.toml".into()];
@@ -275,6 +302,9 @@ async fn an_agent_in_the_sandbox_starts_no_server_outside_of_it() {
 
 #[tokio::test]
 async fn a_server_nobody_asks_for_a_while_ends() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "fine\n")]);
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     manager.check(&project.0, Off, None, PATIENCE).await;
@@ -299,6 +329,9 @@ async fn a_server_nobody_asks_for_a_while_ends() {
 
 #[tokio::test]
 async fn it_hears_about_files_that_are_not_open() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "fine\n"), ("src/b.rs", "fine\n")]);
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     assert!(manager.check(&project.0, Off, Some("src/a.rs"), PATIENCE).await.diagnostics.is_empty());
@@ -315,6 +348,9 @@ async fn it_hears_about_files_that_are_not_open() {
 
 #[tokio::test]
 async fn tsserver_is_asked_where_silence_says_nothing() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "fine\nBROKEN\n")]);
     let mut typescript = spec("typescript", SERVER, &["tsserver"]);
     typescript.asks_tsserver = true;
@@ -329,6 +365,9 @@ async fn tsserver_is_asked_where_silence_says_nothing() {
 
 #[tokio::test]
 async fn a_server_ends_when_the_project_brings_programs_later() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "fine\n")]);
     let mut careful = spec("careful", "import sys; sys.stderr.write('note\\nno such part\\n'); sys.exit(1)", &[]);
     careful.project_code = vec!["tool.cfg".into()];
@@ -346,6 +385,9 @@ async fn a_server_ends_when_the_project_brings_programs_later() {
 
 #[tokio::test]
 async fn servers_in_use_keep_their_place() {
+    if !has_python() {
+        return;
+    }
     let projects: Vec<_> = (0..=MOST_SERVERS).map(|_| Project::new(&[("a.rs", "fine\n")])).collect();
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     let states = futures::future::join_all(projects.iter().map(|project| manager.check(&project.0, Off, None, PATIENCE))).await;
@@ -356,6 +398,9 @@ async fn servers_in_use_keep_their_place() {
 
 #[tokio::test]
 async fn a_file_the_server_did_not_look_at_is_not_called_clean() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("src/a.rs", "UNLINKED\n"), ("src/b.rs", "fine\n")]);
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     let found = manager.check(&project.0, Off, Some("src/a.rs"), PATIENCE).await;
@@ -377,6 +422,9 @@ async fn a_file_the_server_did_not_look_at_is_not_called_clean() {
 
 #[tokio::test]
 async fn writes_in_twenty_worktrees_start_nothing_and_questions_only_a_few() {
+    if !has_python() {
+        return;
+    }
     let worktrees: Vec<_> = (0..20).map(|_| Project::new(&[("a.rs", "fine\n")])).collect();
     let count = worktrees[0].0.join("started");
     let manager = LspManager::with(vec![spec("mock", SERVER, &[&format!("count={}", count.display())])]);
@@ -399,6 +447,9 @@ async fn writes_in_twenty_worktrees_start_nothing_and_questions_only_a_few() {
 
 #[tokio::test]
 async fn what_was_said_about_an_earlier_text_is_not_shown_any_more() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("a.rs", "BROKEN\n"), ("b.rs", "BROKEN\n")]);
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     manager.check(&project.0, Off, None, PATIENCE).await;
@@ -497,6 +548,9 @@ fn settings_far_below_are_found_and_copies_from_outside_wait() {
 
 #[tokio::test]
 async fn no_server_starts_in_a_chat_from_outside_before_the_owner_allows_it() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("a.rs", "first BROKEN\n"), ("copy/a.rs", "first BROKEN\n")]);
     let (copy, starts) = (project.0.join("copy"), project.0.join("starts"));
     let (state, _, thread) = crate::orchestrator::tests::make_test_state();
@@ -536,6 +590,9 @@ async fn a_server_that_takes_too_much_memory_ends_and_stays_away_for_a_while() {
 
 #[tokio::test]
 async fn servers_end_where_files_came_from_outside() {
+    if !has_python() {
+        return;
+    }
     let (project, other) = (Project::new(&[("copy/a.rs", "fine\n")]), Project::new(&[("a.rs", "fine\n")]));
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);
     manager.check(&project.0.join("copy"), Off, None, PATIENCE).await;
@@ -548,6 +605,9 @@ async fn servers_end_where_files_came_from_outside() {
 /// Not only those that run what is in the project: any server could be led astray by files that change while it reads.
 #[tokio::test]
 async fn no_server_starts_where_a_container_can_change_the_files() {
+    if !has_python() {
+        return;
+    }
     let project = Project::new(&[("a.rs", "fine\n")]);
     let copy = project.0.canonicalize().unwrap();
     let manager = LspManager::with(vec![spec("mock", SERVER, &[])]);

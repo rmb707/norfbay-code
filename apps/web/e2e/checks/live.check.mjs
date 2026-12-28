@@ -30,17 +30,23 @@ export default async function ({ sandbox, chrome, check }) {
   /** What the list on screen says of each thread, and what the daemon says. */
   const onScreen = () => page.ev(`Object.fromEntries([...${NAV}.querySelectorAll('[data-thread-id]')].map((row) => [row.dataset.threadId, [row.dataset.threadStatus, row.innerText]]))`);
   const listed = async () => (await api("GET", "/api/workspace/tree")).nodes.flatMap((node) => node.threads);
-  /** Whatever differs. An idle thread has no words, and what is on its way needs a moment. */
+  /** Whatever differs. An idle thread has no words. News of a thread that isn't open is up to a second on its way, so it may still
+   *  say what the daemon said then. */
   const stale = async () => {
+    const said = [];
     let wrong;
-    for (let i = 0; i < 12; i++) {
-      const [threads, rows] = [await listed(), await onScreen()];
-      wrong = threads.filter(({ thread }) => rows[thread.id]).filter(({ thread, live_status, live_detail }) => {
-        const [status, words] = rows[thread.id];
-        return status !== live_status || (live_status !== "idle" && live_detail && !words.includes(live_detail));
-      }).map(({ thread, live_status, live_detail }) => [thread.id, live_status, live_detail, rows[thread.id]]);
+    for (let i = 0; i < 30; i++) {
+      said.push({ at: Date.now(), threads: await listed() });
+      while (Date.now() - said[0].at > 1000) said.shift();
+      const rows = await onScreen();
+      const fits = (id) => said.some(({ threads }) => threads.some(({ thread, live_status, live_detail }) => {
+        const [status, words] = rows[id];
+        return thread.id === id && status === live_status && (live_status === "idle" || !live_detail || words.includes(live_detail));
+      }));
+      wrong = said.at(-1).threads.filter(({ thread }) => rows[thread.id] && !fits(thread.id))
+        .map(({ thread, live_status, live_detail }) => [thread.id, live_status, live_detail, rows[thread.id]]);
       if (!wrong.length) return "";
-      await sleep(250);
+      await sleep(100);
     }
     return wrong;
   };

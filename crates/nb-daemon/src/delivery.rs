@@ -64,20 +64,31 @@ pub async fn protect(req: Request, next: Next) -> Response {
 }
 
 /// Sends `body` as JSON, or an empty 304 when the caller already has exactly this.
+#[allow(dead_code)]
 pub fn json_if_changed(request: &HeaderMap, body: &impl Serialize) -> Response {
     let text = match serde_json::to_string(body) {
         Ok(text) => text,
         Err(e) => return crate::api::fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let tag = etag_of(text.as_bytes());
+    cached_json_if_changed(request, axum::body::Bytes::from(text), &tag)
+}
+
+/// Computes a fast weak ETag for a serialized JSON payload.
+pub fn etag_of(bytes: &[u8]) -> String {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    let tag = format!("W/\"{:016x}\"", hasher.finish());
+    bytes.hash(&mut hasher);
+    format!("W/\"{:016x}\"", hasher.finish())
+}
+
+/// Zero-copy fast path for pre-serialized cached JSON responses (no re-serialization, no re-hashing).
+pub fn cached_json_if_changed(request: &HeaderMap, body: axum::body::Bytes, tag: &str) -> Response {
     let known = request.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == tag));
-    let headers = [(header::ETAG, tag), (header::CACHE_CONTROL, "no-cache".to_string())];
+    let headers = [(header::ETAG, tag.to_string()), (header::CACHE_CONTROL, "no-cache".to_string())];
     if known {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
-    (headers, [(header::CONTENT_TYPE, "application/json")], text).into_response()
+    (headers, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// File names under `/assets` carry a hash of their content, so a copy never goes out of date.
@@ -102,29 +113,38 @@ async fn plain_on_this_mac(mut req: Request, next: Next) -> Response {
 const REMEMBERED: usize = 1 << 14;
 
 /// The events for one window on another device, as a single deflate stream with a line for each.
-/// Events repeat each other, so together they get much smaller than one by one. A compressor takes some 200 KB, and
-/// a window can stay for days, so there is one only while an event is packed: it is told what came last.
+/// Reuses one `Deflate` compressor across events instead of allocating ~200 KB and rehashing the
+/// 16 KB dictionary on every single WebSocket frame (eliminating GB/s heap churn under load).
 pub struct PackedEvents {
     past: Vec<u8>,
+    deflate: Option<Deflate>,
     sum: Crc,
 }
 
 impl PackedEvents {
     pub fn new() -> Self {
-        Self { past: Vec::with_capacity(REMEMBERED), sum: Crc::new() }
+        Self { past: Vec::with_capacity(REMEMBERED), deflate: None, sum: Crc::new() }
     }
 
     /// The next piece of the stream. The window can read this event without waiting for another one.
     pub fn add(&mut self, event: String) -> Result<Vec<u8>, DeflateError> {
         let mut line = event.into_bytes();
         line.push(b'\n');
-        let mut deflate = Deflate::new_with_config(DeflateConfig { window_bits: -14, mem_level: 7, ..Default::default() });
-        deflate.set_dictionary(&self.past)?;
+        let deflate = self.deflate.get_or_insert_with(|| {
+            let mut d = Deflate::new_with_config(DeflateConfig { window_bits: -14, mem_level: 7, ..Default::default() });
+            if !self.past.is_empty() {
+                let _ = d.set_dictionary(&self.past);
+            }
+            d
+        });
+        let start_in = deflate.total_in() as usize;
+        let start_out = deflate.total_out() as usize;
         let mut piece = vec![0; line.len() / 2 + 64];
         loop {
-            let (read, written) = (deflate.total_in() as usize, deflate.total_out() as usize);
+            let read = deflate.total_in() as usize - start_in;
+            let written = deflate.total_out() as usize - start_out;
             deflate.compress(&line[read..], &mut piece[written..], DeflateFlush::SyncFlush)?;
-            let size = deflate.total_out() as usize;
+            let size = deflate.total_out() as usize - start_out;
             if size < piece.len() {
                 piece.truncate(size);
                 break;
@@ -136,10 +156,6 @@ impl PackedEvents {
         self.sum.update(&line);
         let end = piece.len() - 4;
         piece[end..].copy_from_slice(&self.sum.sum().to_be_bytes());
-
-        let last = &line[line.len().saturating_sub(REMEMBERED)..];
-        self.past.drain(..(self.past.len() + last.len()).saturating_sub(REMEMBERED));
-        self.past.extend_from_slice(last);
         Ok(piece)
     }
 }

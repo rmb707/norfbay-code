@@ -3,9 +3,18 @@
 use base64::Engine as _;
 use serde::Deserialize;
 
+#[derive(Deserialize)]
+enum Codec {
+    #[serde(rename = "vp8")]
+    Vp8,
+    #[serde(rename = "vp09.00.40.08")]
+    Vp9,
+}
+
 /// What the studio gives back at the end (`browser_studio.html`).
 #[derive(Deserialize)]
 pub(crate) struct Film {
+    codec: Codec,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) chunks: Vec<Chunk>,
@@ -66,7 +75,11 @@ pub(crate) fn webm(film: &Film) -> Vec<u8> {
         ],
     );
     let picture = all(0xE0, &[number(0xB0, film.width.into()), number(0xBA, film.height.into())]);
-    let track = all(0x1654_AE6B, &[all(0xAE, &[number(0xD7, 1), number(0x73C5, 1), number(0x83, 1), element(0x86, b"V_VP9"), picture])]);
+    let codec = match film.codec {
+        Codec::Vp8 => b"V_VP8",
+        Codec::Vp9 => b"V_VP9",
+    };
+    let track = all(0x1654_AE6B, &[all(0xAE, &[number(0xD7, 1), number(0x73C5, 1), number(0x83, 1), element(0x86, codec), picture])]);
 
     // One part for each picture that a player can start at.
     let mut parts: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -116,10 +129,24 @@ mod tests {
     }
 
     #[test]
+    fn track_names_the_codec_selected_by_the_studio() {
+        for (codec, name) in [("vp8", b"V_VP8"), ("vp09.00.40.08", b"V_VP9")] {
+            let film = serde_json::from_value(serde_json::json!({"width":800, "height":600, "codec":codec, "chunks":[]})).unwrap();
+            let file = webm(&film);
+            let track = read(read(read(&file)[1].1)[1].1)[0].1;
+            assert!(read(track).contains(&(0x86, &name[..])));
+        }
+    }
+
+    #[test]
     fn a_player_finds_every_part_of_a_video() {
         let chunk = |at, key| Chunk { at, key, data: vec![at as u8; 5] };
-        let file =
-            webm(&Film { width: 390, height: 844, chunks: vec![chunk(0, true), chunk(80, false), chunk(4000, true), chunk(4080, false)] });
+        let file = webm(&Film {
+            codec: Codec::Vp9,
+            width: 390,
+            height: 844,
+            chunks: vec![chunk(0, true), chunk(80, false), chunk(4000, true), chunk(4080, false)],
+        });
         let top = read(&file);
         assert_eq!(top.iter().map(|(name, _)| *name).collect::<Vec<_>>(), [0x1A45_DFA3, 0x1853_8067]);
         let content = top[1].1;

@@ -4,8 +4,9 @@
 
 use crate::browser::{
     Actor, BrowserController, BrowserElement, BrowserObservation, BrowserOpenOptions, CdpClient, ManagedBrowserSession, NO_BROWSER,
-    browser_prefers_headed, capture_observation, delete_left_folder, discover_real_chrome_binary, dispatch_click, dispatch_key,
-    extract_domain, first_page, follow_tabs, locate_element, owner_url, spawn_chrome_process, start_over, wait_until_loaded,
+    browser_prefers_headed, capture_observation, connection_to, delete_left_folder, discover_real_chrome_binary, dispatch_click,
+    dispatch_key, extract_domain, first_page, follow_tabs, locate_element, open_pages, owner_url, spawn_chrome_process, start_over,
+    wait_until_loaded,
 };
 use crate::browser_asks::{Answer, Asker, SignInAsk, Wants};
 use crate::browser_by_hand::{asks_openly, hides_typing, is_filled_in, not_by_hand};
@@ -425,16 +426,22 @@ impl BrowserController {
         Ok(page)
     }
 
-    /// Before the owner types in a page themselves. One that hides what is typed is loaded again first when a script of
-    /// an agent could read along, and only if they agree when that would lose what is filled in.
+    /// Before the owner uses a page themselves. It is loaded again first when they said no to a script of an agent in it, or
+    /// when it hides what is typed and such a script could read along. Only if they agree when that would lose what is
+    /// filled in.
     pub(crate) async fn prepare_for_owner(&self, session_id: &str, page: &CdpClient, agrees: bool) -> Result<Ready> {
-        if !may_have_script(page, &self.desk(session_id)?.asker).await? {
+        let is_closed = page.gate.is_closed();
+        if !is_closed && !may_have_script(page, &self.desk(session_id)?.asker).await? {
             return Ok(Ready::Yes);
         }
-        if !agrees && is_ready(page).await? {
+        if !is_closed && !agrees && is_ready(page).await? {
             return Ok(Ready::Yes);
         }
         let mut s = self.get_handle(session_id).await?.lock_owned().await;
+        // They can have gone on to another page meanwhile, which has none.
+        if is_closed && !page.gate.is_closed() && !agrees && is_ready(page).await? {
+            return Ok(Ready::Yes);
+        }
         if !agrees && loses_entries(&s).await {
             return Ok(Ready::Asks);
         }
@@ -606,10 +613,18 @@ pub(crate) async fn may_have_script(page: &CdpClient, asker: &Asker) -> Result<b
     Ok(site.is_some_and(|site| asker.may_have_script(page.target(), &site)))
 }
 
+/// How long a page has until NB Code can look into it.
+const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
+
 /// Whether loading its page again would lose what is filled in, there or in the other pages that are loaded with it.
 pub(crate) async fn loses_entries(s: &ManagedBrowserSession) -> bool {
-    for page in s.pages() {
-        if is_filled_in(&page).await {
+    for page in open_pages(s).await {
+        // One that a script just opened has no connection yet, and one that is busy gets none.
+        let says = async {
+            let page = connection_to(s, &page.id).await?;
+            anyhow::Ok(is_filled_in(&page).await)
+        };
+        if !matches!(tokio::time::timeout(CONNECTS_WITHIN, says).await, Ok(Ok(false))) {
             return true;
         }
     }

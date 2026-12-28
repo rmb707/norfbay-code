@@ -32,7 +32,7 @@ impl Store {
     /// When that can't be read, it is.
     pub fn is_from_outside(&self, thread_id: &str) -> bool {
         let sql = "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1 AND from_outside = 1)";
-        self.connection().query_row(sql, params![thread_id], |row| row.get(0)).unwrap_or(true)
+        self.read_conn().prepare_cached(sql).and_then(|mut s| s.query_row(params![thread_id], |row| row.get(0))).unwrap_or(true)
     }
 
     /// Remembers that the person stopped this chat, or that they go on with it. Says whether that is new.
@@ -43,14 +43,15 @@ impl Store {
 
     pub fn is_stopped_by_person(&self, thread_id: &str) -> Result<bool> {
         let sql = "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1 AND stopped_by_person = 1)";
-        Ok(self.connection().query_row(sql, params![thread_id], |row| row.get(0))?)
+        Ok(self.read_conn().prepare_cached(sql)?.query_row(params![thread_id], |row| row.get(0))?)
     }
 
     /// Whether its messages can quote a stranger. They still do when the copy with the stranger's files is deleted.
     pub fn quotes_strangers(&self, thread_id: &str) -> bool {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let from_outside: bool = conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1 AND from_outside = 1)", params![thread_id], |row| row.get(0))
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1 AND from_outside = 1)")
+            .and_then(|mut s| s.query_row(params![thread_id], |row| row.get(0)))
             .unwrap_or(true);
         from_outside || is_about_a_fork(&conn, thread_id).unwrap_or(true)
     }
@@ -59,7 +60,7 @@ impl Store {
     pub fn began_with(&self, thread_id: &str) -> Result<Option<String>> {
         let sql = "SELECT metadata_json FROM timeline_items WHERE thread_id = ?1 AND lane_id IS NULL AND role = 'user'
                    ORDER BY created_at, rowid LIMIT 1";
-        Ok(self.connection().query_row(sql, params![thread_id], |row| row.get(0)).optional()?)
+        Ok(self.read_conn().prepare_cached(sql)?.query_row(params![thread_id], |row| row.get(0)).optional()?)
     }
 
     /// Saves a message made of queued ones and takes them off the queue in the same step, so a
@@ -185,7 +186,7 @@ impl Store {
     /// helpers on the cluster.
     pub fn lane_is_auto_routed(&self, lane_id: &str) -> Result<bool> {
         let sql = "SELECT COALESCE(auto_route, provider_id = 'fleet-local' AND crew_id IS NULL) FROM subagent_lanes WHERE id = ?1";
-        Ok(self.connection().query_row(sql, params![lane_id], |row| row.get(0))?)
+        Ok(self.read_conn().prepare_cached(sql)?.query_row(params![lane_id], |row| row.get(0))?)
     }
 
     /// From now on this is the person's task, whoever called the helper first.
@@ -202,12 +203,12 @@ impl Store {
 
     pub fn proven_tree(&self, lane_id: &str) -> Result<Option<String>> {
         let tree = "SELECT proven_tree FROM subagent_lanes WHERE id = ?1";
-        Ok(self.connection().query_row(tree, params![lane_id], |row| row.get(0)).optional()?.flatten())
+        Ok(self.read_conn().prepare_cached(tree)?.query_row(params![lane_id], |row| row.get(0)).optional()?.flatten())
     }
 
     /// The helpers that have a copy of their own on the disk: all of them, or those of a thread.
     pub fn lanes_with_a_copy(&self, thread_id: Option<&str>) -> Result<Vec<SubagentLane>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut statement = conn.prepare(&format!(
             "SELECT {LANE_COLUMNS} FROM subagent_lanes
              WHERE COALESCE(own_folder, worktree_path) IS NOT NULL AND (?1 IS NULL OR parent_thread_id = ?1)"
@@ -228,12 +229,7 @@ impl Store {
 
     /// Keeps a copy of a turn while it runs, for the next start if this one never ends it.
     pub fn save_running_turn(&self, thread_id: &str, snapshot_json: &str) -> Result<()> {
-        self.connection().execute(
-            "INSERT INTO running_turns (thread_id, snapshot_json) VALUES (?1, ?2)
-             ON CONFLICT(thread_id) DO UPDATE SET snapshot_json = excluded.snapshot_json",
-            params![thread_id, snapshot_json],
-        )?;
-        Ok(())
+        copy_running_turn(&self.connection(), thread_id, snapshot_json)
     }
 
     pub fn clear_running_turn(&self, thread_id: &str) -> Result<()> {
@@ -243,11 +239,20 @@ impl Store {
 
     /// The turns that were still running when the app last went away.
     pub fn list_running_turns(&self) -> Result<Vec<(String, String)>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT thread_id, snapshot_json FROM running_turns")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+pub(crate) fn copy_running_turn(conn: &rusqlite::Connection, thread_id: &str, snapshot_json: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO running_turns (thread_id, snapshot_json) VALUES (?1, ?2)
+         ON CONFLICT(thread_id) DO UPDATE SET snapshot_json = excluded.snapshot_json",
+        params![thread_id, snapshot_json],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -538,6 +543,36 @@ mod tests {
             "created_at": Utc::now(), "updated_at": Utc::now(),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_helper_waits_with_what_it_said_or_neither_is_saved() {
+        let (store, thread, epoch) = thread();
+        let said = |id: &str, lane: &str| TimelineItem {
+            id: id.into(),
+            thread_id: None,
+            lane_id: Some(lane.into()),
+            ..message(&thread, &epoch, "Half of it", "{}")
+        };
+        let of = |lane: &str| {
+            let words = store.list_timeline(&thread.project_id, None, Some(lane), 20).unwrap();
+            (store.get_lane(lane).unwrap().unwrap().status, words.len())
+        };
+        store.create_lane(&helper("works", &thread, &epoch)).unwrap();
+        store.create_lane(&SubagentLane { status: "stopped".into(), ..helper("stopped", &thread, &epoch) }).unwrap();
+        assert!(store.lane_waits("works", "Later", &[said("one", "works")]).unwrap());
+        assert_eq!(of("works"), ("queued".into(), 1));
+        assert!(!store.lane_waits("stopped", "Later", &[said("two", "stopped")]).unwrap());
+        assert_eq!(of("stopped"), ("stopped".into(), 0), "nothing is added to one that was stopped");
+
+        store.create_lane(&helper("full", &thread, &epoch)).unwrap();
+        store
+            .connection()
+            .execute_batch("CREATE TRIGGER full BEFORE INSERT ON timeline_items BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+            .unwrap();
+        assert!(store.lane_waits("full", "Later", &[said("three", "full")]).is_err());
+        assert_eq!(of("full"), ("running".into(), 0));
+        assert!(store.lane_waits("full", "Later", &[]).unwrap(), "it can wait without its words");
     }
 
     #[test]

@@ -103,15 +103,14 @@ export default async function ({ sandbox, chrome, check }) {
   await page.key("Enter");
   check("or Enter once more sends it", (await answer) === "The second");
 
-  // An answer that doesn't arrive.
+  // An answer that doesn't arrive is kept and sent again, see `answers.check.mjs`.
   answer = ask(threads[0], "Which color?");
   await page.until(card);
-  await page.send("Network.setBlockedURLs", { urls: ["*/input"] });
+  await page.send("Network.setBlockedURLs", { urls: ["*/input*"] });
   await press("Teal");
-  check("an answer that can't be sent comes back with its question", await page.until(`${card} && ${box}.value === "Teal"`));
+  check("an answer that can't be sent yet says so", await page.until("document.querySelector('[data-answer-waiting]')"));
   await page.send("Network.setBlockedURLs", { urls: [] });
-  await page.key("Enter");
-  check("and can be sent again", (await answer) === "Teal" && (await page.until(`!${card}`, 300)));
+  check("and arrives by itself once it can", (await answer) === "Teal" && (await page.until(`!${card} && !document.querySelector('[data-answer-waiting]')`, 30_000)));
 
   answer = ask(threads[0], "Anything else?");
   await page.until(card);

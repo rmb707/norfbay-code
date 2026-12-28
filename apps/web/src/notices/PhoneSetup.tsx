@@ -2,10 +2,10 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Check, ExternalLink, Share, SquarePlus } from "lucide-react";
 import { errorText, jsonFetch } from "../api";
 import { CopyButton } from "../components/CopyButton";
-import { ConfirmButton, PRIMARY, QUIET, SECONDARY } from "../components/SettingsRows";
+import { ConfirmButton, PRIMARY, QUIET, SECONDARY, SettingsGroup, SettingsRow } from "../components/SettingsRows";
 import { DeviceList } from "./Devices";
 import { NorfBayAccount } from "../link/NorfBayAccount";
-import { APPLE_TOUCH, isInstalled, noticeAccess, turnOn, useInstallPrompt, useThisDevice } from "./device";
+import { APP_NOTICES, APPLE_TOUCH, inMobileApp, isInstalled, noticeAccess, turnOn, useInstallPrompt, useThisDevice } from "./device";
 
 interface Phone {
   step: "install_tailscale" | "start_tailscale" | "share" | "port_taken" | "ready";
@@ -24,7 +24,28 @@ const ON_PHONE = APPLE_TOUCH || /Android/.test(navigator.userAgent);
 
 /** On a phone: what is left to do there. Elsewhere: how to get there. */
 export function PhoneSetup(props: { onError: (message: string) => void; onOpenNotifications: () => void }) {
-  return <div className="space-y-6"><NorfBayAccount onError={props.onError} />{ON_PHONE ? <OnThePhone {...props} /> : <FromTheComputer onError={props.onError} />}</div>;
+  const app = inMobileApp();
+  return (
+    <div className="space-y-6">
+      {/* An app with an account to make would have to delete it, too. The account is the computer's. */}
+      {!app && <NorfBayAccount onError={props.onError} />}
+      {app ? <InTheApp onOpenNotifications={props.onOpenNotifications} onOpenApp={app.openSettings} /> : ON_PHONE ? <OnThePhone {...props} /> : <FromTheComputer onError={props.onError} />}
+    </div>
+  );
+}
+
+/** In the app there is nothing to install: what is left is what only the app knows, and its notices. */
+function InTheApp({ onOpenNotifications, onOpenApp }: { onOpenNotifications: () => void; onOpenApp: () => void }) {
+  return (
+    <SettingsGroup title="This app">
+      <SettingsRow label="Computers and app lock" hint="Switch or add a computer, and lock the app">
+        <button type="button" data-app-settings="true" onClick={onOpenApp} className={SECONDARY}>Open</button>
+      </SettingsRow>
+      <SettingsRow label="Notifications" hint={APP_NOTICES}>
+        <button type="button" onClick={onOpenNotifications} className={SECONDARY}>Choose</button>
+      </SettingsRow>
+    </SettingsGroup>
+  );
 }
 
 function Steps({ children }: { children: ReactNode }) {

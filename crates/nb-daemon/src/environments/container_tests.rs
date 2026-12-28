@@ -2,6 +2,8 @@
 use super::*;
 use std::process::Command;
 
+#[path = "left_here_tests.rs"]
+mod left_here;
 #[path = "staying_tests.rs"]
 mod staying;
 
@@ -950,4 +952,59 @@ async fn what_an_agent_writes_loads_no_file_of_this_computer() {
         assert_eq!(answers(vec!["Go on", "Stop"], &own).await, !in_container);
         assert!(answers(vec!["Go on", "Stop"], &sent).await);
     }
+}
+
+#[tokio::test]
+async fn an_agent_opens_chats_only_on_the_computers_its_owner_named() {
+    let chat = Chat::new().await;
+    let studio = crate::environments::ssh::Way { host: "studio".into(), ..Default::default() };
+    let silent = crate::environments::ssh::Way { host: "silent".into(), ..Default::default() };
+    let calm = r#"echo '{ "cores": 8, "cpu_percent": 5, "memory_gb": 32, "memory_free_gb": 20.0 }'"#;
+    // The first call makes their home folders. Then they say themselves how busy they are, whatever else runs beside this test.
+    for (way, says) in [(studio, calm), (silent, "sleep 60")] {
+        nb_core::running::output(&mut way.asking("").unwrap(), std::time::Duration::from_secs(30)).await.unwrap();
+        let program = crate::environments::testing::folder().join("hosts").join(&way.host).join("home").join("bin/nb-load");
+        std::fs::write(&program, format!("#!/bin/sh\n{says}\n")).unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let path = format!("/api/projects/{}/threads", chat.app.project_id);
+    let open = async |place: Value| {
+        let (status, said) = chat.call(reqwest::Method::POST, &path, json!({ "title": "There", "environment": place }), true).await;
+        let made: Value = serde_json::from_str(&said).unwrap_or_default();
+        (status, made["thread"]["execution_env"].as_str().unwrap_or(&said).to_string())
+    };
+    for host in ["studio", "auto"] {
+        let (status, place) = open(json!({ "kind": "ssh", "host": host })).await;
+        assert!(status.is_success() && place.contains("studio"), "{host}: {status} {place}");
+    }
+    for place in [
+        json!({ "kind": "ssh", "host": "elsewhere" }),
+        json!({ "kind": "ssh", "host": "studio", "port": 2222 }),
+        json!({ "kind": "ssh", "host": "studio", "folder": "/srv" }),
+    ] {
+        let (status, why) = open(place.clone()).await;
+        assert!(status == StatusCode::FORBIDDEN && why.contains("Only a person"), "{place}: {status} {why}");
+    }
+    // One that never answers holds nobody up.
+    let asked = std::time::Instant::now();
+    let load = own_client().get(format!("{}/api/computers/load", chat.app.base)).send().await.unwrap().json::<Value>().await.unwrap();
+    assert!(asked.elapsed() < std::time::Duration::from_secs(1), "{:?}", asked.elapsed());
+    assert!(load[2]["ssh_host"] == "silent" && load[2]["has_room"] == false && load[2]["error"].is_string(), "{load}");
+    assert!(load[0]["ssh_host"].is_null() && load[1]["ssh_host"] == "studio" && load[1]["cpu_percent"] == 5, "{load}");
+    assert_eq!((&load[1]["has_room"], &load[1]["agents_at_most"]), (&json!(true), &json!(2)), "{load}");
+
+    // Both work here, and only `claude` is installed there.
+    let _codex = Agent::install(&chat.app, "codex", "codex_cli", "");
+    for (agent, fine) in [("claude", true), ("codex", false)] {
+        let asked = json!({ "title": "There", "environment": { "kind": "ssh", "host": "studio" }, "provider_id": agent });
+        let (status, said) = chat.call(reqwest::Method::POST, &path, asked, true).await;
+        assert_eq!((status.is_success(), said.contains("Codex isn't installed on studio")), (fine, !fine), "{agent}: {status} {said}");
+    }
+
+    // Where the owner chose a container for the project, agents stay in one.
+    let kept = json!({ "environment": { "kind": "container" } });
+    let default = format!("/api/projects/{}/environments/default", chat.app.project_id);
+    let status = own_client().put(format!("{}{default}", chat.app.base)).json(&kept).send().await.unwrap().status();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(open(json!({ "kind": "ssh", "host": "studio" })).await.0, StatusCode::FORBIDDEN);
 }

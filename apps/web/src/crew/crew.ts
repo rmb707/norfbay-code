@@ -148,9 +148,15 @@ export function crewMovedOn({ lane_id, status }: { lane_id?: string; status?: st
 
 /** Helpers that belong to nobody here, by the last thing they did. */
 const strangers = new Map<string, string>();
+const MAX_STRANGERS = 1000;
 function isKnownStranger(laneId = "", status = "") {
   const known = strangers.get(laneId) === status;
+  strangers.delete(laneId);
   strangers.set(laneId, status);
+  if (strangers.size > MAX_STRANGERS) {
+    const oldest = strangers.keys().next().value;
+    if (oldest !== undefined) strangers.delete(oldest);
+  }
   return known;
 }
 

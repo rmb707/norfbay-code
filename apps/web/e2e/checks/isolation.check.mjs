@@ -83,10 +83,16 @@ export default async function ({ sandbox, chrome, check }) {
   await page.emit(two.id, { type: "text_delta", text: "Words of its own." });
   check("what the open one does shows at once", await page.until(`document.querySelector("[data-work-rail-live]")?.innerText.includes("Words of its own.")`));
   check("still without the other's", !(await page.ev(`${chat}.includes("${leak}")`)));
+  // What the page heard of a thread before it was open gives way to what NB Code has of its turn.
+  await say(one, `[[slow]] [[say First at work. ${"and on ".repeat(60)}]]`);
   // Not by position: the rows move when the row above loses its line about the turn.
   await page.ev(`document.querySelector('[data-thread-id="${one.id}"] [data-nav-row]').click()`);
-  check("the other thread shows its own turn", await page.until(`document.querySelector("[data-work-rail-live]")?.innerText.includes("${leak} again.")`));
+  check("the other thread shows its own turn", await page.until(`document.querySelector("[data-work-rail-live]")?.innerText.includes("First at work.")`), await page.ev(chat));
+  check("and only what is in it", !(await page.ev(`document.querySelector("[data-work-rail-live]").innerText.includes("${leak}")`)));
   check("and not the first one's", !(await page.ev(`${chat}.includes("Words of its own.")`)) && (await strangers(one)).every((id) => id === "steer-x"), await strangers(one));
+
+  await sandbox.api("POST", `/api/threads/${one.id}/stop`, {});
+  await settled(one);
 
   // Real turns side by side.
   await page.goto(`/?project=${project.id}&thread=${one.id}`);

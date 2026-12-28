@@ -1,6 +1,7 @@
 // Runs the end-to-end checks:  node e2e/run.mjs [name ...]
 // Each checks/<name>.check.mjs exports `default async ({ sandbox, chrome, check }) => {}` and gets its own sandbox.
-// `export const options = {...}` in a check is passed to startSandbox.
+// `export const options = {...}` in a check is passed to startSandbox. What can't be tried on this computer is said with
+// `check.leftOut(why)`, and the last line counts it, so that it doesn't look like a pass.
 import { readdirSync } from "node:fs";
 import { launch } from "./browser.mjs";
 import { startSandbox } from "./sandbox.mjs";
@@ -21,6 +22,7 @@ const firstPort = Number(process.env.E2E_PORT ?? 7401);
 const PORTS = 20;
 const open = new Set();
 let failed = 0;
+const leftOut = [];
 
 const closeAll = () => Promise.allSettled([...open].map((it) => it.close()));
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => void closeAll().then(() => process.exit(1)));
@@ -40,6 +42,10 @@ async function run(name, slot) {
   const check = (label, ok, detail = "") => {
     if (!ok) failed++;
     lines.push(`  ${ok ? "ok  " : "FAIL"} ${label}${detail === "" ? "" : `  ${typeof detail === "string" ? detail : JSON.stringify(detail)}`}`);
+  };
+  check.leftOut = (why) => {
+    leftOut.push(name);
+    lines.push(`  LEFT OUT ${why}`);
   };
   let sandbox, chrome;
   try {
@@ -63,5 +69,6 @@ const queue = [...names];
 await Promise.all(Array.from({ length: Math.min(Number(process.env.E2E_JOBS ?? 3), names.length) }, async (_, slot) => {
   for (let name; (name = queue.shift()); ) await run(name, slot);
 }));
-console.log(failed ? `${failed} failed` : `all checks passed (${names.length} files)`);
+const partly = leftOut.length ? `, but parts of these were LEFT OUT: ${[...new Set(leftOut)].join(", ")}` : "";
+console.log((failed ? `${failed} failed` : leftOut.length ? `nothing failed (${names.length} files)` : `all checks passed (${names.length} files)`) + partly);
 process.exit(failed ? 1 : 0);

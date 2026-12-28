@@ -587,13 +587,13 @@ impl Store {
 
     pub fn get_memory(&self, id: &str) -> Result<Option<Memory>> {
         let sql = format!("SELECT {COLUMNS} FROM memories WHERE id = ?1");
-        Ok(self.connection().query_row(&sql, params![id], map_memory).optional()?)
+        Ok(self.read_conn().prepare_cached(&sql)?.query_row(params![id], map_memory).optional()?)
     }
 
     pub fn list_memories(&self, project_id: Option<&str>, include_forgotten: bool, query: Option<&str>) -> Result<Vec<Memory>> {
         let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
         let forgotten_clause = if include_forgotten { "" } else { " AND status != 'forgotten'" };
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut rows = if let Some(pid) = pid {
             let sql = format!(
                 "SELECT {COLUMNS} FROM memories \

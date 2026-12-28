@@ -4,6 +4,7 @@
 pub mod container;
 pub mod devcontainer;
 pub mod history;
+mod left_here;
 mod shared_folders;
 pub mod ssh;
 #[cfg(all(test, unix))]
@@ -34,6 +35,7 @@ use crate::api::fail;
 use crate::away;
 use crate::new_threads::Opener;
 use crate::orchestrator::{AppState, ThreadHold};
+use crate::processes::Shown;
 use crate::turn_failure::TurnFailure;
 use anyhow::{Context, Result, bail};
 use axum::extract::{Path as UrlPath, Query, State};
@@ -44,6 +46,7 @@ use axum::{Json, Router};
 use devcontainer::{Devcontainer, Unagreed};
 use futures::future::maybe_done;
 use history::{Exchange, Repository};
+use left_here::{Ended, LeftHere, Refused};
 use nb_core::{Project, ProviderInstanceConfig, Thread};
 use nb_providers::away::{Away, AwayKind, Lost};
 use portable_pty::CommandBuilder;
@@ -64,6 +67,12 @@ const NOT_HERE: Option<&str> = if cfg!(windows) {
 } else {
     None
 };
+const HELPERS_WORK: &str =
+    "Helpers of this chat are at work on this computer. Wait until they are done, or stop them, before the chat moves into a container.";
+/// Written down with the place of a chat that moves into a container, until nothing runs for it on this computer any more. When
+/// NB Code ends before that, somebody has to look again before the container starts.
+const UNFINISHED: &str = "unfinished";
+const FINISH_IT: &str = "This chat's move into its container was cut off. Send it a message first, which finishes that.";
 const BETWEEN_LOOKS: Duration = Duration::from_secs(5 * 60);
 /// How long closing NB Code waits for commits in containers. They are fetched next time otherwise.
 const LAST_COMMITS: Duration = Duration::from_secs(8);
@@ -137,10 +146,31 @@ impl Environment {
         state.store.set_thread_execution_env(thread, self.runs_on(), self.details().as_deref())?.context("this chat is gone")
     }
 
+    /// The same for a container that must not start yet.
+    fn save_unfinished(&self, state: &AppState, thread: &str) -> Result<Thread> {
+        let mut details = json!(self);
+        details[UNFINISHED] = json!(true);
+        state.store.set_thread_execution_env(thread, self.runs_on(), Some(&details.to_string()))?.context("this chat is gone")
+    }
+
     /// What `Thread::execution_env` says for it.
     pub fn details(&self) -> Option<String> {
         self.is_elsewhere().then(|| json!(self).to_string())
     }
+}
+
+/// Whether a chat is said to work in a container, and nobody knows yet whether what ran for it here has ended.
+fn is_unfinished(thread: &Thread) -> bool {
+    let said = thread.execution_env.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok());
+    Environment::of(thread).is_container() && said.is_some_and(|said| said[UNFINISHED] == true)
+}
+
+/// Refuses what works in the container of a chat that hasn't got there yet.
+pub fn has_moved(thread: &Thread) -> Result<()> {
+    if is_unfinished(thread) {
+        bail!("{FINISH_IT}");
+    }
+    Ok(())
 }
 
 /// Docker would take some names for its options.
@@ -172,6 +202,7 @@ pub fn may_open(state: &AppState, project: &str, opener: &Opener, place: &Enviro
         (_, Environment::Container { .. }) => true,
         // Agents could always do that once the person has set Boat up.
         (limit, Environment::Boat) => !limit.is_container(),
+        (limit, Environment::Ssh(way)) if crate::computers::is_for_agents(way) => !limit.is_container(),
         (limit, place) => limit == place || (is_here(limit) && is_here(place)),
     };
     let own = opener.chat.as_deref().map(|id| state.store.get_thread(id)).transpose()?.flatten();
@@ -456,6 +487,13 @@ pub async fn begin(
     note(state, thread, "starting", "", None);
     let ready = async {
         if let Environment::Container { image, offline } = &place {
+            let now = state.store.get_thread(&thread.id)?.context("this chat is gone")?;
+            if is_unfinished(&now) {
+                finish(state, &now, &[]).await.map_err(|refused| {
+                    let anyway = " To move it anyway, click “Container” above the chat and choose it again.";
+                    anyhow::anyhow!("{}{}", refused.why, if refused.shown.is_empty() { "" } else { anyway })
+                })?;
+            }
             let choice = container::Choice { image: image.clone(), offline: *offline };
             return in_container(state, thread, project, by, message, &choice).await.map(Work::Container);
         }
@@ -692,10 +730,50 @@ async fn put_away(state: &Arc<AppState>, program: &str, whose: &str, thread: &st
 /// Ends the terminals of a chat on another computer or in a container. Call this before it leaves there, because what is
 /// typed after its last changes were fetched would be lost.
 pub async fn close_terminals(thread: &Thread) {
-    let is_there = matches!(Environment::of(thread), Environment::Ssh(_) | Environment::Container { .. });
+    let is_there = matches!(Environment::of(thread), Environment::Ssh(_) | Environment::Container { .. }) && !is_unfinished(thread);
     if let Some(folder) = thread.worktree_path.as_deref().filter(|_| is_there) {
         crate::pty::close_shells_in(Path::new(folder)).await;
     }
+}
+
+/// Whether a chat still works where it did a moment ago. What was made ready for one place must not start in another.
+pub fn is_still_there(state: &AppState, before: &Thread) -> Result<()> {
+    let now = state.store.get_thread(&before.id)?.context("this chat is gone")?;
+    if Environment::of(&now) != Environment::of(before) {
+        bail!("This chat works somewhere else now. Open the terminal again.");
+    }
+    Ok(())
+}
+
+fn conflict(e: anyhow::Error) -> Refused {
+    (StatusCode::CONFLICT, format!("{e:#}")).into()
+}
+
+/// Lets the container of a chat start that is said to work in one by now, when nothing runs for it on this computer any more.
+async fn finish(state: &Arc<AppState>, thread: &Thread, agreed: &[Shown]) -> Result<Thread, Refused> {
+    go_in(state, thread, agreed).await?;
+    Environment::of(thread).save(state, &thread.id).map_err(conflict)
+}
+
+/// Ends what ran on this computer for a chat that is said to work in a container by now, and says so in the chat. An error
+/// means that something still runs, so the chat must not go there.
+async fn go_in(state: &Arc<AppState>, thread: &Thread, agreed: &[Shown]) -> Result<(), Refused> {
+    // Its helpers are read again: one can have started right before that was written down.
+    let Some(left) = LeftHere::of(state, thread).map_err(conflict)? else { return Ok(()) };
+    let (ended, done) = match left.has_helper_at_work(state) {
+        Ok(false) => left.end(state, agreed).await,
+        Ok(true) => (Ended::default(), Err((StatusCode::CONFLICT, HELPERS_WORK.to_string()).into())),
+        Err(e) => (Ended::default(), Err(conflict(e))),
+    };
+    let moved = if done.is_ok() { "moved into a container" } else { "was about to move into a container" };
+    let what = (!ended.names.is_empty())
+        .then(|| format!("This chat {moved}, so what ran for it on this computer has ended: {}.", ended.names.join(", ")));
+    let rest = ended.goes_on.map(|names| format!("This still runs on this computer and works with the chat's folder: {names}."));
+    let line: Vec<String> = what.into_iter().chain(rest).collect();
+    if !line.is_empty() {
+        away::say(state, &thread.id, &line.join(" "), true);
+    }
+    done
 }
 
 /// Fetches what a thread did elsewhere before it is deleted. On the person's own computer it stays when that can't be
@@ -792,12 +870,23 @@ pub fn has_its_copy(thread: &Thread) -> Result<()> {
     Ok(())
 }
 
+/// What the person said yes to. Each is a question of its own.
+#[derive(Default, Deserialize)]
+pub struct Yes {
+    /// What `may_go` asks.
+    #[serde(default)]
+    anyway: bool,
+    /// What may go on with the chat's folder on this computer, as `Refused` has shown it.
+    #[serde(default)]
+    goes_on: Vec<Shown>,
+}
+
 /// Has a thread work somewhere else from its next message on.
-/// `anyway` is a yes to what `may_go` asks.
-pub async fn change(state: &Arc<AppState>, thread: &str, to: Environment, anyway: bool) -> Result<Thread, (StatusCode, String)> {
-    let refused = |e: anyhow::Error| (StatusCode::BAD_REQUEST, format!("{e:#}"));
+pub async fn change(state: &Arc<AppState>, thread: &str, to: Environment, yes: Yes) -> Result<Thread, Refused> {
+    let refused = |e: anyhow::Error| Refused::from((StatusCode::BAD_REQUEST, format!("{e:#}")));
     let Some(_hold) = ThreadHold::take(state, thread) else {
-        return Err((StatusCode::CONFLICT, "Wait for the current reply to finish, or stop it, before you change where it works.".into()));
+        let why = "Wait for the current reply to finish, or stop it, before you change where it works.";
+        return Err((StatusCode::CONFLICT, why.to_string()).into());
     };
     let gone = || (StatusCode::NOT_FOUND, "thread not found".to_string());
     let mut thread = state.store.get_thread(thread).ok().flatten().ok_or_else(gone)?;
@@ -805,27 +894,41 @@ pub async fn change(state: &Arc<AppState>, thread: &str, to: Environment, anyway
     to.check().map_err(refused)?;
     let from = Environment::of(&thread);
     if from == to {
+        if is_unfinished(&thread) {
+            thread = finish(state, &thread, &yes.goes_on).await?;
+            state.emit_ws_event(&thread.id, &thread.project_id, json!({ "type": "thread_updated" }));
+        }
         return Ok(thread);
     }
     if to == Environment::Local && thread.worktree_path.is_some() {
         let why = "This chat has a copy of its own. Merge or discard it, then the chat works in the project folder.";
-        return Err((StatusCode::BAD_REQUEST, why.into()));
+        return Err((StatusCode::BAD_REQUEST, why.to_string()).into());
     }
     if to != Environment::Local && thread.worktree_path.is_none() {
         if thread.kind == nb_core::ThreadKind::Master {
-            return Err((StatusCode::BAD_REQUEST, "The project's master thread works in the project folder.".into()));
+            return Err((StatusCode::BAD_REQUEST, "The project's master thread works in the project folder.".to_string()).into());
         }
         new_copy(state, &project, &mut thread).await.map_err(refused)?;
     }
     if matches!(to, Environment::Ssh(_) | Environment::Boat) {
         away::can_go(&thread).await.map_err(refused)?;
     }
-    let refused = |e: anyhow::Error| (StatusCode::CONFLICT, format!("{e:#}"));
-    may_go(state, &thread, anyway).await?;
+    may_go(state, &thread, yes.anyway).await?;
+    if to.is_container()
+        && let Some(left) = LeftHere::of(state, &thread).map_err(conflict)?
+    {
+        if left.has_helper_at_work(state).map_err(conflict)? {
+            return Err((StatusCode::CONFLICT, HELPERS_WORK.to_string()).into());
+        }
+        left.ask(state, &yes.goes_on, from.is_container()).await?;
+    }
     crate::going_on::stop(state, &thread.id, "The chat moved, so its work no longer waits. Send a message to go on.");
     // What it was asked for there doesn't start by itself in another place.
     crate::retries::stop(state, &thread.id);
     close_terminals(&thread).await;
+    if let Some(copy) = thread.worktree_path.as_deref().filter(|_| from.is_container() && !is_unfinished(&thread)) {
+        crate::project_actions::end_in(Path::new(copy)).await;
+    }
     // Boat and this computer know about each other's changes and conversations. Nothing else does.
     let is_usual = |place: &Environment| matches!(place, Environment::Local | Environment::Worktree | Environment::Boat);
     if is_usual(&from) && is_usual(&to) {
@@ -836,15 +939,49 @@ pub async fn change(state: &Arc<AppState>, thread: &str, to: Environment, anyway
         match away::settle(state, &thread).await {
             // Its files are here, so a Docker that is gone doesn't keep the chat.
             Err(e) if matches!(from, Environment::Container { .. }) => away::say(state, &thread.id, &format!("{e:#}"), true),
-            settled => settled.map_err(refused)?,
+            settled => settled.map_err(conflict)?,
         }
-        state.store.clear_thread_provider_session(&thread.id).map_err(refused)?;
+        if !is_usual(&from) {
+            state.store.clear_thread_provider_session(&thread.id).map_err(conflict)?;
+        }
     }
     Leaving::of(&thread).go(state).await;
-    let thread = to.save(state, &thread.id).map_err(refused)?;
-    crate::copy_setup::prepare(state, &thread).await;
-    state.emit_ws_event(&thread.id, &thread.project_id, json!({ "type": "thread_updated" }));
-    Ok(thread)
+    // Its agent's conversation is on this computer. The new place must never look for it, also when NB Code ends right now.
+    let gives_it_up = is_usual(&from) && !is_usual(&to);
+    if gives_it_up {
+        state.store.clear_thread_provider_session(&thread.id).map_err(conflict)?;
+    }
+    let keep_it = || match &thread.provider_session_id {
+        Some(id) if gives_it_up => state.store.set_thread_provider_session(&thread.id, id, thread.provider_session_driver.as_deref()),
+        _ => Ok(()),
+    };
+    let saved = if to.is_container() { to.save_unfinished(state, &thread.id) } else { to.save(state, &thread.id) };
+    let mut moved = match saved {
+        Ok(moved) => moved,
+        Err(e) => {
+            keep_it().map_err(conflict)?;
+            return Err(conflict(e));
+        }
+    };
+    if to.is_container() {
+        moved = match finish(state, &moved, &yes.goes_on).await {
+            Ok(moved) => moved,
+            Err(refused) => {
+                // Boat still has its files. Those of any other place are here by now.
+                let back = if from == Environment::Boat { &from } else { &Environment::Worktree };
+                let stays = back.save(state, &moved.id).map_err(conflict)?;
+                keep_it().map_err(conflict)?;
+                if from != Environment::Worktree {
+                    crate::copy_setup::prepare(state, &stays).await;
+                }
+                state.emit_ws_event(&stays.id, &stays.project_id, json!({ "type": "thread_updated" }));
+                return Err(refused);
+            }
+        };
+    }
+    crate::copy_setup::prepare(state, &moved).await;
+    state.emit_ws_event(&moved.id, &moved.project_id, json!({ "type": "thread_updated" }));
+    Ok(moved)
 }
 
 /// A terminal where the thread works, when that isn't this computer. Boat shows its files here.
@@ -919,8 +1056,8 @@ async fn places_of_project(State(state): State<Arc<AppState>>, UrlPath(id): UrlP
 #[derive(Deserialize)]
 struct Chosen {
     environment: Environment,
-    #[serde(default)]
-    anyway: bool,
+    #[serde(flatten)]
+    yes: Yes,
 }
 
 /// Where work happens, and what a project's file may do, is up to the person.
@@ -1004,9 +1141,9 @@ async fn choose(
     if by_agent {
         return only_a_person();
     }
-    match change(&state, &id, chosen.environment, chosen.anyway).await {
+    match change(&state, &id, chosen.environment, chosen.yes).await {
         Ok(thread) => Json(json!({ "thread": thread })).into_response(),
-        Err((status, why)) => fail(status, why),
+        Err(refused) => refused.into_response(),
     }
 }
 

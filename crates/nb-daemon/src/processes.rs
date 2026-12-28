@@ -3,6 +3,10 @@
 use chrono::{DateTime, Utc};
 #[cfg(any(target_os = "macos", test))]
 use chrono::{Local, NaiveDateTime, TimeZone};
+use nb_core::started::program_of;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use tokio::process::Command;
@@ -13,15 +17,42 @@ const SAME_MOMENT: chrono::Duration = chrono::Duration::seconds(2);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Process {
     pub pid: u32,
-    parent: u32,
-    group: u32,
+    pub parent: u32,
+    pub group: u32,
     pub started: DateTime<Utc>,
+}
+
+/// A program that the page showed to the person, as it comes back with their answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Shown {
+    pid: u32,
+    started: DateTime<Utc>,
+}
+
+impl Shown {
+    pub fn is(&self, one: &Process) -> bool {
+        one.is(self.pid, self.started)
+    }
+}
+
+impl From<&Process> for Shown {
+    fn from(one: &Process) -> Self {
+        Self { pid: one.pid, started: one.started }
+    }
 }
 
 impl Process {
     /// Numbers are used again, so the start has to match too.
     fn is(&self, pid: u32, started: DateTime<Utc>) -> bool {
         self.pid == pid && (self.started - started).abs() <= SAME_MOMENT
+    }
+
+    pub fn is_same(&self, other: &Process) -> bool {
+        self.is(other.pid, other.started)
+    }
+
+    pub fn was_there(&self, at: DateTime<Utc>) -> bool {
+        self.started <= at + SAME_MOMENT
     }
 }
 
@@ -31,33 +62,47 @@ fn is_protected_pid(pid: u32) -> bool {
     pid <= min_user_pid || pid == std::process::id()
 }
 
+/// Every program of this computer.
 #[cfg(target_os = "macos")]
-async fn all() -> Vec<Process> {
-    let listed = Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,lstart="]).env("LC_ALL", "C").output().await;
+pub async fn all() -> Vec<Process> {
+    let listed = Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]).env("LC_ALL", "C").output().await;
     listed.map(|out| parse(&String::from_utf8_lossy(&out.stdout))).unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
-async fn all() -> Vec<Process> {
+pub async fn all() -> Vec<Process> {
     tokio::task::spawn_blocking(linux::all).await.unwrap_or_default()
 }
 
 #[cfg(target_os = "windows")]
-async fn all() -> Vec<Process> {
+pub async fn all() -> Vec<Process> {
     tokio::task::spawn_blocking(windows_proc::all).await.unwrap_or_default()
 }
 
-/// Reads lines such as `  42     1    42 Tue Dec  1 09:05:07 2026`.
+/// Reads lines such as `  42     1    42 S+   Tue Dec  1 09:05:07 2026`. One that has ended stays in the list until its parent
+/// asks how, which can be never.
 #[cfg(any(target_os = "macos", test))]
 fn parse(listed: &str) -> Vec<Process> {
     let line = |line: &str| {
         let mut words = line.split_whitespace();
         let mut number = || words.next()?.parse().ok();
         let (pid, parent, group) = (number()?, number()?, number()?);
+        if words.next()?.starts_with('Z') {
+            return None;
+        }
         let started = NaiveDateTime::parse_from_str(&words.collect::<Vec<_>>().join(" "), "%a %b %e %H:%M:%S %Y").ok()?;
         Some(Process { pid, parent, group, started: Local.from_local_datetime(&started).earliest()?.into() })
     };
     listed.lines().filter_map(line).collect()
+}
+
+/// Every program with the one that started it, or with 1 where that one is gone.
+#[cfg(windows)]
+pub fn with_parents() -> Vec<(u32, u32)> {
+    let all = windows_proc::all();
+    let by_number: HashMap<u32, &Process> = all.iter().map(|one| (one.pid, one)).collect();
+    let parent = |one: &Process| by_number.get(&one.parent).filter(|parent| is_child(one, parent)).map_or(1, |parent| parent.pid);
+    all.iter().map(|one| (one.pid, parent(one))).collect()
 }
 
 /// Windows keeps the number of a parent that is gone, and gives that number to another program. What is older than
@@ -78,6 +123,102 @@ fn of(all: &[Process], leader: u32) -> Vec<Process> {
         next += 1;
     }
     found.into_iter().filter(|process| !is_protected_pid(process.pid)).cloned().collect()
+}
+
+/// Those that `is_first` names, and everything they started, as far as the system still knows who started what.
+pub fn below(all: &[Process], is_first: impl Fn(&Process) -> bool) -> Vec<Process> {
+    let mut started_by: HashMap<u32, Vec<&Process>> = HashMap::new();
+    for process in all {
+        started_by.entry(process.parent).or_default().push(process);
+    }
+    let mut next: Vec<&Process> = all.iter().filter(|process| is_first(process)).collect();
+    let mut found: Vec<&Process> = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(process) = next.pop() {
+        if !is_protected_pid(process.pid) && seen.insert(process.pid) {
+            next.extend(started_by.get(&process.pid).into_iter().flatten().filter(|child| is_child(child, process)));
+            found.push(process);
+        }
+    }
+    found.into_iter().cloned().collect()
+}
+
+/// Whether it is an app with a window, as far as the system says. Programs of NB Code itself are none.
+pub fn has_window(pid: u32) -> bool {
+    let is_ours = |path: &Path| std::env::current_exe().is_ok_and(|own| own == path);
+    program_of(pid).is_some_and(|path| !is_ours(&path) && draws(pid, &path))
+}
+
+/// The app that a program is, such as `Visual Studio Code`, which calls its own program `Electron`.
+#[cfg(target_os = "macos")]
+pub fn app_name(pid: u32) -> Option<String> {
+    Some(bundle_of(&program_of(pid)?)?.file_stem()?.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn app_name(_: u32) -> Option<String> {
+    None
+}
+
+/// The app that this is the program of. One inside of a framework is no app of the person's: Python runs every script in one.
+/// Neither is what an app brings along, such as a server with tools for agents.
+#[cfg(target_os = "macos")]
+fn bundle_of(program: &Path) -> Option<&Path> {
+    use std::os::unix::ffi::OsStrExt;
+    let is_a = |path: &Path, kind: &str| path.extension().is_some_and(|it| it == kind);
+    let app = program.parent().filter(|folder| folder.ends_with("Contents/MacOS"))?.ancestors().nth(2)?;
+    let is_app = is_a(app, "app") && !app.ancestors().any(|above| is_a(above, "framework"));
+    // An app names its own program there. Not every name can be looked for like that.
+    let about = std::fs::read(app.join("Contents/Info.plist")).unwrap_or_default();
+    let name = program.file_name()?.as_bytes();
+    let is_named = || about.windows(name.len()).any(|it| it == name) || !name.is_ascii() || name.contains(&b'&');
+    (is_app && (about.is_empty() || is_named())).then_some(app)
+}
+
+/// An app that has only just begun can be missing in what the Mac knows.
+#[cfg(target_os = "macos")]
+fn draws(pid: u32, program: &Path) -> bool {
+    nb_core::fingerprint::shows_windows(pid).unwrap_or_else(|| bundle_of(program).is_some())
+}
+
+/// It has loaded what windows are drawn with.
+#[cfg(target_os = "linux")]
+fn draws(pid: u32, _: &Path) -> bool {
+    let loaded = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+    ["/libX11.so", "/libxcb.so", "/libwayland-client.so"].iter().any(|library| loaded.contains(library))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn draws(_: u32, _: &Path) -> bool {
+    false
+}
+
+/// Whether it has numbers of its own, as what runs in a container has. On a Mac those run in another system altogether.
+#[cfg(target_os = "linux")]
+pub fn is_in_container(pid: u32) -> bool {
+    let numbers = |of: &str| {
+        let said = std::fs::read_to_string(format!("/proc/{of}/status")).unwrap_or_default();
+        said.lines().find_map(|line| line.strip_prefix("NSpid:")).map_or(0, |all| all.split_whitespace().count())
+    };
+    numbers(&pid.to_string()) > numbers("self")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_in_container(_: u32) -> bool {
+    false
+}
+
+/// Where there is nobody to ask, it doesn't ask anybody either: without a number, `kill` complains.
+pub async fn ask_to_end(processes: &[Process]) {
+    if !processes.is_empty() {
+        signal_term(processes).await;
+    }
+}
+
+pub async fn end_now(processes: &[Process]) {
+    if !processes.is_empty() {
+        signal_kill(processes).await;
+    }
 }
 
 /// When the system says this process started.
@@ -192,6 +333,10 @@ mod linux {
         let close = stat.rfind(')')?;
         let pid: u32 = stat[..open].trim().parse().ok()?;
         let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        // One that has ended stays in the list as well.
+        if matches!(*rest.first()?, "Z" | "X") {
+            return None;
+        }
         // After `)`: index 0=state, 1=ppid, 2=pgrp, ..., 19=starttime
         let parent: u32 = rest.get(1)?.parse().ok()?;
         let group: u32 = rest.get(2)?.parse().ok()?;
@@ -234,7 +379,7 @@ mod linux {
 }
 
 #[cfg(target_os = "windows")]
-mod windows_proc {
+pub mod windows_proc {
     use super::Process;
     use chrono::{DateTime, Utc};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
@@ -249,7 +394,10 @@ mod windows_proc {
     const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
     fn filetime_to_utc(ft: FILETIME) -> Option<DateTime<Utc>> {
-        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        ticks_to_utc(((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64))
+    }
+
+    pub fn ticks_to_utc(ticks: u64) -> Option<DateTime<Utc>> {
         let unix_ticks = ticks.checked_sub(FILETIME_UNIX_EPOCH_TICKS)?;
         let secs = (unix_ticks / 10_000_000) as i64;
         let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
@@ -257,7 +405,7 @@ mod windows_proc {
     }
 
     /// SAFETY: `handle` has to be open.
-    unsafe fn started(handle: HANDLE) -> Option<DateTime<Utc>> {
+    pub unsafe fn started(handle: HANDLE) -> Option<DateTime<Utc>> {
         let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut created, mut exited, mut kernel, mut user) = (none, none, none, none);
         let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
@@ -329,11 +477,51 @@ mod windows_proc {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_script_in_a_python_is_no_app() {
+        let name = |path: &str| bundle_of(Path::new(path)).and_then(|app| app.to_str().map(String::from));
+        let code = "/Applications/Visual Studio Code.app";
+        assert_eq!(name(&format!("{code}/Contents/MacOS/Electron")).as_deref(), Some(code));
+        let python = "Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python";
+        for path in [&format!("/Applications/Xcode.app/Contents/Developer/{python}"), &format!("/{python}"), "/usr/bin/perl", "/x.app/run"]
+        {
+            assert_eq!(name(path), None, "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn what_only_works_in_the_background_has_no_window() {
+        let all = all().await;
+        let of = |program: &str| all.iter().find(|one| program_of(one.pid).is_some_and(|path| path.ends_with(program)));
+        // Both are there as long as somebody is signed in. Without that the Mac knows of no program.
+        let (Some(dock), Some(sharing)) = (of("Dock.app/Contents/MacOS/Dock"), of("libexec/sharingd")) else { return };
+        assert_eq!([dock, sharing].map(|one| nb_core::fingerprint::shows_windows(one.pid)), [Some(true), Some(false)]);
+        assert!(has_window(dock.pid) && !has_window(sharing.pid));
+        assert_eq!(nb_core::fingerprint::shows_windows(std::process::id()), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_an_app_brings_along_is_no_app() {
+        let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("nb-app")));
+        let app = folder.join("Editor.app");
+        let is_app = |program: &str| bundle_of(&app.join("Contents/MacOS").join(program)).is_some();
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        assert!(is_app("Editor") && is_app("EditorTools"), "one that doesn't say so can be either");
+        let about = "<plist><dict><key>CFBundleExecutable</key><string>Editor</string></dict></plist>";
+        std::fs::write(app.join("Contents/Info.plist"), about).unwrap();
+        assert!(is_app("Editor") && !is_app("EditorTools") && is_app("Éditeur"));
+    }
+
     #[test]
     fn a_command_owns_its_group_and_whatever_that_started() {
-        let at = "Tue Dec  1 09:05:07 2026";
-        let listed =
-            format!("1 0 1 {at}\n 50 1 50 {at}\n51 50 50 {at}\n52 51 52 {at}\n53 52 53 {at}\n54 1 50 {at}\n60 1 60 {at}\nnonsense\n");
+        let at = "Ss+ Tue Dec  1 09:05:07 2026";
+        let gone = "Z Tue Dec  1 09:05:07 2026";
+        let listed = format!(
+            "1 0 1 {at}\n 50 1 50 {at}\n51 50 50 {at}\n52 51 52 {at}\n53 52 53 {at}\n54 1 50 {at}\n60 1 60 {at}\n61 50 50 {gone}\nnonsense\n"
+        );
         let all = parse(&listed);
         assert_eq!(all.len(), 7);
         let mut mine: Vec<u32> = of(&all, 50).iter().map(|process| process.pid).collect();
@@ -346,6 +534,22 @@ mod tests {
         assert!(of(&all, std::process::id()).is_empty());
     }
 
+    #[test]
+    fn what_a_program_started_is_found_through_everyone_in_between_and_never_through_nb_code() {
+        let (at, me) = ("S Tue Dec  1 09:05:07 2026", std::process::id());
+        let listed = format!("1 0 1 {at}\n50 1 50 {at}\n51 50 51 {at}\n52 51 52 {at}\n60 1 60 {at}\n61 60 60 {at}\n{me} 60 {me} {at}\n");
+        let all = parse(&format!("{listed}2000000001 {me} 2000000001 {at}\n"));
+        let found = |is_first: fn(&Process) -> bool| {
+            let mut all: Vec<u32> = below(&all, is_first).iter().map(|process| process.pid).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(found(|one| one.pid == 50), [50, 51, 52]);
+        assert_eq!(found(|one| [50, 52].contains(&one.pid)), [50, 51, 52], "each of them once");
+        assert_eq!(found(|one| one.pid == 60), [60, 61], "NB Code goes on, with everything it started");
+        assert!(found(|one| one.pid == 1).is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_proc_stat_handles_spaces_and_parens_in_comm() {
@@ -353,6 +557,7 @@ mod tests {
         let parsed = linux::parse_proc_stat(line, 1_700_000_000, 100).unwrap();
         assert_eq!((parsed.pid, parsed.parent, parsed.group), (4200, 100, 4200));
         assert_eq!(parsed.started.timestamp(), 1_700_000_005);
+        assert_eq!(linux::parse_proc_stat(&line.replace(" S ", " Z "), 1_700_000_000, 100), None, "it has ended");
     }
 
     #[cfg(unix)]

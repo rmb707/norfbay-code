@@ -18,7 +18,7 @@ export default async function ({ sandbox, chrome, check }) {
   const ask = async (path, body, headers) => (await (await fetch(`${sandbox.base}/api/browser/sessions${path}`, { method: "POST", headers: { "content-type": "application/json", "x-nb-key": sandbox.key, ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) })).json());
   const shot = async (page, name) => void (process.env.E2E_SHOTS && (await page.shot(`${process.env.E2E_SHOTS}/${name}.jpg`)));
   const page = await chrome.page(sandbox.base, "desktop");
-  const canvas = `document.querySelector('canvas[aria-label^="Page: "]')`;
+  const canvas = `document.querySelector('canvas[aria-label^="Page: "]:not([aria-busy="true"])')`;
   const LINES = "[...document.querySelectorAll('[data-drawn-line]')]";
   const EDITOR = "document.querySelector('[data-note-editor]')";
   const tool = (name) => `document.querySelector('[data-point-bar] button[aria-label="${name}"]')`;
@@ -42,7 +42,7 @@ export default async function ({ sandbox, chrome, check }) {
   const AROUND = ring(580, 164, 220, 100), HOOK = [[100, 160], [150, 160], [210, 160]];
   const drew = (count, on = page) => on.until(`${LINES}.length === ${count}`);
   try {
-    const { observation: { session_id: id } } = await ask("", { url: `http://localhost:${sandbox.port + 10}/` });
+    const { observation: { session_id: id } } = await ask(`?thread=${thread.id}`, { url: `http://localhost:${sandbox.port + 10}/` });
     const inPage = async (script, headers) => (await ask(`/${id}/evaluate`, { script }, headers)).result?.value;
     const open = async (on) => {
       await on.goto(`/?project=${project.id}&thread=${thread.id}&panel=browser`);
@@ -50,6 +50,13 @@ export default async function ({ sandbox, chrome, check }) {
       await on.until(row, 15_000);
       await on.ev(`${row}.click()`);
       await on.until(`${canvas}?.width > 100`, 15_000);
+      // Its own size, whatever the panel's is, so that the places below are the same everywhere.
+      await on.click('button[aria-label="Page size"]');
+      const laptop = `[...document.querySelectorAll('[role="dialog"][aria-label="Page size"] button')].find((b) => b.textContent.startsWith("Laptop"))`;
+      await on.until(laptop);
+      await on.ev(`${laptop}.click()`);
+      await on.key("Escape");
+      await poll(async () => (await inPage("innerWidth")) === 1280);
     };
     await open(page);
 
@@ -113,6 +120,8 @@ export default async function ({ sandbox, chrome, check }) {
     check("so does scrolling a part of it, under the drawing", await drew(0), await inPage("document.querySelector('#log').scrollTop"));
     await drag(page, HOOK);
     await drew(1);
+    const look = await fetch(`${sandbox.base}/api/browser/sessions/${id}/state`, { headers: { "x-nb-key": sandbox.key, "x-nb-asker": thread.id } });
+    check("the agent sees the current page before acting", look.ok && !!(await look.json()).observation?.state_id);
     await inPage("scrollTo(0, 300)", { "x-nb-asker": thread.id });
     check("and an agent that scrolls", await drew(0));
     const apart = "(([bar, pill]) => bar && pill && (bar.bottom <= pill.top || bar.top >= pill.bottom))(['[data-point-bar]', '[data-page-control=agent]'].map((it) => document.querySelector(it)?.getBoundingClientRect()))";

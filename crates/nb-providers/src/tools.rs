@@ -2,11 +2,13 @@ use crate::away::Away;
 use crate::browser::{Actor, AskFirst, BrowserActionReq, BrowserController, BrowserObservation, MAX_ELEMENTS};
 use crate::browser_desk::Agent;
 use crate::browser_sign_in::BrowserSignInReq;
-use crate::cli_bridges::{NB_TOOL_SECONDS, is_orchestration_tool, nb_tools_program};
+use crate::cli_bridges::{NB_TOOL_SECONDS, is_orchestration_tool};
 use crate::computer::{ComputerActionReq, ComputerController};
 use crate::computer_tools::computer_tools;
 use crate::mcp::McpManager;
+#[cfg(test)]
 use crate::mcp_client::StdioServer;
+use crate::nb_browser;
 use crate::outside_commands::{WAIT_FOR_FILES, WHAT_YES_MEANS, brings_files_unseen, outside_copies_run, runs_files_of};
 use crate::permission;
 use crate::sandbox::SandboxPolicy;
@@ -112,8 +114,10 @@ impl ToolContext {
     }
 
     /// The built-in tools this agent gets.
-    pub fn tools(&self) -> Vec<ToolDef> {
-        let mut tools = builtin_tool_defs_for(&self.capabilities, self.lane_id.is_some());
+    /// Individual `ToolDef` schemas are shared via `Arc<ToolDef>`, while the filtered list is
+    /// always built fresh for this context's own rights (`capabilities`, `lane_id`, `is_from_outside`, `away`).
+    pub fn tools(&self) -> Vec<Arc<ToolDef>> {
+        let mut tools = builtin_tool_defs_shared(&self.capabilities, self.lane_id.is_some());
         if self.is_from_outside() {
             tools.retain(|tool| FROM_OUTSIDE.contains(&tool.name.as_str()));
         }
@@ -270,6 +274,92 @@ fn not_from(away: &Away, tool: &str) -> Option<String> {
         _ => &*format!("`{tool}` works"),
     };
     Some(format!("{what} on the person's computer, outside the container of this chat, so an agent in there can't use it."))
+}
+
+/// Exhaustive cache key covering every capability bit plus `is_subagent` so `builtin_tool_defs_shared`
+/// can never mix definitions across different capability rights. Destructured exhaustively so adding a
+/// field to `CapabilitySet` fails to compile until included here.
+fn capability_tool_cache_key(cap: &CapabilitySet, is_subagent: bool) -> (u16, bool) {
+    let CapabilitySet {
+        can_read_files,
+        can_write_files,
+        can_run_shell,
+        can_run_mutating_shell,
+        can_web_search,
+        can_dispatch_subagents,
+        can_desktop_input,
+        requires_worktree,
+        requires_observation_binding,
+        requires_evidence_gate,
+    } = *cap;
+    let bits: u16 = u16::from(can_read_files)
+        | (u16::from(can_write_files) << 1)
+        | (u16::from(can_run_shell) << 2)
+        | (u16::from(can_run_mutating_shell) << 3)
+        | (u16::from(can_web_search) << 4)
+        | (u16::from(can_dispatch_subagents) << 5)
+        | (u16::from(can_desktop_input) << 6)
+        | (u16::from(requires_worktree) << 7)
+        | (u16::from(requires_observation_binding) << 8)
+        | (u16::from(requires_evidence_gate) << 9);
+    (bits, is_subagent)
+}
+
+/// Cached serialized byte length for each shared `Arc<ToolDef>` (keyed by pointer identity of the
+/// long-lived static `Arc<ToolDef>`), enabling exact O(n) `json!(tools).to_string().len()` with zero allocation.
+static SHARED_TOOL_JSON_LENS: std::sync::LazyLock<std::sync::RwLock<HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(std::sync::RwLock::default);
+
+/// Returns the exact length of `serde_json::json!(tools).to_string()` without serializing the full array.
+pub fn tools_json_len(tools: &[Arc<ToolDef>]) -> usize {
+    if tools.is_empty() {
+        return 2; // "[]"
+    }
+    let cache = SHARED_TOOL_JSON_LENS.read().ok();
+    let mut total = 2 + tools.len().saturating_sub(1); // '[' + ']' + commas
+    for tool in tools {
+        let ptr = Arc::as_ptr(tool) as usize;
+        let len = cache
+            .as_ref()
+            .and_then(|map| map.get(&ptr).copied())
+            .unwrap_or_else(|| serde_json::to_vec(tool.as_ref()).map_or(0, |v| v.len()));
+        total += len;
+    }
+    total
+}
+
+/// Cached capability-keyed shared built-in tool lists. Entries live for the process lifetime so
+/// every `Arc<ToolDef>` pointer stored in `SHARED_TOOL_JSON_LENS` remains valid and never reused.
+static SHARED_TOOL_CACHE: std::sync::LazyLock<std::sync::RwLock<HashMap<(u16, bool), Arc<[Arc<ToolDef>]>>>> =
+    std::sync::LazyLock::new(std::sync::RwLock::default);
+
+/// Returns capability-filtered built-in tool definitions sharing immutable `Arc<ToolDef>` schemas
+/// across concurrent chats/subagents (~280 B pointer Vec instead of ~280 KB deep-cloned BTreeMaps).
+pub fn builtin_tool_defs_shared(cap: &CapabilitySet, is_subagent: bool) -> Vec<Arc<ToolDef>> {
+    let key = capability_tool_cache_key(cap, is_subagent);
+    if let Ok(guard) = SHARED_TOOL_CACHE.read()
+        && let Some(defs) = guard.get(&key)
+    {
+        return defs.iter().cloned().collect();
+    }
+    let built: Arc<[Arc<ToolDef>]> = builtin_tool_defs_for(cap, is_subagent).into_iter().map(Arc::new).collect();
+    let computed_lens: Vec<usize> = built.iter().map(|t| serde_json::to_vec(t.as_ref()).map_or(0, |v| v.len())).collect();
+    let kept = {
+        let mut guard = SHARED_TOOL_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            existing.clone()
+        } else {
+            // Record lengths ONLY for the winning Arcs retained in `SHARED_TOOL_CACHE` so loser Arcs
+            // freed on a race can never leave stale pointer addresses behind in `SHARED_TOOL_JSON_LENS`.
+            let mut lens = SHARED_TOOL_JSON_LENS.write().unwrap_or_else(|e| e.into_inner());
+            for (tool, len) in built.iter().zip(computed_lens) {
+                lens.insert(Arc::as_ptr(tool) as usize, len);
+            }
+            guard.insert(key, built.clone());
+            built
+        }
+    };
+    kept.iter().cloned().collect()
 }
 
 /// Returns capability-filtered tool definitions tailored for top-level threads (`is_subagent = false`)
@@ -969,8 +1059,10 @@ impl Gate<'_> {
     fn ask_for_outside(&self, args: &Value) -> Option<(String, bool, Option<ApprovalRequest>, Option<String>)> {
         // What the question doesn't mention could be taken for a part of it.
         let tool = self.ctx.tools().into_iter().find(|tool| tool.name == self.tool);
-        let known = tool.map(|mut tool| tool.parameters["properties"].take()).unwrap_or_default();
-        if let Some(name) = args.as_object().into_iter().flat_map(|args| args.keys()).find(|name| known.get(name.as_str()).is_none()) {
+        let known = tool.as_deref().and_then(|tool| tool.parameters.get("properties"));
+        if let Some(name) =
+            args.as_object().into_iter().flat_map(|args| args.keys()).find(|name| known.and_then(|k| k.get(name.as_str())).is_none())
+        {
             return Some((format!("`{}` has no `{name}` argument. Nothing has run.", self.tool), true, None, None));
         }
         let part = |name: &str| args[name].as_str().unwrap_or_default();
@@ -1323,6 +1415,14 @@ pub async fn execute_tool(ctx: &ToolContext, call: &ToolCallSpec) -> ToolExecRes
         "check_team_radar" => exec_check_team_radar(ctx, &args).await,
         "web_search" => exec_web_search(&args).await,
         "post_media" => exec_post_media(&args).await,
+        name if name.starts_with("computer_")
+            && of_page(&args)
+            && let Some(browser) = &ctx.browser
+            && let Some(refusal) =
+                browser.agent_refusal(args["session_id"].as_str().unwrap_or_default(), page_owner(ctx), name == "computer_close") =>
+        {
+            (refusal, true, None, None)
+        }
         "computer_targets" => exec_computer_targets(ctx, &args).await,
         "computer_open" => exec_browser_open(ctx, &args).await,
         "computer_observe" if of_page(&args) => exec_browser_observe(ctx, &args).await,
@@ -2313,7 +2413,7 @@ fn of_page(args: &Value) -> bool {
 }
 
 fn format_browser_obs_for_agent(obs: &BrowserObservation) -> String {
-    obs.for_agent(MAX_ELEMENTS, 2800)
+    format!("{}\nLive preview: [Watch live](nb-browser://{})", obs.for_agent(MAX_ELEMENTS, 2800), obs.session_id)
 }
 
 async fn exec_browser_open(ctx: &ToolContext, args: &Value) -> (String, bool, Option<ApprovalRequest>, Option<String>) {
@@ -2324,6 +2424,13 @@ async fn exec_browser_open(ctx: &ToolContext, args: &Value) -> (String, bool, Op
         Ok(options) => options,
         Err(e) => return (format!("computer_open can't use these arguments: {e}"), true, None, None),
     };
+    if args["fast"] == true {
+        let read = async { nb_browser::fast_fetch(&nb_browser::FastFetchRequest::of(args)?).await };
+        return match read.await {
+            Ok(page) => (page.for_agent(), false, None, None),
+            Err(e) => (format!("computer_open failed: {e:#}"), true, None, None),
+        };
+    }
     if of_page(args) {
         return exec_browser_act(ctx, &json!({ "session_id": args["session_id"], "action": "navigate", "url": args["url"] })).await;
     }
@@ -2399,11 +2506,16 @@ async fn exec_browser_sign_in(ctx: &ToolContext, args: &Value) -> (String, bool,
     }
 }
 
+/// Whose the pages of this agent are: its chat's, or its own when it is a helper that no chat started.
+fn page_owner(ctx: &ToolContext) -> &str {
+    ctx.thread_id.as_deref().or(ctx.lane_id.as_deref()).unwrap_or_default()
+}
+
 /// Who this agent is in a page.
 fn page_actor(ctx: &ToolContext) -> Actor {
     let free = ctx.live_autonomy_policy().allows_bypass();
     let chat = ctx.thread_id.as_deref().and_then(|id| ctx.store.get_thread(id).ok().flatten());
-    let agent = chat.map(|chat| Agent { chat: chat.id, provider: chat.provider_id }).unwrap_or_default();
+    let agent = Agent { chat: page_owner(ctx).into(), provider: chat.map(|chat| chat.provider_id).unwrap_or_default() };
     let may_not_sign_in = !Capability::SignIn.is_on(&ctx.project_id);
     // That window can turn off the sandbox.
     let in_sandbox = ctx.live_sandbox_mode().is_active();
@@ -2428,8 +2540,10 @@ async fn ask_for_page(
         coming: OnceLock::new(),
     };
     let wait = gate.wait(ask.wants_to.clone(), "it acts in your name");
-    if wait.is_none() {
-        let _ = br.allow(sid, ask, false).await;
+    if wait.is_none()
+        && let Err(e) = br.allow(sid, ask, false).await
+    {
+        return Some((format!("computer_act failed: {e}"), true, None, None));
     }
     wait
 }
@@ -2651,7 +2765,12 @@ async fn exec_computer_targets(ctx: &ToolContext, args: &Value) -> (String, bool
     let mut found = json!({});
     if let Some(br) = &ctx.browser {
         let (profiles, active) = nb_core::discover_browser_profiles();
-        found["pages"] = json!(br.list_sessions().await);
+        let mut pages = br.list_sessions().await;
+        pages.retain(|page| br.agent_may_use(&page.session_id, page_owner(ctx)));
+        for page in &mut pages {
+            page.icon = None;
+        }
+        found["pages"] = json!(pages);
         found["profiles"] = json!(profiles);
         found["active_profile_id"] = json!(active);
     }
@@ -2778,7 +2897,7 @@ async fn exec_computer_act(ctx: &ToolContext, args: &Value) -> (String, bool, Op
     if let Some(wait) = ask_to_control_screen(ctx, comp, &req).await {
         return wait;
     }
-    match comp.act(req).await {
+    match comp.act(ctx.thread_id.as_deref(), req).await {
         Ok(msg) => (msg, false, None, None),
         Err(e) => (format!("computer_act failed: {e}"), true, None, None),
     }
@@ -3142,30 +3261,91 @@ pub(crate) fn uses_nb_tools_program(tool: &str) -> bool {
     is_orchestration_tool(tool) && !tool.starts_with("nb_swarm_")
 }
 
-async fn exec_orchestration(ctx: &ToolContext, tool: &str, args: Value) -> (String, bool, Option<ApprovalRequest>, Option<String>) {
-    let Some((program, env)) = nb_tools_program(ctx) else {
-        return (format!("{tool} is not there: the nbd program of NB Code was not found."), true, None, None);
-    };
-    match orchestrate(ctx, &program, &["mcp-stdio".into()], env, tool, args).await {
+async fn exec_orchestration(ctx: &ToolContext, tool: &str, mut args: Value) -> (String, bool, Option<ApprovalRequest>, Option<String>) {
+    if tool == "nb_thread_create" && args["project_id"].is_null() {
+        args["project_id"] = json!(ctx.project_id);
+    }
+    match orchestrate_http(ctx, tool, args).await {
         Ok((said, failed)) => (said, failed, None, None),
         Err(e) => (format!("{tool} failed: {e:#}"), true, None, None),
     }
 }
 
+/// Calls NB Code's `/api/mcp` endpoint directly over pooled loopback HTTP with an HMAC-signed
+/// caller ticket, eliminating spawning a full `nbd mcp-stdio` + `/bin/sh` watchdog per tool call.
+async fn orchestrate_http(ctx: &ToolContext, tool: &str, args: Value) -> anyhow::Result<(String, bool)> {
+    static ORCH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(NB_TOOL_SECONDS))
+            .build()
+            .expect("orchestration HTTP client")
+    });
+    let Some((_, address)) = crate::own_tools::served_by() else {
+        anyhow::bail!("{tool} is not there: NB Code's daemon address was not found.");
+    };
+    let caller = crate::cli_bridges::caller_in_sandbox(Some(ctx), ctx.turn_mode);
+    let ticket = if let Some((_, val)) = caller.iter().find(|(k, _)| *k == crate::tools_ticket::VARIABLE) {
+        Some(val.clone())
+    } else if !caller.is_empty() {
+        Some(crate::tools_ticket::write(&caller))
+    } else {
+        None
+    };
+    let asks = !ctx.live_autonomy_policy().allows_bypass() && !crate::cli_bridges::leads_or_is_led(Some(ctx));
+    let url = if asks {
+        format!("{}/api/mcp?asks_as=The%20agent", address.trim_end_matches('/'))
+    } else {
+        format!("{}/api/mcp", address.trim_end_matches('/'))
+    };
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    let mut req = ORCH_CLIENT.post(&url).json(&payload);
+    if let Some(tok) = ticket {
+        req = req.header(nb_core::access_key::HEADER, tok);
+    } else if let Ok(key) = nb_core::access_key::read_or_make() {
+        req = req.header(nb_core::access_key::HEADER, key);
+    }
+    let resp = req.send().await.context("NB Code MCP endpoint did not answer")?;
+    let status = resp.status();
+    let body: Value = resp.json().await.context("invalid JSON from /api/mcp")?;
+    if !status.is_success() {
+        let err = body["error"].as_str().or_else(|| body["error"]["message"].as_str()).unwrap_or("NB Code refused this call");
+        anyhow::bail!("{err}");
+    }
+    if let Some(err) = body.get("error") {
+        let msg = err["message"].as_str().unwrap_or("MCP error");
+        return Ok((msg.to_string(), true));
+    }
+    let answer = &body["result"];
+    let said: Vec<&str> = answer["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect();
+    Ok((said.join("\n"), answer["isError"] == true))
+}
+
+#[cfg(test)]
 async fn orchestrate(
     ctx: &ToolContext,
     program: &str,
-    program_args: &[String],
+    command_args: &[String],
     env: Vec<(String, String)>,
     tool: &str,
     mut args: Value,
 ) -> anyhow::Result<(String, bool)> {
-    if tool == "nb_thread_create" && args["project_id"].is_null() {
-        args["project_id"] = json!(ctx.project_id);
+    if let Some(obj) = args.as_object_mut()
+        && !obj.contains_key("project_id")
+        && matches!(tool, "nb_thread_create" | "nb_spawn_subagent")
+    {
+        obj.insert("project_id".into(), json!(ctx.project_id));
     }
-    let server = StdioServer::start(program, program_args, &ctx.workspace_root.display().to_string(), env, None).await?;
-    let call = json!({ "name": tool, "arguments": args });
-    let answer = server.request("tools/call", call, Duration::from_secs(NB_TOOL_SECONDS)).await?;
+    let cwd = ctx.workspace_root.to_string_lossy();
+    let server = StdioServer::start(program, command_args, &cwd, env, None).await?;
+    let answer = server.request("tools/call", json!({ "name": tool, "arguments": args }), Duration::from_secs(NB_TOOL_SECONDS)).await?;
     let said: Vec<&str> = answer["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect();
     Ok((said.join("\n"), answer["isError"] == true))
 }
@@ -3321,9 +3501,14 @@ async fn exec_wait_subagents(ctx: &ToolContext, args: &Value) -> (String, bool, 
         return (about_lanes(ctx, &recent, &payload), false, None, None);
     }
 
+    let mut gave_up_its_place = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
     loop {
+        // Asked again each time: another wait of the same agent may have given up its place and taken it back.
+        if gave_up_its_place.is_none() {
+            gave_up_its_place = crate::enter_helper_wait(ctx.lane_id.as_deref(), ctx.thread_id.as_deref());
+        }
         let mut done_count = 0usize;
         for id in &target_ids {
             if let Ok(Some(l)) = ctx.store.get_lane(id)
@@ -3908,7 +4093,7 @@ pub(crate) mod tests {
         }
         // Somebody else's work in there has no more, and asks before each change.
         let ctx = crate::cli_bridges::tests::asked_from_outside(ctx);
-        let offered: Vec<String> = ctx.tools().into_iter().map(|tool| tool.name).collect();
+        let offered: Vec<String> = ctx.tools().into_iter().map(|tool| tool.name.clone()).collect();
         assert!(offered.len() == inside.len() && offered.iter().all(|name| inside.contains(&&**name)), "{offered:?}");
         let write = json!({ "path": "a.txt", "content": "a" });
         let asked = execute_tool(&ctx, &ToolCallSpec { id: "c".into(), name: "write_file".into(), arguments: write.to_string() }).await;
@@ -4485,7 +4670,8 @@ esac; done"#;
         assert!(call(&ctx, "run_shell", json!({ "command": "git merge HEAD" })).await.pending_approval.is_some());
         let pipe = copy.0.join("pipe");
         tokio::task::spawn_blocking(move || std::fs::write(pipe, "")).await.unwrap().unwrap();
-        assert!(!runs.await.unwrap().is_error);
+        let ran = runs.await.unwrap();
+        assert!(!ran.is_error, "{}", ran.output);
         assert!(call(&ctx, "run_shell", json!({ "command": "git merge HEAD" })).await.pending_approval.is_none());
 
         let beside = call(&ctx, "run_shell", json!({ "command": "git pull &" })).await;
@@ -4899,11 +5085,17 @@ esac; done"#;
         let dir = Scratch::new("verify");
         let ctx = make_ctx(AgentRole::Builder, dir.0.clone());
         std::fs::write(dir.0.join("a.txt"), "old\n").unwrap();
-        let args = |verify: &str| json!({ "path": "a.txt", "expected_sha256": file_sha256(&dir.0.join("a.txt")).unwrap(), "target": "old", "replacement": "new", "verify_command": verify, "timeout_secs": 1 });
-        let failed = call(&ctx, "edit_and_verify", args("seq 1 50000; echo the reason; exit 7")).await;
+        let args = |verify: &str, limit: u64| json!({ "path": "a.txt", "expected_sha256": file_sha256(&dir.0.join("a.txt")).unwrap(), "target": "old", "replacement": "new", "verify_command": verify, "timeout_secs": limit });
+        let failed = call(&ctx, "edit_and_verify", args("seq 1 50000; echo the reason; exit 7", 30)).await;
         assert!(failed.is_error && failed.output.contains("exit code 7") && failed.output.contains("the reason"), "{}", failed.output);
-        let slow = call(&ctx, "edit_and_verify", args("echo partial; sleep 30")).await;
-        assert!(slow.is_error && slow.output.contains("after 1s") && slow.output.contains("partial"), "{}", slow.output);
+        // Bash takes its time to start on Windows.
+        let slow_after = if cfg!(windows) { 5 } else { 1 };
+        let slow = call(&ctx, "edit_and_verify", args("echo partial; sleep 30", slow_after)).await;
+        assert!(
+            slow.is_error && slow.output.contains(&format!("after {slow_after}s")) && slow.output.contains("partial"),
+            "{}",
+            slow.output
+        );
         assert_eq!(std::fs::read_to_string(dir.0.join("a.txt")).unwrap(), "old\n");
     }
 
@@ -5093,8 +5285,28 @@ done"#;
         let request = request.unwrap();
         assert!(waits && request.reason.contains("click on shop.example"), "{}", request.reason);
         ctx.store.decide_approval(&request.id, true).unwrap();
-        assert!(ask_for_page(&ctx, &browser, "brw_1", &ask).await.is_none(), "the approval counts for the same action");
+        let (told, waits, request, _) = ask_for_page(&ctx, &browser, "brw_1", &ask).await.expect("the window is not open");
+        assert!(waits && request.is_none() && told.contains("failed"), "the approval counts for the same action: {told}");
         assert!(ask_for_page(&ctx, &browser, "brw_2", &ask).await.is_some(), "another window is another question");
+    }
+
+    #[tokio::test]
+    async fn a_helper_without_a_chat_has_its_pages_for_itself() {
+        let dir = Scratch::new("helper-page");
+        let mut ctx = make_ctx(AgentRole::Operator, dir.0.clone());
+        ctx.autonomy_policy = nb_core::AutonomyPolicy::FullBypass;
+        let browser = Arc::new(BrowserController::new());
+        ctx.browser = Some(browser.clone());
+        (ctx.thread_id, ctx.lane_id) = (None, Some("lane_a".into()));
+        assert_eq!(page_actor(&ctx).agent.unwrap().chat, "lane_a");
+        for (id, owner) in [("brw_of_a", Some("lane_a")), ("brw_of_b", Some("lane_b")), ("brw_of_person", None)] {
+            browser.remember_page_of(id, owner);
+            let closed = call(&ctx, "computer_close", json!({ "session_id": id })).await;
+            assert_eq!(!closed.is_error, owner == Some("lane_a"), "{id}: {}", closed.output);
+        }
+        // Nobody can say whose agent this is.
+        ctx.lane_id = None;
+        assert!(call(&ctx, "computer_close", json!({ "session_id": "brw_of_person" })).await.output.contains("no open browser session"));
     }
 
     #[tokio::test]
@@ -5124,7 +5336,7 @@ done"#;
         let bypass = ToolContext { autonomy_policy: nb_core::AutonomyPolicy::FullBypass, ..ctx };
         let ctx = crate::cli_bridges::tests::asked_from_outside(bypass);
         assert_eq!(ctx.live_autonomy_policy(), nb_core::AutonomyPolicy::Propose);
-        let mut offered: Vec<String> = ctx.tools().into_iter().map(|tool| tool.name).collect();
+        let mut offered: Vec<String> = ctx.tools().into_iter().map(|tool| tool.name.clone()).collect();
         let mut expected = FROM_OUTSIDE.map(String::from).to_vec();
         offered.sort();
         expected.sort();
@@ -5202,7 +5414,10 @@ done"#;
         let mut ctx = make_ctx(AgentRole::Operator, dir.0.clone());
         ctx.project_id = new_id("careful");
         ctx.computer = Some(Arc::new(ComputerController::new()));
-        ctx.browser = Some(Arc::new(BrowserController::new()));
+        let browser = Arc::new(BrowserController::new());
+        ctx.thread_id = Some("thr_careful".into());
+        browser.remember_page_of("bs_1", ctx.thread_id.as_deref());
+        ctx.browser = Some(browser);
         Capability::choose(&ctx.project_id, Capability::ALL.map(|capability| (capability, false)).into()).unwrap();
         // Also where nobody is asked.
         for policy in [nb_core::AutonomyPolicy::Propose, nb_core::AutonomyPolicy::FullBypass] {
@@ -6050,5 +6265,84 @@ esac; done"#;
         assert!(!ls_res.is_error, "{}", ls_res.output);
         assert!(ls_res.pending_approval.is_none());
         assert!(ls_res.output.contains("demo.txt"));
+    }
+
+    #[test]
+    fn shared_tool_defs_share_arc_without_crossing_rights() {
+        let dir = Scratch::new("shared_tools_rights");
+        let builder_ctx = make_ctx(AgentRole::Builder, dir.0.clone());
+        let scout_ctx = make_ctx(AgentRole::Scout, dir.0.clone());
+        let outside_ctx = crate::cli_bridges::tests::asked_from_outside(make_ctx(AgentRole::Builder, dir.0.clone()));
+
+        let b1 = builder_ctx.tools();
+        let b2 = builder_ctx.tools();
+        assert_eq!(b1.len(), b2.len());
+        assert!(b1.iter().zip(b2.iter()).all(|(a, b)| Arc::ptr_eq(a, b)), "identical rights must share Arc<ToolDef>");
+
+        let scout = scout_ctx.tools();
+        assert!(b1.iter().any(|t| t.name == "write_file"));
+        assert!(!scout.iter().any(|t| t.name == "write_file"), "read-only scout must never get write_file");
+
+        let outside = outside_ctx.tools();
+        assert!(outside.iter().all(|t| FROM_OUTSIDE.contains(&t.name.as_str())), "outside chat must stay restricted to FROM_OUTSIDE");
+
+        // Exact serialized length matches `json!(tools).to_string().len()` for empty, full, scout, and filtered sets.
+        assert_eq!(tools_json_len(&[]), json!(Vec::<ToolDef>::new()).to_string().len());
+        for set in [&b1, &scout, &outside] {
+            let expected = json!(set.iter().map(|t| t.as_ref()).collect::<Vec<_>>()).to_string().len();
+            assert_eq!(tools_json_len(set), expected);
+        }
+    }
+
+    #[test]
+    fn shared_tool_defs_concurrent_init_records_only_winning_arcs() {
+        // Use a unique capability combination so this test always hits a cold CACHE entry.
+        let cap = CapabilitySet {
+            can_read_files: true,
+            can_write_files: false,
+            can_run_shell: false,
+            can_run_mutating_shell: false,
+            can_web_search: true,
+            can_dispatch_subagents: false,
+            can_desktop_input: true,
+            requires_worktree: true,
+            requires_observation_binding: true,
+            requires_evidence_gate: true,
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let b = barrier.clone();
+                let c = cap.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    builtin_tool_defs_shared(&c, true)
+                })
+            })
+            .collect();
+        let results: Vec<Vec<Arc<ToolDef>>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winner = &results[0];
+        let cached_again = builtin_tool_defs_shared(&cap, true);
+        for r in results.iter().skip(1).chain(std::iter::once(&cached_again)) {
+            assert_eq!(r.len(), winner.len());
+            assert!(r.iter().zip(winner.iter()).all(|(a, b)| Arc::ptr_eq(a, b)), "all racing threads must receive the same cached Arcs");
+        }
+        // Hold `SHARED_TOOL_CACHE` read lock before `SHARED_TOOL_JSON_LENS` read lock (matching write order):
+        // every pointer recorded in `SHARED_TOOL_JSON_LENS` MUST belong to a live Arc in `SHARED_TOOL_CACHE`.
+        let cache_guard = SHARED_TOOL_CACHE.read().unwrap();
+        let lens_guard = SHARED_TOOL_JSON_LENS.read().unwrap();
+        let live_ptrs: std::collections::HashSet<usize> =
+            cache_guard.values().flat_map(|defs| defs.iter().map(|t| Arc::as_ptr(t) as usize)).collect();
+        assert!(
+            lens_guard.keys().all(|ptr| live_ptrs.contains(ptr)),
+            "SHARED_TOOL_JSON_LENS must record only live winning Arcs, never freed loser Arcs"
+        );
+        for tool in winner {
+            assert!(lens_guard.contains_key(&(Arc::as_ptr(tool) as usize)));
+        }
+        drop(lens_guard);
+        drop(cache_guard);
+        let expected = json!(winner.iter().map(|t| t.as_ref()).collect::<Vec<_>>()).to_string().len();
+        assert_eq!(tools_json_len(winner), expected);
     }
 }

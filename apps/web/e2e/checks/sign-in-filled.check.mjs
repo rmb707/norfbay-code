@@ -50,6 +50,7 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, act, run, lo
       const holds = async (session) => (await shows(session)).match(/Street: .*/)?.[0];
       const session = await open(site.at("fills", "/cart"));
       const [street, password, enter] = [await place(session, "street"), await place(session, "password"), await place(session, "enter")];
+      await look(session);
       await run(session, "1");
       await act(session, "type_index", { index: (await placeOf(session, (one) => one.tag === "input")).index, text: "Main Street 1" });
       const seen = {};
@@ -68,12 +69,14 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, act, run, lo
       await byHand(session, ...clicks(enter), ...clicks(password), collects);
       const kept = await holds(session);
       check("an agent that only looked is no reason to load it again", !notes.some(loaded) && !notes.some(asksTo) && kept === "Street: Side Street 2, password: 0", [notes, kept]);
+      await look(session);
       await act(session, "navigate", { url: site.at("fills", "/cart") });
       let again;
       await byHand(session, ...clicks(street), async (notes) => (again = await poll(() => notes.some(loaded), 20_000)));
       check("but the next page is one", again);
 
       const takesOver = async () => {
+        await look(session);
         await run(session, "1");
         await act(session, "type_index", { index: (await placeOf(session, (one) => one.tag === "input")).index, text: "Main Street 1" });
         await page.until(`document.querySelector('[aria-label^="Show Cart"]') || ${button("Take over")}`, 20_000);
@@ -167,6 +170,7 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, act, run, lo
         const [field, save] = [await placeOf(session, (one) => one.input_type === "password"), await placeOf(session, ({ text }) => text === "Save")];
         await byHand(session, ...clicks(field), { type: "text", text: "typed by hand 10" }, ...clicks(save));
         const told = await (name === "looks" ? look(session) : act(session, "click_xy", { x: save.x + save.w / 2, y: save.y + save.h / 2 }));
+        if (name === "acts") await look(session);
         const saved = await run(session, "'saved ' + (localStorage.smtp === ['typed', 'by', 'hand', '10'].join(' '))");
         check(`an agent that ${name} hears that the password is gone from the form, before it saves that`, told.text.includes("Don't save") && !told.text.includes("by hand 10") && saved.includes("saved true"), [told.text.slice(0, 500), saved]);
       }

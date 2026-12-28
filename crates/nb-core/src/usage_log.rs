@@ -249,6 +249,71 @@ fn paid_today(conn: &Connection) -> rusqlite::Result<f64> {
 }
 
 impl Store {
+    /// Queues a non-spending-capped usage record in RAM for batched single-transaction commit,
+    /// eliminating thousands of serialized per-LLM-call WAL commits on async worker threads.
+    /// Returns the number of queued entries awaiting flush.
+    pub fn queue_usage(&self, used: Used, at: DateTime<Utc>) -> usize {
+        let mut q = self.pending_usage.lock().unwrap_or_else(|e| e.into_inner());
+        q.push((used, at));
+        q.len()
+    }
+
+    /// Flushes all queued usage records into SQLite in ONE single transaction.
+    /// What can't be saved stays for the next time, and whoever asks meanwhile waits for what another one saves.
+    pub fn flush_usage(&self) -> Result<usize> {
+        let _alone = self.flushing_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = || self.pending_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = std::mem::take(&mut *queue());
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let saved = self.save_usage(&batch);
+        if saved.is_err() {
+            queue().splice(..0, batch);
+        }
+        saved
+    }
+
+    fn save_usage(&self, batch: &[(Used, DateTime<Utc>)]) -> Result<usize> {
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO usage_log (turn_id, hour, project_id, thread_id, lane_id, provider_id, model, paid_by,
+                                        tokens_in, cached, cache_writes, tokens_out, worked_ms, price_usd, price_from)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT DO UPDATE SET
+                    paid_by = excluded.paid_by,
+                    tokens_in = tokens_in + excluded.tokens_in, cached = cached + excluded.cached,
+                    cache_writes = cache_writes + excluded.cache_writes, tokens_out = tokens_out + excluded.tokens_out,
+                    worked_ms = worked_ms + excluded.worked_ms,
+                    price_usd = price_usd + excluded.price_usd,
+                    price_from = COALESCE(excluded.price_from, price_from)",
+            )?;
+            for (used, at) in batch {
+                stmt.execute(params![
+                    used.turn_id,
+                    hour_of(*at),
+                    used.project_id,
+                    used.thread_id,
+                    used.lane_id,
+                    used.provider_id,
+                    used.model,
+                    used.paid_by,
+                    used.tokens.read,
+                    used.tokens.cached,
+                    used.tokens.cache_writes,
+                    used.tokens.written,
+                    used.worked_ms,
+                    used.price_usd,
+                    used.price_from,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(batch.len())
+    }
+
     /// Adds to what a reply used so far.
     pub fn add_usage(&self, used: &Used, at: DateTime<Utc>) -> Result<()> {
         self.connection().execute(
@@ -286,12 +351,14 @@ impl Store {
 
     /// Dollars that went through keys: today, and by this thread since it began.
     pub fn paid(&self, thread_id: Option<&str>) -> Result<(f64, f64)> {
-        let conn = self.connection();
+        let _ = self.flush_usage();
+        let conn = self.read_conn();
         let thread = thread_id.map(|id| paid(&conn, "thread_id = ?1", id)).transpose()?.unwrap_or(0.0);
         Ok((paid_today(&conn)?, thread))
     }
 
     pub fn usage_report(&self, which: &Which) -> Result<UsageReport> {
+        let _ = self.flush_usage();
         self.read_aside(|conn| {
             let (condition, values) = which.condition();
             let total = |which: &Which| {
@@ -379,12 +446,14 @@ impl Store {
 
     /// Providers of earlier replies for which nobody knows yet how they were paid.
     pub fn unsettled_providers(&self) -> Result<Vec<String>> {
-        let conn = self.connection();
-        let mut found = conn.prepare("SELECT DISTINCT provider_id FROM usage_log WHERE paid_by = ''")?;
+        let _ = self.flush_usage();
+        let conn = self.read_conn();
+        let mut found = conn.prepare_cached("SELECT DISTINCT provider_id FROM usage_log WHERE paid_by = ''")?;
         Ok(found.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn settle_provider(&self, provider_id: &str, paid_by: &str) -> Result<()> {
+        let _ = self.flush_usage();
         self.connection().execute(
             "UPDATE usage_log SET paid_by = ?2, price_usd = CASE ?2 WHEN 'local' THEN 0.0 ELSE price_usd END WHERE provider_id = ?1 AND paid_by = ''",
             [provider_id, paid_by],
@@ -395,6 +464,7 @@ impl Store {
     /// Works out what a model's replies cost. The user's own price goes for all of them except where the
     /// provider said the price itself; one from the list only for those that have none yet.
     pub fn price_usage(&self, provider_id: &str, model: &str, price: Price, own: bool) -> Result<usize> {
+        let _ = self.flush_usage();
         let which = if own { "price_from IS NOT 'provider'" } else { "price_usd IS NULL" };
         Ok(self.connection().execute(
             &format!(
@@ -416,6 +486,7 @@ impl Store {
 
     /// Takes back what `price_usage` worked out from the user's own price.
     pub fn forget_own_price(&self, provider_id: &str, model: &str) -> Result<()> {
+        let _ = self.flush_usage();
         self.connection().execute(
             "UPDATE usage_log SET price_usd = NULL, price_from = NULL WHERE provider_id = ?1 AND model = ?2 AND price_from = 'own'",
             [provider_id, model],
@@ -424,8 +495,9 @@ impl Store {
     }
 
     pub fn used_a_plan_since(&self, at: DateTime<Utc>) -> Result<bool> {
+        let _ = self.flush_usage();
         let sql = "SELECT EXISTS(SELECT 1 FROM usage_log WHERE hour >= ?1 AND paid_by = 'plan')";
-        Ok(self.connection().query_row(sql, [hour_of(at)], |r| r.get(0))?)
+        Ok(self.read_conn().prepare_cached(sql)?.query_row([hour_of(at)], |r| r.get(0))?)
     }
 
     /// How much of a plan was used, noted whenever it changed, to tell how fast it goes today.
@@ -446,7 +518,7 @@ impl Store {
 
     /// The readings of every window since `since`, oldest first, each starting with the last one before it.
     pub fn plan_readings(&self, since: DateTime<Utc>) -> Result<BTreeMap<String, Vec<(i64, f64)>>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT window, at, used_percent FROM plan_readings r
              WHERE at >= COALESCE((SELECT MAX(at) FROM plan_readings WHERE window = r.window AND at <= ?1), 0) ORDER BY window, at",
@@ -485,6 +557,20 @@ mod tests {
 
     fn this_week() -> Which {
         Which { from: today() - Days::new(6), to: today(), ..Default::default() }
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_saved_later() {
+        let store = Store::open_in_memory().unwrap();
+        let full = "CREATE TRIGGER full BEFORE INSERT ON usage_log BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        store.connection().execute_batch(full).unwrap();
+        store.queue_usage(used("a", "t1", "m1", 100, None), Utc::now());
+        store.queue_usage(used("a", "t1", "m1", 20, None), Utc::now());
+        store.flush_usage().unwrap_err();
+        assert_eq!(store.queue_usage(used("b", "t1", "m1", 3, None), Utc::now()), 3);
+        store.connection().execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(store.flush_usage().unwrap(), 3);
+        assert_eq!(store.usage_report(&this_week()).unwrap().total.tokens_in, 123);
     }
 
     #[test]

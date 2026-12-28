@@ -1,8 +1,8 @@
-// Dev servers: the ones of a project are listed, and stopping one takes a second click.
+// Dev servers: the ones of a project are listed, stopping one takes a second click, and only its own project does it.
 import { spawn } from "node:child_process";
 import { poll } from "../helpers.mjs";
 
-export const options = { projects: 1, threads: 1, messages: 2 };
+export const options = { projects: 2, threads: 1, messages: 2 };
 
 export default async function ({ sandbox, chrome, check }) {
   const { project, threads, dir } = sandbox.projects[0];
@@ -14,6 +14,9 @@ export default async function ({ sandbox, chrome, check }) {
   server.once("exit", () => (ended = true));
   try {
     await poll(() => fetch(`http://127.0.0.1:${port}/`).then((r) => r.ok, () => false));
+    const other = sandbox.projects[1].project;
+    const refused = await sandbox.api("POST", `/api/projects/${other.id}/dev-servers/${server.pid}/stop`).then(() => "stopped", String);
+    check("another project can't stop it", refused.includes("belong") && !ended, refused);
     const page = await chrome.page(sandbox.base, "desktop");
     await page.goto(`/?project=${project.id}&thread=${threads[0].id}`);
     await page.click("[data-title-menu]");

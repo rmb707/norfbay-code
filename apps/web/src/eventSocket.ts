@@ -140,7 +140,9 @@ export function openEventSocket({ onMessage, onUp, onDown }: EventSocketHandlers
   const lose = () => {
     drop();
     onDown();
-    retryTimer = window.setTimeout(connect, Math.min(15_000, 500 * 2 ** attempt++));
+    const base = Math.min(15_000, 500 * 2 ** attempt++);
+    const jittered = Math.round(base * (0.75 + Math.random() * 0.5));
+    retryTimer = window.setTimeout(connect, jittered);
   };
 
   const losePacked = () => {

@@ -102,9 +102,15 @@ pub async fn lend(folder: &Path, lane_id: &str) -> Result<PutAside> {
 
 impl Drop for PutAside {
     fn drop(&mut self) {
-        match self.aside.bring_back() {
+        // Never block a Tokio async worker thread synchronously while running `git restore` / `restore_workspace_snapshot`.
+        let run = || match self.aside.bring_back() {
             Ok(()) => _ = std::fs::remove_file(&self.note),
             Err(e) => tracing::error!("a change is still put aside, see {}: {e:#}", self.note.display()),
+        };
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(run);
+        } else {
+            run();
         }
     }
 }

@@ -53,7 +53,9 @@ impl Failure {
         if in_json {
             say_json(&json!({ "type": "error", "code": self.code, "message": self.message, "exit_code": self.exit }));
         } else {
-            eprintln!("error: {}", redact_text(&self.message));
+            let packaged = std::env::args().nth(1).as_deref() == Some("cli");
+            let message = if packaged && self.exit == EXIT_USAGE { crate::nb_mcp::as_nb_code(&self.message) } else { self.message };
+            eprintln!("error: {}", redact_text(&message));
         }
         self.exit
     }
@@ -160,7 +162,7 @@ async fn read_prompt(input: impl Read + Send + 'static) -> Done<String> {
 /// Asks as the agent whose chat this runs in, if there is one: some things only a person may do. `home` is the server's.
 fn client(home: &Path) -> Caller {
     let mut headers = HeaderMap::new();
-    if let Some(asker) = crate::nb_mcp::calling_thread_id().and_then(|id| HeaderValue::from_str(&id).ok()) {
+    if let Some(asker) = crate::nb_mcp::asking_agent().and_then(|id| HeaderValue::from_str(&id).ok()) {
         headers.insert(crate::nb_mcp::ASKER_HEADER, asker);
     }
     let settings = Client::builder().connect_timeout(Duration::from_secs(3)).default_headers(headers);
@@ -347,7 +349,8 @@ async fn in_time<T>(work: impl Future<Output = Done<T>>, time: Pin<&mut tokio::t
 
 /// Whether an agent of NB Code started this command.
 fn asked_by_agent() -> bool {
-    ["NB_CODE_THREAD_ID", nb_core::started::CHAT].iter().any(|name| std::env::var_os(name).is_some_and(|id| !id.is_empty()))
+    let marks = [nb_core::started::THREAD, nb_core::started::CHAT, nb_core::started::AGENT];
+    marks.iter().any(|name| std::env::var_os(name).is_some_and(|id| !id.is_empty()))
 }
 
 async fn run(args: &[String], base: &str) -> i32 {

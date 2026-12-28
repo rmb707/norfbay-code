@@ -547,11 +547,13 @@ async fn sign_in(State(state): State<Arc<AppState>>, Path(id): Path<String>, Jso
         let args: Vec<String> = typed.split_whitespace().skip(1).map(String::from).collect();
         return begin(&state, &id.clone(), Doing::SigningIn, async move {
             let program = provider.find_program().map_err(anyhow::Error::msg)?;
-            in_terminal(
+            let res = in_terminal(
                 &id,
                 CommandBuilder::from_argv([program.into_os_string()].into_iter().chain(args.into_iter().map(Into::into)).collect()),
             )
-            .await?;
+            .await;
+            nb_providers::acp::drain_provider(provider_id);
+            res?;
             crate::setup::forget_signed_in().await;
             Ok(())
         });
@@ -581,7 +583,9 @@ async fn sign_in(State(state): State<Arc<AppState>>, Path(id): Path<String>, Jso
                 for (name, value) in envs {
                     cmd.env(name, value);
                 }
-                in_terminal(&key, cmd).await?;
+                let res = in_terminal(&key, cmd).await;
+                nb_providers::acp::drain_provider(&key);
+                res?;
                 note(&key, |job| job.doing = Doing::Checking);
                 edit_agent(&key, |agent| agent.sign_in.clear())?;
             }
@@ -591,6 +595,7 @@ async fn sign_in(State(state): State<Arc<AppState>>, Path(id): Path<String>, Jso
                     agent.set_variable(name, value.trim(), secret(name))?;
                 }
                 edit_agent(&key, |known| (known.env, known.secrets, known.sign_in) = (agent.env, agent.secrets, method.id))?;
+                nb_providers::acp::drain_provider(&key);
             }
         }
         look(&key).await
@@ -653,9 +658,14 @@ async fn set_up(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json
             (Doing::SigningIn, cmd)
         }
     };
+    let is_sign_in = matches!(req.step, SetUpStep::SignIn);
     let key = id.clone();
     begin(&state, &id, doing, async move {
-        in_terminal(&key, cmd).await?;
+        let res = in_terminal(&key, cmd).await;
+        if is_sign_in {
+            nb_providers::acp::drain_provider(&key);
+        }
+        res?;
         crate::setup::forget_signed_in().await;
         Ok(())
     })
@@ -685,6 +695,7 @@ async fn sign_out(State(state): State<Arc<AppState>>, Path(id): Path<String>) ->
             agent.set_variable(name, "", true)?;
         }
         edit_agent(&key, |known| (known.env, known.secrets, known.sign_in) = (agent.env, agent.secrets, String::new()))?;
+        nb_providers::acp::drain_provider(&key);
         look(&key).await
     })
 }

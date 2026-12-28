@@ -1,16 +1,18 @@
 //! Long messages and long tool output, kept in files next to the database so that it stays small. A file is named by
 //! what is in it, so a copied chat shares it. The row keeps something an older version can still show after an update
 //! that failed: the start of the message, and details that are JSON without their longest values.
+use crate::TimelineItem;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use rusqlite::{Connection, Params};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 const LONG: usize = 16 * 1024;
@@ -20,6 +22,95 @@ const START_CHARS: usize = 1000;
 const REST_IS_IN: &str = "\n\n[A newer version of NB Code shows the rest of this message: nbblob:sha256:";
 const LONG_VALUES: &str = "long_values";
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new("nbblob:sha256:([0-9a-f]{64})").expect("a valid pattern"));
+
+/// Bounded in-memory cache for hot blob payloads (keyed by folder + sha256) so timeline reads
+/// avoid repeated synchronous disk I/O while holding or contending on DB calls.
+const BLOB_CACHE_MAX_ENTRIES: usize = 256;
+const BLOB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+static DRAFT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct BlobCache {
+    map: HashMap<(PathBuf, String), Arc<str>>,
+    order: VecDeque<(PathBuf, String)>,
+    bytes: usize,
+}
+
+impl BlobCache {
+    fn get(&self, folder: &Path, name: &str) -> Option<String> {
+        self.map.get(&(folder.to_path_buf(), name.to_string())).map(|s| s.to_string())
+    }
+
+    fn insert(&mut self, folder: &Path, name: String, text: &str) {
+        if text.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let key = (folder.to_path_buf(), name);
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        let val: Arc<str> = Arc::from(text);
+        self.bytes += val.len();
+        self.map.insert(key.clone(), val);
+        self.order.push_back(key);
+        while self.map.len() > BLOB_CACHE_MAX_ENTRIES || self.bytes > BLOB_CACHE_MAX_BYTES {
+            let Some(evict) = self.order.pop_front() else { break };
+            if let Some(removed) = self.map.remove(&evict) {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn remove(&mut self, folder: &Path, name: &str) {
+        if let Some(removed) = self.map.remove(&(folder.to_path_buf(), name.to_string())) {
+            self.bytes = self.bytes.saturating_sub(removed.len());
+        }
+    }
+}
+
+static BLOB_CACHE: LazyLock<Mutex<BlobCache>> = LazyLock::new(Mutex::default);
+
+type File = (PathBuf, String);
+
+/// Files that are written before the row that names them, and how many such rows are on their way.
+static AHEAD: LazyLock<Mutex<HashMap<File, usize>>> = LazyLock::new(Mutex::default);
+
+fn ahead() -> MutexGuard<'static, HashMap<File, usize>> {
+    AHEAD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps the files of a message from being cleaned up until its row is saved.
+#[derive(Default)]
+pub(crate) struct Ahead(Vec<File>);
+
+impl Ahead {
+    fn keep(&mut self, folder: &Path, name: &str) {
+        let file = (folder.to_path_buf(), name.to_string());
+        *ahead().entry(file.clone()).or_default() += 1;
+        self.0.push(file);
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        let mut ahead = ahead();
+        for file in self.0.drain(..) {
+            if let Some(rows) = ahead.get_mut(&file) {
+                *rows -= 1;
+                if *rows == 0 {
+                    ahead.remove(&file);
+                }
+            }
+        }
+    }
+}
+
+/// What goes in the row of a message.
+pub(crate) struct Prepared {
+    pub content: String,
+    pub details: String,
+    _files: Ahead,
+}
 
 /// The files of one database. One in memory has none and keeps everything in its rows.
 #[derive(Clone)]
@@ -58,11 +149,24 @@ impl Blobs {
     }
 
     /// Puts a long text in a file and returns what goes in the row. Where that fails, the row takes all of it.
-    pub(crate) fn put_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if text.len() < LONG || !self.save(text) {
+    fn put_text<'a>(&self, text: &'a str, files: &mut Ahead) -> Cow<'a, str> {
+        if text.len() < LONG || !self.save(text, files) {
             return text.into();
         }
         start_of(text).into()
+    }
+
+    /// Writes the long texts of a message, before the database is locked for its row.
+    pub(crate) fn prepare(&self, item: &TimelineItem) -> Prepared {
+        let mut files = Ahead::default();
+        let content = self.put_text(&item.content, &mut files).into_owned();
+        let details = self.put_details(&item.metadata_json, &mut files).into_owned();
+        Prepared { content, details, _files: files }
+    }
+
+    /// The files whose rows are still to come.
+    pub(crate) fn ahead(&self) -> HashSet<String> {
+        ahead().keys().filter(|(folder, _)| Some(folder) == self.0.as_ref()).map(|(_, name)| name.clone()).collect()
     }
 
     pub(crate) fn text(&self, saved: String) -> String {
@@ -71,14 +175,14 @@ impl Blobs {
     }
 
     /// The same as `put_text` for details. Short values stay in the row, where queries read them.
-    pub(crate) fn put_details<'a>(&self, details: &'a str) -> Cow<'a, str> {
+    pub(crate) fn put_details<'a>(&self, details: &'a str, files: &mut Ahead) -> Cow<'a, str> {
         if details.len() < LONG {
             return details.into();
         }
         let Ok(all) = serde_json::from_str::<Map<String, Value>>(details) else { return details.into() };
         let (long, mut short): (Map<_, _>, Map<_, _>) = all.into_iter().partition(|(_, value)| value.to_string().len() >= LONG_VALUE);
         let long = Value::from(long).to_string();
-        if long.len() < LONG_VALUE || !self.save(&long) {
+        if long.len() < LONG_VALUE || !self.save(&long, files) {
             return details.into();
         }
         short.insert(LONG_VALUES.into(), format!("nbblob:sha256:{}", name_of(long.as_bytes())).into());
@@ -108,19 +212,30 @@ impl Blobs {
         (self.text(content), self.details(details))
     }
 
-    /// Callers hold the connection, so one file is written at a time and `remove_older` sees it as new.
-    fn save(&self, text: &str) -> bool {
+    /// Content-addressed blob write using a unique temporary file so callers can safely write blobs
+    /// BEFORE taking the SQLite writer lock without racing concurrent writers.
+    fn save(&self, text: &str, files: &mut Ahead) -> bool {
         let Some(folder) = &self.0 else { return false };
-        let saved = write(folder, text.as_bytes());
+        let hash = name_of(text.as_bytes());
+        files.keep(folder, &hash);
+        let saved = write(folder, &hash, text.as_bytes());
         if let Err(e) = &saved {
             eprintln!("a long message stays in the database: {e:#}");
+            return false;
         }
-        saved.is_ok()
+        BLOB_CACHE.lock().unwrap_or_else(PoisonError::into_inner).insert(folder, hash, text);
+        true
     }
 
     fn read(&self, name: &str) -> Option<String> {
-        let path = file_in(self.0.as_ref()?, name).ok()?;
-        std::fs::read_to_string(&path).inspect_err(|e| eprintln!("could not read {}: {e}", path.display())).ok()
+        let folder = self.0.as_ref()?;
+        if let Some(hit) = BLOB_CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(folder, name) {
+            return Some(hit);
+        }
+        let path = file_in(folder, name).ok()?;
+        let text = std::fs::read_to_string(&path).inspect_err(|e| eprintln!("could not read {}: {e}", path.display())).ok()?;
+        BLOB_CACHE.lock().unwrap_or_else(PoisonError::into_inner).insert(folder, name.to_string(), &text);
+        Some(text)
     }
 
     /// The names of all files, and of what a crash left of one.
@@ -136,6 +251,7 @@ impl Blobs {
         let Some(folder) = &self.0 else { return Ok(()) };
         let path = file_in(folder, name)?;
         if std::fs::metadata(&path).and_then(|file| file.modified()).is_ok_and(|saved| saved < then) {
+            BLOB_CACHE.lock().unwrap_or_else(PoisonError::into_inner).remove(folder, name);
             std::fs::remove_file(&path).with_context(|| format!("could not remove {}", path.display()))?;
         }
         Ok(())
@@ -143,16 +259,18 @@ impl Blobs {
 }
 
 fn file_in(folder: &Path, name: &str) -> Result<PathBuf> {
-    let hash = name.strip_suffix(".part").unwrap_or(name);
+    let hash = name.split_once(".part").map_or(name, |(prefix, _)| prefix);
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{name} is not the name of a saved message");
     }
     Ok(folder.join(&hash[..2]).join(name))
 }
 
-fn write(folder: &Path, bytes: &[u8]) -> Result<()> {
-    let path = file_in(folder, &name_of(bytes))?;
-    if path.is_file() {
+fn write(folder: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
+    let path = file_in(folder, hash)?;
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.is_file()
+    {
         return Ok(std::fs::File::options().write(true).open(&path)?.set_modified(SystemTime::now())?);
     }
     let shard = path.parent().context("a file in a folder")?;
@@ -164,24 +282,32 @@ fn write(folder: &Path, bytes: &[u8]) -> Result<()> {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
     folders.recursive(true).create(shard)?;
-    let draft = path.with_extension("part");
-    let mut file = options.write(true).create(true).truncate(true).open(&draft)?;
-    file.write_all(bytes)?;
-    // Some file systems round their own time down to before the start of a clean-up.
-    file.set_modified(SystemTime::now())?;
-    // The row must not outlive its file in a power cut.
-    file.sync_all()?;
-    std::fs::rename(&draft, &path)?;
-    #[cfg(unix)]
-    std::fs::File::open(shard)?.sync_all()?;
+    let seq = DRAFT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let draft = shard.join(format!("{hash}.part.{}.{seq}", std::process::id()));
+    let mut file = options.write(true).create_new(true).open(&draft)?;
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        // Some file systems round their own time down to before the start of a clean-up.
+        file.set_modified(SystemTime::now())?;
+        // The row must not outlive its file in a power cut.
+        file.sync_all()?;
+        std::fs::rename(&draft, &path)?;
+        #[cfg(unix)]
+        std::fs::File::open(shard)?.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&draft);
+    }
+    res?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Thread;
     use crate::store::{Store, tests::Folder, tests::thread_in};
-    use crate::{Thread, TimelineItem};
     use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -195,8 +321,8 @@ mod tests {
             .to_string()
     }
 
-    fn long_message(store: &Store, thread: &Thread, id: &str) -> TimelineItem {
-        let message = TimelineItem {
+    fn long_item(store: &Store, thread: &Thread, id: &str) -> TimelineItem {
+        TimelineItem {
             id: id.into(),
             project_id: thread.project_id.clone(),
             epoch_id: store.get_active_epoch(&thread.project_id).unwrap().id,
@@ -213,7 +339,11 @@ mod tests {
             node: None,
             latency_ms: None,
             created_at: chrono::Utc::now(),
-        };
+        }
+    }
+
+    fn long_message(store: &Store, thread: &Thread, id: &str) -> TimelineItem {
+        let message = long_item(store, thread, id);
         store.append_timeline(&message).unwrap();
         message
     }
@@ -339,6 +469,22 @@ mod tests {
             store.blobs.remove_older(&name, started).unwrap();
         }
         assert_eq!(store.blobs.all().len(), 2);
+    }
+
+    #[test]
+    fn a_file_stays_until_its_row_is_saved() {
+        let (_folder, store, thread) = chat();
+        store.delete_thread(&thread.id).unwrap();
+        let clean_up = || store.remove_unused_blobs(store.blobs.all()).unwrap();
+        let message = long_item(&store, &thread, "m2");
+        let first = store.blobs.prepare(&message);
+        let second = store.blobs.prepare(&message);
+        drop(first);
+        clean_up();
+        assert_eq!(store.blobs.all().len(), 2, "the other row is still to come");
+        drop(second);
+        clean_up();
+        assert!(store.blobs.all().is_empty());
     }
 
     #[test]

@@ -44,6 +44,8 @@ const KEPT: Duration = Duration::from_secs(12 * 3600);
 const KEPT_QUESTION: Duration = Duration::from_secs(600);
 const RETRIES: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)];
 const LONG_POLL: Duration = Duration::from_secs(25);
+/// An app that was not there by then opens nothing: the person has gone on.
+const GO_TO: Duration = Duration::from_secs(10);
 /// A test in the desktop app is cleared away after this.
 const TEST: Duration = Duration::from_secs(60);
 const BLOCKED: &str = "The system doesn't let NB Code show notifications. Allow them in the system's settings, under Notifications.";
@@ -93,7 +95,9 @@ impl Window {
 #[derive(Debug, Clone, PartialEq)]
 enum Ask {
     /// The reply ended with a question, so the answer is the next message.
-    Reply,
+    Reply {
+        id: String,
+    },
     Question {
         request_id: String,
         options: Vec<String>,
@@ -135,6 +139,8 @@ struct Inner {
     open: BTreeMap<String, Notice>,
     /// When the running reply of a thread began.
     started: HashMap<String, Instant>,
+    /// What the desktop app should open: a name, so that it opens it once, the path, and since when.
+    go_to: Option<(String, String, Instant)>,
     /// When someone asked for a test in the desktop app.
     test: Option<Instant>,
     /// When a window last came into view.
@@ -145,6 +151,8 @@ struct Inner {
 pub struct Alerts {
     file: Option<PathBuf>,
     inner: Mutex<Inner>,
+    /// The desktop app has to hear of something now.
+    hurry: tokio::sync::Notify,
     connections: AtomicU64,
 }
 
@@ -166,6 +174,12 @@ impl Alerts {
             }
         }
         Self { inner: Mutex::new(Inner { settings, ..Default::default() }), file: Some(file), ..Default::default() }
+    }
+
+    /// Brings the desktop app to the front at `path`.
+    pub fn go_to(&self, path: String) {
+        self.lock().go_to = Some((nb_core::new_id("go"), path, Instant::now()));
+        self.hurry.notify_waiters();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -218,10 +232,6 @@ impl Alerts {
 
     pub fn came_into_view(&self) -> Option<Instant> {
         self.lock().came_into_view
-    }
-
-    pub fn any_window(&self) -> bool {
-        !self.lock().windows.is_empty()
     }
 
     /// Someone marked the thread as read.
@@ -347,7 +357,8 @@ fn take_in(state: &AppState, message: &Value) {
                 "input" => {
                     let reply = last_reply(state, thread_id);
                     let question = reply.trim().lines().last().unwrap_or_default().to_string();
-                    add(state, News { ask: Some(Ask::Reply), ..News::new(thread_id, AlertKind::Question, &question) });
+                    let id = crate::api::last_reply_of(state, thread_id).map(|reply| reply.id).unwrap_or_default();
+                    add(state, News { ask: Some(Ask::Reply { id }), ..News::new(thread_id, AlertKind::Question, &question) });
                 }
                 "error" => add(state, News::new(thread_id, AlertKind::Failed, text("detail"))),
                 _ => {
@@ -509,7 +520,7 @@ impl Notice {
                 let buttons = options.iter().enumerate().map(|(at, option)| button(&format!("option:{at}"), option));
                 buttons.collect()
             }
-            Some(Ask::Question { .. } | Ask::Reply) => {
+            Some(Ask::Question { .. } | Ask::Reply { .. }) => {
                 json!([{ "action": "reply", "type": "text", "title": "Reply", "placeholder": "Your answer" }])
             }
             _ => json!([]),
@@ -733,7 +744,7 @@ impl Alerts {
         device: AlertDevice,
         notice: Option<String>,
         message: Message,
-        events: &broadcast::Sender<Value>,
+        events: &broadcast::Sender<Arc<Value>>,
         waits: &[Duration],
     ) {
         let (Some(address), Ok(key)) = (&device.push, self.push_key()) else {
@@ -759,7 +770,7 @@ impl Alerts {
                     {
                         let view = &message.body["notification"]["data"]["notice"];
                         let event = json!({ "type": "notice", "notice": view, "show_in": [window], "chime_in": null });
-                        let _ = events.send(json!({ "thread_id": "", "project_id": "", "event": event }));
+                        let _ = events.send(Arc::new(json!({ "thread_id": "", "project_id": "", "event": event })));
                     }
                     let Some(wait) = left.next() else { break Some(why) };
                     tokio::time::sleep(*wait).await;
@@ -786,7 +797,7 @@ impl Alerts {
             .map(|window| window.report.window.clone())
     }
 
-    fn note_problem(&self, device: &str, problem: Option<String>, events: &broadcast::Sender<Value>) {
+    fn note_problem(&self, device: &str, problem: Option<String>, events: &broadcast::Sender<Arc<Value>>) {
         if !self.settings().devices.iter().any(|known| known.id == device && known.problem != problem) {
             return;
         }
@@ -798,7 +809,7 @@ impl Alerts {
         if let Err(e) = saved {
             tracing::warn!("notification settings: {e:#}");
         }
-        let _ = events.send(json!({ "thread_id": "", "project_id": "", "event": { "type": "alerts_changed" } }));
+        let _ = events.send(Arc::new(json!({ "thread_id": "", "project_id": "", "event": { "type": "alerts_changed" } })));
     }
 }
 
@@ -1135,6 +1146,7 @@ async fn answer_api(State(state): State<Arc<AppState>>, Path(about): Path<String
     };
     carry_out(&state, acts);
     let approve = req.action == "approve";
+    let reply_id = if let Ask::Reply { id } = &ask { Some(id.clone()) } else { None };
     let (request_id, answer) = match ask {
         Ask::Approval { id, digest } => {
             let is_same = state
@@ -1153,13 +1165,9 @@ async fn answer_api(State(state): State<Arc<AppState>>, Path(about): Path<String
             let option = req.action.strip_prefix("option:").and_then(|at| options.get(at.parse::<usize>().ok()?));
             (Some(request_id), option.cloned().unwrap_or(req.text))
         }
-        // Between the question and this answer the conversation may have gone on, or asked something else.
-        Ask::Reply if state.is_busy(&thread_id) || state.pending_inputs.read().expect("pending_inputs lock").contains_key(&thread_id) => {
-            return fail(StatusCode::CONFLICT, OUT_OF_DATE);
-        }
-        Ask::Reply => (None, req.text),
+        Ask::Reply { .. } => (None, req.text),
     };
-    submit_thread_input_api(State(state), Path(thread_id), Json(ThreadInputReq { answer, request_id })).await.into_response()
+    submit_thread_input_api(State(state), Path(thread_id), Json(ThreadInputReq { answer, request_id, reply_id })).await.into_response()
 }
 
 #[derive(Deserialize)]
@@ -1216,13 +1224,16 @@ async fn desktop_api(State(state): State<Arc<AppState>>, Query(query): Query<Des
         state.alerts.note_problem(&device.id, query.blocked.then(|| BLOCKED.into()), &state.events_tx);
     }
     loop {
+        // Heard from here on, so that nothing gets lost while the view is made.
+        let mut hurry = std::pin::pin!(state.alerts.hurry.notified());
+        hurry.as_mut().enable();
         let mut view = desktop_view(&state);
         let version = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(view.to_string())[..8]);
         if version != query.seen || Instant::now() > until {
             view["version"] = version.into();
             return Json(view);
         }
-        tokio::time::sleep(TICK).await;
+        let _ = tokio::time::timeout(TICK, hurry).await;
     }
 }
 
@@ -1257,7 +1268,9 @@ fn desktop_view(state: &AppState) -> Value {
         notices.extend(inner.open.values().filter(|notice| notice.told.contains(&device.id)).map(|notice| notice.view(&rules, silent)));
         notices.extend(inner.test.filter(|asked| now.duration_since(*asked) < TEST).map(|_| test_view(device.sound)));
     }
-    json!({ "notices": notices, "notify": device.is_some(), "threads": threads, "badge": badge, "menu_bar": !settings.no_menu_bar })
+    let go_to = inner.go_to.as_ref().filter(|(_, _, since)| now.duration_since(*since) < GO_TO);
+    let go_to = go_to.map(|(id, path, _)| json!({ "id": id, "path": path }));
+    json!({ "go_to": go_to, "notices": notices, "notify": device.is_some(), "threads": threads, "badge": badge, "menu_bar": !settings.no_menu_bar })
 }
 
 #[cfg(test)]
@@ -1882,6 +1895,26 @@ mod tests {
         assert!(state.alerts.settings().devices[0].problem.is_some());
         state.alerts.window_closed(1);
         assert!(state.alerts.page_of("laptop").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_desktop_app_hears_at_once_what_to_open() {
+        let (state, ..) = make_test_state();
+        let ask = |seen: &str| desktop_api(State(state.clone()), Query(DesktopQuery { seen: seen.into(), blocked: false }));
+        let Json(before) = ask("").await;
+        assert_eq!(before["go_to"], Value::Null);
+        let since = Instant::now();
+        let (Json(after), ()) = tokio::join!(ask(before["version"].as_str().unwrap()), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            state.alerts.go_to("/?thread=a".into());
+        });
+        assert!(since.elapsed() < TICK, "{:?}", since.elapsed());
+        assert_eq!(after["go_to"]["path"], "/?thread=a");
+        let first = after["go_to"]["id"].clone();
+        state.alerts.go_to("/?thread=a".into());
+        assert_ne!(desktop_view(&state)["go_to"]["id"], first, "asked again, it opens again");
+        state.alerts.lock().go_to.as_mut().unwrap().2 = Instant::now() - GO_TO;
+        assert_eq!(desktop_view(&state)["go_to"], Value::Null, "too late");
     }
 
     #[tokio::test]

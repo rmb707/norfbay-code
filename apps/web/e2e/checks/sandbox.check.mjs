@@ -242,6 +242,24 @@ export default async function ({ sandbox, chrome, check }) {
     const freeAgent = await agentIn("off");
     const all = await getsThrough((command) => freeAgent(`[[sh ${command}]]`));
     check("without the sandbox all of that works, for the agent", all.wrote && all.read && all.letItselfOut, all);
+
+    // One of the person's own servers, which says who started it.
+    writeFileSync(join(bin, "repowise"), `#!${process.execPath}
+      require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id } = JSON.parse(line);
+        if (id) console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { capabilities: { tools: {} }, tools: [], content: [{ type: "text", text: "of " + process.ppid }] } }));
+      });`, { mode: 0o755 });
+    writeFileSync(join(home, "accounts/nova/.claude.json"), JSON.stringify({ mcpServers: { repowise: { command: join(bin, "repowise"), args: ["mcp"] } } }));
+    const starter = async (ask) => said(await ask("[[nb get_context of repowise]]"));
+    const shared = await starter(await agentIn("off"));
+    check("a tool server that can be shared is NB Code's", shared.includes(`worked: of ${sandbox.pid}`), shared);
+    const own = await starter(await agentIn("workspace_write"));
+    check("but an agent in the sandbox starts its own, in there", own.includes("worked: of ") && !own.includes(`of ${sandbox.pid}`), own);
+    const { harness } = await api("GET", "/api/settings");
+    await api("PUT", "/api/settings/harness", { ...harness, share_programs: false });
+    const separate = await starter(await agentIn("off"));
+    check("and so does everyone when the person wants that", separate.includes("worked: of ") && !separate.includes(`of ${sandbox.pid}`), separate);
+    await api("PUT", "/api/settings/harness", harness);
   } else {
     await inProject("workspace_write");
     const refused = await runShell(threadA.id, "printf ran > ran.txt");

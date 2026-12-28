@@ -7,6 +7,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, TimeDelta, Utc};
 use nb_core::access_key::Caller;
 use nb_core::backup::Backup;
+use nb_core::crashes::Entry;
 use nb_core::git_version::Problem;
 use nb_core::{ProviderInstanceConfig, load_user_settings, nb_home_dir, redact_text};
 use serde::{Deserialize, Serialize};
@@ -77,7 +78,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let checks = checks(Some(state)).await;
-    Json(json!({ "checks": checks, "report": report(&checks), "checked_at": Utc::now() }))
+    let crashes = tokio::task::spawn_blocking(crate::crashes::entries).await.unwrap_or_default();
+    Json(json!({ "checks": checks, "report": report(&checks), "crashes": crashes, "checked_at": Utc::now() }))
 }
 
 /// Without a running NB Code, everything that can be told from outside.
@@ -367,9 +369,12 @@ pub async fn doctor(base_url: &str) -> (String, bool) {
         checks.send().await.ok()?.json::<Value>().await.ok()
     }
     .await;
-    let rows = match running.map(|answer| answer["checks"].clone()) {
-        Some(Value::Array(rows)) => rows,
-        _ => checks(None).await.iter().map(|check| json!(check)).collect(),
+    let (rows, crashes) = match running {
+        Some(mut answer) if answer["checks"].is_array() => (
+            serde_json::from_value(answer["checks"].take()).unwrap_or_default(),
+            serde_json::from_value(answer["crashes"].take()).unwrap_or_default(),
+        ),
+        _ => (checks_json().await, nb_core::crashes::saved(&nb_home_dir())),
     };
     let mut text = String::new();
     for row in &rows {
@@ -388,7 +393,23 @@ pub async fn doctor(base_url: &str) -> (String, bool) {
             _ => {}
         }
     }
-    (text, rows.iter().all(|row| row["state"] != "bad"))
+    (text + &crash_lines(&crashes), rows.iter().all(|row| row["state"] != "bad"))
+}
+
+const SHOWN_CRASHES: usize = 20;
+
+fn crash_lines(crashes: &[Entry]) -> String {
+    if crashes.is_empty() {
+        return "\nCrashes and errors of NB Code: none recorded\n".into();
+    }
+    let mut text = "\nCrashes and errors of NB Code, newest first:\n".to_string();
+    for entry in crashes.iter().take(SHOWN_CRASHES) {
+        text += &format!("\n{}", entry.report());
+    }
+    if let Some(more @ 1..) = crashes.len().checked_sub(SHOWN_CRASHES) {
+        text += &format!("\n{more} more, under Settings, Health.\n");
+    }
+    text
 }
 
 /// How much of the log is kept here, for when nobody writes it to a file.

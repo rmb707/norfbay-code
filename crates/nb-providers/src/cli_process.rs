@@ -6,18 +6,20 @@ use nb_core::{AgentCli, ProviderDriverKind, ProviderInstanceConfig};
 use serde_json::Value;
 #[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-#[cfg(windows)]
-use std::sync::{LazyLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -43,7 +45,7 @@ const LAST_MOMENT: Duration = Duration::from_millis(1500);
 const FAREWELL: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
-struct JobHandle(*mut core::ffi::c_void);
+pub(crate) struct JobHandle(pub(crate) *mut core::ffi::c_void);
 
 #[cfg(windows)]
 // SAFETY: Win32 Job Object handles are process-wide kernel handles safe to send across threads.
@@ -62,7 +64,7 @@ impl Drop for JobHandle {
 
 #[cfg(windows)]
 impl JobHandle {
-    fn create_kill_on_close() -> Option<Self> {
+    pub(crate) fn create_kill_on_close() -> Option<Self> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
@@ -86,7 +88,7 @@ impl JobHandle {
         }
     }
 
-    fn assign_pid(&self, pid: u32) -> bool {
+    pub(crate) fn assign_pid(&self, pid: u32) -> bool {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
@@ -196,39 +198,123 @@ pub(crate) struct ProcessTree {
     root: Option<u32>,
     /// What to tell the program first, and where.
     farewell: Option<(mpsc::UnboundedSender<String>, String)>,
-    /// Does the same when NB Code itself is killed: that closes the pipe it reads from.
-    #[cfg(unix)]
-    guard: Option<Child>,
     /// Kernel Job Object with `KILL_ON_JOB_CLOSE` so Windows terminates the whole tree if NB Code exits.
     #[cfg(windows)]
     job: Option<JobHandle>,
 }
 
-// Agents quit when NB Code is gone, and what they started can't be found through them any more. So the agent is
-// held, and goes on once it was told to end. The list from before that is needed too: a system that sees NB Code
-// end while the agent is held ends the agent at once.
+/// One shared parent-death guardian process for the entire daemon (replaces 1 `/bin/sh` process +
+/// 1 pipe per child, eliminating 2,200+ idle `/bin/sh` watchdogs and crash fork-bombs).
+/// Reads `+PID` / `-PID` lines from its stdin pipe; if `nbd` dies (`SIGKILL`), stdin hits EOF and
+/// the single guardian sends SIGTERM, waits 2s, then SIGKILL to every still-registered PGID.
 #[cfg(unix)]
-const GUARD: &str = r#"read -r _
+const SHARED_GUARD: &str = r#"pids=""
+while IFS= read -r line; do
+  case "$line" in
+    +*) p="${line#+}"; pids="$pids $p" ;;
+    -*) p="${line#-}"; next=""
+        for x in $pids; do [ "$x" != "$p" ] && next="$next $x"; done
+        pids="$next" ;;
+  esac
+done
+[ -z "$pids" ] && exit 0
 list() { ps -A -o pid=,ppid=; }
 seen=$(list)
-kill -STOP "$0"
-all=$({ echo "$seen"; list; } | awk -v root="$0" '
+targets=""
+for root in $pids; do
+  kill -STOP "$root" 2>/dev/null
+  targets="$targets -$root"
+done
+all=$({ echo "$seen"; list; } | awk -v roots="$pids" '
+  BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) if (r[i] != "") want[r[i]] = 1 }
   !($1 in parent) { parent[$1] = $2 }
-  END { for (pid in parent) { up = pid; for (n = 0; n < 99 && up != root && up in parent; n++) up = parent[up]; if (up == root) print pid } }')
-/bin/kill -TERM -- "-$0" $all; kill -CONT "$0"; sleep 2; /bin/kill -KILL -- "-$0" $all"#;
+  END { for (pid in parent) { up = pid; for (d = 0; d < 99 && !(up in want) && up in parent; d++) up = parent[up]; if (up in want) print pid } }')
+/bin/kill -TERM -- $targets $all 2>/dev/null
+for root in $pids; do kill -CONT "$root" 2>/dev/null; done
+sleep 2
+/bin/kill -KILL -- $targets $all 2>/dev/null"#;
+
+#[cfg(unix)]
+struct SharedGuard {
+    stdin: Option<std::process::ChildStdin>,
+    child: Option<std::process::Child>,
+    tracked: HashSet<u32>,
+}
+
+#[cfg(unix)]
+impl SharedGuard {
+    fn ensure_started(&mut self) -> Option<&mut std::process::ChildStdin> {
+        let alive = self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if !alive {
+            self.stdin = None;
+            self.child = None;
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", SHARED_GUARD]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                self.stdin = child.stdin.take();
+                self.child = Some(child);
+                // Re-register any still-tracked roots after guardian restart.
+                if let Some(stdin) = self.stdin.as_mut() {
+                    for &pid in &self.tracked {
+                        let _ = writeln!(stdin, "+{pid}");
+                    }
+                    let _ = stdin.flush();
+                }
+            }
+        }
+        self.stdin.as_mut()
+    }
+
+    fn register(&mut self, pid: u32) {
+        self.tracked.insert(pid);
+        if let Some(stdin) = self.ensure_started()
+            && (writeln!(stdin, "+{pid}").is_err() || stdin.flush().is_err())
+        {
+            self.stdin = None;
+        }
+    }
+
+    fn unregister(&mut self, pid: u32) {
+        if !self.tracked.remove(&pid) {
+            return;
+        }
+        if let Some(stdin) = self.stdin.as_mut()
+            && (writeln!(stdin, "-{pid}").is_err() || stdin.flush().is_err())
+        {
+            self.stdin = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+static GUARD_HUB: LazyLock<Mutex<SharedGuard>> =
+    LazyLock::new(|| Mutex::new(SharedGuard { stdin: None, child: None, tracked: HashSet::new() }));
+
+#[cfg(unix)]
+fn guard_register(pid: u32) {
+    GUARD_HUB.lock().unwrap_or_else(PoisonError::into_inner).register(pid);
+}
+
+#[cfg(unix)]
+fn guard_unregister(pid: u32) {
+    GUARD_HUB.lock().unwrap_or_else(PoisonError::into_inner).unregister(pid);
+}
 
 impl ProcessTree {
     pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Self)> {
+        cmd.env(nb_core::started::AGENT, "1");
         #[cfg(unix)]
         {
             let child = nb_core::started::start(cmd.process_group(0))?;
             let root = child.id();
-            let guard = root.and_then(|root| {
-                let mut guard = Command::new("/bin/sh");
-                guard.args(["-c", GUARD, &root.to_string()]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-                guard.process_group(0).kill_on_drop(true).spawn().ok()
-            });
-            Ok((child, Self { root, farewell: None, guard }))
+            if let Some(root) = root {
+                guard_register(root);
+            }
+            Ok((child, Self { root, farewell: None }))
         }
         #[cfg(windows)]
         {
@@ -244,7 +330,7 @@ impl ProcessTree {
     pub(crate) fn is_over(&self) -> bool {
         #[cfg(unix)]
         {
-            self.root.is_some_and(|root| !is_there(&format!("-{root}")))
+            self.root.is_some_and(|root| !is_alive(-(root as i32)))
         }
         #[cfg(windows)]
         {
@@ -254,9 +340,13 @@ impl ProcessTree {
 
     /// Leaves the program's children alone, such as a dev server the user asked for.
     pub(crate) fn release(mut self) {
-        let _root = self.root.take();
+        let root = self.root.take();
+        #[cfg(unix)]
+        if let Some(root) = root {
+            guard_unregister(root);
+        }
         #[cfg(windows)]
-        if let (Some(root), Some(job)) = (_root, self.job.take()) {
+        if let (Some(root), Some(job)) = (root, self.job.take()) {
             keep_group(root, job);
         }
     }
@@ -266,28 +356,23 @@ impl Drop for ProcessTree {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            drop(self.guard.take());
-            let Some(root) = self.root else { return };
-            let mut targets = everything_under(root);
+            let Some(root) = self.root.take() else { return };
+            nb_core::started::forget(root);
             let told = self.farewell.take().is_some_and(|(input, message)| input.send(message).is_ok());
-            // Asked politely first: agents then stop their own commands and save the session.
+            // Never block the dropping Tokio worker with `/bin/ps` or `/bin/kill`: freeze `root`
+            // with SIGSTOP (1µs, non-blocking) so it cannot exit and orphan separate-group children
+            // to PID 1 before the shared reaper thread snapshots `list_pid_ppid()`. Until it is gone it stays
+            // with the guardian: NB Code can quit before the reaper gets to it, and it would stay frozen forever.
             if !told {
-                signal("-TERM", &targets);
+                send_signal(&[root as i32], libc::SIGSTOP);
             }
-            see_off(move || {
-                if told {
-                    std::thread::sleep(LAST_MOMENT);
-                    // What it started since, too. What was found before may have lost its parent by now.
-                    targets.extend(everything_under(root));
-                    signal("-TERM", &targets);
-                }
-                targets
-            });
+            enqueue_reap(ReapJob::Tree { root, told });
         }
         #[cfg(windows)]
         {
             let job = self.job.take();
-            let Some(root) = self.root else { return };
+            let Some(root) = self.root.take() else { return };
+            nb_core::started::forget(root);
             let told = self.farewell.take().is_some_and(|(input, message)| input.send(message).is_ok());
             ENDING.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
@@ -319,38 +404,193 @@ pub async fn all_ended() {
     }
 }
 
+/// Single shared background cleanup queue for deferred directory deletions (avoids 1 OS thread per dir).
+static CLEANUP_TX: LazyLock<std::sync::mpsc::Sender<PathBuf>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+    let _ = std::thread::Builder::new().name("nb-dir-cleanup".into()).spawn(move || {
+        while let Ok(folder) = rx.recv() {
+            while ENDING.load(Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Err(error) = std::fs::remove_dir_all(&folder) {
+                tracing::warn!("{} could not be deleted: {error}", folder.display());
+            }
+            LEFTOVERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    tx
+});
+
 /// Deletes a folder as soon as nothing that was asked to end can write there any more. Thousands of small files
 /// take a while.
 pub(crate) fn delete_later(folder: PathBuf) {
     LEFTOVERS.fetch_add(1, Ordering::SeqCst);
-    std::thread::spawn(move || {
-        while ENDING.load(Ordering::SeqCst) > 0 {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if let Err(error) = std::fs::remove_dir_all(&folder) {
-            tracing::warn!("{} could not be deleted: {error}", folder.display());
-        }
+    if CLEANUP_TX.send(folder).is_err() {
         LEFTOVERS.fetch_sub(1, Ordering::SeqCst);
-    });
+    }
 }
 
-/// Ends programs by force when they are still there two seconds after they were asked. Some agents hear
-/// the polite signal and stay.
+/// Single shared Unix process reaper thread managing graceful TERM -> KILL escalation for all dropped
+/// child process trees without spawning an OS thread or `/bin/ps` + `/bin/kill` subprocess per exit.
 #[cfg(unix)]
-fn see_off(asked: impl FnOnce() -> Vec<String> + Send + 'static) {
-    ENDING.fetch_add(1, Ordering::SeqCst);
-    std::thread::spawn(move || {
-        let targets = asked();
-        let patience = Instant::now() + Duration::from_secs(2);
-        while targets.iter().any(|target| is_there(target)) {
-            if Instant::now() > patience {
-                signal("-KILL", &targets);
-                break;
+enum ReapJob {
+    Tree { root: u32, told: bool },
+    Single(i32),
+}
+
+#[cfg(unix)]
+struct PendingKill {
+    root: Option<u32>,
+    targets: Vec<i32>,
+    kill_at: Instant,
+}
+
+#[cfg(unix)]
+struct PendingFarewell {
+    root: u32,
+    term_at: Instant,
+    initial_targets: Vec<i32>,
+}
+
+#[cfg(unix)]
+static REAPER_TX: LazyLock<std::sync::mpsc::Sender<ReapJob>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<ReapJob>();
+    let _ = std::thread::Builder::new().name("nb-proc-reaper".into()).spawn(move || {
+        let mut farewells: Vec<PendingFarewell> = Vec::new();
+        let mut kills: Vec<PendingKill> = Vec::new();
+        loop {
+            let now = Instant::now();
+            let next_deadline = farewells.iter().map(|f| f.term_at).chain(kills.iter().map(|k| k.kill_at)).min();
+            let wait = match next_deadline {
+                Some(dl) => dl.saturating_duration_since(now).min(Duration::from_millis(50)),
+                None => Duration::from_secs(60),
+            };
+            let first = if next_deadline.is_none() {
+                match rx.recv() {
+                    Ok(job) => Some(job),
+                    Err(_) => return,
+                }
+            } else {
+                match rx.recv_timeout(wait) {
+                    Ok(job) => Some(job),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            };
+
+            let mut incoming = Vec::new();
+            if let Some(job) = first {
+                incoming.push(job);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            while let Ok(job) = rx.try_recv() {
+                incoming.push(job);
+            }
+
+            let now = Instant::now();
+            // Freeze any due farewell roots BEFORE snapshotting the process table so they cannot
+            // orphan separate-group descendants while we enumerate children.
+            for f in &farewells {
+                if now >= f.term_at {
+                    send_signal(&[f.root as i32], libc::SIGSTOP);
+                }
+            }
+            // Collect process table at most ONCE per batch of incoming tree drops / due farewells / due kills.
+            let need_table = incoming.iter().any(|j| matches!(j, ReapJob::Tree { .. }))
+                || farewells.iter().any(|f| now >= f.term_at)
+                || kills.iter().any(|k| k.root.is_some() && now >= k.kill_at);
+            let pairs = if need_table { list_pid_ppid() } else { Vec::new() };
+
+            for job in incoming {
+                match job {
+                    ReapJob::Tree { root, told } => {
+                        let targets = targets_under(root, &pairs);
+                        if told {
+                            farewells.push(PendingFarewell { root, term_at: now + LAST_MOMENT, initial_targets: targets });
+                        } else {
+                            // `root` was SIGSTOPped in `ProcessTree::drop`; deliver a SINGLE SIGTERM
+                            // to the full tree and resume `root` so `trap TERM` handlers run cleanly.
+                            send_signal(&targets, libc::SIGTERM);
+                            send_signal(&[root as i32], libc::SIGCONT);
+                            if targets.iter().any(|&t| is_alive(t)) {
+                                kills.push(PendingKill { root: Some(root), targets, kill_at: now + Duration::from_secs(2) });
+                            } else {
+                                has_ended(Some(root));
+                            }
+                        }
+                    }
+                    ReapJob::Single(target) => {
+                        if is_alive(target) {
+                            kills.push(PendingKill { root: None, targets: vec![target], kill_at: now + Duration::from_secs(2) });
+                        } else {
+                            has_ended(None);
+                        }
+                    }
+                }
+            }
+
+            // Advance farewells whose grace period elapsed (or whose entire tree already exited).
+            let mut idx = 0;
+            while idx < farewells.len() {
+                if now >= farewells[idx].term_at {
+                    let mut f = farewells.swap_remove(idx);
+                    for t in targets_under(f.root, &pairs) {
+                        if !f.initial_targets.contains(&t) {
+                            f.initial_targets.push(t);
+                        }
+                    }
+                    send_signal(&f.initial_targets, libc::SIGTERM);
+                    send_signal(&[f.root as i32], libc::SIGCONT);
+                    if f.initial_targets.iter().any(|&t| is_alive(t)) {
+                        kills.push(PendingKill { root: Some(f.root), targets: f.initial_targets, kill_at: now + Duration::from_secs(2) });
+                    } else {
+                        has_ended(Some(f.root));
+                    }
+                } else if farewells[idx].initial_targets.iter().all(|&t| !is_alive(t)) {
+                    has_ended(Some(farewells.swap_remove(idx).root));
+                } else {
+                    idx += 1;
+                }
+            }
+
+            // Reap / SIGKILL expired jobs.
+            let mut kidx = 0;
+            while kidx < kills.len() {
+                let any_alive = kills[kidx].targets.iter().any(|&t| is_alive(t));
+                if !any_alive {
+                    has_ended(kills.swap_remove(kidx).root);
+                } else if now >= kills[kidx].kill_at {
+                    let mut job = kills.swap_remove(kidx);
+                    if let Some(root) = job.root {
+                        for t in targets_under(root, &pairs) {
+                            if !job.targets.contains(&t) {
+                                job.targets.push(t);
+                            }
+                        }
+                    }
+                    send_signal(&job.targets, libc::SIGKILL);
+                    has_ended(job.root);
+                } else {
+                    kidx += 1;
+                }
+            }
         }
-        ENDING.fetch_sub(1, Ordering::SeqCst);
     });
+    tx
+});
+
+/// Nobody has to insist any more on what was asked to end, also not when NB Code quits.
+#[cfg(unix)]
+fn has_ended(root: Option<u32>) {
+    root.into_iter().for_each(guard_unregister);
+    ENDING.fetch_sub(1, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn enqueue_reap(job: ReapJob) {
+    ENDING.fetch_add(1, Ordering::SeqCst);
+    if REAPER_TX.send(job).is_err() {
+        ENDING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Ends the commands of a process group. Git needs the moment to take back the lock it has on a project.
@@ -366,9 +606,9 @@ pub fn end_group(id: u32) {
 
 #[cfg(unix)]
 fn end_one(target: String) {
-    let targets = vec![target];
-    signal("-TERM", &targets);
-    see_off(|| targets);
+    let Ok(id) = target.parse::<i32>() else { return };
+    send_signal(&[id], libc::SIGTERM);
+    enqueue_reap(ReapJob::Single(id));
 }
 
 #[cfg(windows)]
@@ -410,45 +650,97 @@ fn windows_taskkill(pid: u32) {
 
 /// Whether a process is there, or for a negative number anything in that group.
 #[cfg(unix)]
-fn is_there(target: &str) -> bool {
+fn is_alive(id: i32) -> bool {
     // SAFETY: signal 0 is never sent. It only asks whether one could be.
-    target.parse().is_ok_and(|id| unsafe { libc::kill(id, 0) } == 0)
+    unsafe { libc::kill(id, 0) == 0 }
 }
 
 #[cfg(unix)]
-fn everything_under(root: u32) -> Vec<String> {
-    std::iter::once(format!("-{root}")).chain(descendants(root).iter().map(u32::to_string)).collect()
+fn send_signal(targets: &[i32], sig: i32) {
+    for &id in targets {
+        if id == 0 || id == -1 || id == 1 {
+            continue;
+        }
+        // SAFETY: sending a standard POSIX termination signal to a child pid/pgid.
+        unsafe {
+            libc::kill(id, sig);
+        }
+    }
 }
 
 #[cfg(unix)]
-fn signal(name: &str, targets: &[String]) {
-    let _ = std::process::Command::new("/bin/kill")
-        .args([name, "--"])
-        .args(targets)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+fn targets_under(root: u32, pairs: &[(u32, u32)]) -> Vec<i32> {
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        for &(pid, ppid) in pairs {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+        next += 1;
+    }
+    let mut targets = Vec::with_capacity(found.len() + 1);
+    targets.push(-(root as i32));
+    for pid in found {
+        targets.push(pid as i32);
+    }
+    targets
 }
 
-#[cfg(unix)]
-fn descendants(root: u32) -> Vec<u32> {
+/// Native OS `(pid, ppid)` listing with zero `/bin/ps` subprocess forks.
+#[cfg(target_os = "macos")]
+fn list_pid_ppid() -> Vec<(u32, u32)> {
+    const ALL: u32 = 1;
+    const SHORT_INFO: i32 = 13;
+    let room = unsafe { libc::proc_listpids(ALL, 0, std::ptr::null_mut(), 0) }.max(0) as usize / size_of::<i32>() + 64;
+    let mut pids = vec![0i32; room];
+    let filled = unsafe { libc::proc_listpids(ALL, 0, pids.as_mut_ptr().cast(), (room * size_of::<i32>()) as i32) };
+    pids.truncate(filled.max(0) as usize / size_of::<i32>());
+    let mut out = Vec::with_capacity(pids.len());
+    let mut info = [0u32; 16];
+    let size = size_of::<[u32; 16]>() as i32;
+    for pid in pids {
+        if pid <= 0 {
+            continue;
+        }
+        let read = unsafe { libc::proc_pidinfo(pid, SHORT_INFO, 0, info.as_mut_ptr().cast(), size) };
+        if read == size {
+            out.push((pid as u32, info[1]));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn list_pid_ppid() -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(256);
+    let Ok(entries) = std::fs::read_dir("/proc") else { return out };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // Format: "<pid> (<comm>) <state> <ppid> ..."
+        let Some(after_comm) = stat.rsplit_once(") ").map(|(_, rest)| rest) else { continue };
+        let mut fields = after_comm.split_whitespace();
+        let _state = fields.next();
+        if let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) {
+            out.push((pid, ppid));
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn list_pid_ppid() -> Vec<(u32, u32)> {
     let listed = std::process::Command::new("/bin/ps").args(["-A", "-o", "pid=,ppid="]).stderr(Stdio::null()).output();
     let listed = listed.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
-    let pairs: Vec<(u32, u32)> = listed
+    listed
         .lines()
         .filter_map(|line| {
             let mut ids = line.split_whitespace().map(str::parse);
             Some((ids.next()?.ok()?, ids.next()?.ok()?))
         })
-        .collect();
-    let mut found = vec![root];
-    let mut next = 0;
-    while let Some(&parent) = found.get(next) {
-        found.extend(pairs.iter().filter(|(_, of)| *of == parent).map(|(pid, _)| pid));
-        next += 1;
-    }
-    found
+        .collect()
 }
 
 /// A command for `program` that can also find what is installed next to it, such as the `node` an
@@ -539,6 +831,45 @@ pub(crate) struct CliProcess {
     exited: Option<ExitStatus>,
     notes: Arc<Mutex<Vec<u8>>>,
     notes_reader: JoinHandle<()>,
+    /// Its place among those that start, until it says something.
+    starts: Option<oneshot::Sender<()>>,
+}
+
+/// How many agents start at the same time. Each keeps a core busy until it is up, so with more of them all would be up later,
+/// and hold their memory meanwhile.
+static STARTS: LazyLock<Starts> = LazyLock::new(|| Starts::new(at_once(), Duration::from_secs(5)));
+
+struct Starts {
+    places: Arc<Semaphore>,
+    /// One that says nothing for this long gives its place back.
+    longest: Duration,
+}
+
+/// How far helpers go behind chats: they still get about a third of what a chat gets when both want all of it.
+#[cfg(unix)]
+const BEHIND: i32 = 5;
+
+fn at_once() -> usize {
+    std::thread::available_parallelism().map_or(4, |cores| cores.get()).clamp(4, 16)
+}
+
+impl Starts {
+    fn new(places: usize, longest: Duration) -> Self {
+        Self { places: Arc::new(Semaphore::new(places)), longest }
+    }
+
+    async fn start(&self, cmd: &mut Command) -> Result<CliProcess> {
+        let place = self.places.clone().acquire_owned().await?;
+        let mut cli = CliProcess::start(cmd)?;
+        let (starts, is_up) = oneshot::channel();
+        cli.starts = Some(starts);
+        let longest = self.longest;
+        tokio::spawn(async move {
+            let _ = timeout(longest, is_up).await;
+            drop(place);
+        });
+        Ok(cli)
+    }
 }
 
 /// An agent that is told to stop is often in the middle of a sentence. With nobody listening it would break off
@@ -561,6 +892,11 @@ impl CliProcess {
         }
     }
 
+    /// Starts it as soon as few enough others are starting.
+    pub(crate) async fn start_in_turn(cmd: &mut Command) -> Result<Self> {
+        STARTS.start(cmd).await
+    }
+
     pub(crate) fn start(cmd: &mut Command) -> Result<Self> {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let program = cmd.as_std().get_program().to_string_lossy().into_owned();
@@ -581,7 +917,35 @@ impl CliProcess {
             }
         });
         let (notes, notes_reader) = keep_notes(&mut child);
-        Ok(Self { tree, child, input: Some(input), stdout: Some(stdout), line: Vec::new(), exited: None, notes, notes_reader })
+        Ok(Self {
+            tree,
+            child,
+            input: Some(input),
+            stdout: Some(stdout),
+            line: Vec::new(),
+            exited: None,
+            notes,
+            notes_reader,
+            starts: None,
+        })
+    }
+
+    /// What helpers do can wait a little: when the computer is busy, the chats that a person looks at go first. What it starts
+    /// from now on goes second too.
+    pub(crate) fn goes_second(&self) {
+        let Some(id) = self.child.id() else { return };
+        #[cfg(unix)]
+        // SAFETY: It only takes numbers. The program is ours and not waited for yet, so its id is still its own.
+        let went = unsafe { libc::setpriority(libc::PRIO_PROCESS, id as _, BEHIND) } == 0;
+        #[cfg(windows)]
+        let went = {
+            use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, SetPriorityClass};
+            // SAFETY: The handle belongs to the child, which outlives this call.
+            self.child.raw_handle().is_some_and(|handle| unsafe { SetPriorityClass(handle as _, BELOW_NORMAL_PRIORITY_CLASS) } != 0)
+        };
+        if !went {
+            tracing::debug!("program {id} goes on beside the chats: {}", std::io::Error::last_os_error());
+        }
     }
 
     pub(crate) fn send(&self, text: impl Into<String>) {
@@ -619,14 +983,27 @@ impl CliProcess {
                 // Something the agent left running can hold the pipe open for as long as it likes.
                 timeout(LAST_WORDS, reading).await.unwrap_or(Ok(0))?
             };
+            self.starts = None;
             if self.line.len() >= MAX_LINE {
                 bail!("it printed more than {} MB without ending the line", MAX_LINE / 1024 / 1024);
             }
-            let line = std::mem::take(&mut self.line);
-            if let Ok(event) = serde_json::from_str(String::from_utf8_lossy(&line).trim()) {
+            // Parse directly from the reusable line buffer without reallocating on every stdout line.
+            let parsed = serde_json::from_slice::<Value>(self.line.trim_ascii()).ok().or_else(|| {
+                let text = String::from_utf8_lossy(&self.line);
+                serde_json::from_str::<Value>(text.trim()).ok()
+            });
+            if let Some(event) = parsed {
+                self.line.clear();
+                if self.line.capacity() > 64 * 1024 {
+                    self.line.shrink_to(16 * 1024);
+                }
                 return Ok(Some(event));
             }
-            note(&self.notes, &line);
+            note(&self.notes, &self.line);
+            self.line.clear();
+            if self.line.capacity() > 64 * 1024 {
+                self.line.shrink_to(16 * 1024);
+            }
             if read == 0 {
                 if self.exited.is_none() {
                     self.exited = timeout(ENDING_ITSELF, self.child.wait()).await.ok().and_then(Result::ok);
@@ -658,12 +1035,17 @@ impl CliProcess {
     /// left that group and stays.
     pub(crate) async fn stop_with_helpers(mut self) {
         self.input = None;
-        let group = self.child.id().map(|pid| format!("-{pid}"));
+        let pid = self.child.id();
+        let group = pid.map(|pid| format!("-{pid}"));
         let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
         if let Some(group) = group {
             end_one(group);
         }
-        self.tree.root = None;
+        if let Some(root) = self.tree.root.take() {
+            #[cfg(unix)]
+            guard_unregister(root);
+            nb_core::started::forget(root);
+        }
     }
 
     /// Ends a tool that would otherwise wait for the next request. What it started for the user stays.
@@ -674,7 +1056,11 @@ impl CliProcess {
         {
             end_one(pid.to_string());
         }
-        self.tree.root = None;
+        if let Some(root) = self.tree.root.take() {
+            #[cfg(unix)]
+            guard_unregister(root);
+            nb_core::started::forget(root);
+        }
     }
 
     /// Waits for the tool to end, and returns its exit code.
@@ -761,6 +1147,51 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(60), "timed out");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helpers_and_what_they_start_go_behind_chats() {
+        let nice = async |goes_second: bool| {
+            let mut cli = shell("read; echo \"[$(ps -o nice= -p $$), $(bash -c 'ps -o nice= -p $$')]\"");
+            if goes_second {
+                cli.goes_second();
+            }
+            cli.send("go\n");
+            cli.next().await.unwrap().unwrap()
+        };
+        let usual = nice(false).await[0].as_i64().unwrap();
+        assert_eq!(nice(true).await, serde_json::json!([usual.max(BEHIND.into()), usual.max(BEHIND.into())]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_few_start_at_the_same_time() {
+        async fn begin(starts: &Starts, script: &str) -> CliProcess {
+            let mut cmd = Command::new("/bin/bash");
+            cmd.args(["-c", script]);
+            timeout(Duration::from_secs(60), starts.start(&mut cmd)).await.expect("a place gets free").unwrap()
+        }
+        // Places of their own: other tests start agents at the same time.
+        let starts = Starts::new(2, Duration::from_secs(600));
+        // They are up at once, stay, and take nobody's place.
+        let mut up = Vec::new();
+        for _ in 0..4 {
+            let mut cli = begin(&starts, "echo '{}'; exec cat").await;
+            assert!(cli.next().await.unwrap().is_some());
+            up.push(cli);
+        }
+        // As many as may start say nothing. The next one waits for one of them.
+        let mut silent = vec![begin(&starts, "exec cat").await, begin(&starts, "exec cat").await];
+        let mut cat = Command::new("/bin/cat");
+        assert!(timeout(Duration::from_millis(300), starts.start(&mut cat)).await.is_err(), "all places are taken");
+        silent.pop();
+        silent.push(begin(&starts, "exec cat").await);
+
+        // But not for ever.
+        let starts = Starts::new(1, Duration::from_millis(300));
+        let _silent = begin(&starts, "exec cat").await;
+        begin(&starts, "exec cat").await;
     }
 
     #[cfg(unix)]
@@ -888,6 +1319,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn simulate_nb_code_killed(tree: &ProcessTree) {
+        if let Some(root) = tree.root {
+            use std::io::Write;
+            use std::os::unix::process::CommandExt;
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", SHARED_GUARD]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+            if let Ok(mut guard) = cmd.spawn()
+                && let Some(mut stdin) = guard.stdin.take()
+            {
+                let _ = writeln!(stdin, "+{root}");
+                let _ = stdin.flush();
+                // Closing stdin mirrors the OS closing pipes when `nbd` is SIGKILLed.
+                drop(stdin);
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_agent_ends_when_nb_code_is_killed() {
         let command = nap("300.0627");
@@ -895,9 +1344,27 @@ mod tests {
         assert!(cli.next().await.unwrap().is_some());
         until(|| running(&command)).await;
         // What the system does with the pipes of a killed process.
-        drop(cli.tree.guard.as_mut().unwrap().stdin.take());
+        simulate_nb_code_killed(&cli.tree);
         until(|| !running(&command)).await;
         assert!(!cli.finish().await.0);
+    }
+
+    /// The quit drops what still works at its very end, when nobody is left to insist.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_dropped_at_the_very_end_does_not_outlive_nb_code() {
+        const QUITS_WITH: &str = "NB_TEST_QUITS_WITH";
+        if let Ok(command) = std::env::var(QUITS_WITH) {
+            let mut cli = shell(&format!(r#"trap '' TERM; echo '{{"n":1}}'; exec {command}"#));
+            assert!(cli.next().await.unwrap().is_some());
+            drop(cli);
+            std::process::exit(0);
+        }
+        let command = nap("300.0633");
+        let mut nb_code = std::process::Command::new(std::env::current_exe().unwrap());
+        nb_code.args(["--exact", "cli_process::tests::a_program_dropped_at_the_very_end_does_not_outlive_nb_code"]);
+        assert!(nb_code.env(QUITS_WITH, &command).status().unwrap().success());
+        until(|| !running(&command)).await;
     }
 
     /// The system does that to a program that is held while NB Code goes away.
@@ -919,7 +1386,7 @@ mod tests {
             }
             libc::WIFSTOPPED(status)
         });
-        drop(cli.tree.guard.as_mut().unwrap().stdin.take());
+        simulate_nb_code_killed(&cli.tree);
         until(|| !running(&command)).await;
         assert!(hangs_up.join().unwrap(), "it was held first");
     }

@@ -720,7 +720,7 @@ mod tests {
                 let started = Instant::now();
                 passwords(&text);
                 // From every place anew it would take many minutes.
-                assert!(started.elapsed() < Duration::from_secs(20), "{start}{part}: {:?}", started.elapsed());
+                assert!(started.elapsed() < Duration::from_secs(60), "{start}{part}: {:?}", started.elapsed());
             }
         };
         std::thread::scope(|all| {

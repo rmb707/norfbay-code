@@ -9,6 +9,8 @@ use crate::cli_process::policy_of;
 use crate::codex_events::CodexEvents;
 use crate::codex_questions::{CodexQuestions, Settled};
 use crate::codex_server::{self, CodexServer, Ended, Refused, TooOld, answer_to};
+use crate::mcp_of_codex;
+use crate::mcp_shared::Sharing;
 use crate::sandbox::SandboxPolicy;
 use crate::seal::Seal;
 use crate::types::*;
@@ -70,6 +72,34 @@ fn held(req: &ModelRequest, ctx: Option<&ToolContext>) -> Option<ToolContext> {
         held.seal = Some(Seal { closed: vec![req.cwd.clone().into()], ..Default::default() });
     }
     Some(held)
+}
+
+/// Eligible for a shared process. A sandbox enclosing the whole program
+/// grants access to one chat's files, so it always has its own process.
+pub fn codex_turn_will_share(req: &ModelRequest, ctx: Option<&ToolContext>) -> bool {
+    let Some(ctx) = ctx else { return false };
+    std::env::var_os("NB_CODEX_POOL").is_none_or(|value| value != "0")
+        && ctx.away.is_none()
+        && !ctx.live_sandbox_mode().is_active()
+        && (ctx.thread_id.is_some() || ctx.lane_id.is_some())
+        && !ctx.has_strangers_files()
+        && !ctx.is_from_outside()
+        && Path::new(&req.cwd).is_absolute()
+        && !nb_core::outside::is_strangers(Path::new(&req.cwd))
+        && !session_to_resume(req).as_deref().is_some_and(|id| SessionPoint::split(id).1.is_some())
+}
+
+/// The opaque group the governor can charge once per server.
+pub async fn codex_share_group(provider: &ProviderInstanceConfig, req: &ModelRequest, ctx: Option<&ToolContext>) -> Option<String> {
+    if provider.driver != nb_core::ProviderDriverKind::CodexCli || !codex_turn_will_share(req, ctx) {
+        return None;
+    }
+    let folder = Path::new(&req.cwd);
+    let guarded = !ctx?.has_full_access();
+    let kept_off = if guarded { nb_core::git::for_an_agent(nb_core::git::left_out(folder)).await } else { Vec::new() };
+    let process = codex_server::process_key(provider, folder, guarded, &json!({"project":req.project_id, "kept_off":kept_off})).ok()?;
+    let limits = Limits::of(req, ctx);
+    Some(codex_server::group_key(&process, &json!([limits.approval, limits.sandbox])))
 }
 
 /// Drives Codex with the user's own login, or the server set up for this provider.
@@ -136,7 +166,7 @@ async fn explained(provider: &ProviderInstanceConfig, error: anyhow::Error, tx: 
 const FAILED: &str = "codex_cli_failed";
 
 /// How long to wait for the next turn towards a goal.
-const NEXT_TURN: Duration = Duration::from_secs(20);
+const NEXT_TURN: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
 /// Something to tell Codex.
 struct Message {
@@ -156,12 +186,15 @@ enum Sent {
     Start,
     Goal,
     Compaction,
-    /// Holds the message and its id, in case the turn ends before Codex reads it.
-    Steer(String, Message),
+    /// The turn can end before Codex reads this message.
+    Steer(String),
 }
 
 struct Reply<'a> {
     server: CodexServer,
+    provider: &'a ProviderInstanceConfig,
+    ctx: Option<&'a ToolContext>,
+    recovered: bool,
     /// Where Codex runs, when that isn't this computer.
     away: Option<crate::away::Away>,
     only_sent: bool,
@@ -173,6 +206,7 @@ struct Reply<'a> {
     effort: Option<&'static str>,
     session: String,
     setup: Value,
+    sharing: Option<Sharing>,
     /// The thread in NB Code. `None` for a helper, which ends with its reply.
     chat: Option<String>,
     /// Asked something without a chat, so Codex has no tools.
@@ -187,8 +221,8 @@ struct Reply<'a> {
     sent: HashMap<i64, Sent>,
     /// Messages Codex has not had yet.
     unread: Vec<Message>,
-    /// How many messages of the inbox each one is made of that Codex has yet to read.
-    unheard: HashMap<String, usize>,
+    /// What each message is made of that Codex has yet to read, in the order they were sent.
+    unheard: Vec<(String, Vec<Message>)>,
     /// The running turn takes no messages, so they wait for the next one.
     deaf: bool,
     /// The goal to give Codex once it works on the message.
@@ -213,7 +247,7 @@ struct Reply<'a> {
 
 impl<'a> Reply<'a> {
     async fn open(
-        provider: &ProviderInstanceConfig,
+        provider: &'a ProviderInstanceConfig,
         req: &'a ModelRequest,
         ctx: Option<&'a ToolContext>,
         thread: Option<&str>,
@@ -224,6 +258,10 @@ impl<'a> Reply<'a> {
         let started = Instant::now();
         let limits = Limits::of(req, ctx);
         let mut config = json!({ "tools.update_plan.enabled": true });
+        let effort = codex_effort(&req.effort, &req.model, codex_home(provider).as_deref());
+        if let Some(effort) = effort {
+            config["model_reasoning_effort"] = json!(effort);
+        }
         // Not whether they may change anything: that differs from one message to the next, and the server goes on.
         // `CodexQuestions` holds them to it.
         // In the sandbox it does not go on, because that can't change while it runs.
@@ -237,10 +275,11 @@ impl<'a> Reply<'a> {
         }
         let away = ctx.and_then(|c| c.away.as_ref());
         let is_single_question = ctx.is_none() && thread.is_none();
+        let mut sharing = Sharing::of(ctx, &req.cwd, &provider.id, caller.clone());
         // NB Code's own tools act on this computer, so an agent on another one doesn't get them.
         if away.is_none()
             && !is_single_question
-            && let Some(nb_code) = codex_nb_mcp_server(&caller)
+            && let Some(nb_code) = codex_nb_mcp_server(&caller, sharing.as_ref())
         {
             config["mcp_servers.nb_code"] = nb_code;
         }
@@ -257,15 +296,28 @@ impl<'a> Reply<'a> {
         let sandbox = held.as_ref().map(|held| policy_of(held, &req.cwd)).or(sandbox);
         let earlier = session_to_resume(req);
         setup["session"] = json!(earlier);
+        let share = sandbox.is_none() && codex_turn_will_share(req, ctx);
+        setup["shared"] = json!(share);
+        if share {
+            setup["real"] = json!(folder.canonicalize()?);
+            setup["project"] = json!(req.project_id);
+            setup["process"] = codex_server::process_key(provider, folder, !full_access, &setup)?;
+            setup["limits"] = json!([limits.approval, limits.sandbox]);
+            setup["instructions"] = json!(req.system_prompt);
+        }
         // Nothing is left running on another computer after a reply.
         let chat = thread.map(String::from).filter(|_| req.lane_id.is_none() && away.is_none());
         let kept = match &chat {
             Some(chat) => codex_server::take(chat, &setup).await,
             None => None,
         };
+        let overflowed = kept.as_ref().is_some_and(CodexServer::overflowed);
+        let recovered = kept.as_ref().is_some_and(CodexServer::needs_recovery);
+        let kept = kept.filter(|_| !recovered);
         let is_open = kept.is_some();
         let mut server = match kept {
             Some(server) => server,
+            None if share => CodexServer::shared(provider, folder, &setup).await?,
             None => CodexServer::start(provider, folder, !full_access, &caller, sandbox, away).await?,
         };
         let _ = tx
@@ -279,22 +331,31 @@ impl<'a> Reply<'a> {
         if is_single_question {
             leave_out_tools(&mut server, &req.cwd, &mut config).await?;
         }
+        if !is_open && let Some(sharing) = &mut sharing {
+            mcp_of_codex::hand_over(&mut server, &req.cwd, sharing, &mut config).await;
+        }
         let (session, resumed) = match earlier {
             Some(id) if is_open => (id, true),
             earlier => open_session(&mut server, req, &there, &limits, config, earlier, tx).await?,
         };
         setup["session"] = json!(session);
+        if recovered && resumed {
+            resumed_notice(tx, overflowed).await;
+        }
         let message = last_user_message(req);
         let history = if resumed { String::new() } else { recent_messages(req) };
         let first = if history.is_empty() { message.to_string() } else { format!("{history}\n\n---\nUser request:\n{message}") };
         Ok(Self {
             server,
+            provider,
+            ctx,
+            recovered,
             away: away.cloned(),
             cli: provider.driver.cli().context("Codex has a command")?,
             tx,
             started,
             limits,
-            effort: codex_effort(&req.effort, &req.model, codex_home(provider).as_deref()),
+            effort,
             is_single_question,
             only_sent: crate::tools::only_sent(ctx),
             resumed,
@@ -303,7 +364,7 @@ impl<'a> Reply<'a> {
             interrupted: false,
             sent: HashMap::new(),
             unread: vec![Message::own(first)],
-            unheard: HashMap::new(),
+            unheard: Vec::new(),
             deaf: false,
             goal: req.goal.as_ref().map(|goal| goal.text.clone()),
             has_goal: false,
@@ -317,22 +378,90 @@ impl<'a> Reply<'a> {
             outcome: TurnOutcome { node: Some("codex".into()), provider_session_id: Some(session.clone()), ..Default::default() },
             session,
             setup,
+            sharing,
             chat,
             failure: None,
             req,
         })
     }
 
+    async fn recover(&mut self) -> Result<()> {
+        self.recovered = true;
+        let overflowed = self.server.overflowed();
+        let reason = if overflowed { "Output arrived faster than this chat could read it." } else { "Codex stopped." };
+        let folder = Path::new(&self.req.cwd);
+        let guarded = self.setup["process"]["guarded"] == true;
+        anyhow::ensure!(
+            !nb_core::outside::is_strangers(folder)
+                && json!(folder.canonicalize()?) == self.setup["real"]
+                && codex_server::process_key(self.provider, folder, guarded, &self.setup)? == self.setup["process"],
+            "{reason} The account or workspace changed. Send a message to reopen this chat."
+        );
+        self.server = CodexServer::shared(self.provider, folder, &self.setup).await?;
+        let mut config = self.setup["config"].clone();
+        if let Some(sharing) = &mut self.sharing {
+            mcp_of_codex::hand_over(&mut self.server, &self.req.cwd, sharing, &mut config).await;
+        }
+        let mut settings = session_settings(self.req, &self.req.cwd, &self.limits, config);
+        settings["threadId"] = json!(self.session);
+        settings["excludeTurns"] = json!(true);
+        clear_goal(&mut self.server, &self.session).await;
+        let resumed = reopen(&mut self.server, "thread/resume", settings).await?;
+        anyhow::ensure!(resumed.as_ref() == Some(&self.session), "{reason} Codex could not reopen this chat.");
+        resumed_notice(self.tx, overflowed).await;
+        // A reply to an old question must never answer a new one that reuses its id.
+        self.questions = CodexQuestions::new(self.ctx, &self.req.cwd, self.req.mode);
+        self.events = CodexEvents::default();
+        let begun = overflowed || self.turn.is_some() || !self.ended.is_empty();
+        self.turn = None;
+        self.deaf = false;
+        self.sent.clear();
+        let unheard = std::mem::take(&mut self.unheard).into_iter().flat_map(|(_, messages)| messages);
+        self.unread = unheard.chain(std::mem::take(&mut self.unread)).filter(|message| message.from_inbox == 0).collect();
+        if let Some(inbox) = &self.req.steering_inbox {
+            let mut inbox = inbox.lock().expect("steering inbox lock");
+            self.unread.extend(inbox.added().map(|m| Message { text: m.text.clone(), from_inbox: 1 }));
+            inbox.give();
+        }
+        if self.has_goal {
+            self.goal = self.req.goal.as_ref().map(|goal| goal.text.clone());
+            self.has_goal = false;
+        }
+        if begun || self.unread.is_empty() {
+            // The turn may already have run tools. Continue from its saved state without replaying what was heard.
+            let go_on = "Continue the interrupted turn. Check what already finished before repeating any actions.";
+            self.unread.insert(0, Message::own(go_on.into()));
+        }
+        Ok(())
+    }
+
     async fn run(mut self) -> Result<TurnOutcome> {
         self.deliver().await?;
+        let inbox_notify = self.req.steering_inbox.as_ref().map(|box_| box_.lock().expect("steering inbox lock").notify_handle());
         while !self.is_over() {
+            // notify_waiters remembers no permit. Subscribe before checking the queue.
+            let notified = inbox_notify.as_ref().map(|notify| notify.notified());
+            self.take_added();
+            self.deliver().await?;
+            let gives_up = self.has_goal.then(|| self.idle_since + NEXT_TURN).filter(|at| *at > Instant::now());
             tokio::select! {
                 message = self.server.next() => match message? {
                     Some(message) => self.read(message).await,
+                    None if self.server.needs_recovery() && !self.recovered => {
+                        if let Err(error) = self.recover().await { self.failure = Some(error.to_string()); }
+                    }
                     None => self.failure = Some(self.server.last_words().await),
                 },
                 settled = self.questions.settled() => self.settle(settled),
-                () = tokio::time::sleep(STEER_CHECK) => {}
+                () = async {
+                    if let Some(ready) = notified {
+                        ready.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if inbox_notify.is_some() => {}
+                // Codex says nothing when it gives up on a goal.
+                () = tokio::time::sleep_until(gives_up.unwrap_or_else(Instant::now).into()), if gives_up.is_some() => {}
             }
             self.take_added();
             if self.failure.is_none() {
@@ -395,7 +524,8 @@ impl<'a> Reply<'a> {
 
     /// Codex has read a message. What it wrote before that stays above it.
     async fn heard(&mut self, id: &str) {
-        let read = self.unheard.remove(id).unwrap_or(0);
+        let Some(at) = self.unheard.iter().position(|(name, _)| name == id) else { return };
+        let read = self.unheard.remove(at).1.iter().map(|message| message.from_inbox).sum();
         if read == 0 {
             return;
         }
@@ -414,20 +544,21 @@ impl<'a> Reply<'a> {
         if let Some(turn) = self.turn.clone() {
             for message in std::mem::take(&mut self.unread) {
                 let name = nb_core::new_id("msg");
-                self.unheard.insert(name.clone(), message.from_inbox);
                 let input = input(&message.text, self.away.as_ref(), self.only_sent).await?;
+                self.unheard.push((name.clone(), vec![message]));
                 let steer = json!({ "threadId": self.session, "expectedTurnId": turn, "clientUserMessageId": name, "input": input });
                 let id = self.server.request("turn/steer", steer);
-                self.sent.insert(id, Sent::Steer(name, message));
+                self.sent.insert(id, Sent::Steer(name));
             }
             return Ok(());
         }
         let name = nb_core::new_id("msg");
-        self.unheard.insert(name.clone(), self.unread.iter().map(|message| message.from_inbox).sum());
-        let text = std::mem::take(&mut self.unread).into_iter().map(|message| message.text).collect::<Vec<_>>().join("\n\n");
+        let text = self.unread.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        self.unheard.push((name.clone(), std::mem::take(&mut self.unread)));
         let mut start = json!({
             "threadId": self.session,
             "clientUserMessageId": name,
+            "cwd": self.away.as_ref().map_or_else(|| self.req.cwd.clone(), |away| away.path_there(Path::new(&self.req.cwd))),
             "input": input(&text, self.away.as_ref(), self.only_sent).await?,
             "approvalPolicy": self.limits.approval,
             "approvalsReviewer": "user",
@@ -554,11 +685,12 @@ impl<'a> Reply<'a> {
             (Sent::Goal, Err(error)) => tracing::warn!("Codex did not take the goal: {error}"),
             (Sent::Start, Err(error)) => self.failure = Some(error.to_string()),
             (Sent::Steer(..), Ok(_)) => {}
-            (Sent::Steer(name, message), Err(_)) => {
+            (Sent::Steer(name), Err(_)) => {
                 // Too late for this turn, or it is one that can't be talked to.
                 self.deaf = self.turn.is_some();
-                self.unheard.remove(&name);
-                self.unread.push(message);
+                if let Some(at) = self.unheard.iter().position(|(unheard, _)| *unheard == name) {
+                    self.unread.extend(self.unheard.remove(at).1);
+                }
             }
         }
     }
@@ -618,6 +750,32 @@ async fn leave_out_tools(server: &mut CodexServer, cwd: &str, config: &mut Value
     Ok(())
 }
 
+async fn resumed_notice(tx: &mpsc::Sender<StreamEvent>, overflowed: bool) {
+    let text = if overflowed {
+        "Output arrived faster than this chat could read it. The chat resumed from its saved history.\n"
+    } else {
+        "Codex stopped. This chat resumed in a new process.\n"
+    };
+    let _ = tx.send(StreamEvent::ReasoningDelta { text: text.into() }).await;
+}
+
+fn session_settings(req: &ModelRequest, folder: &str, limits: &Limits, config: Value) -> Value {
+    let mut settings = json!({
+        "cwd": folder,
+        "approvalPolicy": limits.approval,
+        "approvalsReviewer": "user",
+        // One that may write would make Codex note in its own settings that the user trusts this folder, and start the
+        // programs the project names. Each turn brings the limits it really has.
+        "sandbox": "read-only",
+        "config": config,
+    });
+    if !req.model.is_empty() {
+        settings["model"] = json!(req.model);
+    }
+    settings["developerInstructions"] = json!(req.system_prompt);
+    settings
+}
+
 /// Opens the earlier session or a new one. Returns its id and whether it knows the conversation.
 async fn open_session(
     server: &mut CodexServer,
@@ -632,18 +790,7 @@ async fn open_session(
     if account["requiresOpenaiAuth"] == true && account["account"].is_null() {
         return Err(Ended("Not logged in".into()).into());
     }
-    let mut settings = json!({
-        "cwd": folder,
-        "approvalPolicy": limits.approval,
-        "approvalsReviewer": "user",
-        // One that may write would make Codex note in its own settings that the user trusts this folder, and start the
-        // programs the project names. Each turn brings the limits it really has.
-        "sandbox": "read-only",
-        "config": config,
-    });
-    if !req.model.is_empty() {
-        settings["model"] = json!(req.model);
-    }
+    let settings = session_settings(req, folder, limits, config);
     if let Some(id) = earlier {
         let mut resume = settings.clone();
         let (session, turn) = SessionPoint::split(&id);
@@ -665,7 +812,6 @@ async fn open_session(
         }
         say_session_gone("Codex", tx).await;
     }
-    settings["developerInstructions"] = json!(req.system_prompt);
     let opened = server.call("thread/start", settings).await?;
     Ok((opened["thread"]["id"].as_str().context("Codex did not name its session")?.to_string(), false))
 }
@@ -727,7 +873,7 @@ fn reason(error: &Value) -> String {
 #[cfg(test)]
 // Most of these run a shell script in place of the real tool.
 #[cfg_attr(not(unix), allow(unused_imports, dead_code))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cli_bridges::tests::{Fake, error_code, request, text_sent};
     use crate::permission::tests::turn;
@@ -741,8 +887,10 @@ hear() {
   read -r line || exit 0; echo "$line" >> heard; id=${line#*'"id":'}; id=${id%%,*}
   name=${line#*'"clientUserMessageId":"'}; name=${name%%'"'*}
   case "$line" in *'"thread/goal/clear"'*) reply '{"cleared":false}'; hear;;
+    *'"thread/backgroundTerminals/list"'*) [ -n "$looks" ] || { reply "$commands"; hear; };;
     *'"config/read"'*) reply '{"config":{"mcp_servers":{"mail":{"command":"mail"},"web-fetch":{"url":"https://a.test"}}}}'; hear;; esac
 }
+commands='{"data":[]}'
 reply() { echo "{\"id\":$id,\"result\":$1}"; }
 note() { echo "{\"method\":\"$1\",\"params\":{\"threadId\":\"s1\",\"turnId\":\"t1\",$2}}"; }
 begin() { note turn/started "\"turn\":{\"id\":\"$1\"}"; }
@@ -757,6 +905,456 @@ hear; reply "$account"
 
     fn codex(script: &str) -> Fake {
         Fake::new(CodexCli, &format!("{SERVER}{script}\ncat >> heard"))
+    }
+
+    #[tokio::test]
+    async fn shared_chats_cannot_answer_stop_or_reopen_each_other() {
+        let fake = codex(
+            r#"
+echo "$NB_CODE_THREAD_ID:$NB_CODE_LANE_ID:$NB_CODE_TOOLS_TICKET:$NB_CODE_BY_AGENT" >> inherited
+n=0
+while hear; do
+  case "$line" in
+    *'"method":"thread/start"'*) n=$((n+1)); reply "{\"thread\":{\"id\":\"s$n\"}}" ;;
+    *'"method":"turn/start"'*)
+      reply '{"turn":{"id":"running"}}'
+      echo '{"method":"turn/started","params":{"threadId":"s1","turn":{"id":"running"}}}'
+      echo '{"id":"unknown","method":"item/tool/requestUserInput","params":{"threadId":"gone"}}'
+      echo '{"id":"missing","method":"item/tool/requestUserInput","params":{}}'
+      echo '{"id":"b","method":"item/commandExecution/requestApproval","params":{"threadId":"s2"}}' ;;
+    *'"method":"turn/interrupt"'*) reply '{}'; echo '{"method":"turn/completed","params":{"threadId":"s1","turn":{"id":"running","status":"interrupted"}}}' ;;
+    *'"method":"thread/backgroundTerminals/list"'*) reply '{"data":[]}' ;;
+    *'"method":"turn/steer"'*) reply '{"turnId":"still-running"}' ;;
+    *'"method":'*) reply '{}' ;;
+  esac
+done"#,
+        );
+        let (mut a, _) = turn(FullBypass, None);
+        let mut b = a.clone();
+        a.thread_id = Some("chat-a".into());
+        b.thread_id = Some("chat-b".into());
+        let (tx, _rx) = mpsc::channel(32);
+        let req = request("go");
+        let open = |ctx| Reply::open(&fake.provider, &req, Some(ctx), None, true, None, &tx);
+        let mut first = open(&a).await.unwrap().server;
+        let mut second = open(&b).await.unwrap().server;
+        assert_eq!(fake.saw("inherited"), ":::1\n");
+        assert_eq!(fake.saw("args").matches("app-server").count(), 1);
+        first.call("turn/start", json!({"threadId":"s1","cwd":req.cwd})).await.unwrap();
+        let approval = tokio::time::timeout(Duration::from_secs(3), second.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(approval["id"], "b");
+        first.answer(&approval["id"], json!({"decision":"accept"}));
+        second.answer(&approval["id"], json!({"decision":"decline"}));
+        for method in ["turn/interrupt", "thread/goal/clear", "thread/compact/start", "thread/resume", "thread/unsubscribe"] {
+            assert!(first.call(method, json!({"threadId":"s2"})).await.is_err());
+        }
+        assert!(first.call("turn/start", json!({"threadId":"s1","cwd":"/other-chat"})).await.is_err());
+        assert_eq!(sent(&fake, "turn/start").len(), 1);
+        first.stop().await;
+        assert_eq!(second.call("turn/steer", json!({"threadId":"s2"})).await.unwrap()["turnId"], "still-running");
+        assert_eq!(sent(&fake, "b"), [json!({"decision":"decline"})]);
+        for id in ["unknown", "missing"] {
+            assert!(heard(&fake).iter().any(|m| m["id"] == id && m["error"].is_object()));
+        }
+        assert_eq!(sent(&fake, "turn/interrupt"), [json!({"threadId":"s1","turnId":"running"})]);
+        assert!(eventually(|| fake.saw("heard").contains("thread/unsubscribe")).await);
+        assert_eq!(sent(&fake, "thread/unsubscribe"), [json!({"threadId":"s1"})]);
+        second.stop().await;
+    }
+
+    #[tokio::test]
+    async fn chats_in_one_codex_show_tickets_of_their_own_also_after_it_stopped() {
+        use nb_core::access_key::HEADER;
+        // Both ask what the person has before either hears it, and the second hears it first.
+        let fake = Fake::new(
+            CodexCli,
+            r#"
+[ "$1" = app-server ] || exit 9
+reply() { echo "{\"id\":$id,\"result\":$1}"; }
+n=$(cat sessions 2>/dev/null || echo 0)
+own() { echo "{\"id\":$1,\"result\":{\"config\":{\"mcp_servers\":{\"$2\":{\"command\":\"$2\",\"args\":[\"mcp\"]}}}}}"; }
+while read -r line; do
+  echo "$line" >> heard; id=${line#*'"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"config/read"'*) if [ "$n" = 3 ]; then own "$id" paper; elif [ -n "$first" ]; then own "$id" repowise; own "$first" paper; first=; else first=$id; fi ;;
+    *'"method":"initialize"'*) reply '{"userAgent":"nb_code/0.179.0 (Linux)"}' ;;
+    *'"method":"thread/start"'*) n=$((n+1)); echo "$n" > sessions; reply "{\"thread\":{\"id\":\"s$n\"}}" ;;
+    *'"method":"thread/resume"'*) reply '{"thread":{"id":"s1"}}' ;;
+    *'"method":"turn/start"'*) exit 0 ;;
+    *'"method":"thread/backgroundTerminals/list"'*) reply '{"data":[]}' ;;
+    *'"id":'*) reply '{}' ;;
+  esac
+done"#,
+        );
+        let (mut ctx, _) = turn(FullBypass, None);
+        ctx.thread_id = Some("chat-a".into());
+        let (tx, _rx) = mpsc::channel(32);
+        let req = request("go");
+        let mut reply = Reply::open(&fake.provider, &req, Some(&ctx), None, true, None, &tx).await.unwrap();
+        let mut first = CodexServer::shared(&fake.provider, Path::new(&req.cwd), &reply.setup).await.unwrap();
+        let mut second = CodexServer::shared(&fake.provider, Path::new(&req.cwd), &reply.setup).await.unwrap();
+        let (mut of_a, mut of_b) = (Sharing::for_test("chat-a"), Sharing::for_test("chat-b"));
+        let [mut a, mut b] = [&of_a, &of_b].map(|sharing| json!({ "mcp_servers.nb_code": codex_nb_mcp_server(&[], Some(sharing)) }));
+        let asked_first = mcp_of_codex::hand_over(&mut first, &req.cwd, &mut of_a, &mut a);
+        let asked_then = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mcp_of_codex::hand_over(&mut second, &req.cwd, &mut of_b, &mut b).await;
+        };
+        tokio::join!(asked_first, asked_then);
+        let limits = Limits::of(&req, Some(&ctx));
+        for (server, config) in [(&mut first, &a), (&mut second, &b)] {
+            open_session(server, &req, &req.cwd, &limits, config.clone(), None, &tx).await.unwrap();
+        }
+        let opened = sent(&fake, "thread/start");
+        assert_eq!((opened.len(), fake.saw("args").matches("app-server").count()), (3, 1), "one program for all");
+        for (opened, chat, own, others) in [(&opened[1], "chat-a", "paper", "repowise"), (&opened[2], "chat-b", "repowise", "paper")] {
+            let config = &opened["config"];
+            assert_eq!(config[format!("mcp_servers.{own}.enabled")], false);
+            assert!(!config.to_string().contains(others), "{config}");
+            for server in ["nb_code".into(), format!("{own}_shared")] {
+                let ticket = config[format!("mcp_servers.{server}")]["http_headers"][HEADER].as_str().unwrap();
+                assert_eq!(crate::tools_ticket::read(ticket).unwrap()["NB_CODE_THREAD_ID"], chat, "{server}");
+            }
+        }
+        // The program stops, and the chat goes on in a new one with the same servers.
+        reply.sharing = Some(of_a);
+        reply.server.request("turn/start", json!({ "threadId": "s1", "cwd": req.cwd }));
+        while reply.server.next().await.unwrap().is_some() {}
+        reply.recover().await.unwrap();
+        let resumed = &sent(&fake, "thread/resume")[0]["config"];
+        assert_eq!(resumed["mcp_servers.paper_shared"], a["mcp_servers.paper_shared"]);
+        assert_eq!(resumed["mcp_servers.paper.enabled"], false);
+        assert_eq!(fake.saw("args").matches("app-server").count(), 2);
+        reply.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn only_full_access_chats_share_across_folders_and_never_inherit_a_project() {
+        let fake = codex(
+            r#"
+cygpath -w "$OLDPWD" 2>/dev/null >> where || printf '%s\n' "$OLDPWD" >> where
+if [ -d "$OLDPWD/.git" ]; then
+    git -C "$OLDPWD" config --get core.fsmonitor >> monitor
+    git -C "$OLDPWD" hook run pre-commit 2>/dev/null || :
+fi
+n=0
+while hear; do
+  case "$line" in
+    *'"method":"thread/start"'*) n=$((n+1)); reply "{\"thread\":{\"id\":\"s$n\"}}" ;;
+    *) reply '{}' ;;
+  esac
+done"#,
+        );
+        for policy in [FullBypass, Propose] {
+            let mut servers = Vec::new();
+            let mut groups = Vec::new();
+            let (tx, _rx) = mpsc::channel(16);
+            for name in ["one", "two"] {
+                let folder = fake.dir.join(name);
+                std::fs::create_dir_all(&folder).unwrap();
+                if policy == FullBypass {
+                    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&folder).status().unwrap().success());
+                    std::fs::write(folder.join(".git/config"), "[core]\n fsmonitor = ./project-program\n hooksPath = hooks\n").unwrap();
+                    std::fs::create_dir(folder.join("hooks")).unwrap();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let hook = folder.join("hooks/pre-commit");
+                        std::fs::write(&hook, "#!/bin/sh\necho ran > ran-hook\n").unwrap();
+                        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                }
+                let (mut ctx, _) = turn(policy, None);
+                ctx.thread_id = Some(name.into());
+                ctx.workspace_root = folder.clone();
+                let req = ModelRequest { cwd: folder.display().to_string(), ..request("hello") };
+                groups.push(codex_share_group(&fake.provider, &req, Some(&ctx)).await.unwrap());
+                let reply = Reply::open(&fake.provider, &req, Some(&ctx), None, ctx.has_full_access(), None, &tx).await.unwrap();
+                servers.push((reply.server, reply.session, req.cwd.clone()));
+            }
+            assert_eq!(groups[0] == groups[1], policy == FullBypass);
+            let [(first, session, own), (_, _, other)] = &mut servers[..] else { unreachable!() };
+            for method in ["thread/start", "thread/resume", "turn/start"] {
+                assert!(first.call(method, json!({"threadId":session,"cwd":other})).await.is_err());
+                assert!(first.call(method, json!({"threadId":session})).await.is_err());
+            }
+            first.call("turn/start", json!({"threadId":session,"cwd":own})).await.unwrap();
+            assert_eq!(fake.saw("args").matches("app-server").count(), if policy == FullBypass { 1 } else { 3 });
+            let where_started = fake.saw("where");
+            let first_cwd = Path::new(where_started.lines().next().unwrap());
+            assert!(!first_cwd.starts_with(&fake.dir));
+            if policy == FullBypass {
+                assert_eq!(std::fs::read_dir(first_cwd).unwrap().count(), 0);
+            } else {
+                let actual = where_started.lines().skip(1).map(|p| Path::new(p).canonicalize().unwrap());
+                assert!(actual.eq([own.as_str(), other.as_str()].map(|p| Path::new(p).canonicalize().unwrap())));
+                assert_eq!(fake.saw("monitor"), "false\nfalse\n");
+                assert!(!Path::new(own).join("ran-hook").exists() && !Path::new(other).join("ran-hook").exists());
+            }
+            for (server, _, _) in servers {
+                server.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overflow_reopens_the_slow_chat_and_explains_why() {
+        let fake = codex(
+            r#"
+n=0
+while hear; do
+  case "$line" in
+    *'"method":"thread/start"'*) n=$((n+1)); reply "{\"thread\":{\"id\":\"s$n\"}}" ;;
+    *'"method":"turn/start"'*)
+      if [ -e resumed ]; then
+        reply '{"turn":{"id":"t2"}}'; begin t2; text final Back; end t2
+      else
+        reply '{"turn":{"id":"t1"}}'; begin t1
+        printf '%s' '{"method":"item/agentMessage/delta","params":{"threadId":"s1","itemId":"x","delta":"'
+        head -c 16777216 /dev/zero | tr '\000' x
+        echo '"}}'
+      fi ;;
+    *'"method":"turn/interrupt"'*) reply '{}'; end t1 ;;
+    *'"method":"thread/backgroundTerminals/list"'*) reply '{"data":[]}' ;;
+    *'"method":"thread/resume"'*) touch resumed; reply '{"thread":{"id":"s1"}}' ;;
+    *'"method":"turn/steer"'*) reply '{"turnId":"still-live"}' ;;
+    *) reply '{}' ;;
+  esac
+done"#,
+        );
+        let (mut a, _) = turn(FullBypass, None);
+        let mut b = a.clone();
+        a.thread_id = Some("a".into());
+        b.thread_id = Some("b".into());
+        let (tx, mut receiver) = mpsc::channel(32);
+        let req = request("go");
+        let open = |ctx| Reply::open(&fake.provider, &req, Some(ctx), None, true, None, &tx);
+        let slow = open(&a).await.unwrap();
+        let mut fast = open(&b).await.unwrap().server;
+        let out = tokio::time::timeout(Duration::from_secs(20), slow.run()).await.unwrap().unwrap();
+        assert_eq!(out.assistant_text, "Back");
+        assert_eq!(sent(&fake, "thread/resume")[0]["threadId"], "s1");
+        assert_eq!(fast.call("turn/steer", json!({"threadId":"s2"})).await.unwrap()["turnId"], "still-live");
+        assert_eq!(fake.saw("args").matches("app-server").count(), 1);
+        drop(tx);
+        let mut notices = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            if let StreamEvent::ReasoningDelta { text } = event {
+                notices.push(text);
+            }
+        }
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("Output arrived faster") && !notices[0].contains("Codex stopped"));
+        fast.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_keeps_five_thousand_deltas() {
+        let fake = codex(
+            r#"
+hear; reply '{"thread":{"id":"slow"}}'
+hear; reply '{}'
+hear; reply '{"thread":{"id":"fast"}}'
+hear
+awk 'BEGIN { for (i=1; i<=5000; i++) printf "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"slow\",\"itemId\":\"i\",\"delta\":\"%d \"}}\n",i }'
+reply '{}'
+"#,
+        );
+        let (mut a, _) = turn(FullBypass, None);
+        let mut b = a.clone();
+        a.thread_id = Some("slow-chat".into());
+        b.thread_id = Some("fast-chat".into());
+        let (tx, _rx) = mpsc::channel(32);
+        let req = request("go");
+        let open = |ctx| Reply::open(&fake.provider, &req, Some(ctx), None, true, None, &tx);
+        let mut slow = open(&a).await.unwrap().server;
+        let mut fast = open(&b).await.unwrap().server;
+        // The other chat's reply is a barrier. No delta has been read yet.
+        fast.call("turn/steer", json!({"threadId":"fast"})).await.unwrap();
+        for i in 1..=5000 {
+            let message = slow.next().await.unwrap().unwrap();
+            assert_eq!(message["params"]["delta"], format!("{i} "));
+        }
+        slow.stop().await;
+        fast.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_thread_start_is_closed_and_an_unconfirmed_stop_retires_the_server() {
+        let fake = codex(
+            r#"
+n=0
+looks=here
+while hear; do
+  case "$line" in
+    *'"method":"thread/start"'*)
+        n=$((n+1))
+        if [ "$n" = 2 ]; then late=$id; else reply "{\"thread\":{\"id\":\"s$n\"}}"; fi ;;
+    *'"method":"turn/start"'*)
+        echo "{\"id\":$late,\"result\":{\"thread\":{\"id\":\"late\"}}}"
+        reply '{"turn":{"id":"stuck"}}' ;;
+    *'"method":"thread/backgroundTerminals/list"'*)
+        case "$line" in
+          *'"threadId":"s3"'*) reply '{"data":[{"processId":"leftover"}]}' ;;
+          *) reply '{"data":[]}' ;;
+        esac ;;
+    *'"method":"turn/steer"'*) reply '{"turnId":"alive"}' ;;
+    *) reply '{}' ;;
+  esac
+done"#,
+        );
+        let (mut ctx, _) = turn(FullBypass, None);
+        ctx.thread_id = Some("owner".into());
+        let (tx, _rx) = mpsc::channel(32);
+        let req = request("hello");
+        let open = || Reply::open(&fake.provider, &req, Some(&ctx), None, true, None, &tx);
+        let owner = open().await.unwrap();
+        let mut keeper = owner.server;
+        let mut abandoned = CodexServer::shared(&fake.provider, Path::new(&req.cwd), &owner.setup).await.unwrap();
+        abandoned.request("thread/start", json!({"cwd":req.cwd}));
+        drop(abandoned);
+        let mut stuck = open().await.unwrap().server;
+        stuck.call("turn/start", json!({"threadId":"s3","cwd":req.cwd})).await.unwrap();
+        drop(stuck);
+        assert!(eventually(|| fake.saw("heard").matches("thread/unsubscribe").count() == 2).await);
+        assert_eq!(sent(&fake, "thread/unsubscribe"), [json!({"threadId":"late"}), json!({"threadId":"s3"})]);
+        assert_eq!(sent(&fake, "thread/backgroundTerminals/terminate"), [json!({"threadId":"s3","processId":"leftover"})]);
+        assert_eq!(keeper.call("turn/steer", json!({"threadId":"s1"})).await.unwrap()["turnId"], "alive");
+        assert_eq!(fake.saw("args").matches("app-server").count(), 1);
+        let new = open().await.unwrap();
+        assert_eq!(fake.saw("args").matches("app-server").count(), 2);
+        new.server.stop().await;
+        keeper.stop().await;
+    }
+
+    #[tokio::test]
+    async fn permits_group_only_compatible_chats() {
+        let fake = codex("");
+        let (mut ctx, _) = turn(FullBypass, None);
+        let req = request("hello");
+        assert!(!codex_turn_will_share(&req, None));
+        ctx.thread_id = Some("a".into());
+        let key = codex_share_group(&fake.provider, &req, Some(&ctx)).await.unwrap();
+        ctx.thread_id = Some("b".into());
+        ctx.lane_id = Some("helper".into());
+        assert_eq!(codex_share_group(&fake.provider, &req, Some(&ctx)).await.unwrap(), key);
+        let mut other = fake.provider.clone();
+        other.home_path = Some(fake.dir.display().to_string());
+        assert_ne!(codex_share_group(&other, &req, Some(&ctx)).await.unwrap(), key);
+        let read = ModelRequest { mode: TurnMode::Ask, ..req.clone() };
+        assert_ne!(codex_share_group(&fake.provider, &read, Some(&ctx)).await.unwrap(), key);
+        ctx.sandbox_mode = nb_core::SandboxMode::WorkspaceWrite;
+        assert!(codex_share_group(&fake.provider, &req, Some(&ctx)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sandbox_tickets_never_reach_the_other_chat() {
+        let mut fake = codex(&format!("{OPEN}text m1 \"$NB_CODE_TOOLS_TICKET\"; end t1"));
+        let work = in_a_project(&mut fake);
+        let (mut a, _) = turn(FullBypass, None);
+        a.workspace_root = work.clone();
+        a.sandbox_mode = nb_core::SandboxMode::WorkspaceWrite;
+        a.thread_id = Some(nb_core::new_id("chat"));
+        let mut b = a.clone();
+        b.thread_id = Some(nb_core::new_id("chat"));
+        let req = ModelRequest { cwd: work.display().to_string(), ..request("go") };
+        let (one, two) = tokio::join!(fake.run(req.clone(), Some(a.clone())), fake.run(req, Some(b.clone())));
+        for ((result, _), ctx) in [(one, a), (two, b)] {
+            if !can_hold(ctx.sandbox_mode) {
+                assert!(is_refused(result));
+                continue;
+            }
+            let ticket = crate::tools_ticket::read(&result.unwrap().assistant_text).unwrap();
+            let chat = ctx.thread_id.unwrap();
+            assert_eq!(ticket["NB_CODE_THREAD_ID"], chat);
+            codex_server::end_codex_server(&chat).await;
+        }
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[tokio::test]
+    async fn steering_queued_before_the_wait_reaches_the_turn() {
+        let fake = codex(&format!("{OPEN}hear; reply '{{}}'; end t1"));
+        let inbox = new_steering_inbox();
+        inbox.lock().unwrap().push("queued", "also this".into());
+        let (mut ctx, _) = turn(FullBypass, None);
+        ctx.thread_id = Some(nb_core::new_id("chat"));
+        let req = ModelRequest { steering_inbox: Some(inbox), ..request("hello") };
+        tokio::time::timeout(Duration::from_secs(8), fake.run(req, Some(ctx.clone()))).await.unwrap().0.unwrap();
+        assert_eq!(sent(&fake, "turn/steer")[0]["input"][0]["text"], "also this");
+        codex_server::end_codex_server(ctx.thread_id.as_deref().unwrap()).await;
+    }
+
+    // The load rig provides a local Responses endpoint. Measure through the
+    // same entry point as a chat, including process startup and thread/start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a Codex binary, a clean HOME and the loopback load rig"]
+    async fn codex_pool_load() {
+        let env = |key| std::env::var(key).unwrap();
+        let port: u16 = env("TEST_RESPONSES_PORT").parse().unwrap();
+        let count: usize = env("TEST_CHATS").parse().unwrap();
+        let mut provider = Fake::new(CodexCli, "").provider.clone();
+        provider.binary_path = Some(env("TEST_CODEX"));
+        provider.home_path = Some(env("CODEX_HOME"));
+        provider.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+        let (ctx, _) = turn(FullBypass, None);
+        let start = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for n in 0..count {
+            let provider = provider.clone();
+            let mut ctx = ctx.clone();
+            ctx.thread_id = Some(format!("load-{n}"));
+            let cwd = match std::env::var_os("TEST_TREES") {
+                Some(root) => Path::new(&root).join(n.to_string()),
+                None => env("HOME").into(),
+            };
+            ctx.workspace_root = cwd.clone();
+            let req = ModelRequest {
+                cwd: cwd.display().to_string(),
+                system_prompt: format!("marker_load_{n}"),
+                model: "gpt-5.4".into(),
+                ..request("hello")
+            };
+            tasks.spawn(async move {
+                let (tx, mut rx) = mpsc::channel(64);
+                let run = crate::run_provider_turn(&provider, req, Some(ctx), tx);
+                if n == 0 && std::env::var_os("TEST_STOP").is_some() {
+                    // The harness waits for the command's PID before cancelling.
+                    let stop = tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()));
+                    tokio::select! {
+                        result = run => panic!("the command ended before Stop: {result:?}"),
+                        line = stop => assert!(line.unwrap().unwrap() > 0),
+                    }
+                    println!("STOPPED");
+                    return;
+                }
+                let read = async {
+                    let mut first = false;
+                    let mut notices = 0;
+                    while let Some(event) = rx.recv().await {
+                        if matches!(&event, StreamEvent::ReasoningDelta { text } if text.contains("This chat resumed")) {
+                            notices += 1;
+                        }
+                        if let StreamEvent::TextDelta { text } = event
+                            && !first
+                            && !text.is_empty()
+                        {
+                            println!("FIRST {n} {}", start.elapsed().as_millis());
+                            first = true;
+                        }
+                    }
+                    assert!(first);
+                    assert_eq!(notices, usize::from(std::env::var_os("TEST_CRASH").is_some()));
+                };
+                let (result, _) = tokio::join!(run, read);
+                assert_eq!(result.unwrap().assistant_text, "Hello");
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        codex_server::end_codex_servers().await;
+        crate::cli_process::all_ended().await;
     }
 
     fn heard(fake: &Fake) -> Vec<Value> {
@@ -954,15 +1552,29 @@ sleep 0.2; note serverRequest/resolved '\"requestId\":7'; end t1"
     }
 
     /// Moves the agent into a project of its own, because in the sandbox it may write nowhere else.
-    fn in_a_project(fake: &mut Fake) -> std::path::PathBuf {
+    pub(crate) fn in_a_project(fake: &mut Fake) -> std::path::PathBuf {
         let work = nb_core::nb_home_dir().join("worktrees").join(nb_core::new_id("sandbox-test"));
-        let (installed, program) = (fake.dir.join("agent"), work.join("bin/agent"));
-        std::fs::create_dir_all(work.join("bin")).unwrap();
-        std::fs::copy(&installed, &program).unwrap();
-        let script = std::fs::read_to_string(&installed).unwrap().replace(&fake.dir.display().to_string(), &work.display().to_string());
-        std::fs::write(&program, script).unwrap();
+        let bin = work.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // On Windows it is more than one file.
+        for file in std::fs::read_dir(&fake.dir).unwrap().flatten().filter(|file| file.file_type().unwrap().is_file()) {
+            std::fs::copy(file.path(), bin.join(file.file_name())).unwrap();
+        }
+        let program = bin.join(Path::new(fake.provider.binary_path.as_ref().unwrap()).file_name().unwrap());
+        let script = crate::stand_in::script_of(&program);
+        let [from, to] = [&fake.dir, &work].map(|folder| crate::stand_in::in_script(folder).trim_matches('\'').to_string());
+        std::fs::write(&script, std::fs::read_to_string(&script).unwrap().replace(&from, &to)).unwrap();
         fake.provider.binary_path = Some(program.display().to_string());
         work
+    }
+
+    /// Windows has no sandbox yet.
+    pub(crate) fn can_hold(mode: nb_core::SandboxMode) -> bool {
+        !mode.is_active() || crate::sandbox::sandbox_status().available
+    }
+
+    pub(crate) fn is_refused<T>(ended: Result<T>) -> bool {
+        ended.err().is_some_and(|why| format!("{why:#}").contains("This computer has no sandbox"))
     }
 
     /// An agent that shortens its session starts with the settings of the project, and those can name programs.
@@ -983,12 +1595,16 @@ sleep 0.2; note serverRequest/resolved '\"requestId\":7'; end t1"
             let policy = SandboxPolicy::new(sandbox, work.clone());
             let (tx, _rx) = mpsc::channel(64);
             // It ends without an answer. By then it has tried.
-            let _ = match driver {
+            let ended = match driver {
                 CodexCli => compact_codex_session(&fake.provider, &req, "chat-held", false, policy, &tx).await,
                 _ => crate::compact_claude_session(&fake.provider, &req, "chat-held", policy, &tx).await,
             };
-            let got = std::fs::read_to_string(work.join("got")).unwrap();
-            assert_eq!(got.contains("KEY-7781"), reads_key, "{driver:?} {sandbox}");
+            let got = std::fs::read_to_string(work.join("got"));
+            if can_hold(sandbox) {
+                assert_eq!(got.unwrap().contains("KEY-7781"), reads_key, "{driver:?} {sandbox}");
+            } else {
+                assert!(is_refused(ended) && got.is_err(), "{driver:?}");
+            }
             std::fs::remove_dir_all(work).unwrap();
         }
         std::fs::remove_file(key).unwrap();
@@ -1015,9 +1631,14 @@ sleep 0.2; note serverRequest/resolved '\"requestId\":7'; end t1"
             // It ends without an answer. By then it has looked.
             let (ended, _) = fake.run(request, Some(ctx)).await;
             let got = std::fs::read_to_string(work.join("got")).unwrap_or_default();
-            assert_eq!(got, "a picture", "{driver:?}: {:?}", ended.map(|_| ()));
+            if can_hold(nb_core::SandboxMode::WorkspaceWrite) {
+                assert_eq!(got, "a picture", "{driver:?}: {:?}", ended.map(|_| ()));
+            } else {
+                assert!(is_refused(ended) && got.is_empty(), "{driver:?}");
+            }
             std::fs::remove_dir_all(work).unwrap();
-            std::fs::remove_dir_all(copy.ancestors().nth(2).unwrap()).unwrap();
+            let made = std::fs::remove_dir_all(copy.ancestors().nth(2).unwrap());
+            assert_eq!(made.is_ok(), can_hold(nb_core::SandboxMode::WorkspaceWrite), "a copy is only made for an agent that starts");
         }
         std::fs::remove_file(attached).unwrap();
     }
@@ -1040,7 +1661,13 @@ sleep 0.2; note serverRequest/resolved '\"requestId\":7'; end t1"
             ctx.capabilities.can_write_files = true;
             (ctx.sandbox_mode, ctx.workspace_root) = (sandbox, work.clone());
             let request = ModelRequest { cwd: work.display().to_string(), mode, ..request("go") };
-            fake.run(request, Some(ctx)).await.0.unwrap();
+            let ended = fake.run(request, Some(ctx)).await.0;
+            if !can_hold(sandbox) {
+                assert!(is_refused(ended) && !work.join("made").exists(), "{sandbox} {mode:?}");
+                std::fs::remove_dir_all(work).unwrap();
+                continue;
+            }
+            ended.unwrap();
             let saw = |file: &str| std::fs::read_to_string(work.join(file)).unwrap_or_default();
             assert_eq!((saw("got").contains("KEY-7781"), work.join("made").exists()), (reads_key, writes), "{sandbox} {mode:?}");
             let inner = if sandbox == Off { "workspaceWrite" } else { "dangerFullAccess" };
@@ -1052,7 +1679,7 @@ sleep 0.2; note serverRequest/resolved '\"requestId\":7'; end t1"
         let (mut ctx, _) = turn(Propose, Some("Allow"));
         ctx.sandbox_mode = WorkspaceWriteOffline;
         let refused = fake.run(request("go"), Some(ctx)).await.0.unwrap_err().to_string();
-        assert!(refused.contains("needs the internet"), "{refused}");
+        assert!(refused.contains(if can_hold(WorkspaceWriteOffline) { "needs the internet" } else { "has no sandbox" }), "{refused}");
     }
 
     #[tokio::test]
@@ -1086,7 +1713,7 @@ sleep 0.2; note serverRequest/resolved '\"requestId\":7'; end t1"
     async fn leading_others_needs_no_yes_but_other_tools_do() {
         let ask = |id: u32, tool: &str| {
             format!(
-                "echo '{{\"id\":{id},\"method\":\"mcpServer/elicitation/request\",\"params\":{{\"serverName\":\"nb_code\",\"message\":\"\",\"_meta\":{{\"codex_approval_kind\":\"mcp_tool_call\",\"tool_name\":\"{tool}\"}}}}}}'; hear\n"
+                "echo '{{\"id\":{id},\"method\":\"mcpServer/elicitation/request\",\"params\":{{\"threadId\":\"s1\",\"serverName\":\"nb_code\",\"message\":\"\",\"_meta\":{{\"codex_approval_kind\":\"mcp_tool_call\",\"tool_name\":\"{tool}\"}}}}}}'; hear\n"
             )
         };
         // Attended, a helper with nobody to ask, an ordinary supervised chat, and one that is to change nothing.
@@ -1289,7 +1916,7 @@ end t1"##
             fake.run(ModelRequest { cwd: project.display().to_string(), ..request("go") }, Some(ctx)).await.0.unwrap();
             let kept_off = fake.saw("kept_off");
             assert!(kept_off.contains(off) && kept_off.is_empty() == off.is_empty(), "{kept_off}");
-            assert_eq!(fake.saw("caller"), "chat-git\n");
+            assert_eq!(fake.saw("caller"), "\n", "the shared program has no caller");
         }
     }
 
@@ -1433,6 +2060,67 @@ text m2 "All of it."; {end}"#
         assert_eq!((outcome.assistant_text.as_str(), checks.len()), ("All of it.", 2));
         assert_eq!(outcome.goal, Some(GoalCheck::NotMet("All of it.".into())));
         gone("sleep 41.375").await;
+    }
+
+    #[tokio::test]
+    async fn a_goal_codex_gives_up_on_without_a_word_ends_the_reply() {
+        let running = tokio::time::timeout(Duration::from_secs(20), work_towards_a_goal("end t2; hear; reply '{}'", |_| true)).await;
+        let (outcome, checks, _) = running.expect("nothing wakes it");
+        assert_eq!((outcome.assistant_text.as_str(), outcome.goal, checks.len()), ("All of it.", None, 2));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_waits_with_work_makes_no_room_for_others() {
+        for (commands, works) in [(r#"commands='{"data":[{"processId":"7"}]}'"#, true), ("", false)] {
+            let fake = codex(&format!("{commands}\n{OPEN}text m1 One; end t1; while hear; do :; done"));
+            let (mut ctx, _) = turn(FullBypass, None);
+            let chat = nb_core::new_id("chat");
+            ctx.thread_id = Some(chat.clone());
+            fake.run(request("one"), Some(ctx)).await.0.unwrap();
+            assert!(eventually(|| fake.saw("heard").contains("backgroundTerminals/list")).await);
+            assert!(eventually(|| codex_server::works(&chat) == Some(works)).await);
+            codex_server::end_codex_server(&chat).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_reaches_the_next_server_when_the_first_died_before_it_read_it() {
+        // The first one dies at once, the second one after it has begun to work.
+        for (dies, told) in [
+            ("exit 0", "Fix it"),
+            (
+                "reply '{\"turn\":{\"id\":\"t1\"}}'; begin t1; reads; exit 0",
+                "Continue the interrupted turn. Check what already finished before repeating any actions.",
+            ),
+        ] {
+            // The next one isn't asked who is signed in.
+            let server = SERVER.split("\nhear; reply").next().unwrap();
+            let fake = Fake::new(
+                CodexCli,
+                &format!(
+                    r#"{server}
+while hear; do
+  case "$line" in
+    *'"method":"initialize"'*) reply '{{"userAgent":"nb_code/0.179.0 (Linux)"}}' ;;
+    *'"method":"account/read"'*) reply '{{"account":{{"type":"chatgpt"}},"requiresOpenaiAuth":true}}' ;;
+    *'"method":"turn/start"'*)
+      if [ -e died ]; then reply '{{"turn":{{"id":"t2"}}}}'; begin t2; reads; text m1 Done; end t2
+      else touch died; {dies}; fi ;;
+    *'"method":"thread/'*) reply '{{"thread":{{"id":"s1"}}}}' ;;
+    *'"id":'*) reply '{{}}' ;;
+  esac
+done"#
+                ),
+            );
+            let (mut ctx, _) = turn(FullBypass, None);
+            let chat = nb_core::new_id("chat");
+            ctx.thread_id = Some(chat.clone());
+            let running = fake.run(request("Fix it"), Some(ctx));
+            let outcome = tokio::time::timeout(Duration::from_secs(20), running).await.expect("it goes on").0.unwrap();
+            assert_eq!(outcome.assistant_text, "Done");
+            assert_eq!(sent(&fake, "turn/start").last().unwrap()["input"][0]["text"], told);
+            codex_server::end_codex_server(&chat).await;
+        }
     }
 
     #[tokio::test]
@@ -1737,8 +2425,8 @@ esac; done"#;
             let _ = std::fs::remove_file(temp.join("heard"));
             fake.record_in(&copy.0);
             // In Plan/Ask mode the copy itself is read-only inside the sandbox, so record in TMPDIR (bound to `temp`).
-            let program = fake.provider.binary_path.as_ref().unwrap();
-            let text = std::fs::read_to_string(program).unwrap().replace(">> heard", ">> \"${TMPDIR:-.}/heard\"");
+            let program = crate::stand_in::script_of(fake.provider.binary_path.as_ref().unwrap().as_ref());
+            let text = std::fs::read_to_string(&program).unwrap().replace(">> heard", ">> \"${TMPDIR:-.}/heard\"");
             std::fs::write(program, text).unwrap();
             let (ctx, asked) = copy.turn(policy, says);
             let is_held = ctx.live_sandbox_mode().is_active();

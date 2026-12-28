@@ -17,6 +17,9 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(name).expect("a valid pattern")
 });
 
+/// The end of the mark beside a picture whose message is not in its thread yet.
+pub const UNSENT: &str = ".unsent";
+
 /// The agents a thread started, and those that they started.
 const LANES: &str = "WITH RECURSIVE lanes(id) AS (
     SELECT id FROM subagent_lanes WHERE parent_thread_id = ?1
@@ -122,7 +125,7 @@ impl Store {
         drop(conn);
         self.forget_deleted_words_soon();
         self.overwrite_old_pages()?;
-        self.remove_unused(named)?;
+        self.remove_unused(named).context("the chat is deleted, but not all of its files")?;
         self.remove_unused_blobs(long_messages)?;
         Ok(deleted > 0)
     }
@@ -172,7 +175,26 @@ impl Store {
         }
         for name in unused {
             let file = database.with_file_name(name);
-            std::fs::remove_file(&file).with_context(|| format!("the chat is deleted, but not its file {}", file.display()))?;
+            std::fs::remove_file(&file).with_context(|| format!("{} can't be removed", file.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Pictures of messages that NB Code was still taking when it ended: each has its mark beside it. Has to be asked
+    /// before new messages come, as theirs are marked too.
+    pub fn unsent_pictures(&self) -> HashSet<String> {
+        let folder = self.file().map(|database| database.with_file_name("attachments"));
+        let files = folder.and_then(|folder| std::fs::read_dir(folder).ok()).into_iter().flatten().flatten();
+        let names = files.filter_map(|file| file.file_name().into_string().ok());
+        names.filter_map(|name| Some(format!("attachments/{}", name.strip_suffix(UNSENT)?))).collect()
+    }
+
+    /// Removes those of them that no message names, and the marks of all. The marks stay if that fails, for the next start.
+    pub fn remove_unsent(&self, pictures: HashSet<String>) -> Result<()> {
+        self.remove_unused(pictures.clone())?;
+        let Some(database) = self.file() else { return Ok(()) };
+        for picture in pictures {
+            std::fs::remove_file(database.with_file_name(picture + UNSENT))?;
         }
         Ok(())
     }
@@ -261,6 +283,32 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_whose_message_never_came_is_removed_at_the_next_start() {
+        let folder = Folder::new();
+        let store = chats(&folder);
+        let attachments = folder.0.join("attachments");
+        // The last was marked and not written yet. Nobody marked `4-0004-other.png`, which no message names either.
+        for name in ["1-0001-mine.png.unsent", "3-0003-shown.jpg", "3-0003-shown.jpg.unsent", "4-0004-other.png", "5-0005-shown.jpg.unsent"]
+        {
+            std::fs::write(attachments.join(name), "").unwrap();
+        }
+        let unsent = store.unsent_pictures();
+        std::fs::write(attachments.join("6-0006-shown.jpg"), "").unwrap();
+        std::fs::write(attachments.join("6-0006-shown.jpg.unsent"), "").unwrap();
+        store.remove_unsent(unsent).unwrap();
+        let left = [
+            "1-0001-mine.png",
+            "2-0002-ours.png",
+            "4-0004-other.png",
+            "6-0006-shown.jpg",
+            "6-0006-shown.jpg.unsent",
+            "p1-4.png",
+            "shot-3.jpg",
+        ];
+        assert_eq!(files(&folder), left, "what a message names stays, and so does what came after the start");
+    }
+
+    #[test]
     fn a_message_put_aside_keeps_its_files() {
         let folder = Folder::new();
         let store = chats(&folder);
@@ -270,9 +318,10 @@ mod tests {
         assert!(picture.is_file());
     }
 
-    /// Files that have this in them.
+    /// Files that have this in them. SQLite's `-shm` says only where the others have what, and Windows locks it.
     fn holding(folder: &Folder, text: &str) -> Vec<std::path::PathBuf> {
         let files = std::fs::read_dir(&folder.0).unwrap().flatten().map(|file| file.path()).filter(|path| path.is_file());
+        let files = files.filter(|path| !cfg!(windows) || !path.to_string_lossy().ends_with("-shm"));
         files.filter(|path| std::fs::read(path).unwrap().windows(text.len()).any(|part| part == text.as_bytes())).collect()
     }
 

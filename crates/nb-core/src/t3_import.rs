@@ -940,13 +940,23 @@ pub fn discover_browser_profiles() -> (Vec<BrowserProfileInfo>, String) {
     (profiles, active_id)
 }
 
-/// Discovers non-secret display names and Google account emails from macOS Google Chrome's
+/// Where Google Chrome keeps the profiles of whoever is signed in to this computer.
+pub fn system_chrome_folder() -> PathBuf {
+    let within = |variable: &str, folder: &str| PathBuf::from(std::env::var_os(variable).unwrap_or_default()).join(folder);
+    if cfg!(windows) {
+        within("LOCALAPPDATA", "Google/Chrome/User Data")
+    } else if cfg!(target_os = "macos") {
+        within("HOME", "Library/Application Support/Google/Chrome")
+    } else {
+        within("HOME", ".config/google-chrome")
+    }
+}
+
+/// Discovers non-secret display names and Google account emails from Google Chrome's
 /// `Local State` file so users can spin up persistent Real-Chrome-CDP profiles per Google account
 /// in one click. NEVER reads, copies, or decrypts Chrome cookies or passwords.
 pub fn discover_system_chrome_profiles() -> Vec<SystemChromeProfileHint> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let local_state = PathBuf::from(&home).join("Library/Application Support/Google/Chrome/Local State");
-    let Ok(raw) = std::fs::read_to_string(&local_state) else {
+    let Ok(raw) = std::fs::read_to_string(system_chrome_folder().join("Local State")) else {
         return vec![];
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {

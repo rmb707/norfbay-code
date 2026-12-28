@@ -111,7 +111,7 @@ impl Agent {
             None => all().await?,
         };
         let named = |name| headers.get(name).and_then(|id| id.to_str().ok()).map(String::from);
-        let thread = named(ASKER_HEADER).filter(|id| ![nb_mcp::ANOTHER_COMPUTER, nb_mcp::IN_SANDBOX].contains(&&**id));
+        let thread = named(ASKER_HEADER).filter(|id| ![nb_mcp::ANOTHER_COMPUTER, nb_mcp::IN_SANDBOX, nb_mcp::UNNAMED].contains(&&**id));
         all.push(Started { thread, lane: named(HELPER_HEADER), folder: None });
         // A helper counts for the chat it belongs to, so a chat named next to one of another is looked at by itself.
         let chats: Vec<_> = all.iter().filter(|who| who.lane.is_some()).map(|who| Started { lane: None, ..who.clone() }).collect();

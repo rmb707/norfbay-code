@@ -2,7 +2,7 @@
 
 ## Set up
 
-You need what the [README](README.md#install) lists for building, with Chrome or Chromium, and also Node 24 or newer for the checks. All commands here start in the main folder.
+You need what the [README](README.md#build-it-yourself) lists for building, with Chrome or Chromium, and also Node 24 or newer for the checks. All commands here start in the main folder.
 
 ```bash
 (cd apps/web && bun install && bun run build)    # apps/web/dist, which nbd serves
@@ -52,3 +52,19 @@ One area at a time: `cargo test -p nb-core settings`, and in `apps/web` `npm run
 By sending a change you agree that NorfBay LLC may publish it under the [license of NB Code](LICENSE) and under other terms.
 
 Report security problems as [SECURITY.md](SECURITY.md) says, not in a pull request.
+
+## Publish a release
+
+On a Mac with an Apple chip, with the version described in `releases/manifest.json`:
+
+1. `scripts/release.sh <version> --prepare`, then commit, tag `v<version>` and push both.
+2. Get the Windows and Linux installers into one folder: run `node scripts/build-installer.mjs` on each system. They are in `bundle/release` under the names they are downloaded by.
+3. `NB_OTHER_FILES=<folder> scripts/release.sh <version> --publish`, with the certificate settings named at the top of that script. It builds, signs and uploads everything, with `SHA256SUMS`, `install.sh` and `install.ps1`. A beta is never the latest release, so the one-line installers don't offer it.
+
+What it wrote in `dist-releases/v<version>/packages` goes out next:
+
+- `homebrew-tap/` into the repository `rmb707/homebrew-tap`.
+- `scoop-bucket/` into the repository `rmb707/scoop-bucket`.
+- `winget/manifests/` as a pull request to `microsoft/winget-pkgs`, and `npm/` with `npm publish`, run in that folder. NB Code is in neither yet: add them to the README once it is.
+
+`scripts/package-release.py <version> dist-releases/v<version> --check` fails when any of these disagrees with the files. `scripts/test-installers.sh` (Mac or Linux) and `scripts/test-installers.ps1` (Windows) run the installers against a local server.

@@ -2,11 +2,20 @@
 //! program that reaches this computer, and a container does. Whoever steers Chrome can read the owner's files with it
 //! and is signed in wherever they are.
 
+#[cfg(windows)]
+use crate::cli_process::JobHandle;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -19,18 +28,45 @@ const CONNECTS_WITHIN: Duration = Duration::from_secs(20);
 const LISTS_WITHIN: Duration = Duration::from_secs(2);
 const GONE: &str = "This page or its browser was closed. Open the page again";
 
+/// The numbers of what is asked here start above those of any page's calls. Chrome's answer to a frame or worker that is gone
+/// says its number but not for whom it is, and another one's question with the same number would fail.
+const ASKED: u64 = 1 << 29;
+
 /// A command for Chrome.
 pub(crate) struct Message(pub(crate) Value);
 
-/// A Chrome that NB Code started. It ends when nobody holds this any more, and so also when NB Code does.
+/// A Chrome that NB Code started. It ends when nobody holds this any more, and so also when NB Code does. It has to be
+/// told: when it only sees its pipes close, it sends every request that waits for a yes.
 pub(crate) struct Chrome {
     pub(crate) number: u64,
     to_chrome: Mutex<Option<mpsc::UnboundedSender<String>>>,
     lines: Arc<Mutex<Lines>>,
     pid: Option<u32>,
+    life: Arc<Mutex<Option<Life>>>,
     /// The one persistent browser-level request watcher for this Chrome, shared by all gates.
     pub(crate) watch: crate::browser_guard::ChromeWatch,
 }
+
+/// Chrome is ended as soon as this closes, which the system also does for a NB Code that was killed.
+type Life = std::process::ChildStdin;
+
+/// Waits until NB Code lets go of its input, and then asks Chrome to quit, over its pipe. So it sends nothing that waits, and
+/// first writes down who is signed in. A page could stop a signal. Somebody has to read what it still says, or it stops when the
+/// pipe is full: that one is the error output here. What still runs after five seconds is killed. No signal meant for all of
+/// NB Code's programs ends this one before that.
+#[cfg(unix)]
+const KEEPER: &str = r#"trap '' HUP INT TERM; read -r _; cat <&2 >/dev/null & printf '\0{"id":0,"method":"Browser.close"}\0' &
+n=0; while kill -s 0 -- "-$0"; do [ $n -lt 50 ] || { kill -s KILL -- "-$0"; break; }; sleep 0.1; n=$((n+1)); done"#;
+
+/// The same for Windows. Chrome is killed when this one ends, six seconds later. That can't be up to PowerShell, which does
+/// not come to anything while NB Code still reads the same pipe.
+#[cfg(windows)]
+const KEEPER: &str = concat!(
+    r#"/d /c "set /p _= & start /b %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -InputFormat None "#,
+    "-Command $says = [Console]::OpenStandardInput().CopyToAsync([IO.Stream]::Null); ",
+    "[Console]::Out.Write([char]0+'{_id_:0,_method_:_Browser.close_}'.Replace('_',[string][char]34)+[char]0); $says.Wait() ",
+    r#"<&2 & ping -n 7 127.0.0.1 >nul""#
+);
 
 #[derive(Default)]
 struct Lines {
@@ -70,22 +106,29 @@ impl Chrome {
     pub(crate) fn start(mut command: Command) -> Result<(Arc<Self>, Child)> {
         let (chrome_reads, to_chrome) = std::io::pipe()?;
         let (from_chrome, chrome_writes) = std::io::pipe()?;
-        hand_over(&mut command, &chrome_reads, &chrome_writes)?;
-        let child = command.spawn()?;
-        drop((chrome_reads, chrome_writes)); // Otherwise nobody would learn that Chrome closed its own.
-        let chrome = Self::over_with(to_chrome, from_chrome, child.id());
+        // Ctrl+C in a terminal is for NB Code, which first looks at what is open.
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(unix)]
+        hand_over(&mut command, [&chrome_reads.as_fd(), &chrome_writes.as_fd(), &to_chrome.as_fd(), &from_chrome.as_fd()])?;
         #[cfg(windows)]
-        chrome.ends_with(&child);
+        hand_over(&mut command, &chrome_reads, &chrome_writes)?;
+        let mut child = command.spawn()?;
+        drop((chrome_reads, chrome_writes)); // Otherwise nobody would learn that Chrome closed its own.
+        let kept = keep(&child, &to_chrome, &from_chrome);
+        let (life, keeper) = kept.inspect_err(|_| _ = child.start_kill()).context("Chrome could not be tied to NB Code")?;
+        let chrome = Self::over_with(to_chrome, from_chrome, child.id(), Some(life));
+        chrome.ends_with(&child, keeper);
         Ok((chrome, child))
     }
 
-    /// Pipes block, so each has a thread. Both end with Chrome.
     #[cfg(test)]
     fn over(to: impl Write + Send + 'static, from: impl Read + Send + 'static) -> Arc<Self> {
-        Self::over_with(to, from, None)
+        Self::over_with(to, from, None, None)
     }
 
-    fn over_with(mut to: impl Write + Send + 'static, from: impl Read + Send + 'static, pid: Option<u32>) -> Arc<Self> {
+    /// Pipes block, so each has a thread. Both end with Chrome.
+    fn over_with(mut to: impl Write + Send + 'static, from: impl Read + Send + 'static, pid: Option<u32>, life: Option<Life>) -> Arc<Self> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let (to_chrome, mut commands) = mpsc::unbounded_channel::<String>();
         std::thread::spawn(move || {
@@ -116,6 +159,7 @@ impl Chrome {
             to_chrome: Mutex::new(Some(to_chrome)),
             lines,
             pid,
+            life: Arc::new(Mutex::new(life)),
             watch: crate::browser_guard::ChromeWatch::default(),
         })
     }
@@ -160,12 +204,34 @@ impl Chrome {
         if let Some(pid) = self.pid {
             kill_pid_now(pid);
         }
+        self.life.lock().expect("life lock").take();
     }
 
-    /// Another program that started at the same moment can hold Chrome's end as well, and then it never closes.
+    /// Lets the keeper go on once Chrome has ended. Of the programs that belong to Chrome, those that still write have a moment
+    /// for it, and those that hang are killed. It leaves when none is there, because the number can go to another program then.
+    #[cfg(unix)]
+    fn ends_with(&self, child: &Child, mut keeper: std::process::Child) {
+        let Some(pid) = child.id() else { return };
+        let life = Arc::downgrade(&self.life); // It also closes when nobody needs this Chrome any more.
+        std::thread::spawn(move || {
+            // SAFETY: `info` has the size that is expected. The exit stays there for whoever started Chrome.
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                while libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) != 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {}
+            }
+            if let Some(life) = life.upgrade() {
+                life.lock().expect("life lock").take();
+            }
+            let _ = keeper.wait();
+        });
+    }
+
+    /// The same. Another program that started at the same moment can also hold Chrome's end, and then it never closes.
     #[cfg(windows)]
-    fn ends_with(&self, child: &Child) {
-        use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    fn ends_with(&self, child: &Child, mut keeper: std::process::Child) {
+        use std::os::windows::io::BorrowedHandle;
         use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
         let Some(handle) = child.raw_handle() else { return };
         // SAFETY: the process is open for as long as `child` is.
@@ -175,6 +241,9 @@ impl Chrome {
             // SAFETY: this thread holds the process open.
             unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
             close(&lines);
+            // What belongs to it is killed with the keeper, and may still write.
+            std::thread::sleep(Duration::from_secs(5));
+            let _ = keeper.kill();
         });
     }
 
@@ -191,7 +260,7 @@ impl Chrome {
                 bail!("{why}");
             }
             lines.last += 1;
-            let id = lines.last;
+            let id = ASKED + lines.last;
             lines.asked.insert(id, Asked { answers, hears });
             id
         };
@@ -355,17 +424,17 @@ fn without_session(text: &str, session: &str) -> String {
     message.to_string()
 }
 
-/// Chrome reads commands from file 3 and writes to file 4.
+/// Chrome reads commands from file 3 and writes to file 4. It also gets the other ends of both, so they stay open for as long
+/// as it lives and it never sees that NB Code is gone.
 #[cfg(unix)]
-fn hand_over(command: &mut Command, reads: &PipeReader, writes: &PipeWriter) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let ends = [reads.as_raw_fd(), writes.as_raw_fd()];
+fn hand_over(command: &mut Command, ends: [&BorrowedFd; 4]) -> std::io::Result<()> {
+    let ends = ends.map(AsRawFd::as_raw_fd);
     command.arg("--remote-debugging-pipe");
-    // SAFETY: only calls that are allowed between `fork` and `exec`. The caller keeps both ends open until then.
+    // SAFETY: only calls that are allowed between `fork` and `exec`. The caller keeps all ends open until then.
     unsafe {
         command.pre_exec(move || {
-            // Each can have the number that the other one needs, so both make room first.
-            let ends = ends.map(|end| libc::fcntl(end, libc::F_DUPFD_CLOEXEC, 5));
+            // Each can have the number that another one needs, so all make room first.
+            let ends = ends.map(|end| libc::fcntl(end, libc::F_DUPFD_CLOEXEC, 7));
             for (end, number) in ends.into_iter().zip(3..) {
                 if end < 0 || libc::dup2(end, number) < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -377,10 +446,50 @@ fn hand_over(command: &mut Command, reads: &PipeReader, writes: &PipeWriter) -> 
     Ok(())
 }
 
+/// Starts what ends Chrome once `Life` closes.
+#[cfg(unix)]
+fn keep(chrome: &Child, to_chrome: &PipeWriter, from_chrome: &PipeReader) -> Result<(Life, std::process::Child)> {
+    let pid = chrome.id().context("it has ended")?;
+    let mut keeper = std::process::Command::new("/bin/sh");
+    keeper.args(["-c", KEEPER, &pid.to_string()]);
+    keeper.stdin(Stdio::piped()).stdout(to_chrome.try_clone()?).stderr(from_chrome.try_clone()?);
+    let mut keeper = keeper.process_group(0).spawn()?;
+    Ok((keeper.stdin.take().context("it has no input")?, keeper))
+}
+
+/// Starts what ends Chrome once `Life` closes, and gives Chrome the other ends of its own pipes, so it never sees them close.
+#[cfg(windows)]
+fn keep(chrome: &Child, to_chrome: &PipeWriter, from_chrome: &PipeReader) -> Result<(Life, std::process::Child)> {
+    use std::os::windows::io::RawHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess};
+    let give = |what: RawHandle, process: RawHandle| -> std::io::Result<()> {
+        let mut there = std::ptr::null_mut();
+        // SAFETY: the callers below keep both open.
+        match unsafe { DuplicateHandle(GetCurrentProcess(), what, process, &mut there, 0, 0, DUPLICATE_SAME_ACCESS) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    };
+    let (process, pid) = chrome.raw_handle().zip(chrome.id()).context("it has ended")?;
+    give(to_chrome.as_raw_handle(), process)?;
+    give(from_chrome.as_raw_handle(), process)?;
+    let job = JobHandle::create_kill_on_close().filter(|job| job.assign_pid(pid)).context("Windows made no job for it")?;
+    let mut keeper = std::process::Command::new("cmd.exe");
+    keeper.raw_arg(KEEPER).stdin(Stdio::piped()).stdout(to_chrome.try_clone()?).stderr(from_chrome.try_clone()?);
+    let mut keeper = keeper.creation_flags(CREATE_NO_WINDOW).spawn()?;
+    // From here on the job is only the keeper's, and ends with it.
+    if let Err(problem) = give(job.0, keeper.as_raw_handle()) {
+        let _ = keeper.kill();
+        return Err(problem.into());
+    }
+    job.assign_pid(keeper.id());
+    Ok((keeper.stdin.take().context("it has no input")?, keeper))
+}
+
 /// Chrome is told which of its handles they are.
 #[cfg(windows)]
 fn hand_over(command: &mut Command, reads: &PipeReader, writes: &PipeWriter) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
     let ends = [reads.as_raw_handle(), writes.as_raw_handle()];
     for end in ends {
@@ -396,9 +505,9 @@ fn hand_over(command: &mut Command, reads: &PipeReader, writes: &PipeWriter) -> 
 
 #[cfg(unix)]
 fn kill_pid_now(pid: u32) {
-    // SAFETY: `pid` is the Chrome child spawned by `Chrome::start`.
+    // SAFETY: `pid` is the Chrome child spawned by `Chrome::start`, which leads a group of its own.
     unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
     }
 }
 
@@ -516,13 +625,103 @@ mod tests {
         to_page.send(Message(json!({ "method": "Page.enable" }))).unwrap();
         assert_eq!(heard.recv().await.unwrap(), r#"{"method":"Page.enable"}"#);
         drop((to_page, chrome));
-        assert!(timeout(Duration::from_secs(5), child.wait()).await.expect("it ends with NB Code").unwrap().success());
+        // This one does not quit when it is asked to.
+        timeout(Duration::from_secs(20), child.wait()).await.expect("it ends with NB Code").unwrap();
 
         let (chrome, mut child) = echo();
         let mut heard = open(&chrome, "one");
         child.kill().await.unwrap();
         assert!(timeout(Duration::from_secs(5), heard.recv()).await.expect("NB Code learns that it ended").is_none());
         assert_eq!(chrome.targets().await.unwrap_err().to_string(), GONE);
+    }
+
+    /// Chrome sends what waits for a yes when its pipes close, as this one writes a file. When it is asked to quit, it still
+    /// says a lot and then writes another, as Chrome does with the newest cookies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn it_is_ended_before_it_sees_that_nb_code_is_gone() {
+        let folder = std::env::temp_dir().join(format!("nb-kept-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        for at in 0..20 {
+            let mut command = Command::new("/bin/bash");
+            let says = r#"while IFS= read -r -d '' said <&3; do
+                case $said in *Browser.close*) head -c 300000 /dev/zero >&4; echo kept > "$0-kept"; exit;; esac
+                printf '%s\0' "$said" >&4
+            done; echo sent > "$0-sent""#;
+            command.args(["-c", says]).arg(folder.join(at.to_string())).kill_on_drop(true);
+            let (chrome, mut child) = Chrome::start(command).unwrap();
+            let mut heard = open(&chrome, "one");
+            let to_page = ToPage { chrome: chrome.clone(), session: "one".into() };
+            to_page.send(Message(json!({ "method": "Page.enable" }))).unwrap();
+            heard.recv().await.unwrap();
+            if at % 2 == 0 {
+                drop((to_page, chrome))
+            } else {
+                chrome.end_for_safety("the watcher stopped")
+            }
+            timeout(Duration::from_secs(5), child.wait()).await.expect("it ends with NB Code").unwrap();
+        }
+        let wrote = |what: &str| (0..20).filter(|at| folder.join(format!("{at}-{what}")).exists()).collect::<Vec<_>>();
+        assert_eq!(wrote("sent"), [0; 0]);
+        assert_eq!(wrote("kept"), (0..20).step_by(2).collect::<Vec<_>>(), "all but those that were ended for safety");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// One that does not answer is killed, and that ends only its main program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_belongs_to_a_chrome_that_was_killed_does_not_stay() {
+        let wrote = std::env::temp_dir().join(format!("nb-wrote-{}", uuid::Uuid::new_v4()));
+        let mut command = Command::new("/bin/bash");
+        command.args(["-c", r#"trap '' TERM; (sleep 1; echo kept > "$0") & sleep 60 & echo $! >&4; printf '\0' >&4; wait"#]).arg(&wrote);
+        let (chrome_reads, to_chrome) = std::io::pipe().unwrap();
+        let (mut from_chrome, chrome_writes) = std::io::pipe().unwrap();
+        command.process_group(0);
+        hand_over(&mut command, [&chrome_reads.as_fd(), &chrome_writes.as_fd(), &to_chrome.as_fd(), &from_chrome.as_fd()]).unwrap();
+        let mut child = command.spawn().unwrap();
+        drop((chrome_reads, chrome_writes));
+        let (life, keeper) = keep(&child, &to_chrome, &from_chrome).unwrap();
+        let (mut hangs, mut one) = (String::new(), [0]);
+        while from_chrome.read_exact(&mut one).is_ok() && one[0] != 0 {
+            hangs.push(one[0] as char);
+        }
+        let hangs: libc::pid_t = hangs.trim().parse().unwrap();
+        let chrome = Chrome::over_with(to_chrome, from_chrome, child.id(), Some(life));
+        chrome.ends_with(&child, keeper);
+        child.kill().await.unwrap();
+        // SAFETY: signal 0 only asks whether the program is there.
+        let is_there = || unsafe { libc::kill(hangs, 0) } == 0;
+        // On a busy computer the shell that ends them comes late.
+        for _ in 0..800 {
+            if !is_there() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!is_there(), "it stays for as long as it likes");
+        assert_eq!(std::fs::read_to_string(&wrote).unwrap(), "kept\n", "what still writes has the time for it");
+        std::fs::remove_file(wrote).unwrap();
+    }
+
+    /// Its number can belong to another program by the time NB Code ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_waits_to_kill_a_chrome_that_has_ended() {
+        let (_chrome, mut child) = echo();
+        let ends = format!("n=$((n+1)); done {}", child.id().unwrap());
+        let waits = || {
+            let all = std::process::Command::new("ps").args(["-axww", "-o", "command="]).output().unwrap().stdout;
+            String::from_utf8_lossy(&all).lines().any(|line| line.trim_end().ends_with(&ends))
+        };
+        assert!(waits());
+        child.kill().await.unwrap();
+        for _ in 0..100 {
+            if !waits() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("it still waits");
     }
 
     /// Windows gives every program that starts at the same moment what is meant for Chrome.
@@ -556,7 +755,7 @@ mod tests {
             assert_eq!(heard.recv().await.unwrap(), r#"{"method":"Page.enable"}"#);
             if at % 2 == 0 {
                 drop((to_page, chrome));
-                ended.push(timeout(Duration::from_secs(10), child.wait()).await.is_ok());
+                ended.push(timeout(Duration::from_secs(20), child.wait()).await.is_ok());
             } else {
                 child.kill().await.unwrap();
                 ended.push(timeout(Duration::from_secs(10), heard.recv()).await.is_ok_and(|said| said.is_none()));
@@ -589,6 +788,28 @@ mod tests {
         assert!(one.recv().await.is_none(), "it is closed, with the frame in it");
         says(r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s2"}}"#);
         assert!(two.recv().await.is_none(), "its page is gone");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_to_a_worker_that_is_gone_fails_nothing_else() {
+        let (chrome_reads, to_chrome) = std::io::pipe().unwrap();
+        let (from_chrome, mut chrome_writes) = std::io::pipe().unwrap();
+        let chrome = Chrome::over(to_chrome, from_chrome);
+        let asking = tokio::spawn({
+            let chrome = chrome.clone();
+            async move { chrome.targets().await }
+        });
+        let asked = BufReader::new(chrome_reads).split(0).next().unwrap().unwrap();
+        let asked: Value = serde_json::from_slice(&asked).unwrap();
+        for id in 1..50 {
+            hear(
+                &chrome.lines,
+                &json!({ "id": id, "error": { "code": -32001, "message": "Session with given id not found." } }).to_string(),
+            );
+        }
+        let answer = json!({ "id": asked["id"], "result": { "targetInfos": [{ "type": "page" }] } });
+        chrome_writes.write_all(format!("{answer}\0").as_bytes()).unwrap();
+        assert_eq!(asking.await.unwrap().unwrap().len(), 1);
     }
 
     #[tokio::test]

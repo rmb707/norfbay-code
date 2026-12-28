@@ -665,7 +665,7 @@ mod tests {
         let hooks = [".husky/pre-commit", ".husky/_/h", ".husky/_/pre-commit"].map(|hook| root.canonicalize().unwrap().join(hook));
         let read = || of_git(&root, &["filter.own.clean = python3 tools/clean.py %f"], &hooks, None);
         let OfGit { shown, digest: first, .. } = read();
-        assert!(shown.iter().any(|part| part.starts_with(".husky/pre-commit, 2 lines:\nnpx lint-staged")), "{shown:?}");
+        assert!(shown.iter().any(|part| part.replace('\\', "/").starts_with(".husky/pre-commit, 2 lines:\nnpx lint-staged")), "{shown:?}");
         for (file, counts) in [
             (".husky/_/h", true),
             (".husky/pre-commit", true),

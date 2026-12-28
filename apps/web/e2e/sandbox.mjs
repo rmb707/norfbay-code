@@ -5,7 +5,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { startMockModel } from "./mock-model.mjs";
@@ -30,13 +30,22 @@ export const keyedWith = (key, address) => {
   return `${address}${address.includes("?") ? "&" : "?"}k=${tag}`;
 };
 /** The newest build, so that nobody tries a change on the one from before it. */
-export const daemon = () => process.env.NBD ?? ["release", "debug"].map((kind) => join(REPO, "target", kind, "nbd")).filter(existsSync).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+export function daemon() {
+  const program = process.env.NBD ?? ["release", "debug"].map((kind) => join(REPO, "target", kind, "nbd")).filter(existsSync).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  // NB Code looks for a program of this name to serve its tools, and its agents have none when there is none.
+  if (program && !["nbd", "nbd.exe"].includes(basename(program))) throw new Error(`${program} has to be called nbd: put each build into a folder of its own`);
+  return program;
+}
 
 /** Starts a sandbox. `projects`, `threads` and `messages` size the made-up data; `onboarded: false` keeps the first-run screens, `router` is the address of the owner's own model router, or true for the scripted model, and `env`, or what it returns for the port, adds to what the daemon inherits. */
-export async function startSandbox({ port = 7401, projects = 6, threads = 5, messages = 24, onboarded = true, router = false, env = {} } = {}) {
+export async function startSandbox({ port = 7401, projects = 6, threads = 5, messages = 24, onboarded = true, router = false, apart = false, env = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), "nb-e2e-"));
   const home = join(root, "home");
+  // On a person's computer NB Code's folder lies in theirs. `apart` keeps the two apart: on a Mac what runs a stranger's
+  // files can't read NB Code's, so Git would fail on a .gitconfig in there.
+  const person = apart ? join(root, "person") : home;
   mkdirSync(home);
+  if (apart) mkdirSync(person);
   const base = `http://127.0.0.1:${port}`;
   // The checks would talk to a server that an earlier run left behind.
   if (await fetch(base).then(() => true, () => false)) throw new Error(`port ${port} is in use`);
@@ -47,7 +56,7 @@ export async function startSandbox({ port = 7401, projects = 6, threads = 5, mes
     cwd: root,
     stdio: ["ignore", log, log],
     // Nor may it find the folders of the agents that belong to the person who runs the checks.
-    env: { ...process.env, CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined, GIT_CONFIG_GLOBAL: undefined, ...(typeof env === "function" ? env(port) : env), HOME: home, NB_CODE_HOME: home, NB_CODE_BIND: `127.0.0.1:${port}`, NB_CODE_INTERNAL_URL: base, NB_CODE_THREAD_ID: "thread-elsewhere", NB_CODE_LANE_ID: "lane-elsewhere", NB_CODE_ROLE: "staging", NB_CODE_AGENT_REGISTRY: `http://127.0.0.1:${port + 1}/agents.json`, NB_CODE_WEB_DIST: join(REPO, "apps/web/dist"), ...(router ? { NB_FLEET_HARNESS_URL: router === true ? `http://127.0.0.1:${port + 1}` : router } : {}) },
+    env: { ...process.env, CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined, GIT_CONFIG_GLOBAL: undefined, ...(typeof env === "function" ? env(port) : env), HOME: person, NB_CODE_HOME: home, NB_CODE_BIND: `127.0.0.1:${port}`, NB_CODE_INTERNAL_URL: base, NB_CODE_THREAD_ID: "thread-elsewhere", NB_CODE_LANE_ID: "lane-elsewhere", NB_CODE_ROLE: "staging", NB_CODE_AGENT_REGISTRY: `http://127.0.0.1:${port + 1}/agents.json`, NB_CODE_WEB_DIST: join(REPO, "apps/web/dist"), ...(router ? { NB_FLEET_HARNESS_URL: router === true ? `http://127.0.0.1:${port + 1}` : router } : {}) },
   });
   let child = start();
   const ready = async () => {
@@ -88,7 +97,7 @@ export async function startSandbox({ port = 7401, projects = 6, threads = 5, mes
     }
     model.close();
     if (process.env.E2E_LOGS && existsSync(root)) copyFileSync(join(root, "nbd.log"), join(process.env.E2E_LOGS, `nbd-${port}.log`));
-    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 500 });
   };
   try {
     await ready();
@@ -115,7 +124,7 @@ export async function startSandbox({ port = 7401, projects = 6, threads = 5, mes
       // What the daemon didn't write itself becomes searchable when it starts.
       await restart("SIGTERM");
     }
-    return { base, home, root, port, api, model, projects: made, get key() { return key(); }, get wayIn() { return wayInOf(key()); }, keyed: (address) => keyedWith(key(), address), get pid() { return child.pid; }, restart, close };
+    return { base, home, person, root, port, api, model, projects: made, get key() { return key(); }, get wayIn() { return wayInOf(key()); }, keyed: (address) => keyedWith(key(), address), get pid() { return child.pid; }, restart, close };
   } catch (error) {
     unregisterKey(base);
     unregisterKey(localhostBase);

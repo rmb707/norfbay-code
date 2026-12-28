@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_running;
 mod background;
+mod drag_out;
 #[cfg(not(target_os = "macos"))]
 mod first_page;
 mod menu_bar;
 mod notifications;
+#[cfg(any(target_os = "macos", test))]
+mod picture;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -649,6 +653,9 @@ fn set_native_zoom(app: tauri::AppHandle, state: tauri::State<'_, ZoomState>, fa
 
 /// `scale` is how many screen pixels one point of the window has.
 fn dispatch_native_drag_drop<F: FnOnce(&str)>(ev: &tauri::DragDropEvent, scale: f64, eval_js: F) {
+    if drag_out::is_active() {
+        return;
+    }
     let point = |at: &tauri::PhysicalPosition<f64>| format!("x: {:.1}, y: {:.1}", at.x / scale, at.y / scale);
     match ev {
         tauri::DragDropEvent::Enter { paths, .. } => {
@@ -962,6 +969,7 @@ fn main() {
         let mut guard = initial_guard;
         loop {
             std::thread::sleep(Duration::from_secs(6));
+            app_running::heartbeat();
             if let Ok(mut ka) = ka_loop.lock() {
                 ka.sync(read_keep_awake_setting());
             }
@@ -973,13 +981,17 @@ fn main() {
     let zoom_for_load = zoom_state.clone();
 
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|page| picture::on_page_ended(page.label()));
     // Closing the window leaves the app in the tray, so starting it again has to bring that one back.
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| background::open(app, None)));
     builder
         .manage(ZoomState(zoom_state.clone()))
-        .invoke_handler(tauri::generate_handler![set_native_zoom, open_thread_window, show_in_main_window])
+        .invoke_handler(tauri::generate_handler![set_native_zoom, open_thread_window, show_in_main_window, drag_out::start_file_drag])
         .setup(move |app| {
+            // Start the running note only once this copy is known to stay (after single-instance checks).
+            app_running::start(nb_home());
             let check_updates = MenuItemBuilder::with_id("check_updates", "Check for Updates…")
                 .build(app)?;
             let whats_new = MenuItemBuilder::with_id("whats_new", "What's New in NB Code…")
@@ -1050,6 +1062,8 @@ fn main() {
             let initial = *zoom_state.lock().unwrap();
             let _ = open_window(app, "main", &[])?.set_zoom(initial);
             background::start(app.handle());
+            #[cfg(target_os = "macos")]
+            picture::start(app.handle());
             Ok(())
         })
         .on_window_event(|win, event| {
@@ -1079,6 +1093,8 @@ fn main() {
             }
         })
         .on_page_load(move |win, payload| {
+            #[cfg(target_os = "macos")]
+            picture::on_page_load(win.label(), payload.event());
             if win.label() == "main" {
                 background::PAGE_IS_THERE.store(payload.event() == tauri::webview::PageLoadEvent::Finished, Ordering::Relaxed);
             }
@@ -1133,8 +1149,13 @@ fn main() {
                 menu_bar::chosen(app, item);
             }
         })
-        .run(context())
-        .expect("error running NB Code desktop app");
+        .build(context())
+        .expect("error building NB Code desktop app")
+        .run(|_app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                app_running::asked_to_end();
+            }
+        });
 }
 
 fn clipboard_text() -> Option<String> {
@@ -1251,13 +1272,29 @@ mod tests {
             get_ipc_response(window, request).is_ok()
         };
         for window in [&main, &thread] {
-            for command in ["set_native_zoom", "open_thread_window", "show_in_main_window"] {
+            for command in ["set_native_zoom", "open_thread_window", "show_in_main_window", "start_file_drag"] {
                 assert!(ask(window, command, "http://127.0.0.1:7337/?thread=t1"));
                 assert!(!ask(window, command, "http://127.0.0.1:8080/"));
                 assert!(!ask(window, command, "https://evil.example/"));
             }
             assert!(!ask(window, "plugin:window|close", "http://127.0.0.1:7337/"));
         }
+    }
+
+    #[test]
+    fn outbound_drag_suppresses_inbound_drop_events() {
+        let mut called = false;
+        let ev = tauri::DragDropEvent::Enter {
+            paths: vec![PathBuf::from("/tmp/example.mp4")],
+            position: tauri::PhysicalPosition::new(10.0, 20.0),
+        };
+        drag_out::set_active_for_test(true);
+        dispatch_native_drag_drop(&ev, 2.0, |_| called = true);
+        drag_out::set_active_for_test(false);
+        assert!(!called, "inbound drag events must be suppressed during outbound drag");
+
+        dispatch_native_drag_drop(&ev, 2.0, |_| called = true);
+        assert!(called, "inbound drag events resume once outbound drag ends");
     }
 
     #[test]

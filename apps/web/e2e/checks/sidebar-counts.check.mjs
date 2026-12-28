@@ -27,12 +27,24 @@ export default async function ({ sandbox, chrome, check }) {
   await other.goto("/");
   await other.send("Page.bringToFront");
   check("a covered window says that it can't be seen", await page.until("document.hidden && told.at(-1) === true", 5_000), await page.ev("told"));
-  writeFileSync(join(dir, "from-outside.txt"), "one\ntwo\n");
-  // Right after the list was loaded anyway, so that the next time by the clock is far off.
-  await sleep(16_000);
   const loads = await page.ev("looks.length");
-  await page.until(`looks.length > ${loads}`, 65_000);
-  await sleep(17_000);
+  writeFileSync(join(dir, "from-outside.txt"), "one\ntwo\n");
+  // Another window may have asked a moment before this one comes back, so that the last count is fresh and yet out of date.
+  const counted = async (lines) => {
+    for (let i = 0; i < 60; i++, await sleep(500)) {
+      const { nodes } = await sandbox.api("GET", "/api/workspace/tree");
+      if (nodes.flatMap((node) => node.threads).find((node) => node.thread.id === thread.id).lines_added === lines) return true;
+    }
+  };
+  check("what is changed outside is counted while someone else looks", await counted(4));
+  // The new window has the other folder counted once more, which can still be ahead. That one may wait longer than this one,
+  // so its last count has to be a while ago.
+  for (let i = 0; i < 2; i++) {
+    await sleep(16_000);
+    await sandbox.api("GET", "/api/workspace/tree");
+  }
+  await sleep(2_500);
+  check("a covered window doesn't ask", (await page.ev("looks.length")) === loads);
   appendFileSync(join(dir, "from-outside.txt"), "three\n");
   writeFileSync(join(elsewhere.dir, "from-outside.txt"), "one\ntwo\n");
   const before = await page.ev("looks.length");

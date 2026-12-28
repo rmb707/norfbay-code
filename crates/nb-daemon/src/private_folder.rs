@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
@@ -42,13 +42,22 @@ fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 /// The number of the account that runs this. Its name isn't always the one in the environment.
-fn user() -> Result<String> {
+pub fn user() -> Result<String> {
+    // SAFETY: always succeeds, and needn't be closed.
+    unsafe { user_of(GetCurrentProcess()) }
+}
+
+/// The number of the account that a program runs in.
+///
+/// # Safety
+/// `program` has to be open.
+pub unsafe fn user_of(program: HANDLE) -> Result<String> {
     let mut answer = [0u64; 32];
     let mut text = std::ptr::null_mut();
     // SAFETY: Windows writes at most the size of `answer`: a `TOKEN_USER`, and behind it the number that it leads to.
     unsafe {
         let mut token = std::ptr::null_mut();
-        ensure!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0, std::io::Error::last_os_error());
+        ensure!(OpenProcessToken(program, TOKEN_QUERY, &mut token) != 0, std::io::Error::last_os_error());
         let told = GetTokenInformation(token, TokenUser, answer.as_mut_ptr().cast(), size_of_val(&answer) as u32, &mut 0);
         CloseHandle(token);
         let sid = (*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid;

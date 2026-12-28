@@ -178,3 +178,10 @@ public func free(_ bytes: Bytes, _ size: Int) {
 public func bringForward(_ pid: Int32) -> Bool {
     NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows]) ?? false
 }
+
+/// 1 for a program that can show windows, 0 for one that only works in the background, and -1 for one that the Mac has not
+/// heard from.
+@_cdecl("nb_shows_windows")
+public func showsWindows(_ pid: Int32) -> Int32 {
+    NSRunningApplication(processIdentifier: pid).map { $0.activationPolicy == .prohibited ? 0 : 1 } ?? -1
+}

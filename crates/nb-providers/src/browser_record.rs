@@ -7,6 +7,7 @@ use crate::browser_desk::{Desk, OpenPage};
 use crate::browser_live::PAGE_JS;
 use crate::browser_look::PageLook;
 use crate::browser_pipe::Place;
+use crate::browser_places::without_password;
 use crate::browser_save::keep;
 use crate::browser_steps::{Act, Seen, Steps};
 use crate::browser_studio::Studio;
@@ -288,10 +289,10 @@ async fn see(
             if hidden == DateTime::<Utc>::MAX_UTC {
                 *file_until = Utc::now() + LAST_PICTURE;
             }
-            steps.arrived(at, &format!("{}{}", part("url"), part("urlFragment")));
+            steps.arrived(at, &without_password(&format!("{}{}", part("url"), part("urlFragment"))));
         }
         Some("Page.navigatedWithinDocument") if params["frameId"] == main_frame && Utc::now() > hidden => {
-            steps.arrived(at, params["url"].as_str().unwrap_or_default())
+            steps.arrived(at, &without_password(params["url"].as_str().unwrap_or_default()))
         }
         Some("Page.javascriptDialogOpening") if params["type"] != "beforeunload" => {
             let question = params["message"].as_str().unwrap_or_default().to_string();

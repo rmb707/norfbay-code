@@ -96,7 +96,7 @@ export function Ask({ need, onSettled }: { need: Need; onSettled: () => void }) 
           </div>
         </div>
       ))}
-      {question && <Questions key={question.key} questions={question.questions} onAnswer={(answer) => void onAnswer(tn.thread.id, question.requestId, answer)} />}
+      {question && <Questions key={question.key} questions={question.questions} onAnswer={(answer) => void onAnswer(tn.thread.id, question, answer)} />}
       {failed && (
         <div className="space-y-1">
           {tn.live_detail && <p className="line-clamp-3 text-[11.5px] text-[var(--danger)] [overflow-wrap:anywhere]">{tn.live_detail}</p>}

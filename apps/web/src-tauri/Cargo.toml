@@ -2,7 +2,7 @@
 
 [package]
 name = "nb-code-desktop"
-version = "0.15.6"
+version = "0.16.4"
 edition = "2024"
 
 [build-dependencies]
@@ -13,11 +13,12 @@ tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# The system's own notifications. Tauri uses the same crates for its windows.
+# The system's own notifications and outbound file drag. Tauri uses the same crates for its windows.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSError", "NSSet", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "alloc", "bitflags", "objc2-core-foundation", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSError", "NSGeometry", "NSObject", "NSSet", "NSString", "NSURL"] }
 objc2-user-notifications = { version = "0.3", features = ["block2"] }
 
 # macOS brings an app that already runs to the front by itself.
@@ -29,7 +30,7 @@ tauri-plugin-single-instance = "2"
 gtk = "0.19"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Power", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

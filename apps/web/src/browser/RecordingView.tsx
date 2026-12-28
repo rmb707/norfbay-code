@@ -1,17 +1,20 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Download } from "lucide-react";
 import { CopyButton } from "../components/CopyButton";
 import { fenced } from "../composer/message";
 import { addToDraft } from "../composer/useDraft";
 import { SaveLink } from "../files/FileItems";
-import { fileUrl } from "./attachFile";
 import { clock } from "./RecordingBar";
 import { PRIMARY, ResultView } from "./ResultView";
+import { ReplaySteps } from "./replay/ReplaySteps";
+import { ReplayTimeline } from "./replay/ReplayTimeline";
+import { ReplayVideo } from "./replay/ReplayVideo";
+import { useReplay, type ReplayStep } from "./replay/useReplay";
 
 export interface Recording {
   title: string;
   seconds: number;
-  steps: Array<{ at: number; text: string }>;
+  steps: ReplayStep[];
   playwright: string;
   video: string | null;
   video_problem: string | null;
@@ -20,7 +23,7 @@ export interface Recording {
 /** What someone did on a page: to watch, to read, or to keep as a test. */
 export function RecordingView({ recording: { title, seconds, steps, playwright, video, video_problem }, draft, onAdded, onClose }: { recording: Recording; draft: string; onAdded: () => void; onClose: () => void }) {
   const [shown, setShown] = useState<"steps" | "test">("steps");
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const replay = useReplay({ steps, seconds, video });
   const list = steps.map((step, at) => `${at + 1}. ${step.text}`).join("\n");
   const add = () => {
     addToDraft(draft, { text: shown === "steps" ? `What I did on the page, with the names it uses:\n\n${list}` : `What I did on the page, as a Playwright test:\n\n${fenced(playwright, "ts")}` });
@@ -47,14 +50,9 @@ export function RecordingView({ recording: { title, seconds, steps, playwright, 
         </>
       }
     >
-      <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-2">
-        {video ? (
-          <video ref={videoRef} src={fileUrl(video)} controls playsInline preload="auto" aria-label="Video of the recording" className="max-h-[55%] w-full shrink-0 rounded-lg bg-black object-contain" />
-        ) : (
-          <p role="status" className="rounded-lg bg-[var(--warning)]/10 px-3 py-2 text-[12px]">
-            There is no video of this: {video_problem}. The steps are complete.
-          </p>
-        )}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pb-2">
+        <ReplayVideo replay={replay} video={video} problem={video_problem} />
+        <ReplayTimeline replay={replay} listed={shown === "steps"} />
         <div role="group" aria-label="Show it as" className="nb-segmented-glass flex w-fit shrink-0 gap-0.5 rounded-[9px] p-0.5">
           {(
             [
@@ -74,26 +72,9 @@ export function RecordingView({ recording: { title, seconds, steps, playwright, 
           ))}
         </div>
         {shown === "steps" ? (
-          <ol aria-label="Steps" className="min-h-0 flex-1 overflow-y-auto">
-            {steps.map((step, at) => (
-              <li key={at}>
-                <button
-                  type="button"
-                  disabled={!video}
-                  title={video ? "Show this in the video" : undefined}
-                  onClick={() => {
-                    if (videoRef.current) videoRef.current.currentTime = step.at;
-                  }}
-                  className="flex w-full items-baseline gap-2.5 rounded-lg px-2 py-1 text-left enabled:hover:bg-[var(--surface-hover)] touch:min-h-11 touch:items-center"
-                >
-                  <span className="w-8 shrink-0 text-right text-[11px] tabular-nums text-[var(--fg-subtle)]">{clock(step.at)}</span>
-                  <span className="min-w-0 [overflow-wrap:anywhere]">{step.text}</span>
-                </button>
-              </li>
-            ))}
-          </ol>
+          <ReplaySteps steps={steps} step={replay.step} goToStep={replay.goToStep} />
         ) : (
-          <pre tabIndex={0} aria-label="Playwright test" className="min-h-0 flex-1 overflow-auto rounded-lg bg-[var(--code-bg)] p-2.5 font-mono text-[11px] leading-relaxed">
+          <pre tabIndex={0} aria-label="Playwright test" className="min-h-28 flex-1 overflow-auto rounded-lg bg-[var(--code-bg)] p-2.5 font-mono text-[11px] leading-relaxed">
             {playwright}
           </pre>
         )}

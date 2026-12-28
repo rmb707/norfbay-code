@@ -1,6 +1,7 @@
 import { Check, Copy, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type AnchorHTMLAttributes, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
 import { errorText } from "../api";
+import { inMobileApp } from "../notices/device";
 import type { NBRouterBalance, NBRouterStatus, NBRouterUsageReceipt, NBRouterWalletBridge } from "../web/contracts";
 import { Modal } from "./Modal";
 import { Segmented, SettingsGroup, SettingsRow } from "./SettingsRows";
@@ -291,9 +292,11 @@ function SetUp({ bridge, routerUrl, onImported }: { bridge: NBRouterWalletBridge
     <>
       <div className="space-y-3">
         <p className="text-[12.5px] leading-relaxed text-[var(--fg-muted)]">
-          An account has no name, email or password. Add credit on the router's own page, make a key there and paste it below. A key can only spend your credit.
+          {inMobileApp()
+            ? "Paste the key of your router account below. It has no name, email or password."
+            : "An account has no name, email or password. Add credit on the router's own page, make a key there and paste it below. A key can only spend your credit."}
         </p>
-        <ActionLink tone="primary" data-get-credit="true" href={`${routerUrl}/account`}>Get credit</ActionLink>
+        {!inMobileApp() && <ActionLink tone="primary" data-get-credit="true" href={`${routerUrl}/account`}>Get credit</ActionLink>}
       </div>
       <SettingsGroup title="Have a key?">
         <form
@@ -389,35 +392,38 @@ function AccountTab({ bridge, status, onChanged }: { bridge: NBRouterWalletBridg
           )}
         </SettingsRow>
         <SettingsRow label="Keys and payments" hint="Make or remove keys, and close your account, on the router's own page.">
-          <ActionLink data-account-page="true" href={`${status.routerUrl}/account`}>Manage</ActionLink>
+          {!inMobileApp() && <ActionLink data-account-page="true" href={`${status.routerUrl}/account`}>Manage</ActionLink>}
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup title="Add money" hint={refills.length ? "Stripe checkout opens in a new tab, and your balance updates when you come back. Stripe sees your email, payment details and a random reference." : undefined}>
-        <div className="px-3.5 py-3">
-          {refills.length ? (
-            <div className="flex flex-wrap gap-2 tabular-nums">
-              {refills.map(({ amount, url }) => (
-                <ActionLink key={amount} href={url}>${amount}</ActionLink>
-              ))}
-            </div>
-          ) : (
-            <p className="text-[12px] text-[var(--fg-subtle)]">{balance ? "This router doesn't take cards yet. Add money with a voucher code." : "Refresh your balance to add money by card."}</p>
-          )}
-        </div>
-        <form
-          className="flex flex-wrap items-end gap-2 px-3.5 py-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void redeem();
-          }}
-        >
-          <TextField label="Voucher code" mono value={code} placeholder="nbv_…" onChange={(event) => setCode(event.target.value)} />
-          <ActionButton type="submit" busy={busy === "redeem"} disabled={!code.trim() || !!busy}>
-            Redeem
-          </ActionButton>
-        </form>
-      </SettingsGroup>
+      {/* The app stores don't let an app sell credit, or take a code for it, so the apps show neither. */}
+      {!inMobileApp() && (
+        <SettingsGroup title="Add money" hint={refills.length ? "Stripe checkout opens in a new tab, and your balance updates when you come back. Stripe sees your email, payment details and a random reference." : undefined}>
+          <div className="px-3.5 py-3">
+            {refills.length ? (
+              <div className="flex flex-wrap gap-2 tabular-nums">
+                {refills.map(({ amount, url }) => (
+                  <ActionLink key={amount} href={url}>${amount}</ActionLink>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[12px] text-[var(--fg-subtle)]">{balance ? "This router doesn't take cards yet. Add money with a voucher code." : "Refresh your balance to add money by card."}</p>
+            )}
+          </div>
+          <form
+            className="flex flex-wrap items-end gap-2 px-3.5 py-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void redeem();
+            }}
+          >
+            <TextField label="Voucher code" mono value={code} placeholder="nbv_…" onChange={(event) => setCode(event.target.value)} />
+            <ActionButton type="submit" busy={busy === "redeem"} disabled={!code.trim() || !!busy}>
+              Redeem
+            </ActionButton>
+          </form>
+        </SettingsGroup>
+      )}
       {notice}
 
       <SettingsGroup>

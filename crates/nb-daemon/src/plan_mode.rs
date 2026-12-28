@@ -223,6 +223,15 @@ async fn approve_plan_api(
 ) -> ApiResult {
     only_a_person(by)?;
     let mut plan = load_thread_plan(&state, &thread_id, &plan_id)?;
+    // A screen that fell asleep before someone else said yes still offers it.
+    if matches!(plan.state, PlanState::Executing | PlanState::Completed) {
+        return Err(api_err(StatusCode::CONFLICT, "This plan was already approved."));
+    }
+    // And a yes given without a network arrives late, when the plan may have been written anew.
+    let latest = state.store.latest_plan_for_thread(&thread_id).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if latest.is_some_and(|latest| latest.id != plan.id) {
+        return Err(api_err(StatusCode::CONFLICT, "There is a newer plan. Look at that one."));
+    }
     let before = plan.clone();
     edit(&mut plan, req.edits);
     if !plan.steps.iter().any(|s| s.checked) {
@@ -272,13 +281,24 @@ async fn go_on(state: &Arc<AppState>, before: ThreadPlan, mut plan: ThreadPlan, 
         state.emit_ws_event(&thread.id, &thread.project_id, json!({ "type": "thread_updated" }));
         set.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
     };
-    save(state, &mut plan)?;
+    // Of two devices that say yes at the same moment one goes on, and only that one may put things back.
+    let change = |plan: &mut ThreadPlan, seen: &ThreadPlan| {
+        plan.updated_at = Utc::now();
+        let changed = state.store.update_plan_seen(plan, seen).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if changed {
+            emit_plan_updated(state, plan);
+        }
+        Ok::<bool, (StatusCode, Json<Value>)>(changed)
+    };
+    if !change(&mut plan, &before)? {
+        return Err(api_err(StatusCode::CONFLICT, "This plan was answered or changed a moment ago. Look at it again."));
+    }
     set_mode(mode, "")?;
     let request = MasterMessageReq { content: prompt, ..Default::default() };
     person_goes_on(state, &thread.id);
     if let Err(refused) = spawn_thread_turn(state.clone(), thread.id.clone(), request, None).await {
         let mut before = before;
-        save(state, &mut before)?;
+        change(&mut before, &plan)?;
         set_mode(thread.mode, &thread.agent_mode)?;
         return Err(refused);
     }
@@ -960,6 +980,22 @@ Move the route cleanly without breaking inbound links.
         record_plan(&state, &thread, "msg_2", plan, true);
         let saved = state.store.latest_plan_for_thread(&thread.id).unwrap().unwrap();
         assert_eq!((saved.steps.len(), saved.open_questions.len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_late_yes_never_starts_a_plan_that_was_written_anew() {
+        let (state, _, thread) = make_test_state();
+        record_plan(&state, &thread, "msg_1", "# Move the data\n1. Edit `src/db.rs`", false);
+        let old = state.store.latest_plan_for_thread(&thread.id).unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        record_plan(&state, &thread, "msg_2", "# Copy the data\n1. Edit `src/copy.rs`", false);
+        assert_ne!(state.store.latest_plan_for_thread(&thread.id).unwrap().unwrap().id, old.id);
+        let path = Path((thread.id.clone(), old.id.clone()));
+        let refused = approve_plan_api(State(state.clone()), path, ByAgent(false), Json(ApprovePlanReq::default())).await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        assert!(refused.1["error"].as_str().unwrap().contains("newer plan"), "{:?}", refused.1);
+        assert_eq!(state.store.get_plan(&old.id).unwrap().unwrap().state, old.state);
+        assert!(!state.is_busy(&thread.id));
     }
 
     #[tokio::test]

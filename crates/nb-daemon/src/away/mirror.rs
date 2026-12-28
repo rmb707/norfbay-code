@@ -1112,7 +1112,7 @@ fn text(bytes: Vec<u8>) -> String {
 
 async fn run(command: &mut tokio::process::Command, what: &str) -> Result<Vec<u8>> {
     command.stderr(Stdio::piped());
-    let done = nb_core::running::start(command)?.output(None, SEND_LIMIT).await?;
+    let done = nb_core::running::finish(command, None, SEND_LIMIT).await?;
     if !done.status.success() {
         bail!("git {what} failed: {}", nb_core::redact_text(String::from_utf8_lossy(&done.stderr).trim()));
     }

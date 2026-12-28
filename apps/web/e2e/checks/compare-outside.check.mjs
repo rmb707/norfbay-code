@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { poll } from "../helpers.mjs";
 import { putGitHub } from "../stand-in-gh.mjs";
 
-export const options = { projects: 1, threads: 2, messages: 0 };
+export const options = { projects: 1, threads: 2, messages: 0, apart: true };
 
 export default async function ({ sandbox, chrome, check }) {
   const { api, base } = sandbox;

@@ -2,7 +2,10 @@ import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, t
 import { errorText } from "../api";
 import { ControlPill, type PageControl } from "../browser/ControlPill";
 import type { RecordingNow } from "../browser/RecordingBar";
+import { see, seenOf } from "../browser/pageMemory";
+import type { PageSpot } from "../browser/PageContextMenu";
 import type { PointNote } from "../browser/PointLayer";
+import { MAC } from "../keyboard/keys";
 import { openSocket } from "../key";
 import type { Download } from "../types";
 
@@ -47,9 +50,13 @@ type Note =
   | ({ type: "question" } & PageQuestion)
   | { type: "answered" }
   | ({ type: "control" } & PageControl)
-  /** Whether the person has to say if the page is loaded again before they type a password. */
-  | { type: "load_again"; asks: boolean }
+  /** Whether the person has to say if the page is loaded again before they type a password, or before the page sends anything. */
+  | { type: "load_again"; asks: boolean; closed: boolean }
   | { type: "copied"; text: string }
+  | { type: "link"; url: string | null }
+  /** What the pointer is over: its look, where a click leads, and whether the text one types there can be bold. */
+  | { type: "pointer"; cursor: string; link: string; formats: boolean }
+  | ({ type: "menu" } & PageSpot)
   | ({ type: "choices" } & PageChoices);
 
 /** Where the page is in the room it has, for what is drawn over it. */
@@ -68,22 +75,34 @@ export interface LiveViewHandle {
   click: (x: number, y: number) => void;
   /** Sends the keys typed from now on to the page. Opens the keyboard on a phone. */
   focus: () => void;
+  /** Copies what is selected on the page. */
+  copy: (cut: boolean) => void;
+  selectAll: () => void;
   /** One of the inputs in `browser_live.rs`. */
   send: (message: Record<string, unknown>) => void;
 }
 
 /** What was typed goes after this space, so deleting on a phone's keyboard still has something to delete. */
 const SENTINEL = " ";
+/** What lands somewhere on the page. */
+const ON_PAGE = new Set(["mouse", "wheel", "key", "text", "link", "menu", "choices", "choose"]);
+const TYPES = new Set(["key", "text"]);
+/** Whoever types on hesitates less than this between two keys. */
+const PAUSE = 1000;
 const PAGE_CHANGERS = new Set(["wheel", "key", "text", "answer", "choose"]);
 const BUTTONS = ["left", "middle", "right"];
 /** Shortcuts with Ctrl or Cmd that belong to the page. The others stay with NB Code. */
-const PAGE_SHORTCUTS = new Set(["a", "z", "y", "arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end", "backspace", "delete", "enter"]);
+const PAGE_SHORTCUTS = new Set(["a", "z", ...(MAC ? [] : ["y"]), "arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end", "backspace", "delete", "enter"]);
+/** They make text bold, italic and underlined where that is possible, and are NB Code's own elsewhere. */
+const FORMATS = new Set(["b", "i", "u"]);
+const POINTER_EVERY = 50;
 const modifiers = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) =>
   (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 
 /** The page as it is now. Clicks, scrolling and keys go straight to it. */
 export function BrowserLiveView({
   sessionId,
+  threadId,
   title,
   picture,
   viewport,
@@ -94,6 +113,8 @@ export function BrowserLiveView({
   onLive,
   onLeave,
   onFind,
+  onOpen,
+  onMenu,
   onError,
   onPicture,
   onScroll,
@@ -102,6 +123,7 @@ export function BrowserLiveView({
   ref,
 }: {
   sessionId: string;
+  threadId?: string;
   title: string;
   /** Shown until the first live picture arrives. */
   picture?: string | null;
@@ -119,6 +141,10 @@ export function BrowserLiveView({
   onLeave: () => void;
   /** The usual keys to find something on a page. */
   onFind?: () => void;
+  /** A link was clicked the way that opens it in another tab, with Shift to go there. */
+  onOpen?: (url: string, show: boolean) => void;
+  /** A right-click, at a place on the screen. */
+  onMenu?: (spot: PageSpot, at: { x: number; y: number }) => void;
   onError: (message: string) => void;
   /** The page looks different. */
   onPicture?: () => void;
@@ -133,16 +159,26 @@ export function BrowserLiveView({
   const [question, setQuestion] = useState<PageQuestion | null>(null);
   const [choices, setChoices] = useState<PageChoices | null>(null);
   const [focused, setFocused] = useState(false);
+  /** Says for a moment how the keyboard leaves the page. After that it would only be in the way. */
+  const [tells, setTells] = useState(false);
+  useEffect(() => {
+    setTells(focused);
+    if (!focused) return;
+    const timer = window.setTimeout(() => setTells(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [focused]);
   const [hidden, setHidden] = useState(document.hidden);
   const [control, setControl] = useState<PageControl>({ who: "nobody" });
   const [nudge, setNudge] = useState(0);
-  const [asksToLoad, setAsksToLoad] = useState(false);
+  const [asksToLoad, setAsksToLoad] = useState<false | "read" | "closed">(false);
+  const [under, setUnder] = useState({ cursor: "default", link: "" });
+  const formatsRef = useRef(false);
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const keysRef = useRef<HTMLTextAreaElement>(null);
   const roomRef = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState({ width: 0, height: 0 });
-  const [size, setSize] = useState(viewport);
+  const [size, setSize] = useState(seenOf(sessionId).size ?? viewport);
   const scale = Math.min(room.width / size.width, room.height / size.height, zoom);
   /** How many of the screen's own pixels the page fills. The daemon sends no more than that. */
   const sharpness = Math.round(size.width * scale * window.devicePixelRatio);
@@ -152,10 +188,37 @@ export function BrowserLiveView({
   const touchRef = useRef<{ x: number; y: number } | null>(null);
   const copiedRef = useRef<((text: string) => void) | null>(null);
   const moveRef = useRef<Record<string, unknown> | null>(null);
-  const callbacks = useRef({ onNote, onInput, onLive, onRoom, onPicture, onScroll });
-  callbacks.current = { onNote, onInput, onLive, onRoom, onPicture, onScroll };
+  /** A click that opens a link in another tab, until the page says which link it is. */
+  const linkRef = useRef<{ press: Record<string, unknown>; show: boolean } | null>(null);
+  const menuRef = useRef({ x: 0, y: 0 });
+  const callbacks = useRef({ onNote, onInput, onLive, onRoom, onPicture, onScroll, onOpen, onMenu });
+  callbacks.current = { onNote, onInput, onLive, onRoom, onPicture, onScroll, onOpen, onMenu };
 
+  /** The page itself is on screen, and not its picture from before, which can be hours old. */
+  const [isThere, setIsThere] = useState(false);
+  const isThereRef = useRef(false);
+  const there = (now: boolean) => {
+    isThereRef.current = now;
+    setIsThere(now);
+  };
+  /** A click came before the page did. What was typed after it was meant for the same place. */
+  const missedRef = useRef(false);
+  /** When the page last missed something typed. The rest of it stays away too: half a word is worse than none. */
+  const missedTypingRef = useRef(-Infinity);
   const send = (message: Record<string, unknown>) => {
+    if (ON_PAGE.has(String(message.type))) {
+      const begins = message.kind === "pressed" || message.type === "link";
+      if (begins) {
+        missedRef.current = !isThereRef.current;
+        missedTypingRef.current = -Infinity;
+      }
+      const types = TYPES.has(String(message.type));
+      const goesOn = types && performance.now() - missedTypingRef.current < PAUSE;
+      if (!isThereRef.current || goesOn || (missedRef.current && message.type !== "wheel" && message.kind !== "moved")) {
+        if (types) missedTypingRef.current = performance.now();
+        return;
+      }
+    }
     if (socketRef.current?.readyState !== WebSocket.OPEN) return;
     socketRef.current.send(JSON.stringify(message));
     if (message.kind === "pressed" || message.kind === "released" || PAGE_CHANGERS.has(String(message.type))) callbacks.current.onInput?.();
@@ -195,9 +258,9 @@ export function BrowserLiveView({
     let timer = 0;
     let newest = 0;
     let drawn = 0;
-    const draw = async (jpeg: ArrayBuffer) => {
+    const show = async (picture: Blob) => {
       const turn = ++newest;
-      const image = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" })).catch(() => null);
+      const image = await createImageBitmap(picture).catch(() => null);
       const canvas = canvasRef.current;
       if (image && canvas && !done && turn > drawn) {
         drawn = turn;
@@ -206,15 +269,26 @@ export function BrowserLiveView({
           canvas.height = image.height;
         }
         canvas.getContext("2d")?.drawImage(image, 0, 0);
-        setLink("live");
-        callbacks.current.onLive?.(true);
         callbacks.current.onPicture?.();
       }
       image?.close();
-      send({ type: "drawn" });
+      return Boolean(image) && !done;
     };
+    const draw = async (jpeg: ArrayBuffer) => {
+      const picture = new Blob([jpeg], { type: "image/jpeg" });
+      if (await show(picture)) {
+        see(sessionId, { picture });
+        setLink("live");
+        there(socketRef.current?.readyState === WebSocket.OPEN); // It can have ended while the picture was read.
+        callbacks.current.onLive?.(true);
+      }
+      if (!done) send({ type: "drawn" });
+    };
+    const before = seenOf(sessionId).picture;
+    if (before) void show(before);
     const open = () => {
-      const socket = openSocket(`/api/browser/sessions/${encodeURIComponent(sessionId)}/live`);
+      const scope = threadId ? `?thread=${encodeURIComponent(threadId)}` : "";
+      const socket = openSocket(`/api/browser/sessions/${encodeURIComponent(sessionId)}/live${scope}`);
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
       socket.onopen = () => {
@@ -227,17 +301,25 @@ export function BrowserLiveView({
           return;
         }
         const note = JSON.parse(data) as Note;
-        if (note.type === "size") setSize(note);
+        if (note.type === "size") {
+          setSize(note);
+          see(sessionId, { size: { width: note.width, height: note.height } });
+        } else if (note.type === "pointer") {
+          formatsRef.current = note.formats;
+          setUnder((before) => (before.cursor === note.cursor && before.link === note.link ? before : { cursor: note.cursor, link: note.link }));
+        } else if (note.type === "link") openLink(note.url);
+        else if (note.type === "menu") callbacks.current.onMenu?.(note, menuRef.current);
         else if (note.type === "question") setQuestion(note);
         else if (note.type === "answered") setQuestion(null);
         else if (note.type === "choices") setChoices(note);
         else if (note.type === "control") setControl(note);
-        else if (note.type === "load_again") setAsksToLoad(note.asks);
+        else if (note.type === "load_again") setAsksToLoad(note.asks && (note.closed ? "closed" : "read"));
         else if (note.type === "copied") copiedRef.current?.(note.text);
         else callbacks.current.onNote(note);
       };
       socket.onclose = () => {
         if (done) return;
+        there(false);
         setQuestion(null);
         setControl({ who: "nobody" });
         setAsksToLoad(false);
@@ -250,11 +332,12 @@ export function BrowserLiveView({
     open();
     return () => {
       done = true;
+      there(false);
       window.clearTimeout(timer);
       socketRef.current?.close();
-      callbacks.current.onLive?.(false);
+      if (!threadId) callbacks.current.onLive?.(false);
     };
-  }, [sessionId, hidden]);
+  }, [sessionId, threadId, hidden]);
 
   /** The place on the page under the pointer. */
   const place = (e: { clientX: number; clientY: number }) => {
@@ -271,7 +354,16 @@ export function BrowserLiveView({
     }
   };
   const focus = () => keysRef.current?.focus({ preventScroll: true });
-  useImperativeHandle(ref, () => ({ click, focus, send }));
+
+  const openLink = (url: string | null) => {
+    const asked = linkRef.current;
+    linkRef.current = null;
+    if (!asked) return;
+    if (url) return callbacks.current.onOpen?.(url, asked.show);
+    // It means something else to this page, such as to select one more.
+    send({ ...asked.press, kind: "pressed", buttons: 1 });
+    send({ ...asked.press, kind: "released", buttons: 0 });
+  };
 
   const onMouseDown = (e: MouseEvent) => {
     e.preventDefault();
@@ -282,17 +374,42 @@ export function BrowserLiveView({
     setChoices(null);
     // A tap would open the phone's keyboard every time. The keyboard button does that instead.
     if (!touchRef.current) focus();
-    const press = { type: "mouse", button: BUTTONS[e.button] ?? "left", clicks: e.detail, modifiers: modifiers(e) };
-    send({ ...press, kind: "pressed", ...place(e), buttons: e.buttons });
+    // A Mac has a click with Ctrl for the right button.
+    const right = e.button === 2 || (MAC && e.button === 0 && e.ctrlKey);
+    const press = { type: "mouse", button: right ? "right" : (BUTTONS[e.button] ?? "left"), clicks: e.detail, modifiers: modifiers(e) };
+    if (onOpen && (e.button === 1 || (e.button === 0 && (MAC ? e.metaKey : e.ctrlKey)))) {
+      const at = place(e);
+      linkRef.current = { press: { ...press, ...at }, show: e.shiftKey };
+      send({ type: "link", ...at });
+      return;
+    }
+    send({ ...press, kind: "pressed", ...place(e), buttons: right ? 2 : e.buttons });
     const release = (up: globalThis.MouseEvent) => {
       const at = place(up);
       send({ ...press, kind: "released", ...at, buttons: up.buttons });
-      if (up.button === 0) send({ type: "choices", ...at });
+      askPointer(at);
+      if (right) {
+        menuRef.current = { x: up.clientX, y: up.clientY };
+        send({ type: "menu", ...at });
+      } else if (up.button === 0) send({ type: "choices", ...at });
     };
     window.addEventListener("mouseup", release, { once: true });
   };
 
+  const pointerRef = useRef<{ x: number; y: number } | null>(null);
+  /** Asks what is there now, but not for every step on the way. */
+  const askPointer = (at: { x: number; y: number }) => {
+    const waits = pointerRef.current !== null;
+    pointerRef.current = at;
+    if (waits) return;
+    window.setTimeout(() => {
+      send({ type: "pointer", ...pointerRef.current });
+      pointerRef.current = null;
+    }, POINTER_EVERY);
+  };
+
   const onMouseMove = (e: MouseEvent) => {
+    if (!touchRef.current) askPointer(place(e));
     const next = { type: "mouse", kind: "moved", ...place(e), button: e.buttons & 1 ? "left" : "none", buttons: e.buttons, clicks: 0, modifiers: modifiers(e) };
     if (!moveRef.current) {
       requestAnimationFrame(() => {
@@ -352,6 +469,11 @@ export function BrowserLiveView({
     }
   };
 
+  const selectAll = () => {
+    for (const down of [true, false]) send({ type: "key", down, key: "a", code: "KeyA", key_code: 65, modifiers: MAC ? 4 : 2 });
+  };
+  useImperativeHandle(ref, () => ({ click, focus, send, copy: (cut) => void copy(cut), selectAll }));
+
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const down = e.type === "keydown";
     // An input method or a phone's keyboard: the finished text arrives with the input event.
@@ -362,6 +484,7 @@ export function BrowserLiveView({
       if (down) onLeave();
       return;
     }
+    if (e.key === "F5") return;
     const altGraph = e.getModifierState("AltGraph");
     const key = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && !altGraph) {
@@ -377,7 +500,7 @@ export function BrowserLiveView({
         if (down) void copy(key === "x");
         return;
       }
-      if (e.key.length > 0 && !PAGE_SHORTCUTS.has(key) && key !== "control" && key !== "meta") return;
+      if (e.key.length > 0 && !PAGE_SHORTCUTS.has(key) && !(FORMATS.has(key) && formatsRef.current && !e.shiftKey) && key !== "control" && key !== "meta") return;
     }
     e.preventDefault();
     e.stopPropagation();
@@ -418,7 +541,8 @@ export function BrowserLiveView({
     <div className={`relative m-2.5 flex min-h-0 flex-1 ${control.who === "person" ? "pb-12" : ""}`}>
       <div ref={roomRef} className="relative flex min-h-0 min-w-0 flex-1 items-start justify-center">
         <div
-          style={{ width: size.width * scale, height: size.height * scale }}
+          style={{ width: size.width * scale, height: size.height * scale, cursor: under.cursor }}
+          onMouseLeave={() => setUnder({ cursor: "default", link: "" })}
           className={`relative overflow-hidden rounded-lg shadow-lg ${control.who === "agent" ? "ring-2 ring-[var(--accent)]" : focused ? "ring-1 ring-[var(--accent)]" : "ring-1 ring-[var(--border-strong)]"}`}
           onContextMenu={(e) => e.preventDefault()}
           onMouseDown={onMouseDown}
@@ -430,7 +554,8 @@ export function BrowserLiveView({
             ref={canvasRef}
             role="img"
             aria-label={`Page: ${title}`}
-            className={`block h-full w-full touch-none select-none ${link === "lost" ? "opacity-60" : ""}`}
+            aria-busy={!isThere}
+            className={`block h-full w-full touch-none select-none ${link === "lost" ? "opacity-60" : ""} ${isThere ? "" : "cursor-progress"}`}
           />
           {link === "connecting" && picture && (
             <img src={`data:image/jpeg;base64,${picture}`} alt="" draggable={false} className="pointer-events-none absolute inset-0 h-full w-full" />
@@ -465,6 +590,16 @@ export function BrowserLiveView({
         </div>
 
         {over?.({ left: (room.width - size.width * scale) / 2, scale, size, room, foot: control.who === "agent" ? 44 : 0 })}
+
+        {under.link && (
+          <div
+            data-page-link="true"
+            style={{ left: (room.width - size.width * scale) / 2, maxWidth: size.width * scale * 0.7, top: size.height * scale }}
+            className="nb-glass-popover pointer-events-none absolute z-10 -translate-y-full truncate rounded-bl-lg rounded-tr-lg px-2 py-0.5 text-[11px] text-[var(--fg-muted)]"
+          >
+            {under.link}
+          </div>
+        )}
 
         {choices && (
           <div
@@ -508,7 +643,7 @@ export function BrowserLiveView({
           </div>
         )}
 
-        {(link === "lost" || (focused && control.who === "nobody")) && (
+        {(link === "lost" || (tells && control.who === "nobody")) && (
           <div
             role="status"
             className={`nb-glass-popover pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full px-3 py-1 text-[11px] text-[var(--fg-muted)] ${link === "lost" ? "" : "touch:hidden"}`}
@@ -524,7 +659,11 @@ export function BrowserLiveView({
             style={{ boxShadow: "var(--shadow-popover)" }}
             className="nb-pop absolute bottom-3 left-1/2 z-10 w-[min(360px,calc(100%-24px))] -translate-x-1/2 space-y-2.5 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-modal)] p-3.5 text-[12.5px] text-[var(--fg)]"
           >
-            <p>An agent ran a script in this page, which could read a password that you type. Loading the page again removes it, and what is filled in too.</p>
+            <p>
+              {asksToLoad === "closed"
+                ? "An agent's script still runs here after your no, so this page sends nothing until it is loaded again. That also removes what is filled in."
+                : "An agent ran a script in this page, which could read a password that you type. Loading the page again removes it, and what is filled in too."}
+            </p>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setAsksToLoad(false)} className="h-8 rounded-lg px-3 text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] touch:h-11">
                 Not now

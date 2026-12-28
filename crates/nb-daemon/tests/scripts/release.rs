@@ -25,7 +25,9 @@ const STAND_INS: [(&str, &str); 7] = [
         "case \"$*\" in
           'run build') mkdir dist; echo page > dist/index.html; [ ! -e .env ] || cp .env dist/ ;;
           'run tauri build'*) app=\"$CARGO_TARGET_DIR/release/bundle/macos/NB Code.app/Contents\"
-            mkdir -p \"$app/MacOS\" \"$app/Resources\"; echo desktop > \"$app/MacOS/nb-code-desktop\" ;;
+            mkdir -p \"$app/MacOS\" \"$app/Resources\"; echo desktop > \"$app/MacOS/nb-code-desktop\"
+            version=$(python3 -c 'import json; print(json.load(open(\"src-tauri/tauri.conf.json\"))[\"version\"])')
+            echo \"<plist version='1.0'><dict><key>CFBundleShortVersionString</key><string>$version</string></dict></plist>\" > \"$app/Info.plist\" ;;
         esac",
     ),
     (
@@ -59,6 +61,18 @@ impl Repo {
             "apps/web/src-tauri/Cargo.lock",
             "apps/web/src-tauri/tauri.conf.json",
             "releases/manifest.json",
+            "LICENSE",
+            "scripts/install.sh",
+            "scripts/install.ps1",
+            "scripts/package-release.py",
+            "packaging/homebrew/Casks/nb-code.rb",
+            "packaging/scoop/nb-code.json",
+            "packaging/winget/NorfBay.NBCode.yaml",
+            "packaging/winget/NorfBay.NBCode.installer.yaml",
+            "packaging/winget/NorfBay.NBCode.locale.en-US.yaml",
+            "packaging/npm/package.json",
+            "packaging/npm/cli.js",
+            "packaging/npm/README.md",
         ] {
             write(&repo.join(file), &std::fs::read_to_string(source.join(file)).unwrap());
         }
@@ -84,6 +98,25 @@ impl Repo {
 
     fn path(&self) -> PathBuf {
         self.root.join("repo")
+    }
+
+    /// A folder with stand-ins for the Windows and Linux installers, which say which version they are.
+    fn other_files(&self, version: &str) -> String {
+        let folder = self.root.join(format!("others-{version}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe: Vec<u8> = format!("MZ ProductVersion\0{version}\0").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(folder.join("NB-Code-windows-x64-setup.exe"), exe).unwrap();
+        std::fs::write(folder.join("NB-Code-linux-x64.AppImage"), "app image").unwrap();
+        write(&folder.join("control"), &format!("Version: {version}\n"));
+        let packed = Command::new("tar").args(["-czf", "control.tar.gz", "control"]).current_dir(&folder).status().unwrap();
+        assert!(packed.success());
+        let control = std::fs::read(folder.join("control.tar.gz")).unwrap();
+        // A .deb is an `ar` archive.
+        let mut deb =
+            format!("!<arch>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "control.tar.gz", 0, 0, 0, 100644, control.len()).into_bytes();
+        deb.extend(control);
+        std::fs::write(folder.join("NB-Code-linux-x64.deb"), deb).unwrap();
+        folder.to_str().unwrap().to_string()
     }
 
     fn log(&self) -> String {
@@ -131,9 +164,14 @@ fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
     assert!(repo.refusal(&[VERSION, "--publish"], &ready[..1]).contains("NB_NOTARY_PROFILE"));
     assert!(repo.refusal(&[VERSION, "--publish"], &ready).contains("Push the tag"));
     git(&repo.path(), &["push", "-q", "origin", &tag]);
+    assert!(repo.refusal(&[VERSION, "--publish"], &ready).contains("NB_OTHER_FILES"), "without Windows and Linux");
+    let (older, others) = (repo.other_files("0.0.1"), repo.other_files(VERSION));
+    let refused = repo.refusal(&[VERSION, "--publish"], &[ready[0], ready[1], ("NB_OTHER_FILES", &older)]);
+    assert!(refused.contains("is NB Code 0.0.1"), "{refused}");
     assert!(!repo.log().contains("cargo"), "all of that is known before the long build");
+    let ready = [ready[0], ready[1], ("NB_OTHER_FILES", others.as_str())];
 
-    let refused = repo.refusal(&[VERSION, "--publish"], &[ready[0], ready[1], ("TEST_NOTARY", "Invalid")]);
+    let refused = repo.refusal(&[VERSION, "--publish"], &[ready[0], ready[1], ready[2], ("TEST_NOTARY", "Invalid")]);
     assert!(refused.contains("Apple did not accept"), "{refused}");
     assert!(!repo.log().contains("gh release create"), "{}", repo.log());
 
@@ -159,10 +197,23 @@ fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
     assert_eq!(log.matches(&format!("--sign {IDENTITY}")).count(), 5, "{log}");
     assert!(at("Helpers/NB Code Screen.app") < at("MacOS/nbd"), "what is inside the app is signed first: {log}");
     assert_eq!(log.matches("notarytool submit").count(), 2, "the app and the disk image: {log}");
-    assert!(log[at("gh release create")..].contains("NB-Code-macos-arm64.dmg"), "{log}");
+    let uploaded = &log[at("gh release create")..];
+    for file in [
+        "NB-Code-macos-arm64.dmg",
+        "NB-Code-macos-arm64.tar.gz.sha256",
+        "NB-Code-windows-x64-setup.exe",
+        "NB-Code-linux-x64.AppImage",
+        "NB-Code-linux-x64.deb",
+        "SHA256SUMS",
+        "install.sh",
+        "install.ps1",
+        "feed.json",
+    ] {
+        assert!(uploaded.contains(file), "{file} is not uploaded: {log}");
+    }
 
     let out = repo.path().join(format!("dist-releases/v{VERSION}"));
-    let name = format!("NB-Code-v{VERSION}-macos-arm64.tar.gz");
+    let name = "NB-Code-macos-arm64.tar.gz".to_string();
     let files = Command::new("tar").arg("-tzf").arg(out.join(&name)).output().unwrap();
     let files = String::from_utf8_lossy(&files.stdout).to_string();
     assert!(
@@ -178,6 +229,11 @@ fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
     let checksum = std::fs::read_to_string(out.join(format!("{name}.sha256"))).unwrap();
     assert_eq!(entry["sha256"], checksum.trim());
     assert_eq!(checksum.trim().len(), 64);
+    let sums = std::fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+    assert!(sums.contains(&format!("{}  {name}", checksum.trim())), "{sums}");
+    let installer = std::fs::read_to_string(out.join("install.sh")).unwrap();
+    assert!(installer.contains(checksum.trim()) && installer.contains(&format!("version=\"{VERSION}\"")));
+    assert!(out.join("packages/homebrew-tap/Casks/nb-code.rb").is_file() && out.join("packages/npm/package.json").is_file());
     assert_eq!(git(&repo.path(), &["worktree", "list"]).lines().count(), 1, "the checkout is removed again");
 }
 

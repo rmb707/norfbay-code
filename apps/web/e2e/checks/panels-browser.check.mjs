@@ -25,7 +25,7 @@ export default async function ({ sandbox, chrome, check }) {
     await page.click('[aria-label="Address"]');
     await page.type(`127.0.0.1:${web.address().port}`);
     await page.key("Enter");
-    const live = () => page.until(`document.querySelector('canvas[aria-label="Page: Shop"]')?.width > 300`, 15_000);
+    const live = () => page.until(`document.querySelector('canvas[aria-label="Page: Shop"]:not([aria-busy="true"])')?.width > 300`, 15_000);
     check("an address opens as a live page", await live());
 
     const [{ session_id: id }] = (await sandbox.api("GET", "/api/browser/sessions")).sessions;

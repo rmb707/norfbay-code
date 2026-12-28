@@ -34,7 +34,22 @@ impl RepowiseBridge {
     }
 
     pub fn is_available(&self) -> bool {
-        self.binary.exists() || which_exists("repowise")
+        use std::sync::{LazyLock, Mutex};
+        use std::time::Instant;
+        static CACHE: LazyLock<Mutex<Option<(PathBuf, Instant, bool)>>> = LazyLock::new(Mutex::default);
+        const TTL: Duration = Duration::from_secs(60);
+        if let Ok(guard) = CACHE.lock()
+            && let Some((ref path, at, avail)) = *guard
+            && *path == self.binary
+            && at.elapsed() < TTL
+        {
+            return avail;
+        }
+        let avail = self.binary.exists() || which_exists("repowise");
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some((self.binary.clone(), Instant::now(), avail));
+        }
+        avail
     }
 
     pub async fn snapshot(&self, workspace_root: &Path, hold: Hold<'_>) -> RepowiseSnapshot {

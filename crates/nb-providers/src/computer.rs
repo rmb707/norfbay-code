@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 const STATE_TTL_SECS: i64 = 45;
@@ -280,19 +281,7 @@ impl MacScreenClient {
 
         let sock_str = self.socket_path.display().to_string();
         let tok_str = self.token_path.display().to_string();
-        // Started this way it belongs to `launchd`, so macOS asks for its permission and not for that of whatever
-        // started `nbd`. With `-g -j` it takes no focus.
-        let out = Command::new("/usr/bin/open")
-            .args(["-g", "-j", "-n", "-a"])
-            .arg(&self.app_bundle)
-            .args(["--args", "--serve", &sock_str, "--token-file", &tok_str])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .context("could not start NB Code Screen")?;
-        if !out.status.success() {
-            bail!("could not start NB Code Screen: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
+        self.start(&["--serve", &sock_str, "--token-file", &tok_str]).await?;
 
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
@@ -303,7 +292,46 @@ impl MacScreenClient {
         }
         bail!("NB Code Screen did not start in time")
     }
+
+    /// Started this way it belongs to `launchd`, so macOS asks for its permission and not for that of whatever
+    /// started `nbd`. With `-g -j` it takes no focus.
+    async fn start(&self, args: &[&str]) -> Result<()> {
+        let out = Command::new("/usr/bin/open")
+            .args(["-g", "-j", "-n", "-a"])
+            .arg(&self.app_bundle)
+            .arg("--args")
+            .args(args)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("could not start NB Code Screen")?;
+        if !out.status.success() {
+            bail!("could not start NB Code Screen: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
 }
+
+/// What an agent is about to do with the mouse or keyboard of this Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointed {
+    pub thread_id: String,
+    /// In points of the whole desktop from its top left, as `CGEvent` has them. `None` is where it was before.
+    pub at: Option<(i64, i64)>,
+    pub does: &'static str,
+}
+
+/// An agent is about to use the mouse or the keyboard, over which the chat of "Show and tell" can lie.
+pub struct Way {
+    pub keys: bool,
+    /// Where it clicks, as in `Pointed`. Without keys and points it scrolls where the mouse is.
+    pub points: Vec<(i64, i64)>,
+    /// `Err` says why it can't be now.
+    pub answer: oneshot::Sender<Result<(), String>>,
+}
+
+/// The chat answers within 5 seconds. One that hangs doesn't hold up agents.
+const WAY_WITHIN: Duration = Duration::from_millis(6500);
 
 /// It comes with each build: next to `nbd`, or in the app that `nbd` is part of.
 fn screen_helper_beside(nbd: &Path) -> Option<PathBuf> {
@@ -342,6 +370,9 @@ pub struct ComputerController {
     probe_cache: Mutex<Option<(Instant, Vec<ClusterTarget>)>>,
     /// Whether `macuse` stands in for the helper, and since when that is known.
     stands_in: Mutex<Option<(Instant, bool)>>,
+    pointed: broadcast::Sender<Pointed>,
+    /// The chat of "Show and tell", while it is open.
+    chat: std::sync::Mutex<Option<mpsc::UnboundedSender<Way>>>,
 }
 
 impl Default for ComputerController {
@@ -369,11 +400,56 @@ impl ComputerController {
             allowed: Mutex::new(HashSet::new()),
             probe_cache: Mutex::new(None),
             stands_in: Mutex::new(None),
+            pointed: broadcast::channel(64).0,
+            chat: std::sync::Mutex::default(),
         }
     }
 
     pub fn is_available(&self) -> bool {
         self.screen_helper.is_some() || self.macuse_bin.is_some() || !fleet().computers.is_empty()
+    }
+
+    /// Whether `NB Code Screen.app` came with this copy.
+    pub fn has_screen_helper(&self) -> bool {
+        self.screen_helper.is_some()
+    }
+
+    /// Starts a second copy of the helper for "Show and tell". It connects to `daemon` with the key in `key_file`, and
+    /// ends with that connection.
+    pub async fn start_show(&self, daemon: &str, key_file: &Path) -> Result<()> {
+        let helper = self.screen_helper.as_ref().context(NO_SCREEN_TOOL)?;
+        helper.start(&["--show", "--daemon", daemon, "--key-file", &key_file.display().to_string()]).await
+    }
+
+    /// Hears where agents point on this Mac, just before they click there.
+    pub fn watch_pointer(&self) -> broadcast::Receiver<Pointed> {
+        self.pointed.subscribe()
+    }
+
+    /// Sending never waits, and nothing is written down while nobody listens.
+    pub fn point(&self, thread_id: Option<&str>, at: Option<(i64, i64)>, does: &'static str) {
+        if let Some(thread_id) = thread_id.filter(|_| self.pointed.receiver_count() > 0) {
+            let _ = self.pointed.send(Pointed { thread_id: thread_id.into(), at, does });
+        }
+    }
+
+    /// The chat is open and hears what agents are about to do, until the receiver is dropped.
+    pub fn chat_opens(&self) -> mpsc::UnboundedReceiver<Way> {
+        let (chat, asked) = mpsc::unbounded_channel();
+        *self.chat.lock().unwrap_or_else(PoisonError::into_inner) = Some(chat);
+        asked
+    }
+
+    /// Asks the chat to move out of the way. While it is closed there is nobody to ask, and no wait.
+    pub async fn make_way(&self, keys: bool, points: &[(i64, i64)]) -> Result<()> {
+        let chat = self.chat.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let (answer, heard) = oneshot::channel();
+        if chat.is_some_and(|chat| chat.send(Way { keys, points: points.into(), answer }).is_ok())
+            && let Ok(Ok(Err(why))) = tokio::time::timeout(WAY_WITHIN, heard).await
+        {
+            bail!(why);
+        }
+        Ok(())
     }
 
     fn has_mac_screen_tool(&self) -> bool {
@@ -826,7 +902,8 @@ impl ComputerController {
     /// Executes an observation-bound desktop action on `mac` OR the retained Windows PC!
     /// NOCA Control #2 rejects unknown or expired `state_id` deterministically.
     /// `activate` / `focus_window` is also allowed directly without a `state_id` when `host` + `app` are given.
-    pub async fn act(&self, req: ComputerActionReq) -> Result<String> {
+    /// `thread_id` is the chat of the agent that acts, if one does.
+    pub async fn act(&self, thread_id: Option<&str>, req: ComputerActionReq) -> Result<String> {
         let action_norm = req.action.trim().to_ascii_lowercase();
         let trimmed_sid = req.state_id.trim();
 
@@ -859,14 +936,26 @@ impl ComputerController {
             })?
         };
 
-        if obs.target_host == "mac" { self.act_mac(&obs, &req).await } else { self.act_windows_pc(&obs, &req).await }
+        if obs.target_host == "mac" { self.act_mac(thread_id, &obs, &req).await } else { self.act_windows_pc(&obs, &req).await }
     }
 
     async fn capture_mac_screen(&self, window: Option<&DesktopWindow>) -> Result<MacShot> {
         let stamp = format!("nb-cu-{}-{}", std::process::id(), Utc::now().timestamp_micros());
         // A picture of the screen must not stay when the agent is stopped meanwhile.
-        let png = Temporary::at(std::env::temp_dir().join(format!("{stamp}.png")));
         let jpg = Temporary::at(std::env::temp_dir().join(format!("{stamp}.jpg")));
+        if let Some(helper) = self.helper().await {
+            let mut args = vec!["shot".into(), jpg.display().to_string(), "--jpeg".into(), MAC_SHOT_LONGEST.into()];
+            if let Some(w) = window {
+                args.extend(["--window".into(), w.window_id.clone()]);
+            }
+            let out = helper.run(&args, None, Duration::from_secs(8)).await.context("the Mac screenshot timed out")?;
+            if !out.success {
+                bail!("the Mac screenshot failed: {}", out.stderr.trim());
+            }
+            let points = out.stdout.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            return mac_shot(&jpg, points.context("NB Code Screen did not say how large the screenshot is")?, window).await;
+        }
+        let png = Temporary::at(std::env::temp_dir().join(format!("{stamp}.png")));
         let mut args = vec!["shot".into(), png.display().to_string()];
         if let Some(w) = window {
             args.push("--window".into());
@@ -880,7 +969,7 @@ impl ComputerController {
         compress_mac_shot(&png, &jpg, points, window).await
     }
 
-    async fn act_mac(&self, obs: &ComputerObservation, req: &ComputerActionReq) -> Result<String> {
+    async fn act_mac(&self, thread_id: Option<&str>, obs: &ComputerObservation, req: &ComputerActionReq) -> Result<String> {
         if !self.has_mac_screen_tool() {
             bail!(NO_SCREEN_TOOL);
         }
@@ -889,11 +978,15 @@ impl ComputerController {
         let window_title = obs.window_title.as_deref().map(str::trim).filter(|t| !t.is_empty());
 
         let mut args: Vec<String> = Vec::new();
+        let mut dragged_to = None;
         match action.as_str() {
             "ax_press" => {
                 let lbl = req.label.as_deref().unwrap_or("").trim();
                 if lbl.is_empty() {
                     bail!("ax_press requires `label`");
+                }
+                if let Some(at) = element_on_screen(obs, req) {
+                    self.point(thread_id, Some(at), "click");
                 }
                 args.extend(["press".into(), target_app.into(), lbl.into()]);
             }
@@ -903,22 +996,33 @@ impl ComputerController {
                 if lbl.is_empty() {
                     bail!("{} requires `label`", req.action);
                 }
+                if let Some(at) = element_on_screen(obs, req) {
+                    self.point(thread_id, Some(at), "type");
+                }
                 args.extend(["setvalue".into(), target_app.into(), lbl.into(), val.into()]);
             }
             "click" => {
                 let (x, y) = screen_xy(obs, req, "click")?;
+                self.make_way(false, &[(x, y)]).await?;
+                self.point(thread_id, Some((x, y)), "click");
                 args.extend(["click".into(), x.to_string(), y.to_string()]);
             }
             "double_click" => {
                 let (x, y) = screen_xy(obs, req, "double_click")?;
+                self.make_way(false, &[(x, y)]).await?;
+                self.point(thread_id, Some((x, y)), "click");
                 args.extend(["click".into(), x.to_string(), y.to_string(), "--double".into()]);
             }
             "right_click" => {
                 let (x, y) = screen_xy(obs, req, "right_click")?;
+                self.make_way(false, &[(x, y)]).await?;
+                self.point(thread_id, Some((x, y)), "click");
                 args.extend(["click".into(), x.to_string(), y.to_string(), "--right".into()]);
             }
             "move" => {
                 let (x, y) = screen_xy(obs, req, "move")?;
+                self.make_way(false, &[(x, y)]).await?;
+                self.point(thread_id, Some((x, y)), "move");
                 args.extend(["move".into(), x.to_string(), y.to_string()]);
             }
             "drag" => {
@@ -927,6 +1031,9 @@ impl ComputerController {
                     bail!("drag requires `x`, `y`, `x2`, and `y2`");
                 };
                 let (x2, y2) = obs.view.to_screen(x2, y2);
+                self.make_way(false, &[(x1, y1), (x2, y2)]).await?;
+                self.point(thread_id, Some((x1, y1)), "drag");
+                dragged_to = Some((x2, y2));
                 args.extend(["drag".into(), x1.to_string(), y1.to_string(), x2.to_string(), y2.to_string()]);
             }
             "type" => {
@@ -934,6 +1041,8 @@ impl ComputerController {
                 if text.is_empty() {
                     bail!("type action requires non-empty `text`");
                 }
+                self.make_way(true, &[]).await?;
+                self.point(thread_id, None, "type");
                 args.extend(["type".into(), text.into()]);
             }
             "key" => {
@@ -941,12 +1050,19 @@ impl ComputerController {
                 if combo.is_empty() {
                     bail!("key action requires `key`");
                 }
+                self.make_way(true, &[]).await?;
+                self.point(thread_id, None, "type");
                 args.extend(["key".into(), combo.into()]);
             }
             "scroll" => {
                 if req.x.is_some() && req.y.is_some() {
                     let (x, y) = screen_xy(obs, req, "scroll")?;
+                    self.make_way(false, &[(x, y)]).await?;
+                    self.point(thread_id, Some((x, y)), "scroll");
                     self.run_mac_tool(&["move".into(), x.to_string(), y.to_string()], None, Duration::from_secs(5)).await?;
+                } else {
+                    self.make_way(false, &[]).await?;
+                    self.point(thread_id, None, "scroll");
                 }
                 args.extend(["scroll".into(), wheel_pixels(req.dy.unwrap_or(-3)).to_string()]);
                 if let Some(dx) = req.dx
@@ -969,6 +1085,9 @@ impl ComputerController {
         let stderr = out.stderr.trim().to_string();
         if !out.success {
             bail!("Mac screen {} failed: {} {}", req.action, stdout, stderr);
+        }
+        if dragged_to.is_some() {
+            self.point(thread_id, dragged_to, "drag");
         }
         Ok(if stdout.is_empty() { format!("OK: {} on mac/{} ({})", req.action, target_app, obs.state_id) } else { stdout })
     }
@@ -1186,18 +1305,25 @@ struct MacShot {
     view: ScreenView,
 }
 
-/// Both tools save one image pixel per screen point. The JPEG is then capped at 1280 px, so the view has to carry that
-/// factor and the window's position.
+/// The longer side of the JPEG that an agent gets.
+const MAC_SHOT_LONGEST: &str = "1280";
+
+/// For `macuse`, which saves a PNG with one pixel for each point.
 async fn compress_mac_shot(png: &Path, jpg: &Path, points: (u32, u32), window: Option<&DesktopWindow>) -> Result<MacShot> {
     Command::new("/usr/bin/sips")
-        .args(["-Z", "1280", "-s", "format", "jpeg", "-s", "formatOptions", "72"])
+        .args(["-Z", MAC_SHOT_LONGEST, "-s", "format", "jpeg", "-s", "formatOptions", "72"])
         .arg(png)
         .arg("--out")
         .arg(jpg)
         .kill_on_drop(true)
         .output()
         .await?;
-    let jpeg = tokio::fs::read(jpg).await.context("could not compress the Mac screenshot")?;
+    mac_shot(jpg, points, window).await
+}
+
+/// The JPEG is smaller than what it shows, so the view has to carry that factor and the window's position.
+async fn mac_shot(jpg: &Path, points: (u32, u32), window: Option<&DesktopWindow>) -> Result<MacShot> {
+    let jpeg = tokio::fs::read(jpg).await.context("could not read the Mac screenshot")?;
     let (width, height) = jpeg_size(&jpeg).context("could not read the compressed screenshot")?;
 
     let bounds = window.and_then(|w| parse_bounds(&w.bounds));
@@ -1267,6 +1393,12 @@ fn labelled_element(obs: &ComputerObservation, req: &ComputerActionReq) -> Resul
             obs.target_host
         )
     })
+}
+
+/// Where a labelled element is on the desktop. The helper finds it by its label, so not knowing this is no failure.
+fn element_on_screen(obs: &ComputerObservation, req: &ComputerActionReq) -> Option<(i64, i64)> {
+    let (x, y) = labelled_element(obs, req).ok()?;
+    Some(obs.view.to_screen(x, y))
 }
 
 /// A place for the Windows worker: in pixels of the picture it sent, else of the screen. It refuses one
@@ -1898,7 +2030,7 @@ mod tests {
             text: Some(pid_file.display().to_string()),
             ..Default::default()
         };
-        let stopped = tokio::time::timeout(Duration::from_millis(700), screen.act(typing)).await;
+        let stopped = tokio::time::timeout(Duration::from_millis(700), screen.act(None, typing)).await;
         assert!(stopped.is_err(), "the turn was stopped while the action ran");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         for _ in 0..400 {
@@ -1937,20 +2069,25 @@ mod tests {
         let ctrl = ComputerController::new();
 
         let err = ctrl
-            .act(ComputerActionReq {
-                state_id: "cst_missing".into(),
-                action: "click".into(),
-                x: Some(10.0),
-                y: Some(20.0),
-                ..Default::default()
-            })
+            .act(
+                None,
+                ComputerActionReq {
+                    state_id: "cst_missing".into(),
+                    action: "click".into(),
+                    x: Some(10.0),
+                    y: Some(20.0),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Call computer_observe"));
 
         // Direct focus without host/app -> rejected
-        let err_focus =
-            ctrl.act(ComputerActionReq { state_id: String::new(), action: "activate".into(), ..Default::default() }).await.unwrap_err();
+        let err_focus = ctrl
+            .act(None, ComputerActionReq { state_id: String::new(), action: "activate".into(), ..Default::default() })
+            .await
+            .unwrap_err();
         assert!(err_focus.to_string().contains("host"));
     }
 
@@ -1959,6 +2096,11 @@ mod tests {
         assert_eq!(parse_coords("AXButton \"Save\" @120,340 80x28"), (Some(120.0), Some(340.0)));
         assert_eq!(parse_coords("Button \"Save\" (120, 340)"), (Some(120.0), Some(340.0)));
         assert_eq!(parse_coords("AXStaticText \"Hello\""), (None, None));
+    }
+
+    /// The address of a socket has room for about 100 letters, and the folder for temporary files can take up most of them.
+    fn short_folder() -> Temporary {
+        Temporary::at(std::env::temp_dir().join(&nb_core::new_id("nbs")[..12]))
     }
 
     /// A helper that knows `good-token` and has the permissions, or not. It notes what it was asked to do.
@@ -1980,6 +2122,14 @@ mod tests {
                     _ if req["token"] != "good-token" => (false, String::new(), "unauthorized"),
                     "check" => (true, format!("accessibility: {granted} postEvent: {granted} screenRecording: {granted}\n"), ""),
                     "windows" => (true, "101\tNotes\tDraft\t0,0 800x600\n".into(), ""),
+                    "shot" if req["args"][5] == "404" => (false, String::new(), "macOS gave no picture of window 404"),
+                    "shot" => {
+                        assert_eq!((&req["args"][2], &req["args"][3]), (&json!("--jpeg"), &json!("1280")));
+                        // The header of one with 1280x829 pixels.
+                        let jpeg = [0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0x03, 0x3D, 0x05, 0x00, 3];
+                        std::fs::write(req["args"][1].as_str().unwrap(), jpeg).unwrap();
+                        (true, "1710x1107\n".into(), "")
+                    }
                     _ => (true, String::new(), ""),
                 };
                 notes.lock().unwrap().push(what.to_string());
@@ -1995,8 +2145,143 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn the_helper_makes_the_whole_screenshot() {
+        let dir = short_folder();
+        std::fs::create_dir_all(&*dir).unwrap();
+        let (helper, _) = stand_in_helper(&dir, true);
+        let screen = ComputerController { screen_helper: Some(helper), macuse_bin: None, ..ComputerController::new() };
+        let desktop = screen.capture_mac_screen(None).await.unwrap();
+        assert_eq!((desktop.width, desktop.height, desktop.points), (1280, 829, (1710, 1107)));
+        assert_eq!(desktop.view.to_screen(1280.0, 829.0), (1710, 1107), "a click at the corner is at the corner of the screen");
+
+        let mut window = screen.list_mac_windows().await.unwrap().remove(0);
+        window.bounds = "-430,30 640x415".into();
+        let shot = screen.capture_mac_screen(Some(&window)).await.unwrap();
+        assert_eq!(shot.view.to_screen(1280.0, 0.0), (210, 30));
+        window.window_id = "404".into();
+        let gone = screen.capture_mac_screen(Some(&window)).await.err().unwrap().to_string();
+        assert!(gone.contains("no picture of window 404"), "{gone}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_shows_where_it_points_before_it_clicks() {
+        let dir = short_folder();
+        std::fs::create_dir_all(&*dir).unwrap();
+        let (helper, asked) = stand_in_helper(&dir, true);
+        let screen = ComputerController { screen_helper: Some(helper), macuse_bin: None, ..ComputerController::new() };
+        let element = |label: &str, at: Option<(f64, f64)>| AccessibilityElement {
+            index: 0,
+            role: "AXButton".into(),
+            label: label.into(),
+            raw: label.into(),
+            center_x: at.map(|at| at.0),
+            center_y: at.map(|at| at.1),
+        };
+        // A window on a second display, left of the first, in a picture of half its size.
+        let view = ScreenView { origin: (-1000.0, 50.0), scale: 2.0, ..ScreenView::default() };
+        let elements = vec![element("Save", Some((100.0, 20.0))), element("Hidden", None)];
+        let seen = new_observation("mac", "Notes", None, None, None, elements, Some((vec![], 400, 300)), None, view);
+        let state_id = seen.state_id.clone();
+        let mut pc = seen.clone();
+        (pc.state_id, pc.target_host) = ("cst_pc".into(), "some-pc".into());
+        screen.retained_states.lock().await.extend([(state_id.clone(), seen), (pc.state_id.clone(), pc)]);
+        let req = |action: &str| ComputerActionReq { state_id: state_id.clone(), action: action.into(), ..Default::default() };
+        let at = |action: &str| ComputerActionReq { x: Some(10.0), y: Some(30.0), ..req(action) };
+        let labelled = |action: &str, label: &str| ComputerActionReq { label: Some(label.into()), value: Some("x".into()), ..req(action) };
+
+        screen.act(Some("thr_1"), at("click")).await.unwrap();
+        let mut pointer = screen.watch_pointer();
+        assert!(pointer.try_recv().is_err(), "nothing was kept for later");
+        screen.act(None, at("click")).await.unwrap();
+        assert!(pointer.try_recv().is_err(), "a person who clicks sees their own mouse");
+        let _ = screen.act(Some("thr_1"), ComputerActionReq { state_id: "cst_pc".into(), ..at("click") }).await;
+        assert!(pointer.try_recv().is_err(), "that was another computer's desktop");
+
+        let drag = ComputerActionReq { x2: Some(20.0), y2: Some(40.0), ..at("drag") };
+        let key = ComputerActionReq { key: Some("cmd+s".into()), ..req("key") };
+        for (req, shown) in [
+            (at("double_click"), vec![(Some((-980, 110)), "click")]),
+            (at("move"), vec![(Some((-980, 110)), "move")]),
+            (at("scroll"), vec![(Some((-980, 110)), "scroll")]),
+            (req("scroll"), vec![(None, "scroll")]),
+            (drag, vec![(Some((-980, 110)), "drag"), (Some((-960, 130)), "drag")]),
+            (key, vec![(None, "type")]),
+            (labelled("ax_press", "Save"), vec![(Some((-800, 90)), "click")]),
+            (labelled("set_value", "Save"), vec![(Some((-800, 90)), "type")]),
+            (labelled("ax_press", "Hidden"), vec![]),
+            (ComputerActionReq { x: Some(900.0), ..at("click") }, vec![]),
+        ] {
+            let action = req.action.clone();
+            let _ = screen.act(Some("thr_1"), req).await;
+            let mut heard = Vec::new();
+            while let Ok(pointed) = pointer.try_recv() {
+                assert_eq!(pointed.thread_id, "thr_1");
+                heard.push((pointed.at, pointed.does));
+            }
+            assert_eq!(heard, shown, "{action}");
+        }
+
+        // Someone who listens but never reads can't hold up a click.
+        let clicks = asked.lock().unwrap().len();
+        for _ in 0..100 {
+            screen.act(Some("thr_1"), at("click")).await.unwrap();
+        }
+        assert_eq!(asked.lock().unwrap().iter().skip(clicks).filter(|what| *what == "click").count(), 100);
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_asks_an_open_chat_before_it_uses_mouse_or_keyboard() {
+        let dir = short_folder();
+        std::fs::create_dir_all(&*dir).unwrap();
+        let (helper, asked) = stand_in_helper(&dir, true);
+        let screen = ComputerController { screen_helper: Some(helper), macuse_bin: None, ..ComputerController::new() };
+        let seen = new_observation("mac", "Notes", None, None, None, vec![], Some((vec![], 400, 300)), None, ScreenView::default());
+        let req = |action: &str| ComputerActionReq { state_id: seen.state_id.clone(), action: action.into(), ..Default::default() };
+        let at = |action: &str| ComputerActionReq { x: Some(10.0), y: Some(30.0), ..req(action) };
+        screen.retained_states.lock().await.insert(seen.state_id.clone(), seen.clone());
+
+        let mut chat = screen.chat_opens();
+        let actions = [
+            (at("click"), false, vec![(10, 30)]),
+            (at("double_click"), false, vec![(10, 30)]),
+            (at("right_click"), false, vec![(10, 30)]),
+            (at("move"), false, vec![(10, 30)]),
+            (at("scroll"), false, vec![(10, 30)]),
+            (req("scroll"), false, vec![]),
+            (ComputerActionReq { x2: Some(20.0), y2: Some(40.0), ..at("drag") }, false, vec![(10, 30), (20, 40)]),
+            (ComputerActionReq { text: Some("Hi".into()), ..req("type") }, true, vec![]),
+            (ComputerActionReq { key: Some("cmd+s".into()), ..req("key") }, true, vec![]),
+        ];
+        for (req, keys, points) in actions {
+            let action = req.action.clone();
+            let (done, ()) = tokio::join!(screen.act(None, req), async {
+                let way = tokio::time::timeout(Duration::from_secs(20), chat.recv()).await;
+                let way = way.unwrap_or_else(|_| panic!("{action} does not ask")).unwrap();
+                assert_eq!((way.keys, way.points), (keys, points), "{action}");
+                way.answer.send(Err("The person is writing.".into())).unwrap();
+            });
+            assert_eq!(done.unwrap_err().to_string(), "The person is writing.");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "nothing was clicked or typed");
+
+        let (done, ()) = tokio::join!(screen.act(None, at("click")), async {
+            chat.recv().await.unwrap().answer.send(Ok(())).unwrap();
+        });
+        done.unwrap();
+        screen.act(None, ComputerActionReq { label: Some("Save".into()), ..req("ax_press") }).await.unwrap();
+        assert!(chat.try_recv().is_err(), "that needs neither mouse nor keyboard");
+        drop(chat);
+        screen.act(None, at("click")).await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["click", "press", "click"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn the_helper_is_used_under_its_own_name_and_nothing_is_done_twice() {
-        let dir = Temporary::at(std::env::temp_dir().join(nb_core::new_id("nbs")));
+        let dir = short_folder();
         std::fs::create_dir_all(&*dir).unwrap();
         let (helper, asked) = stand_in_helper(&dir, true);
         let screen = ComputerController { screen_helper: Some(helper), macuse_bin: None, ..ComputerController::new() };
@@ -2016,7 +2301,7 @@ mod tests {
     async fn macuse_goes_on_until_the_helper_has_its_permissions() {
         use std::os::unix::fs::PermissionsExt;
         for (helper_may, macuse_may, uses_helper) in [(true, true, true), (false, true, false), (false, false, true)] {
-            let dir = Temporary::at(std::env::temp_dir().join(nb_core::new_id("nbs")));
+            let dir = short_folder();
             std::fs::create_dir_all(&*dir).unwrap();
             let macuse = dir.join("macuse");
             let says = format!("accessibility: {macuse_may} postEvent: {macuse_may} screenRecording: {macuse_may}");
@@ -2034,7 +2319,7 @@ mod tests {
 
     #[test]
     fn the_helper_is_found_beside_nbd_and_inside_the_app_only() {
-        let dir = Temporary::at(std::env::temp_dir().join(nb_core::new_id("nbs")));
+        let dir = short_folder();
         let at = |app: &str| {
             let program = dir.join(app).join(SCREEN_HELPER_BUNDLE_NAME).join(SCREEN_HELPER_EXEC_REL);
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();

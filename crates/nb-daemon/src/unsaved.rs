@@ -19,17 +19,18 @@ impl AppState {
     /// Saves what an agent wrote. `Err` says why that failed twice. The messages are then in the chat all the same,
     /// and this goes on trying.
     pub async fn save_reply(self: &Arc<Self>, messages: Vec<TimelineItem>) -> Result<(), String> {
-        if self.store.append_together(&messages).is_ok() {
+        if self.store.append_together_async(messages.clone()).await.is_ok() {
             return Ok(());
         }
         tokio::time::sleep(SOON).await;
-        let Err(e) = self.store.append_together(&messages) else {
+        let Err(e) = self.store.append_together_async(messages.clone()).await else {
             return Ok(());
         };
         tracing::error!("could not save a reply: {e:#}");
         let reason = reason(&format!("{e:#}"));
         let mut unsaved = self.unsaved.lock().expect("unsaved lock");
         unsaved.push(UnsavedReply { messages, reason: reason.clone() });
+        self.bump_ui_version();
         if unsaved.len() == 1 {
             let state = self.clone();
             tokio::spawn(async move {
@@ -44,6 +45,7 @@ impl AppState {
     /// Tries again to save what could not be saved. `false` when nothing is left.
     pub fn save_what_waits(&self) -> bool {
         let mut unsaved = self.unsaved.lock().expect("unsaved lock");
+        let before = unsaved.len();
         unsaved.retain(|reply| {
             let Some(message) = reply.messages.first() else {
                 return false;
@@ -71,6 +73,9 @@ impl AppState {
             self.emit_ws_event(thread_id, &message.project_id, json!({ "type": event }));
             false
         });
+        if unsaved.len() != before {
+            self.bump_ui_version();
+        }
         !unsaved.is_empty()
     }
 

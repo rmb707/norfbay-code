@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
+use nb_core::files::real_path;
 use nb_core::git::Temporary;
+#[cfg(unix)]
+use nb_core::git::put_aside;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -111,6 +114,24 @@ pub(crate) async fn top_level(folder: &Path) -> PathBuf {
         Some(top) => PathBuf::from(top.trim_end_matches(['\r', '\n'])),
         None => folder.to_path_buf(),
     }
+}
+
+/// Where a folder is, and not where it leads.
+fn place(folder: &Path) -> Option<PathBuf> {
+    Some(real_path(folder.parent()?).ok()?.join(folder.file_name()?))
+}
+
+/// The top folder of the copy that `folder` is in, for removing it. Git follows links, and an agent can have put one in the place
+/// of its folder that leads to another copy or to the person's own repository.
+async fn top_to_remove(folder: &Path) -> PathBuf {
+    let (top, base) = (top_level(folder).await, worktrees_base_dir());
+    let holds = |path: Option<PathBuf>| path.is_some_and(|path| real_path(&top).is_ok_and(|top| path.starts_with(top)));
+    // The folder of all copies can itself be in a repository.
+    if holds(place(folder)) && !(folder.starts_with(&base) && holds(real_path(&base).ok())) {
+        return top;
+    }
+    let name = folder.strip_prefix(&base).ok().and_then(|inside| inside.components().next());
+    name.map_or_else(|| folder.to_path_buf(), |name| base.join(name))
 }
 
 async fn current_branch(folder: &Path) -> Result<String> {
@@ -903,22 +924,90 @@ async fn add_copy(repo_root: &Path, top: &Path, branch: &str, from: Option<&str>
 }
 
 /// `git worktree remove`: without `force` only when all the work in it is committed. From the sandbox of an agent, Git can't
-/// remove the folder itself, so there it goes first, all at once.
+/// remove the folder itself, so there it goes first, all at once. On Windows Git removes nothing: at least until 2.51 it empties
+/// the folders that junctions in it lead to.
 async fn remove_copy(repo_root: &Path, top: &Path, force: bool) -> Result<()> {
     let folder = top.to_string_lossy();
-    if !nb_core::git::runs_inside(repo_root).await? {
+    let is_inside = nb_core::git::runs_inside(repo_root).await?;
+    if !is_inside && !cfg!(windows) {
         let args = [&["worktree", "remove"][..], if force { &["--force"] } else { &[] }, &[&folder]].concat();
         return git_out(repo_root, &args, GIT_MUTATE_TIMEOUT_SECS).await.map(drop);
     }
+    #[cfg(windows)]
+    let note = by_hand::note_about(repo_root, top).await?;
     if !force && !git_out(top, &["status", "--porcelain=v1", "-unormal"], GIT_FAST_TIMEOUT_SECS).await?.is_empty() {
         bail!("some of its files are changed or new, and not committed");
     }
     if !force && has_submodules(top).await? {
         bail!("it has submodules, and their commits could be nowhere else");
     }
-    let gone = Temporary::new()?;
-    std::fs::rename(top, gone.join("copy"))?;
-    git_out(repo_root, &["worktree", "remove", "--force", &folder], GIT_FAST_TIMEOUT_SECS).await.map(drop)
+    #[cfg(windows)]
+    {
+        by_hand::remove(top).await?;
+        return Ok(std::fs::remove_dir_all(note)?);
+    }
+    #[cfg(unix)]
+    {
+        let _gone = Temporary::for_removing(top)?;
+        std::fs::rename(top, put_aside(top))?;
+        git_out(repo_root, &["worktree", "remove", "--force", &folder], GIT_FAST_TIMEOUT_SECS).await.map(drop)
+    }
+}
+
+/// What Git does elsewhere with the folders of copies. Rust removes a link and nothing behind it.
+#[cfg(windows)]
+mod by_hand {
+    use super::*;
+    use std::io::ErrorKind;
+
+    /// The folders in which Git notes its copies, each with the `.git` of its copy. Without those that somebody locked.
+    async fn notes(repo_root: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let root = repo_root.to_path_buf();
+        let shared = tokio::task::spawn_blocking(move || nb_core::git::shared_folder(&root)).await??;
+        let all = real_path(&shared.context("this folder is not in a Git repository")?)?.join("worktrees");
+        let notes = all.read_dir().into_iter().flatten().flatten().map(|note| note.path()).filter(|note| !note.join("locked").exists());
+        let with_copy = |note: PathBuf| {
+            let git = std::fs::read_to_string(note.join("gitdir")).ok()?;
+            Some((note.clone(), note.join(git.trim_end())))
+        };
+        Ok(notes.filter_map(with_copy).collect())
+    }
+
+    pub async fn note_about(repo_root: &Path, top: &Path) -> Result<PathBuf> {
+        let wanted = place(top).with_context(|| format!("there is no folder {}", top.display()))?;
+        let mut notes = notes(repo_root).await?.into_iter();
+        let found = notes.find(|(_, git)| git.parent().and_then(place).as_ref() == Some(&wanted));
+        Ok(found.with_context(|| format!("{} is no copy of this repository, or it is locked", top.display()))?.0)
+    }
+
+    /// Lets Git know about copies whose folder is gone, as `git worktree prune` does.
+    pub async fn forget_gone(repo_root: &Path) -> Result<()> {
+        for (note, _) in notes(repo_root).await?.into_iter().filter(|(_, git)| !git.exists()) {
+            std::fs::remove_dir_all(note)?;
+        }
+        Ok(())
+    }
+
+    /// Removes a folder, or a link in its place. It is moved first, which fails while a program uses anything in it. Then all of it stays.
+    pub async fn remove(folder: &Path) -> Result<()> {
+        let gone = Temporary::new()?;
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(folder, gone.join("copy")) {
+                Ok(()) => return Ok(()),
+                // The copies can be on another disk.
+                Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+                    let beside = folder.with_file_name(nb_core::new_id("removed"));
+                    std::fs::rename(folder, &beside)?;
+                    return Ok(std::fs::remove_dir_all(beside)?);
+                }
+                // NB Code's own Git and virus scanners are soon done.
+                Err(_) if tries < 20 => tries += 1,
+                Err(e) => return Err(e).with_context(|| format!("{} stays, because a program still uses it", folder.display())),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// Whether the history of other repositories would go with the copy at `top`. Git itself refuses then too.
@@ -932,6 +1021,15 @@ async fn has_submodules(top: &Path) -> Result<bool> {
 }
 
 /// Lets Git know about copies whose folder is gone.
+#[cfg(windows)]
+async fn forget_copy(repo_root: &Path, _: &Path) {
+    if let Err(e) = by_hand::forget_gone(repo_root).await {
+        tracing::warn!("Git may still know copies that are gone: {e:#}");
+    }
+}
+
+/// Lets Git know about copies whose folder is gone.
+#[cfg(unix)]
 async fn forget_copy(repo_root: &Path, top: &Path) {
     let folder = top.to_string_lossy();
     // From the sandbox, the folders of other copies can look as if they were gone.
@@ -945,7 +1043,7 @@ async fn forget_copy(repo_root: &Path, top: &Path) {
 /// Removes a worktree whose branch was merged. git refuses when something in it was not committed.
 pub async fn remove_merged_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) -> Result<()> {
     if nb_core::inside::exists(worktree_path) {
-        remove_copy(repo_root, &top_level(worktree_path).await, false).await?;
+        remove_copy(repo_root, &top_to_remove(worktree_path).await, false).await?;
     }
     delete_branch(repo_root, branch).await
 }
@@ -990,7 +1088,7 @@ pub async fn remove_idle_worktree(
         return Ok(false);
     }
     let left = git_out(worktree_path, &["status", "--porcelain=v1", "-z", "-unormal", "--ignored"], GIT_FAST_TIMEOUT_SECS).await?;
-    let top = top_level(worktree_path).await;
+    let top = top_to_remove(worktree_path).await;
     let only_made_again =
         nul_separated(&left).all(|entry| entry.strip_prefix("!! ").is_some_and(|path| is_made_again(path) || comes_again(&top.join(path))));
     if !only_made_again {
@@ -1007,7 +1105,7 @@ pub async fn discard_thread_worktree(repo_root: &Path, worktree_path: &Path, bra
     ensure_git_repo(repo_root).await?;
 
     if nb_core::inside::exists(worktree_path) {
-        let top = top_level(worktree_path).await;
+        let top = top_to_remove(worktree_path).await;
         if let Err(e) = remove_copy(repo_root, &top, true).await
             && nb_core::inside::exists(worktree_path)
         {
@@ -1015,6 +1113,9 @@ pub async fn discard_thread_worktree(repo_root: &Path, worktree_path: &Path, bra
             if !worktree_path.starts_with(worktrees_base_dir()) {
                 return Err(e);
             }
+            #[cfg(windows)]
+            by_hand::remove(worktree_path).await?;
+            #[cfg(unix)]
             std::fs::remove_dir_all(worktree_path).with_context(|| format!("failed to remove worktree dir {}", worktree_path.display()))?;
         }
     }
@@ -1662,8 +1763,16 @@ mod tests {
             let other = sandbox.path.join("my folder");
             std::fs::create_dir(&other).unwrap();
             std::fs::write(other.join("keep.txt"), "keep").unwrap();
-            assert!(discard_thread_worktree(&project, &other, &wt.branch).await.is_err());
+            let (theirs, locked) = (sandbox.path.join("theirs"), sandbox.path.join("locked"));
+            init_temp_repo(&theirs).await;
+            std::fs::create_dir(theirs.join("part")).unwrap();
+            git_ok(&project, &["worktree", "add", "--lock", "-b", "locked", &locked.to_string_lossy()]).await;
+            for folder in [&other, &theirs, &theirs.join("part"), &project, &locked] {
+                assert!(discard_thread_worktree(&project, folder, &wt.branch).await.is_err(), "{}", folder.display());
+                assert!(folder.is_dir(), "{}", folder.display());
+            }
             assert!(other.join("keep.txt").is_file());
+            assert!(theirs.join(".git").is_dir() && project.join(".git").is_dir() && locked.join(".git").is_file());
             assert!(branch_exists(&project, &wt.branch).await);
         })
         .await;

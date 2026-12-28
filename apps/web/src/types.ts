@@ -1598,9 +1598,43 @@ export interface BrowserSessionSummary {
   mode?: "real_chrome" | "headless" | string;
   /** The session this one is shown beside, in another size. */
   beside?: string | null;
+  /** Its pages, when a link or script opened more than one. */
+  tabs?: BrowserTab[];
+  /** The address of the picture for its tab. */
+  icon?: string | null;
+  /** A person opened it, not an agent. */
+  by_person?: boolean;
+  /** It opens again at its last address once someone looks at it. */
+  asleep?: boolean;
   auth_gate?: AuthGate | null;
   created_at: string;
   updated_at: string;
+}
+
+/** A page someone was on, or keeps. */
+export interface Place {
+  url: string;
+  title: string;
+  visits: number;
+  /** In milliseconds. */
+  last_visit: number | null;
+  bookmarked: boolean;
+}
+
+export interface Bookmark {
+  url: string;
+  title: string;
+  /** The folder it is in, such as "Work / Clients". */
+  folder: string;
+  /** The picture that a file with bookmarks brings along. */
+  icon?: string;
+}
+
+export interface BrowserTab {
+  id: string;
+  title: string;
+  url: string;
+  current: boolean;
 }
 
 export interface BrowserObservation {

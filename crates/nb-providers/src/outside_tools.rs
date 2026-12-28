@@ -66,7 +66,7 @@ const DEPENDS: &[(&str, &[&str])] = &[
             "window_title",
         ],
     ),
-    ("computer_open", &["height", "include_image", "label", "mobile", "profile_id", "session_id", "url", "width", "window"]),
+    ("computer_open", &["fast", "height", "include_image", "label", "mobile", "profile_id", "session_id", "url", "width", "window"]),
     ("computer_sign_in", &["account", "session_id"]),
     ("nb_action_run", &["action", "do", "project_id", "wait_secs"]),
     ("nb_actions", &["action", "id", "project_id"]),
@@ -564,7 +564,8 @@ impl Caller<'_> {
         }
         let mut args = args.clone();
         if let Some(args) = args.as_object_mut() {
-            args.retain(|name, _| known.contains(name));
+            // A page that is only read (`fast`) is gone afterwards. Then nobody could be asked about the site it led to.
+            args.retain(|name, _| known.contains(name) && name != "fast");
         }
         let mut place = None;
         if outside_pages::is_about_pages(name) {

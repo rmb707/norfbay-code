@@ -1,9 +1,11 @@
 use crate::away::Away;
 use crate::claude_goal::{ClaudeGoal, Step};
 use crate::claude_kept::{self, BackgroundTask, CompactTake, Kept, LONGEST_QUIET, Taken};
+use crate::claude_waits;
 use crate::cli_process::{CliProcess, command_for, explain_failure, guard, guard_git, hold};
 use crate::codex_server::TooOld;
 use crate::cursor_models::wire_id;
+use crate::mcp_shared::{self, Sharing};
 use crate::one_question::WANTED_A_TOOL;
 use crate::outside_commands::{StepsAtWork, outside_copies_run};
 use crate::own_tools;
@@ -108,6 +110,19 @@ fn claude_allowed_tools(leads: bool) -> String {
     tools.into_iter().map(|tool| format!("mcp__nb-code__{tool}")).collect::<Vec<_>>().join(",")
 }
 
+/// The settings that hand Claude Code its servers. The ticket they need goes into its environment.
+fn servers_for_claude(
+    ctx: Option<&crate::ToolContext>,
+    req: &ModelRequest,
+    provider: &ProviderInstanceConfig,
+    cmd: &mut Command,
+) -> Option<PathBuf> {
+    let Some(mut sharing) = Sharing::of(ctx, &req.cwd, &provider.id, caller(ctx, req.mode)) else { return own_tools::settings_file() };
+    let settings = crate::mcp_of_claude::settings_file(&mut sharing, provider, &req.cwd)?;
+    cmd.env(mcp_shared::TICKET, sharing.ticket());
+    Some(settings)
+}
+
 /// Beside those that only read, what an agent may use in a thread that is set to change nothing.
 pub const LOOKING_TOOLS: [&str; 3] = ["computer_open", "computer_close", "nb_post_media"];
 
@@ -129,7 +144,11 @@ fn codex_nb_mcp_args(nbd_path: &str, daemon_url: &str, caller: &[(&str, String)]
 }
 
 /// The same for Codex's app server.
-pub(crate) fn codex_nb_mcp_server(caller: &[(&'static str, String)]) -> Option<Value> {
+pub(crate) fn codex_nb_mcp_server(caller: &[(&'static str, String)], sharing: Option<&Sharing>) -> Option<Value> {
+    if let Some(sharing) = sharing {
+        let headers = json!({ nb_core::access_key::HEADER: sharing.ticket() });
+        return Some(json!({ "url": sharing.own_tools(), "http_headers": headers, "tool_timeout_sec": NB_TOOL_SECONDS }));
+    }
     let (nbd, daemon_url) = own_tools::served_by()?;
     let env: Value = [("NB_CODE_URL", daemon_url)].into_iter().chain(caller.iter().cloned()).collect();
     Some(json!({ "command": nbd, "args": ["mcp-stdio"], "env": env, "tool_timeout_sec": NB_TOOL_SECONDS }))
@@ -139,6 +158,7 @@ pub(crate) fn codex_nb_mcp_server(caller: &[(&'static str, String)]) -> Option<V
 pub(crate) const NB_TOOL_SECONDS: u64 = 3600;
 
 /// The program with NB Code's tools and what it is started with, for the agents that NB Code runs itself.
+#[allow(dead_code)]
 pub(crate) fn nb_tools_program(ctx: &crate::ToolContext) -> Option<(String, Vec<(String, String)>)> {
     let (nbd, daemon_url) = own_tools::served_by()?;
     let caller = caller_in_sandbox(Some(ctx), ctx.turn_mode);
@@ -465,13 +485,21 @@ pub async fn run_claude_cli_turn(
     tool_ctx: Option<crate::ToolContext>,
     tx: mpsc::Sender<StreamEvent>,
 ) -> Result<TurnOutcome> {
-    if let Some(session) = session_to_resume(&req) {
-        match run_claude_cli_once(provider, &req, Some(&session), tool_ctx.as_ref(), None, &tx).await {
+    // Each of these is large, and one turn holds only one of them.
+    if let Some(done) = Box::pin(crate::claude_shared::run(provider, &req, tool_ctx.as_ref(), &tx)).await? {
+        return Ok(done);
+    }
+    let _room = crate::room_for_own_program(req.lane_id.as_deref()).await;
+    let session = session_to_resume(&req);
+    if session.as_deref().is_some_and(crate::claude_shared::is_shared) {
+        say_session_gone("Claude Code", &tx).await;
+    } else if let Some(session) = session {
+        match Box::pin(run_claude_cli_once(provider, &req, Some(&session), tool_ctx.as_ref(), None, &tx)).await {
             Err(error) if error.is::<SessionGone>() => say_session_gone("Claude Code", &tx).await,
             done => return done,
         }
     }
-    run_claude_cli_once(provider, &req, None, tool_ctx.as_ref(), None, &tx).await
+    Box::pin(run_claude_cli_once(provider, &req, None, tool_ctx.as_ref(), None, &tx)).await
 }
 
 /// Returned by `compact_claude_session` when the kept Claude process began speaking on its own
@@ -653,29 +681,29 @@ async fn compact_kept_claude_session(
     Ok(Some(outcome))
 }
 
-async fn run_claude_cli_once(
+/// How Claude Code is started for one request, and what the reply needs to know about that.
+pub(crate) struct ClaudeCommand {
+    pub cmd: Command,
+    gets_tools: bool,
+    fast: bool,
+    /// The project's settings that it doesn't follow.
+    pub left_out: Vec<String>,
+    pub limits_of: String,
+    pub effort: Option<&'static str>,
+}
+
+/// `is_shared` is for a program that works for several helpers. It gets the same rights, and nothing that belongs to one of them.
+pub(crate) async fn claude_command(
     provider: &ProviderInstanceConfig,
     req: &ModelRequest,
     resume_id: Option<&str>,
     ctx: Option<&crate::ToolContext>,
-    sandbox: Option<SandboxPolicy>,
-    tx: &mpsc::Sender<StreamEvent>,
-) -> Result<TurnOutcome> {
-    let started = Instant::now();
+    program: &Path,
+    is_shared: bool,
+) -> Result<ClaudeCommand> {
     let own_server = has_own_server(provider);
-    let _ = tx
-        .send(StreamEvent::Meta {
-            provider_id: provider.id.clone(),
-            model: req.model.clone(),
-            node: Some("claude-code".into()),
-            endpoint: (!own_server).then(|| "api.anthropic.com".into()),
-        })
-        .await;
     let away = ctx.and_then(|c| c.away.as_ref());
-    let program = Away::program_of(away, provider)?;
-
     let policy = ctx.map(|c| c.policy_for_agents()).unwrap_or_default();
-    let full_access = ctx.is_some_and(|c| c.has_full_access());
     // A helper agent has nobody to ask, so edits in its own folder are allowed up front.
     let unattended = ctx.is_some_and(|c| c.ask_user.is_none());
     let from_outside = ctx.is_some_and(|c| c.is_from_outside());
@@ -691,11 +719,15 @@ async fn run_claude_cli_once(
     } else {
         "default"
     };
-    let mut cmd = command_for(&program);
-    cmd.args(["--print", "--verbose", "--output-format", "stream-json", "--include-partial-messages"]);
+    let mut cmd = command_for(program);
+    cmd.args(["--print", "--verbose", "--output-format", "stream-json"]);
     // Claude Code then puts its permission questions on stdout and waits for the answer on stdin.
     cmd.args(["--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--permission-mode", mode]);
-    cmd.arg("--replay-user-messages");
+    if is_shared {
+        cmd.arg("--forward-subagent-text");
+    } else {
+        cmd.args(["--include-partial-messages", "--replay-user-messages"]);
+    }
     // In plan mode Claude Code keeps itself from editing anything but the plan.
     if !plans && !may_write(req, ctx) {
         cmd.args(["--disallowedTools", "Edit,MultiEdit,Write,NotebookEdit"]);
@@ -710,7 +742,10 @@ async fn run_claude_cli_once(
     if ctx.is_none() && resume_id.is_none() {
         // A single question, often about text from strangers, such as a review. No tool can be talked into anything.
         cmd.args(["--tools", "", "--strict-mcp-config"]);
-    } else if gets_tools && let Some(settings) = own_tools::settings_file() {
+    } else if is_shared {
+        // Whoever starts it names the servers.
+        cmd.args(["--strict-mcp-config", "--allowedTools", &claude_allowed_tools(leads_or_is_led(ctx))]);
+    } else if gets_tools && let Some(settings) = servers_for_claude(ctx, req, provider, &mut cmd) {
         cmd.arg("--mcp-config").arg(settings);
         cmd.args(["--allowedTools", &claude_allowed_tools(leads_or_is_led(ctx))]);
     }
@@ -724,7 +759,7 @@ async fn run_claude_cli_once(
     }
     let limits_of = format!("{} {} {program:?} {model} {:?}", provider.id, away.map_or("", |away| &away.name), req.context_window_override);
     let asked = req.effort.trim().to_lowercase();
-    if !asked.is_empty() {
+    let effort = (!asked.is_empty()).then(|| {
         let effort = match asked.as_str() {
             "low" => "low",
             "medium" => "medium",
@@ -732,8 +767,11 @@ async fn run_claude_cli_once(
             "max" | "persistent" => "max",
             _ => "high",
         };
-        cmd.args(["--effort", effort]);
-    }
+        if !is_shared {
+            cmd.args(["--effort", effort]);
+        }
+        effort
+    });
     // Said either way, so that what `/fast` saved in a terminal doesn't decide what a message here costs.
     let fast = req.speed == "fast";
     let mut settings = json!({ "fastMode": fast });
@@ -783,17 +821,92 @@ async fn run_claude_cli_once(
         // Claude Code asks Anthropic whether the account has fast mode, which it can't do through another server.
         cmd.env("CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK", "1");
     }
-    cmd.envs(caller_in_sandbox(ctx, req.mode));
+    // One that works for several is told with each call for whom.
+    let names_one = |name: &str| [nb_core::started::THREAD, nb_core::started::LANE].contains(&name);
+    cmd.envs(caller_in_sandbox(ctx, req.mode).into_iter().filter(|(name, _)| !is_shared || !names_one(name)));
     // Claude then says when it has nothing left to do, and when it goes on by itself.
     cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
-    cmd.current_dir(&req.cwd);
-    if let Some(away) = away {
+    Ok(ClaudeCommand { cmd, gets_tools, fast, left_out, limits_of, effort })
+}
+
+pub(crate) fn without_settings(left_out: &[String]) -> String {
+    format!(
+        "Claude Code runs without this project's own settings and notes, because {} can start programs. You can allow that under Changes.\n",
+        left_out.join(", ")
+    )
+}
+
+/// The command for a chat's Claude Code, and what a program has to have been started with to go on with the chat. The rights are
+/// looked up now, and can be others than those that a reply began with.
+async fn command_for_chat(
+    provider: &ProviderInstanceConfig,
+    req: &ModelRequest,
+    resume_id: Option<&str>,
+    ctx: Option<&crate::ToolContext>,
+    program: &Path,
+) -> Result<(ClaudeCommand, String)> {
+    let mut claude = Box::pin(claude_command(provider, req, resume_id, ctx, program, false)).await?;
+    claude.cmd.current_dir(&req.cwd);
+    if let Some(away) = ctx.and_then(|c| c.away.as_ref()) {
         // One that was kept from before works on the computer it was started on.
-        cmd.env("NB_AWAY", &away.name);
+        claude.cmd.env("NB_AWAY", &away.name);
     }
+    let full_access = ctx.is_some_and(|c| c.has_full_access());
+    let setup = format!("{} {full_access} {}", fingerprint(&claude.cmd), ctx.map(|c| c.sandbox_setup()).unwrap_or_default());
+    Ok((claude, setup))
+}
+
+/// Starts it where the chat works, in the sandbox that holds now.
+async fn start_for_chat(
+    provider: &ProviderInstanceConfig,
+    req: &ModelRequest,
+    resume_id: Option<&str>,
+    ctx: Option<&crate::ToolContext>,
+    sandbox: Option<SandboxPolicy>,
+    mut cmd: Command,
+) -> Result<CliProcess> {
+    if let Some(session) = resume_id {
+        cmd.args(["--resume", session]);
+    }
+    if let Some(away) = ctx.and_then(|c| c.away.as_ref()) {
+        return CliProcess::start(&mut away.run_there(&cmd, crate::away::claude_home(provider).as_deref()));
+    }
+    if let Some(policy) = sandbox {
+        hold(policy, &mut cmd, provider)?;
+    }
+    guard(ctx, &mut cmd, &req.cwd, provider).await?;
+    let cli = CliProcess::start_in_turn(&mut cmd).await?;
+    if req.lane_id.is_some() {
+        cli.goes_second();
+    }
+    Ok(cli)
+}
+
+async fn run_claude_cli_once(
+    provider: &ProviderInstanceConfig,
+    req: &ModelRequest,
+    resume_id: Option<&str>,
+    ctx: Option<&crate::ToolContext>,
+    sandbox: Option<SandboxPolicy>,
+    tx: &mpsc::Sender<StreamEvent>,
+) -> Result<TurnOutcome> {
+    let started = Instant::now();
+    let own_server = has_own_server(provider);
+    let _ = tx
+        .send(StreamEvent::Meta {
+            provider_id: provider.id.clone(),
+            model: req.model.clone(),
+            node: Some("claude-code".into()),
+            endpoint: (!own_server).then(|| "api.anthropic.com".into()),
+        })
+        .await;
+    let away = ctx.and_then(|c| c.away.as_ref());
+    let program = Away::program_of(away, provider)?;
+
+    let (command, mut setup) = command_for_chat(provider, req, resume_id, ctx, &program).await?;
+    let ClaudeCommand { cmd, gets_tools, fast, left_out, limits_of, .. } = command;
 
     let chat = ctx.and_then(|c| c.thread_id.clone()).filter(|_| req.lane_id.is_none());
-    let setup = format!("{} {full_access} {}", fingerprint(&cmd), ctx.map(|c| c.sandbox_setup()).unwrap_or_default());
     let taken = match &chat {
         Some(chat) => claude_kept::take(chat, &format!("{setup} {}", resume_id.unwrap_or_default())).await,
         None => Taken::None,
@@ -826,21 +939,7 @@ async fn run_claude_cli_once(
             held = began;
             cli
         }
-        None => {
-            if let Some(session) = resume_id {
-                cmd.args(["--resume", session]);
-            }
-            match away {
-                Some(away) => CliProcess::start(&mut away.run_there(&cmd, crate::away::claude_home(provider).as_deref()))?,
-                None => {
-                    if let Some(policy) = sandbox {
-                        hold(policy, &mut cmd, provider)?;
-                    }
-                    guard(ctx, &mut cmd, &req.cwd, provider).await?;
-                    CliProcess::start(&mut cmd)?
-                }
-            }
-        }
+        None => start_for_chat(provider, req, resume_id, ctx, sandbox, cmd).await?,
     };
     for line in opening {
         cli.send(line);
@@ -857,30 +956,75 @@ async fn run_claude_cli_once(
         outcome.think(&note, tx).await;
     }
     if !left_out.is_empty() {
-        let note = format!(
-            "Claude Code runs without this project's own settings and notes, because {} can start programs. You can allow that under Changes.\n",
-            left_out.join(", ")
-        );
-        outcome.think(&note, tx).await;
+        outcome.think(&without_settings(&left_out), tx).await;
     }
     let mut waiting_since: Option<Instant> = None;
     // The messages Claude has been given and has not read: our name for each, and its own.
     let mut given: VecDeque<(String, String)> = VecDeque::new();
     let mut asked_back: HashMap<String, (String, oneshot::Sender<bool>)> = HashMap::new();
     let mut allowed = AllowedForReply::default();
+    let mut watch = claude_waits::Watch::of(ctx, req, &provider.id);
+    // Goes with the next message.
+    let mut preface = String::new();
+    let inbox_notify = req.steering_inbox.as_ref().map(|box_| box_.lock().expect("steering inbox lock").notify_handle());
     loop {
         let listening = cli.is_listening();
+        // What it left running would end with it, and a message that it was given would be lost.
+        let is_free = claude.tasks.is_empty() && coming.is_empty() && given.is_empty() && listening;
+        let rests_at = watch.as_ref().and_then(claude_waits::Watch::can_rest_at).filter(|_| is_free);
         let printed = if let Some(event) = held.take() {
             Some(Some(event))
         } else {
             tokio::select! {
                 event = cli.next() => Some(event?),
-                () = tokio::time::sleep(STEER_CHECK), if listening => None,
+                () = async {
+                    if let Some(n) = &inbox_notify {
+                        n.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if listening && inbox_notify.is_some() => None,
+                () = tokio::time::sleep(Duration::from_secs(2)), if listening && waiting_since.is_some() => None,
+                () = async { tokio::time::sleep_until(rests_at.unwrap()).await }, if rests_at.is_some() => None,
                 () = crate::away::is_gone(away) => return Err(crate::away::Lost(away.map(|away| away.label.clone()).unwrap_or_default()).into()),
             }
         };
         if let Some(Some(event)) = &printed {
             claude_kept::heed_ended(event, &mut coming);
+            if let Some(watch) = &mut watch {
+                watch.note(event);
+            }
+        }
+        if printed.is_none()
+            && rests_at.is_some_and(|at| at <= tokio::time::Instant::now())
+            && let (Some(watch), Some(session)) = (&mut watch, outcome.provider_session_id.clone())
+            && let Some(waits) = watch.take_over()
+        {
+            cli.stop().await;
+            let added = async {
+                while let Some(notify) = &inbox_notify
+                    && req.steering_inbox.as_ref().is_none_or(|inbox| inbox.lock().expect("steering inbox lock").unread() == 0)
+                {
+                    notify.notified().await;
+                }
+                if inbox_notify.is_none() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let said = watch.wait(&waits, added).await;
+            let result = json!({ "type": "tool_result", "tool_use_id": waits.id, "content": said.as_deref().unwrap_or("A new message came first.") });
+            claude.read(&json!({ "type": "user", "message": { "content": [result] } }), &mut outcome, tx).await;
+            claude.settled = outcome.tokens();
+            let (again, its_setup) = command_for_chat(provider, req, Some(&session), ctx, &program).await?;
+            cli = start_for_chat(provider, req, Some(&session), ctx, None, again.cmd).await?;
+            setup = its_setup;
+            match said {
+                Some(said) => {
+                    cli.send(claude_message(String::new(), claude_waits::goes_on(&said), only_sent(ctx)).await?);
+                    continue;
+                }
+                None => preface = claude_waits::STILL_WORK.into(),
+            }
         }
         let step = printed.as_ref().and_then(Option::as_ref).map_or(Step::Read, |event| goal.step(event));
         match step {
@@ -931,11 +1075,12 @@ async fn run_claude_cli_once(
                 }
             }
             Some(Some(event)) if event["isReplay"] == true => {
+                // What came right behind the prompt can be read together with it, and then only the last name is said.
                 let named = match event["uuid"].as_str() {
                     Some(uuid) => given.iter().position(|(_, name)| name == uuid),
-                    None => Some(0),
+                    None => prompt_read.then_some(0),
                 };
-                if prompt_read && let Some((id, _)) = named.and_then(|at| given.remove(at)) {
+                if let Some((id, _)) = named.and_then(|at| given.remove(at)) {
                     if let Some(inbox) = &req.steering_inbox {
                         inbox.lock().expect("steering inbox lock").done_with(&id);
                     }
@@ -964,13 +1109,18 @@ async fn run_claude_cli_once(
             };
             for message in added {
                 let name = uuid::Uuid::new_v4().to_string();
-                let mut line: Value = serde_json::from_str(&claude_message(String::new(), message.text, only_sent(ctx)).await?)?;
+                let mut line: Value =
+                    serde_json::from_str(&claude_message(std::mem::take(&mut preface), message.text, only_sent(ctx)).await?)?;
                 line["uuid"] = json!(name);
                 cli.send(format!("{line}\n"));
                 if given.is_empty() {
                     claude.asked_more();
                 }
                 given.push_back((message.id, name));
+            }
+            // The message was taken back meanwhile.
+            if !preface.is_empty() {
+                cli.send(claude_message(String::new(), std::mem::take(&mut preface), only_sent(ctx)).await?);
             }
             for (id, tell) in wanted_back {
                 // Without a name Claude has read it already. Dropping `tell` says so.
@@ -1042,7 +1192,7 @@ const WORTH_ASKING: i64 = 10_000;
 /// a moment, and it is the same in every chat.
 static LIMITS: LazyLock<Mutex<HashMap<String, (Instant, ContextSize)>>> = LazyLock::new(Mutex::default);
 
-fn known_limits(of: &str) -> ContextSize {
+pub(crate) fn known_limits(of: &str) -> ContextSize {
     let known = LIMITS.lock().expect("limits lock");
     known.get(of).filter(|(asked, _)| asked.elapsed() < Duration::from_secs(6 * 3600)).map(|(_, limits)| *limits).unwrap_or_default()
 }
@@ -1060,7 +1210,7 @@ pub(crate) const STEER_CHECK: Duration = Duration::from_millis(150);
 const SURELY_IDLE: Duration = Duration::from_secs(10);
 
 /// What a tool is started with, without saying it: the key for the user's server is part of it.
-fn fingerprint(cmd: &Command) -> String {
+pub(crate) fn fingerprint(cmd: &Command) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let (cmd, mut hash) = (cmd.as_std(), DefaultHasher::new());
     (cmd.get_program(), cmd.get_current_dir()).hash(&mut hash);
@@ -1076,7 +1226,7 @@ pub(crate) async fn claude_message(preface: String, message: String, only_sent: 
 }
 
 /// The user's message with its pictures and PDFs attached.
-fn claude_content(preface: &str, message: &str, only_sent: bool) -> Value {
+pub(crate) fn claude_content(preface: &str, message: &str, only_sent: bool) -> Value {
     let content = crate::multimodal::build_anthropic_user_content(message, &mut crate::multimodal::Room::new(only_sent));
     if preface.is_empty() {
         return content;
@@ -1092,7 +1242,7 @@ fn claude_content(preface: &str, message: &str, only_sent: bool) -> Value {
 /// What the person allowed for the rest of a reply, in the rules Claude Code suggests for it. Claude Code doesn't get
 /// them, because it would go by them for as long as it runs, and that can be longer than the reply.
 #[derive(Default)]
-struct AllowedForReply(Vec<Value>);
+pub(crate) struct AllowedForReply(Vec<Value>);
 
 impl AllowedForReply {
     /// The rules one call falls under. Without any it is only like itself, and so is one that Claude Code asks about
@@ -1126,9 +1276,9 @@ fn no_plugins(provider: &ProviderInstanceConfig) -> Value {
 }
 
 /// The tools of Claude Code that run commands. Whose a tool is and what it does is told by its name alone.
-const COMMANDS_OF_CLAUDE: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
+pub(crate) const COMMANDS_OF_CLAUDE: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 /// Those that change a file, which can be anywhere.
-const EDITS_OF_CLAUDE: [&str; 3] = ["Edit", "Write", "NotebookEdit"];
+pub(crate) const EDITS_OF_CLAUDE: [&str; 3] = ["Edit", "Write", "NotebookEdit"];
 
 /// Whether an agent has to put every command to NB Code, because someone who can't write to the project wrote the files. What it
 /// runs on another computer is no danger to this one.
@@ -1164,7 +1314,7 @@ const CLAUDE_ONLY_READS: &[&str] = &[
 ];
 
 /// Answers what Claude Code asks its host: permission to use a tool, or its own questions for the user.
-async fn answer_claude(
+pub(crate) async fn answer_claude(
     request: &Value,
     mode: TurnMode,
     ctx: Option<&crate::ToolContext>,
@@ -1351,12 +1501,12 @@ pub(crate) fn tokens_of_claude(usage: &Value) -> Tokens {
 
 /// Reads what Claude Code prints during one turn.
 #[derive(Default)]
-struct ClaudeStream {
+pub(crate) struct ClaudeStream {
     wants_fast: bool,
     /// Whether it should have NB Code's tools, until it said what it has.
     wants_tools: bool,
     /// The window's size, and at how much of it Claude Code sums up older messages.
-    limits: ContextSize,
+    pub limits: ContextSize,
     model: String,
     /// The message that is arriving, and whether its text did so in pieces. It also comes as a whole afterwards.
     message: String,
@@ -1377,7 +1527,7 @@ struct ClaudeStream {
     before: Option<Standing>,
     /// Set when waiting longer can't help.
     gave_up: bool,
-    failure: Option<String>,
+    pub failure: Option<String>,
     /// Why its last answer ended. Its own commands and older versions don't say.
     ended_by: Option<String>,
     /// What its current model call used so far, and the turn's tokens when it last said the exact total.
@@ -1391,7 +1541,7 @@ struct ClaudeStream {
 type Standing = (bool, bool, Option<bool>, Option<Instant>);
 
 impl ClaudeStream {
-    async fn read(&mut self, event: &Value, outcome: &mut TurnOutcome, tx: &mpsc::Sender<StreamEvent>) {
+    pub(crate) async fn read(&mut self, event: &Value, outcome: &mut TurnOutcome, tx: &mpsc::Sender<StreamEvent>) {
         outcome.in_session(text_of(event, "session_id"), tx).await;
         // A subagent's messages belong to its own conversation, which has its own context.
         let own = event["parent_tool_use_id"].is_null();
@@ -2601,8 +2751,8 @@ pub(crate) mod tests {
         pub(crate) fn record_in(&mut self, dir: &Path) {
             let log = dir.join(nb_core::new_id("nb-fake-log"));
             std::fs::create_dir_all(&log).unwrap();
-            let program = self.provider.binary_path.as_ref().unwrap();
-            let old = std::fs::read_to_string(program).unwrap();
+            let program = crate::stand_in::script_of(self.provider.binary_path.as_ref().unwrap().as_ref());
+            let old = std::fs::read_to_string(&program).unwrap();
             let updated = old.replacen(&crate::stand_in::in_script(&self.dir), &crate::stand_in::in_script(&log), 1);
             std::fs::write(program, updated).unwrap();
             self.log_dir = Some(log);
@@ -3465,6 +3615,7 @@ while read -r line; do
         tasks '[{"task_id":"b1","task_type":"local_bash","description":"Build the app","start_time":5}]'
         say Started
         (after built; tasks '[]'; state running; say 'The build passed'; state idle) &;;
+    *rest*) out '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w1","name":"mcp__nb-code__nb_wait_subagents","input":{}}]}}'; continue;;
     *slow*) busy=1; (after go; say Slow; state idle) & continue;;
     *) say Hello;;
     esac
@@ -3527,6 +3678,130 @@ echo closed >> heard"#;
         fake.run(ask("build it", Some("s1")), ctx()).await.0.unwrap();
         crate::end_background_work("chat-build").await;
         assert!(!crate::has_background_work("chat-build"));
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_can_not_share_waits_for_room_and_holds_it_while_its_program_runs() {
+        static ROOM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        crate::set_own_program_hook(Box::new(|lane| {
+            Box::pin(async move {
+                let room = if lane.starts_with("lane_with_picture") { Some(ROOM.acquire().await.ok()?) } else { None };
+                room.map(|room| Box::new(room) as Box<dyn Send + Sync>)
+            })
+        }));
+        let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("nb-room")));
+        std::fs::create_dir_all(&*folder).unwrap();
+        // Each says when it is there and when it goes.
+        let script = format!(
+            "read -r line; echo + >> '{0}'; sleep 0.2; echo - >> '{0}'\necho '{{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\"}}'",
+            folder.join("there").display()
+        );
+        let fake = Fake::new(ClaudeCli, &script);
+        let turns = (0..4).map(|n| {
+            let req = ModelRequest { lane_id: Some(format!("lane_with_picture_{n}")), ..request("look at it") };
+            fake.run(req, Some(turn(FullBypass, None).0))
+        });
+        for (result, _) in futures::future::join_all(turns).await {
+            assert_eq!(result.unwrap().assistant_text, "ok");
+        }
+        assert_eq!(std::fs::read_to_string(folder.join("there")).unwrap(), "+\n-\n".repeat(4), "one after the other");
+        assert_eq!(ROOM.available_permits(), 1);
+    }
+
+    /// A chat in a project whose rights are as `now` says. While it waits for its helpers, `then` changes them.
+    async fn rests_while(
+        fake: &Fake,
+        folder: &Path,
+        now: impl Fn(&mut nb_core::Project),
+        then: impl Fn(&mut nb_core::Project) + Send + 'static,
+    ) -> (crate::ToolContext, impl Fn(&dyn Fn(&mut nb_core::Project)), Result<TurnOutcome>) {
+        let mut ctx = turn(Propose, None).0;
+        ctx.project_id = ctx.store.upsert_project(&crate::permission::tests::project_at(folder)).unwrap().id;
+        let chat = ctx.store.create_thread(&ctx.project_id, nb_core::ThreadKind::Task, "T".into(), None, None, None, None).unwrap().id;
+        (ctx.thread_id, ctx.workspace_root) = (Some(chat.clone()), folder.into());
+        let (store, project) = (ctx.store.clone(), ctx.project_id.clone());
+        let change = move |change: &dyn Fn(&mut nb_core::Project)| {
+            let mut project = store.get_project(&project).unwrap().unwrap();
+            change(&mut project);
+            store.upsert_project(&project).unwrap();
+        };
+        change(&now);
+        let done = json!({ "result": { "content": [{ "type": "text", "text": "The build began" }] } });
+        let changes = change.clone();
+        let (url, _) = crate::claude_program::tests::calls_while(vec![done], move || changes(&then)).await;
+        claude_waits::tests::TOOLS_OF.lock().unwrap().insert(chat, url);
+        let req = ModelRequest { cwd: folder.display().to_string(), ..request("ask them and rest") };
+        let ended = fake.run(req, Some(ctx.clone())).await.0;
+        if let Ok(first) = &ended {
+            assert_eq!(first.assistant_text, "Started");
+            assert_eq!(fake.saw("args").matches("--print").count(), 2, "it rested");
+        }
+        (ctx, change, ended)
+    }
+
+    #[tokio::test]
+    async fn a_program_from_after_a_rest_is_not_kept_for_a_chat_with_fewer_rights() {
+        let supervised = |project: &mut nb_core::Project| project.autonomy_policy = Propose;
+        for (is_taken_back, programs) in [(true, 3), (false, 2)] {
+            let fake = Fake::new(ClaudeCli, LEAVES_WORK);
+            let (ctx, change, ended) = rests_while(&fake, &fake.dir, supervised, |project| project.autonomy_policy = FullBypass).await;
+            ended.unwrap();
+            let chat = ctx.thread_id.clone().unwrap();
+            assert!(crate::has_background_work(&chat));
+            assert_eq!(fake.saw("args").matches("bypassPermissions").count(), 1, "it went on with full access");
+            if is_taken_back {
+                change(&supervised);
+            }
+            let mut req = ModelRequest { cwd: fake.dir.display().to_string(), ..request("hello") };
+            req.resume_session_id = Some("s1".into());
+            fake.run(req, Some(ctx)).await.0.unwrap();
+            assert_eq!(fake.saw("args").matches("--print").count(), programs, "full access was taken back: {is_taken_back}");
+            assert_eq!(fake.saw("args").matches("bypassPermissions").count(), 1);
+            crate::end_background_work(&chat).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_was_put_into_the_sandbox_while_it_rested_goes_on_in_there() {
+        let key = nb_core::nb_home_dir().join(nb_core::new_id("sandbox-test"));
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, "KEY\n").unwrap();
+        let mut fake = Fake::new(ClaudeCli, &format!("cat '{}' >> read 2>/dev/null\n{LEAVES_WORK}", key.display()));
+        use crate::codex_turn::tests::{can_hold, in_a_project, is_refused};
+        let work = in_a_project(&mut fake);
+        fake.log_dir = Some(work.clone());
+        let confined = |project: &mut nb_core::Project| project.sandbox_mode = nb_core::SandboxMode::WorkspaceWrite;
+        let (ctx, _, ended) = rests_while(&fake, &work, |project| project.autonomy_policy = FullBypass, confined).await;
+        if can_hold(nb_core::SandboxMode::WorkspaceWrite) {
+            ended.unwrap();
+        } else {
+            assert!(is_refused(ended));
+        }
+        assert_eq!(fake.saw("read"), "KEY\n", "only the first one reads what the sandbox closes, and without one none starts");
+        crate::end_background_work(ctx.thread_id.as_ref().unwrap()).await;
+        std::fs::remove_file(key).unwrap();
+    }
+
+    /// As Claude Code 2.1.358 does it when both wait for it, for instance because it has just gone on with an old chat.
+    #[tokio::test]
+    async fn a_message_claude_reads_together_with_the_prompt_is_not_sent_again() {
+        let reads_both = r#"read -r prompt; read -r added
+name=$(sed 's/.*"uuid":"\([^"]*\)".*/\1/' <<< "$added")
+echo '{"type":"system","subtype":"session_state_changed","state":"running","session_id":"s1"}'
+echo "{\"type\":\"user\",\"isReplay\":true,\"uuid\":\"$name\"}"
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Both"}]},"parent_tool_use_id":null,"session_id":"s1"}'
+echo '{"type":"result","is_error":false,"result":"","session_id":"s1","usage":{"output_tokens":1}}'
+echo '{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"s1"}'
+while read -r line; do echo "$line" >> heard; done"#;
+        let fake = Fake::new(ClaudeCli, reads_both);
+        let inbox = new_steering_inbox();
+        let mut req = request("go on");
+        req.steering_inbox = Some(inbox.clone());
+        inbox.lock().unwrap().push("m1", "the report is here".into());
+        let (result, events) = fake.run(req, None).await;
+        assert_eq!(result.unwrap().assistant_text, "Both");
+        assert_eq!(inbox.lock().unwrap().unread(), 0, "otherwise it starts a reply of its own afterwards");
+        assert_eq!(events.iter().filter(|event| matches!(event, StreamEvent::SteerApplied { .. })).count(), 1);
     }
 
     #[tokio::test]

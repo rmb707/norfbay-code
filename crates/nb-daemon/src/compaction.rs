@@ -394,7 +394,7 @@ impl Drop for CancelGoingOn {
     }
 }
 
-/// Unified automatic compaction path shared by end-of-reply (`api.rs`) and goal steps (`goals.rs`).
+/// Unified automatic compaction path shared by end-of-reply (`api/turns_pump.rs`) and goal steps (`goals.rs`).
 pub async fn run_auto_if_needed(state: &Arc<AppState>, thread_id: &str, check: AutoCompactCheck) {
     let check_for_retry = check.clone();
     let Some((thread, marker_id)) = prepare_auto_compact(state, thread_id, check) else { return };

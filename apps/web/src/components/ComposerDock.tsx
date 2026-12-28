@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, Archive, ArrowDown, ArrowRight, ArrowUp, Bot, Brain, ChevronRight, Clock3, Cloud, Columns2, FileDiff, Folder, Gauge, GitBranch, Hammer, HelpCircle, ListChecks, Loader2, Lock, MessageSquarePlus, Mic, Navigation2, Paperclip, ScrollText, ShieldCheck, ShieldOff, Sparkles, Square, SquareSlash, Target, WrapText, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowDown, ArrowRight, ArrowUp, Bot, Brain, ChevronRight, Clock3, Cloud, Columns2, FileDiff, Folder, Gauge, GitBranch, Hammer, HelpCircle, Lasso, ListChecks, Loader2, Lock, MessageSquarePlus, Mic, Navigation2, Paperclip, ScrollText, ShieldCheck, ShieldOff, Sparkles, Square, SquareSlash, Target, WrapText, X } from "lucide-react";
 import { api } from "../api";
 import { DraftChips } from "../composer/DraftChips";
 import { rememberPrompt } from "../composer/drafts";
@@ -27,6 +27,7 @@ import { effortIsAllowed, replyLimit } from "../modelChoices";
 import { getNativeEffortOptions, resolveEffortForModel } from "../modelEfforts";
 import { sanitizeModelId } from "../modelLabels";
 import { KEYS } from "../shortcuts";
+import { openShowAndTell, shortcutText, useShowAndTell } from "../show/showAndTell";
 import { keyHints, useShortcuts } from "../keyboard/keys";
 import { useRowFit } from "../hooks/useRowFit";
 import { QuestionPart } from "../composer/QuestionPart";
@@ -757,14 +758,14 @@ export const ComposerDock = memo(function ComposerDock({
   const sendShown = !stopShown || hasDraftContent || Boolean(sendWhenReady || asked) || sendMode === "side";
   const sendOff = sendMode === "side" ? !btwHasQuestion : asked && sendMode !== "agent" ? !asked.ready : !hasDraftContent;
   const sendMenuShown = hasDraftContent || (streaming && queuedThoughts.length > 0) || (stopShown && sendShown);
-  // Send and Stop share one place, so a press on Send right after they changed was meant for Stop. Not when the person's own
-  // words brought Send: who pastes something with the pointer already there means Send.
+  // Send and Stop share one place, so a press on Send right after it took the place of Stop was meant for Stop. Not when the
+  // person has written something since, or that brought Send: who pastes something with the pointer already there means Send.
   const changedAt = useRef(-Infinity);
   const typed = useRef(false);
   useLayoutEffect(() => {
     changedAt.current = typed.current && sendShown ? -Infinity : performance.now();
     typed.current = false;
-  }, [stopShown, sendShown]);
+  }, [sendShown]);
   const settled = () => performance.now() - changedAt.current > JUST_CHANGED_MS;
   /** When Send was clicked. The second click of a double click lands on Stop and doesn't mean it. Every other one does. */
   const sentAt = useRef(-Infinity);
@@ -794,6 +795,11 @@ export const ComposerDock = memo(function ComposerDock({
     { id: "attach", label: "Attach a file", icon: Paperclip, run: () => fileInputRef.current?.click() },
     { id: "commands", label: "Commands and skills", icon: SquareSlash, value: HAS_KEYBOARD ? "/" : undefined, run: toggleSlash },
   ];
+  const show = useShowAndTell();
+  if (show.status) {
+    const thread = threadKey && !threadKey.startsWith("proj:") ? threadKey : undefined;
+    moreItems.push({ id: "show", label: "Show and tell", icon: Lasso, value: shortcutText(show.status.shortcut), run: () => void openShowAndTell(thread, (message) => onNotify(message, { tone: "danger" })) });
+  }
   if (canDictate) moreItems.push({ id: "dictate", label: "Dictate", icon: Mic, value: HAS_KEYBOARD ? KEYS.dictate : undefined, run: dictate });
   const { custom, askForCustomAgents } = useCustomAgents(!!activeModel?.custom_agents, providerId, projectId, threadKey && !threadKey.startsWith("proj:") ? threadKey : null);
   const modes = modeChoices(mode, agentMode, activeModel?.modes, custom);
@@ -1252,6 +1258,7 @@ export const ComposerDock = memo(function ComposerDock({
             aria-description={ghost ? `Suggested: ${ghost}. Tab takes it.` : undefined}
             onChange={(e) => {
               typed.current = true;
+              changedAt.current = -Infinity;
               const next = e.target.value;
               const nextCaret = e.target.selectionStart ?? next.length;
               setText(next);
@@ -1420,7 +1427,7 @@ export const ComposerDock = memo(function ComposerDock({
           {speaking && <DictationBar dictation={dictation} elsewhere={dictation.draftKey !== effectiveKey} onDone={focusBox} />}
           <RikuMaterializeOverlay draftKey={effectiveKey} textareaRef={textareaRef} />
           <div ref={toolbarRef} data-composer-toolbar="true" hidden={speaking} className="relative flex items-center gap-x-0.5 px-2.5 pb-2.5">
-            <ComposerMoreMenu items={moreItems} onOpen={askForCustomAgents} faster={speeds.find((one) => one.id === speed)} />
+            <ComposerMoreMenu items={moreItems} onOpen={() => (askForCustomAgents(), show.refresh())} faster={speeds.find((one) => one.id === speed)} />
             <ModelPicker
               providers={providers}
               modelsByProvider={modelsByProvider}

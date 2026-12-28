@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceProfile {
@@ -135,8 +136,18 @@ pub struct HarnessConfig {
     pub auto_compact_percent: u8,
     #[serde(default)]
     pub remember_corrections: Remembering,
+    /// Tool servers that can work for several agents run once, and NB Code's own tools need no program for each agent.
+    /// Subagents on Claude with the same project, account and rights work in one Claude Code, and a chat that waits for them
+    /// has none meanwhile.
+    #[serde(default = "default_harness_true")]
+    pub share_programs: bool,
     pub fleet_harness_dir: String,
+    /// How many helpers of a project worked at once before `most_helpers`. It is kept for the version that a failed update
+    /// goes back to, and does nothing here.
     pub max_concurrent_lanes: usize,
+    /// How many of them work at once at most, or 0 for as many as the memory has room for. Settings from before have none.
+    #[serde(default)]
+    pub most_helpers: Option<usize>,
     pub default_effort: String,
     /// What other versions keep here. Some of them can't read the settings at all without it, and an update
     /// that fails goes back to one of those.
@@ -144,7 +155,12 @@ pub struct HarnessConfig {
     pub others: serde_json::Map<String, serde_json::Value>,
 }
 
-/// How many agents work at once until the person chooses. Each one takes memory, and so do the builds and tests it starts.
+/// So many helpers of a project can work at once when the memory decides, or when the person chooses the highest number.
+const ALL_HELPERS: usize = 4096;
+/// What `max_concurrent_lanes` was for everybody who chose nothing.
+const USUAL_LANES: [usize; 3] = [6, 12, 24];
+
+/// What `max_concurrent_lanes` says for an earlier version. Each helper had a program of its own there.
 fn default_lanes_for_ram_gb(ram_gb: Option<u64>) -> usize {
     match ram_gb {
         None | Some(..=16) => 6,
@@ -159,6 +175,17 @@ impl HarnessConfig {
     fn keep_earlier_suggestions(&mut self, has_router: bool) {
         let was_on = self.others.get("chat_predictions").is_none_or(|on| on == true);
         self.suggest_replies.get_or_insert(was_on && has_router);
+    }
+
+    /// A number that nobody chose no longer holds: a helper only starts while there is memory for it.
+    fn keep_earlier_limit(&mut self) {
+        let was = self.max_concurrent_lanes;
+        self.most_helpers.get_or_insert(if USUAL_LANES.contains(&was) { 0 } else { was });
+    }
+
+    /// How many helpers of a project can work at once.
+    pub fn helpers_at_once(&self) -> usize {
+        self.most_helpers.filter(|most| *most > 0).map_or(ALL_HELPERS, |most| most.clamp(4, ALL_HELPERS))
     }
 
     pub fn default_autonomy_policy(&self) -> AutonomyPolicy {
@@ -185,8 +212,10 @@ impl Default for HarnessConfig {
             auto_compact: true,
             auto_compact_percent: DEFAULT_AUTO_COMPACT_PERCENT,
             remember_corrections: Remembering::Suggest,
+            share_programs: true,
             fleet_harness_dir: String::new(),
             max_concurrent_lanes: default_lanes_for_ram_gb(crate::machine::all_memory().map(|bytes| bytes >> 30)),
+            most_helpers: Some(0),
             default_effort: "xhigh".into(),
             others: Default::default(),
         }
@@ -540,6 +569,102 @@ pub struct PersistedUserSettings {
     /// What to call the plans that program tells of and that are no provider here, by their id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub show_and_tell: ShowAndTell,
+}
+
+/// The small chat over other apps, in which the person draws around what they mean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowAndTell {
+    /// Off until the person turns it on, because macOS then asks for permissions.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_show_shortcut")]
+    pub shortcut: String,
+    /// The thread it talks to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+}
+
+fn default_show_shortcut() -> String {
+    "ctrl+alt+s".into()
+}
+
+impl Default for ShowAndTell {
+    fn default() -> Self {
+        Self { enabled: false, shortcut: default_show_shortcut(), thread: None }
+    }
+}
+
+/// The keys that `Hotkey.swift` knows besides letters, digits and F1 to F12.
+const SHOW_KEYS: [&str; 25] = [
+    "=",
+    "-",
+    "]",
+    "[",
+    "'",
+    ";",
+    "\\",
+    ",",
+    "/",
+    ".",
+    "`",
+    "space",
+    "enter",
+    "tab",
+    "escape",
+    "backspace",
+    "delete",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "left",
+    "right",
+    "up",
+    "down",
+];
+
+impl ShowAndTell {
+    /// A shortcut as it is saved, such as `ctrl+alt+s`, or what is wrong with it.
+    pub fn shortcut_from(typed: &str) -> Result<String, &'static str> {
+        const MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "cmd"];
+        let mut held = [false; 4];
+        let mut key = None;
+        for part in typed.to_ascii_lowercase().split('+').map(str::trim) {
+            let part = match part {
+                "control" => "ctrl",
+                "opt" | "option" => "alt",
+                "command" | "meta" | "super" => "cmd",
+                "return" => "enter",
+                "esc" => "escape",
+                part => part,
+            };
+            if let Some(at) = MODIFIERS.iter().position(|modifier| *modifier == part) {
+                held[at] = true;
+            } else if !is_show_key(part) {
+                return Err("This shortcut has a key that can't be used.");
+            } else if key.replace(part.to_owned()).is_some() {
+                return Err("Use one key together with ⌃, ⌥, ⇧ or ⌘.");
+            }
+        }
+        let key = key.ok_or("A shortcut needs a key besides ⌃, ⌥, ⇧ or ⌘.")?;
+        if held == [false; 4] {
+            return Err("A shortcut needs ⌃, ⌥ or ⌘, or it would go off while you type.");
+        }
+        // It works in every app, so ⇧S would take the capital S away from all of them.
+        if held == [false, false, true, false] && !(key.len() > 1 && key.starts_with('f')) {
+            return Err("⇧ alone is for typing. Add ⌃, ⌥ or ⌘.");
+        }
+        let held = MODIFIERS.into_iter().zip(held).filter_map(|(modifier, held)| held.then_some(modifier));
+        Ok(held.chain([key.as_str()]).collect::<Vec<_>>().join("+"))
+    }
+}
+
+fn is_show_key(key: &str) -> bool {
+    (1..=12).any(|number| key == format!("f{number}"))
+        || SHOW_KEYS.contains(&key)
+        || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
 }
 
 /// A model the person wants at hand, with the provider it runs on.
@@ -731,6 +856,7 @@ impl Default for PersistedUserSettings {
             own_models: None,
             usage_command: None,
             usage_labels: BTreeMap::new(),
+            show_and_tell: ShowAndTell::default(),
         }
     }
 }
@@ -822,8 +948,38 @@ pub fn unread_settings() -> Vec<PathBuf> {
     crate::files::damaged(&user_settings_path())
 }
 
+struct CachedSettings {
+    path: PathBuf,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    has_router: bool,
+    settings: Arc<PersistedUserSettings>,
+}
+
+static SETTINGS_CACHE: LazyLock<RwLock<Option<CachedSettings>>> = LazyLock::new(RwLock::default);
+static SETTINGS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic version bumped whenever `settings.json` reloads or is saved (for cheap API response cache keys).
+pub fn settings_version() -> u64 {
+    SETTINGS_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn settings_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 pub fn load_user_settings() -> PersistedUserSettings {
-    let mut cfg: PersistedUserSettings = crate::files::read(&user_settings_path());
+    let path = user_settings_path();
+    let stamp = settings_stamp(&path);
+    let has_router = crate::fleet_proxy_origin().is_some();
+    if let Some(cached) = SETTINGS_CACHE.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && cached.path == path
+        && cached.stamp == stamp
+        && cached.has_router == has_router
+    {
+        return (*cached.settings).clone();
+    }
+    let mut cfg: PersistedUserSettings = crate::files::read(&path);
     if cfg.local_nodes.is_empty() {
         cfg.local_nodes = default_local_nodes();
     }
@@ -842,7 +998,11 @@ pub fn load_user_settings() -> PersistedUserSettings {
             .collect();
     cfg.privacy.external_telemetry = false;
     cfg.harness.auto_compact_percent = sanitize_auto_compact_percent(cfg.harness.auto_compact_percent);
-    cfg.harness.keep_earlier_suggestions(crate::fleet_proxy_origin().is_some());
+    cfg.harness.keep_earlier_suggestions(has_router);
+    cfg.harness.keep_earlier_limit();
+    let arc = Arc::new(cfg.clone());
+    *SETTINGS_CACHE.write().unwrap_or_else(PoisonError::into_inner) = Some(CachedSettings { path, stamp, has_router, settings: arc });
+    SETTINGS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Release);
     cfg
 }
 
@@ -850,7 +1010,11 @@ pub fn save_user_settings(settings: &PersistedUserSettings) -> Result<()> {
     let mut clean = settings.clone();
     clean.privacy.external_telemetry = false;
     clean.harness.auto_compact_percent = sanitize_auto_compact_percent(clean.harness.auto_compact_percent);
-    crate::files::write(&user_settings_path(), &clean)
+    let path = user_settings_path();
+    let res = crate::files::write(&path, &clean);
+    *SETTINGS_CACHE.write().unwrap_or_else(PoisonError::into_inner) = None;
+    SETTINGS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    res
 }
 
 pub fn parse_driver_kind(raw: &str) -> ProviderDriverKind {
@@ -1310,22 +1474,52 @@ mod tests {
     }
 
     #[test]
+    fn a_shortcut_over_all_apps_needs_a_key_that_is_held_and_one_that_is_pressed() {
+        for (typed, saved) in [
+            ("ctrl+alt+s", "ctrl+alt+s"),
+            ("Option + Control + S", "ctrl+alt+s"),
+            ("cmd+shift+esc", "shift+cmd+escape"),
+            ("shift+f5", "shift+f5"),
+            ("ctrl+/", "ctrl+/"),
+            ("cmd+return", "cmd+enter"),
+        ] {
+            assert_eq!(ShowAndTell::shortcut_from(typed).as_deref(), Ok(saved), "{typed}");
+        }
+        for typed in
+            ["", "s", "f5", "ctrl", "ctrl+alt", "shift+s", "shift+space", "ctrl+s+d", "ctrl+f13", "ctrl+f01", "ctrl+", "ctrl++", "ctrl+é"]
+        {
+            assert!(ShowAndTell::shortcut_from(typed).is_err(), "{typed}");
+        }
+        assert_eq!(ShowAndTell::shortcut_from(&default_show_shortcut()), Ok(default_show_shortcut()));
+    }
+
+    #[test]
     fn as_many_agents_work_at_once_as_the_memory_has_room_for_or_the_person_chose() {
-        let cases = [(None, 6), (Some(8), 6), (Some(16), 6), (Some(17), 12), (Some(32), 12), (Some(48), 12), (Some(49), 24)];
-        for (ram_gb, lanes) in cases.into_iter().chain([(Some(64), 24), (Some(128), 24)]) {
-            assert_eq!(default_lanes_for_ram_gb(ram_gb), lanes, "{ram_gb:?}");
+        assert_eq!(HarnessConfig::default().helpers_at_once(), 4096, "a new installation, on every computer");
+        let after_update = |lanes: usize, more: serde_json::Value| {
+            let mut saved = serde_json::to_value(HarnessConfig::default()).unwrap();
+            saved.as_object_mut().unwrap().remove("most_helpers");
+            saved["max_concurrent_lanes"] = lanes.into();
+            saved.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let mut read: HarnessConfig = serde_json::from_value(saved).unwrap();
+            read.keep_earlier_limit();
+            assert_eq!(read.max_concurrent_lanes, lanes, "for a version that is gone back to");
+            read.helpers_at_once()
+        };
+        for ram_gb in [None, Some(8), Some(16), Some(17), Some(48), Some(49), Some(128)] {
+            assert_eq!(after_update(default_lanes_for_ram_gb(ram_gb), serde_json::json!({})), 4096, "nobody chose it: {ram_gb:?}");
         }
-        for chosen in [4, 6, 24, 64] {
-            let mut saved = serde_json::to_value(PersistedUserSettings::default()).unwrap();
-            saved["harness"]["max_concurrent_lanes"] = chosen.into();
-            let read: PersistedUserSettings = serde_json::from_value(saved).unwrap();
-            assert_eq!(read.harness.max_concurrent_lanes, chosen);
-        }
+        assert_eq!([4, 5, 64].map(|lanes| after_update(lanes, serde_json::json!({}))), [4, 5, 64], "someone chose it");
+        let chosen = [6, 1, 9999].map(|most| after_update(6, serde_json::json!({ "most_helpers": most })));
+        assert_eq!(chosen, [6, 4, 4096], "chosen here");
     }
 
     #[test]
     fn a_new_installation_asks_first_and_shares_nothing() {
         let new = PersistedUserSettings::default();
+        assert!(!new.show_and_tell.enabled, "macOS asks for nothing before the person turned it on");
+        let saved: PersistedUserSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(saved.show_and_tell, ShowAndTell::default(), "saved by a version without it");
         assert_eq!(new.harness.default_autonomy_policy(), AutonomyPolicy::Propose);
         assert!(!new.harness.keep_awake_while_open);
         assert!(!new.team.enabled);

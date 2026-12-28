@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -15,7 +17,12 @@ pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(45);
 const KEEP_REFS: &str = "refs/nb-code/checkpoints";
 /// The files as each reply left them. Kept apart, so that they never push a checkpoint out.
 const REPLY_REFS: &str = "refs/nb-code/replies";
-const MAX_KEPT: usize = 400;
+const MAX_KEPT: usize = 2000;
+static KEEP_TREE_OPS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+static QUICK_SNAPSHOTS: LazyLock<crate::shared_work::SharedWork<Result<Option<WorkspaceSnapshot>, String>>> =
+    LazyLock::new(Default::default);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
@@ -62,6 +69,8 @@ impl TempIndexGuard {
     pub(crate) async fn start_from(&self, workspace: &Path, real: &str) -> Result<()> {
         let folder = workspace.to_path_buf();
         let history = tokio::task::spawn_blocking(move || nb_core::git::shared_folder(&folder)).await??;
+        // Git doesn't write the mark that Windows puts in front of it.
+        let history = history.map(|history| nb_core::files::real_path(&history).unwrap_or(history));
         let inside = history.as_ref().and_then(|history| Some((history, Path::new(real).strip_prefix(history).ok()?)));
         self.copy(inside.and_then(|(history, index)| nb_core::inside::open_in(history, index).ok()))
     }
@@ -111,13 +120,10 @@ pub(crate) async fn git_codes(
         Some(index) => index.command(cwd, &all).await?,
         None => nb_core::git::command(cwd, &all).await?,
     };
-    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     let what = args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or_default();
-    let run = async { nb_core::running::start(&mut cmd)?.output(input, GIT_TIMEOUT).await };
-    let out = run.await.map_err(|error: std::io::Error| anyhow::anyhow!("git {what} failed: {error}"))?;
+    let out = nb_core::running::output_of(&mut cmd, input, GIT_TIMEOUT).await;
+    let out = out.map_err(|error| anyhow::anyhow!("git {what} failed: {error}"))?;
     match out.status.code() {
         Some(code) if accepted.contains(&code) => Ok((code, out.stdout)),
         _ => bail!("git {what} failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
@@ -186,6 +192,7 @@ fn validate_sha_token(raw: &str) -> Result<&str> {
 /// Saves the files in `workspace` as a hidden git tree, without touching the repository's index,
 /// branches or log. `None` when the folder is not in a git repository.
 pub async fn capture_workspace_snapshot(workspace: &Path) -> Result<Option<WorkspaceSnapshot>> {
+    let _permit = crate::governor::acquire_git_op().await;
     if git_line(workspace, &["rev-parse", "--is-inside-work-tree"]).await != "true" {
         return Ok(None);
     }
@@ -194,9 +201,36 @@ pub async fn capture_workspace_snapshot(workspace: &Path) -> Result<Option<Works
 
 /// `capture_workspace_snapshot` for when someone waits: files that look unchanged are not read again. Not for a copy that is
 /// made before files are deleted or replaced.
+/// Chats that start together in one folder share a copy, so that ten of them don't run sixty `git` at once.
 #[cfg(unix)]
 pub async fn quick_snapshot(workspace: &Path) -> Result<Option<WorkspaceSnapshot>> {
-    if git_line(workspace, &["rev-parse", "--is-inside-work-tree"]).await != "true" {
+    let copy = || async { quick_snapshot_inner(workspace).await.map_err(|e| format!("{e:#}")) };
+    QUICK_SNAPSHOTS.begun_from_now(workspace, copy).await.map_err(anyhow::Error::msg)
+}
+
+#[cfg(unix)]
+async fn quick_snapshot_inner(workspace: &Path) -> Result<Option<WorkspaceSnapshot>> {
+    let _permit = crate::governor::acquire_git_op().await;
+    // Fast-path for clean repos: 2 lightweight git calls (no temp index copy, read-tree, write-tree,
+    // or update-ref) when `git status --porcelain` is empty and HEAD exists.
+    let rev = git_line(workspace, &["rev-parse", "--is-inside-work-tree", "--verify", "HEAD", "HEAD^{tree}", "--abbrev-ref", "HEAD"]).await;
+    let mut rev_lines = rev.lines();
+    if rev_lines.next() == Some("true") {
+        if let (Some(head_sha), Some(tree_sha), Some(branch)) = (rev_lines.next(), rev_lines.next(), rev_lines.next())
+            && !head_sha.is_empty()
+            && !tree_sha.is_empty()
+            && let Ok(porcelain) =
+                git(workspace, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"], None, None).await
+            && porcelain.is_empty()
+        {
+            return Ok(Some(WorkspaceSnapshot {
+                tree_sha: tree_sha.to_string(),
+                head_sha: head_sha.to_string(),
+                branch: if branch.is_empty() { "HEAD".to_string() } else { branch.to_string() },
+                dirty_files: 0,
+            }));
+        }
+    } else if git_line(workspace, &["rev-parse", "--is-inside-work-tree"]).await != "true" {
         return Ok(None);
     }
     let index = TempIndexGuard::new()?;
@@ -249,6 +283,7 @@ pub async fn current_tree(workspace: &Path, keep: bool) -> Result<String> {
 /// `current_tree` for when someone waits, with the same limits as `quick_snapshot`.
 #[cfg(unix)]
 pub async fn quick_tree(workspace: &Path, keep: bool) -> Result<String> {
+    let _permit = crate::governor::acquire_git_op().await;
     let tree = stage_tree(workspace, &TempIndexGuard::new()?, settled()).await?;
     if keep {
         keep_tree(workspace, &tree, REPLY_REFS).await?;
@@ -283,12 +318,15 @@ pub(crate) async fn keep_tree(workspace: &Path, tree_sha: &str, refs: &str) -> R
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     git(workspace, &["update-ref", &format!("{refs}/{millis:015}-{tree_sha}"), tree_sha], None, None).await?;
 
-    let kept = git(workspace, &["for-each-ref", "--format=%(refname)", refs], None, None).await?;
-    let kept = String::from_utf8_lossy(&kept);
-    let refs: Vec<&str> = kept.lines().collect();
-    if refs.len() > MAX_KEPT {
-        let old: String = refs[..refs.len() - MAX_KEPT].iter().map(|name| format!("delete {name}\n")).collect();
-        git(workspace, &["update-ref", "--stdin"], None, Some(old.as_bytes())).await?;
+    // Prune periodically instead of spawning `for-each-ref` on every single checkpoint write.
+    if KEEP_TREE_OPS.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
+        let kept = git(workspace, &["for-each-ref", "--format=%(refname)", refs], None, None).await?;
+        let kept = String::from_utf8_lossy(&kept);
+        let refs: Vec<&str> = kept.lines().collect();
+        if refs.len() > MAX_KEPT {
+            let old: String = refs[..refs.len() - MAX_KEPT].iter().map(|name| format!("delete {name}\n")).collect();
+            let _ = git(workspace, &["update-ref", "--stdin"], None, Some(old.as_bytes())).await;
+        }
     }
     Ok(())
 }
@@ -763,6 +801,21 @@ mod tests {
         restore_workspace_snapshot(repo.path(), &safety).await.unwrap();
         assert_eq!(read(repo.path().join("notes.txt")), "new notes\n", "the overwritten file is in the safety copy");
         assert_eq!(read(repo.path().join("secret.env")), "KEY=1\n");
+    }
+
+    #[tokio::test]
+    async fn a_committed_file_that_is_ignored_comes_back_too() {
+        let repo = TempDirGuard::new("nb-ckpt-tracked");
+        init_repo(repo.path());
+        std::fs::write(repo.path().join(".gitignore"), "local.env\n").unwrap();
+        std::fs::write(repo.path().join("local.env"), "A=1\n").unwrap();
+        git_sync(repo.path(), &["add", "--force", ".gitignore", "local.env"]);
+        git_sync(repo.path(), &["commit", "-m", "both"]);
+        let before = snapshot(repo.path()).await;
+        assert_eq!(before.dirty_files, 0);
+        std::fs::write(repo.path().join("local.env"), "A=2\n").unwrap();
+        restore_workspace_snapshot(repo.path(), &before.tree_sha).await.unwrap();
+        assert_eq!(read(repo.path().join("local.env")), "A=1\n");
     }
 
     #[tokio::test]

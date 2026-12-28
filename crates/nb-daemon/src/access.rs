@@ -65,7 +65,7 @@ pub(crate) const PROXY_HEADERS: &[&str] = &[
 ];
 
 /// The key of this computer's own programs. `main` makes sure that there is one before anything can ask.
-fn own_key() -> &'static str {
+pub(crate) fn own_key() -> &'static str {
     static KEY: OnceLock<String> = OnceLock::new();
     KEY.get_or_init(|| access_key::read_or_make().expect("NB Code needs a folder where it can keep its key"))
 }
@@ -191,6 +191,15 @@ impl Peer {
         Self { address: remote.ip().to_canonical(), ports, other_user: Arc::default(), works_for: Arc::default() }
     }
 
+    /// In-process peer used when the daemon's own `/api/mcp` dispatches internal API routes directly
+    /// without opening a loopback TCP socket or inspecting process tables.
+    pub(crate) fn local_in_process(local: SocketAddr) -> Self {
+        let peer = Self::new(SocketAddr::from(([127, 0, 0, 1], 0)), Ok(local));
+        let _ = peer.other_user.set(false);
+        let _ = peer.works_for.set(Some(Vec::new()));
+        peer
+    }
+
     #[cfg(test)]
     pub(crate) fn known(remote: &str) -> Self {
         let peer = Self::new(remote.parse().unwrap(), Ok(SocketAddr::from(([127, 0, 0, 1], 7337))));
@@ -244,6 +253,10 @@ impl Connected<IncomingStream<'_, TcpListener>> for Peer {
 #[derive(Clone, Copy)]
 pub struct AgentBrowser;
 
+/// Attached to requests that show the key of the owner's own programs in the header made for it. A page never has it.
+#[derive(Clone, Copy)]
+pub struct OwnKey;
+
 /// What NB Code wrote in the ticket of an agent in the sandbox, which calls a tool with it.
 #[derive(Clone)]
 pub struct Held(pub HashMap<String, String>);
@@ -270,12 +283,15 @@ pub fn from_agent_browser(headers: &HeaderMap, own_port: &str) -> bool {
 
 /// Why an agent may not do this in NB Code's own window. `may_use` is false for one that may only look.
 fn agent_refusal(method: &Method, path: &str, may_use: bool) -> Option<&'static str> {
-    // These two connections take keys and clicks.
-    let acts = path.ends_with("/terminal/ws") || (path.starts_with("/api/browser/sessions/") && path.ends_with("/live"));
+    // These connections take keys and clicks, or what a person says to their agents.
+    let acts =
+        path.ends_with("/terminal/ws") || path == "/api/show/ws" || (path.starts_with("/api/browser/sessions/") && path.ends_with("/live"));
     // And this one shows a secret.
     let secret = path.starts_with("/api/automations/") && path.ends_with("/address");
     // These look things up with the person's accounts elsewhere, or say who may ask for work.
     let accounts = path.starts_with("/api/integrations/")
+        // Where they were on the web is their own business.
+        || path.starts_with("/api/browser/places")
         || path.starts_with("/api/jira")
         || (path.starts_with("/api/threads/") && path.ends_with("/linear"))
         || (path.starts_with("/api/projects/") && path.split('/').nth(4) == Some("jira"));
@@ -341,6 +357,16 @@ impl Caller {
     pub fn is_remote(&self) -> bool {
         *self != Caller::Local
     }
+
+    /// Tells one other computer from the next, and one website from the next by its `pairing`.
+    pub fn computer(&self, pairing: Option<&str>) -> Option<String> {
+        match self {
+            Caller::Local => None,
+            Caller::Tailnet { address, .. } => Some(address.clone()),
+            Caller::Linked { device } => Some(device.clone()),
+            Caller::Website => pairing.map(|id| format!("website {id}")),
+        }
+    }
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -361,7 +387,10 @@ fn host_only(authority: &str) -> String {
 }
 
 fn env_list(name: &str) -> Vec<String> {
-    std::env::var(name).unwrap_or_default().split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+    match std::env::var(name) {
+        Ok(val) if !val.is_empty() => val.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A rebinding attack needs a name the attacker's DNS answers for, and on a hostile network that can
@@ -476,7 +505,7 @@ fn device_refusal(gate: &Gate, node: Node, by: By) -> Result<AllowedDevice, Resp
     let who = if by == By::Program { format!("programs on “{}”", node.name) } else { format!("“{}”", node.name) };
     tracing::warn!("refused {who} ({}): not allowed yet", node.id);
     if gate.devices.ask(node, by) {
-        let _ = gate.events.send(json!({ "event": { "type": "devices_changed" } }));
+        let _ = gate.events.send(Arc::new(json!({ "event": { "type": "devices_changed" } })));
     }
     let error = format!("Allow {who} first, in NB Code on the computer it wants to use: Settings, Phone and tablet.");
     Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "code": "device_not_allowed", "error": error }))).into_response())
@@ -495,7 +524,7 @@ pub struct Gate {
     pub devices: Arc<Devices>,
     /// Knows the devices that come through the NorfBay link. None lets in no such device.
     pub account: Option<Arc<Account>>,
-    pub events: tokio::sync::broadcast::Sender<Value>,
+    pub events: tokio::sync::broadcast::Sender<Arc<Value>>,
 }
 
 /// This Mac's short name on the tailnet, which other devices can use without the `ts.net` domain.
@@ -641,12 +670,14 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
     // the owner are still checked here, and `web_pairing::admit` then asks for its pairing token.
     let web = gate.web.clone();
     let website = web.website(req.headers());
-    let mut checked = req.headers().clone();
     if website.is_some() {
+        let mut checked = req.headers().clone();
         checked.remove(header::ORIGIN);
         checked.remove("sec-fetch-site");
-    }
-    if let Some(refused) = refuse_website(req.method(), req.uri(), &checked).await {
+        if let Some(refused) = refuse_website(req.method(), req.uri(), &checked).await {
+            return Err(refused);
+        }
+    } else if let Some(refused) = refuse_website(req.method(), req.uri(), req.headers()).await {
         return Err(refused);
     }
     let shown = Shown::by(&req);
@@ -663,7 +694,7 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
     if by_agent && let Some(reason) = agent_refusal(req.method(), &path, may_use) {
         return Err(refuse(reason));
     }
-    if ticket.is_some() && path != "/api/mcp" {
+    if ticket.is_some() && path != "/api/mcp" && !path.starts_with(nb_providers::mcp_shared::PATH) {
         return Err(refuse("an agent in the sandbox can only use NB Code's tools"));
     }
     let via_tailscale = req.extensions().get::<ViaTailscale>().is_some();
@@ -763,6 +794,9 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             }
         }
     }
+    if !by_agent && caller == Caller::Local && header_str(req.headers(), access_key::HEADER).is_some_and(|key| is_same(key, own_key())) {
+        req.extensions_mut().insert(OwnKey);
+    }
     if let Some(held) = ticket {
         req.extensions_mut().insert(Held(held));
     }
@@ -786,7 +820,6 @@ mod tests {
     const LOCAL: &str = "127.0.0.1:7337";
     const TAILNET: &str = "sams-laptop.tail1234.ts.net:7337";
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_program_that_was_missed_once_is_found_at_the_next_request() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -811,6 +844,8 @@ mod tests {
         assert!(computer_only(&Method::PUT, "/api/hooks"));
         assert!(computer_only(&Method::POST, "/api/hooks/hook_1/test"));
         assert!(computer_only(&Method::POST, "/api/sign-ins/import"));
+        assert!(computer_only(&Method::GET, "/api/show/ws") && computer_only(&Method::PUT, "/api/show/settings"));
+        assert!(!computer_only(&Method::GET, "/api/show/status"));
         assert!(!computer_only(&Method::GET, "/api/hooks"));
         assert!(!computer_only(&Method::POST, "/api/automations"));
     }
@@ -869,6 +904,7 @@ mod tests {
         let from_sandbox = |ticket: &str| vec![("host", LOCAL.into()), (access_key::HEADER, ticket.to_string())];
         let ticket = tools_ticket::write(&[("NB_CODE_THREAD_ID", "thr_1".into())]);
         assert_eq!(ask(from_sandbox(&ticket), "/api/mcp", own).await, 200, "a tool in the sandbox passes");
+        assert_eq!(ask(from_sandbox(&ticket), "/api/mcp/shared/x", own).await, 200, "a shared server decides itself");
         for path in [send, "/api/projects/apply-sandbox", "/api/alerts/threads/t1/answer", "/api/coding-agents", "/api/secrets/run"] {
             assert_eq!(ask(from_sandbox(&ticket), path, own).await, 403, "its ticket is good for nothing else");
         }
@@ -927,6 +963,7 @@ mod tests {
             (Method::POST, "/api/threads/t/send"),
             (Method::GET, "/api/projects/p/terminal/ws"),
             (Method::GET, "/api/browser/sessions/s/live"),
+            (Method::GET, "/api/show/ws"),
             (Method::DELETE, "/api/projects/p/changes/patches"),
             (Method::POST, "/api/projects/p/changes"),
             (Method::POST, "/api/projects/p/changes/patches/more"),
@@ -954,6 +991,8 @@ mod tests {
             "/api/jira/issues/WEB-42",
             "/api/projects/p/jira",
             "/api/projects/p/jira/issues",
+            "/api/browser/places",
+            "/api/browser/places/history",
         ] {
             for may_use in [false, true] {
                 assert!(agent_refusal(&Method::GET, path, may_use).is_some(), "{path}");
@@ -1022,11 +1061,15 @@ mod tests {
             "/api/alerts/threads/t/answer",
             "/api/alerts/rules",
             "/api/phone/share",
+            "/api/show/send",
+            "/api/show/open",
+            "/api/show/settings",
             "/api/new-one",
         ] {
             assert!(refused(Method::POST, path), "{path}");
         }
         assert!(refused(Method::GET, "/api/projects/p/terminal/ws") && refused(Method::GET, "/api/browser/sessions/s/live"));
+        assert!(refused(Method::GET, "/api/show/ws"));
         assert!(refused(Method::DELETE, "/api/computer/screen"));
         assert!(refused(Method::DELETE, "/api/projects/p") && !refused(Method::PATCH, "/api/projects/p"));
     }

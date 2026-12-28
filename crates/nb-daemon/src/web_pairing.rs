@@ -404,6 +404,8 @@ pub fn computer_only(method: &Method, path: &str) -> bool {
     matches!(path, "/api/secrets/run" | "/api/fs/copy" | "/api/key/open" | crate::company::CALLBACK | crate::account::CALLBACK)
         || (method != Method::GET && (path.starts_with("/api/company") || path.starts_with("/api/account")))
         || (method != Method::GET && (path.starts_with("/api/hooks") || path.starts_with("/api/sign-ins")))
+        // What is on this computer's screen, and the chat over it.
+        || (path.starts_with("/api/show/") && (method != Method::GET || path == "/api/show/ws"))
         // Opens this computer to Tailscale devices.
         || (method != Method::GET && path == "/api/phone/share")
         || ["/api/tailscale/web-access", "/api/tailscale/pair-tokens", "/api/tailscale/serve", "/api/devices"]
@@ -947,6 +949,10 @@ mod tests {
             (Method::POST, "/api/secrets/run"),
             (Method::PUT, "/api/hooks"),
             (Method::POST, "/api/hooks/h1/test"),
+            (Method::GET, "/api/show/ws"),
+            (Method::POST, "/api/show/send"),
+            (Method::POST, "/api/show/open"),
+            (Method::PUT, "/api/show/settings"),
         ] {
             assert_eq!(code(with_token(&f.store, method.clone(), path, &token)), "computer_only", "{method} {path}");
             let sent = [("access-control-request-method", method.as_str())];

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::Sender;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 /// How much of a tool's output the saved turn keeps.
 const TRACE_CHARS: usize = 600;
@@ -49,6 +49,8 @@ pub struct Inbox {
     is_yes_for_reply: bool,
     /// Where an agent that can't read the attachments gets those of a message.
     files: Option<PathBuf>,
+    /// Wakes the agent at work for a new message. Only its reply listens, and one that is busy finds the ring afterwards.
+    notify: Arc<Notify>,
 }
 
 /// What came of asking for a message back.
@@ -59,6 +61,10 @@ pub enum TakenBack {
 }
 
 impl Inbox {
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
     pub fn push(&mut self, id: &str, text: String) {
         self.push_from(MessageFrom::Person, id, text);
     }
@@ -69,6 +75,7 @@ impl Inbox {
             None => text,
         };
         self.messages.push_back(Added { id: id.into(), text, from });
+        self.notify.notify_one();
     }
 
     pub(crate) fn puts_files_in(&mut self, folder: Option<PathBuf>) {
@@ -126,6 +133,12 @@ impl Inbox {
         self.messages.drain(..).collect()
     }
 
+    /// The agent that was given these ended before it began.
+    pub(crate) fn put_back(&mut self, messages: Vec<Added>) {
+        self.given = 0;
+        messages.into_iter().rev().for_each(|message| self.messages.push_front(message));
+    }
+
     /// How many messages have not been read.
     pub fn unread(&self) -> usize {
         self.messages.len()
@@ -147,6 +160,7 @@ impl Inbox {
         }
         let (tell, told) = oneshot::channel();
         self.wanted_back.push((id.into(), tell));
+        self.notify.notify_one();
         TakenBack::Asked(told)
     }
 
@@ -237,7 +251,7 @@ pub struct ModelRequest {
     pub agent_mode: String,
     pub system_prompt: String,
     pub messages: Vec<ChatMessage>,
-    pub tools: Vec<ToolDef>,
+    pub tools: Vec<Arc<ToolDef>>,
     pub extra_body: Option<Value>,
     /// Optional per-model output token budget (`None` = Unlimited).
     pub max_output_tokens: Option<u32>,

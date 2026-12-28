@@ -1,14 +1,6 @@
 // @ts-ignore Bun provides this module when it runs the tests; the app itself doesn't install Bun's types.
 import { expect, test } from "bun:test";
 
-if (typeof globalThis.window === "undefined") {
-  Object.assign(globalThis, {
-    window: { addEventListener() {}, matchMedia: () => ({ matches: false }), setTimeout: () => 0, clearTimeout() {} },
-    document: { addEventListener() {}, visibilityState: "visible", documentElement: { dataset: {} } },
-    localStorage: { getItem: () => null, setItem() {} },
-  });
-}
-
 const { clampLevel, dawnArcPoint, dawnColorAt, extractWordTargets } = await import("../composer/RikuVoiceCanvas");
 
 test("clampLevel bounds finite levels and rejects NaN or negative values", () => {

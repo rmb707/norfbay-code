@@ -36,6 +36,11 @@ pub fn any_in(folder: &Path) -> io::Result<bool> {
     Ok(programs()?.keys().any(|pid| sandbox::is_in(*pid, &mark)))
 }
 
+/// Whether a program is in the sandbox of one of these chats or helpers.
+pub fn is_of(pid: i32, chats: &[String]) -> bool {
+    sandbox::is_in_any(pid, chats)
+}
+
 /// What this chat left running, without its agent and the commands that it waits for.
 fn left_by(chat: &str) -> io::Result<BTreeMap<i32, Program>> {
     let mut all = programs()?;

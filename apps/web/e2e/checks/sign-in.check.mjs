@@ -277,7 +277,7 @@ export default async function ({ sandbox, chrome, check }) {
     await close(fifth, sixth, seventh);
 
     // The owner has a window open, and an agent works in the same account without disturbing it.
-    const window = (await sandbox.api("POST", "/api/browser/sessions", { url: `${strict.base}/enter`, window: true })).observation.session_id;
+    const window = (await sandbox.api("POST", `/api/browser/sessions?thread=${threads[1].id}`, { url: `${strict.base}/enter`, window: true })).observation.session_id;
     const { session_id: unseen, page_text: arrived, elements: links } = await open(`${strict.base}/turn`);
     const next = await mcp.call("computer_act", { session_id: unseen, action: "click_index", index: links.find((element) => element.text === "Next").index });
     const inWindow = async () => (await sandbox.api("POST", `/api/browser/sessions/${window}/act`, { action: "navigate", url: `${strict.base}/turn` })).observation.page_text;

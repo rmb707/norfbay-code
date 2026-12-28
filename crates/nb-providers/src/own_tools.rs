@@ -50,6 +50,15 @@ pub(crate) fn settings_file() -> Option<PathBuf> {
     Some(path)
 }
 
+/// A file with these settings, for an agent that reads one. Its name says what is in it, as agents that run may still read another.
+pub(crate) fn keep_settings(settings: &Value) -> Option<PathBuf> {
+    let name = nb_core::access_key::derived("agent settings", &settings.to_string());
+    let path = nb_home_dir().join(format!("runtime/nb-mcp-config-{name}.json"));
+    let kept = keep(&path, settings);
+    kept.inspect_err(|error| tracing::warn!("an agent starts without NB Code's tools: {error:#}")).ok()?;
+    Some(path)
+}
+
 /// Agents that start at the same moment write the same.
 pub(crate) fn keep(path: &Path, settings: &Value) -> anyhow::Result<()> {
     let there = std::fs::read(path).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok());
@@ -87,7 +96,10 @@ mod tests {
         let folder = std::env::temp_dir().canonicalize().unwrap().join(nb_core::new_id("nb-replaced"));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("nbd");
-        std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+        // By another process: what other tests start now would hold on to a file that this one writes, and then Linux
+        // refuses to start it.
+        let copied = std::process::Command::new("cp").arg(std::env::current_exe().unwrap()).arg(&file).status().unwrap();
+        assert!(copied.success());
         let name = "own_tools::tests::the_program_that_runs_finds_the_file_that_replaced_its_own";
         let done = std::process::Command::new(&file).args(["--exact", name]).env(FILE, &file).output().unwrap();
         std::fs::remove_dir_all(folder).unwrap();

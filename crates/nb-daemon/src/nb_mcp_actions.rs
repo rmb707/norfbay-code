@@ -24,10 +24,10 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nb_action_run",
-            "description": "Start, restart or stop one of the commands from nb_actions, in the folder this chat works in. It runs in a terminal tab the person sees, and goes on after your reply: use it for web servers instead of starting them in the background yourself. Starting one that runs restarts it. The person is asked first about a command they haven't agreed to. Returns how it ended with its output, or the address of the web server once it answers. To add or change commands, edit nb.json in the project: { \"actions\": { \"run\": \"npm run dev\" } }.",
+            "description": "Start or stop one of the commands from nb_actions, in the folder this chat works in. It runs in a terminal tab the person sees, and goes on after your reply: use it for web servers instead of starting them in the background yourself. Starting one that runs already returns that run: stop it first to start it anew. The person is asked first about a command they haven't agreed to. Returns how it ended with its output, or the address of the web server once it answers. To add or change commands, edit nb.json in the project: { \"actions\": { \"run\": \"npm run dev\" } }.",
             "inputSchema": { "type": "object", "properties": {
                 "action": { "type": "string", "description": "Its id from nb_actions, such as run or test." },
-                "do": { "type": "string", "enum": ["start", "stop"], "description": "Default: start." },
+                "do": { "type": "string", "enum": ["start", "stop", "open_window", "close_window"], "description": "Default: start. On Linux, open_window runs an already approved action in this thread's isolated, read-only desktop without network access. Use computer_observe with host thread-desktop. For close_window give the returned session id as action." },
                 "wait_secs": { "type": "integer", "description": "How long to wait for it to end or to answer, up to 600. It goes on afterwards. Default: 60." },
                 "project_id": { "type": "string", "description": PROJECT }
             }, "required": ["action"] }
@@ -74,9 +74,20 @@ async fn list(base_url: &str, args: &Value) -> Result<Value> {
 async fn run(base_url: &str, args: &Value) -> Result<Value> {
     let project = resolve_project_id(base_url, args).await?;
     let stop = match opt_str(args, "do").as_deref() {
+        Some(how @ ("open_window" | "close_window")) => {
+            let (current, path) = crate::nb_mcp_computer::desktop_path(base_url).await?;
+            if current != project {
+                bail!("A background window belongs to this thread's project.");
+            }
+            let action = req_str(args, "action")?;
+            if how == "close_window" {
+                return api_json_ok(base_url, Method::DELETE, &format!("{path}?session={}", percent_encode(&action)), None).await;
+            }
+            return api_json_ok(base_url, Method::POST, &path, Some(json!({ "action": action }))).await;
+        }
         None | Some("start") => false,
         Some("stop") => true,
-        Some(other) => bail!("`do` is start or stop, not `{other}`"),
+        Some(other) => bail!("Unknown action request: {other}"),
     };
     let wait = args["wait_secs"].as_u64().unwrap_or(60).min(600);
     let body = json!({

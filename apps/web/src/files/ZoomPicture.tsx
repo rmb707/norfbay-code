@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { pageScale } from "../utils/pageScale";
+import { useMediaDragOut } from "./dragOut";
 import { clamp, fitting, usePinch, useZoomKeys, type Size } from "./zoom";
 import { ZoomSteps } from "./ZoomSteps";
 
@@ -8,9 +9,11 @@ const CLOSEST = 8;
 const STILL = 4;
 
 /** A picture that fits the view, and comes closer where someone points: a click, a pinch, the keys or the buttons. */
-export function ZoomPicture({ src, name, sharp = false, plain = false, onBroken }: {
+export function ZoomPicture({ src, name, filePath, sharp = false, plain = false, onBroken }: {
   src: string;
   name: string;
+  /** Local path when this picture can be dragged straight out to another app while fitted. */
+  filePath?: string;
   /** A drawing stays sharp at every size. */
   sharp?: boolean;
   /** Made for the background of the app, so nothing shows through that someone should know about. */
@@ -29,6 +32,12 @@ export function ZoomPicture({ src, name, sharp = false, plain = false, onBroken 
 
   const fit = size && room.width > 0 ? fitting(size, room, sharp) : 0;
   const shown = zoom ?? fit;
+  const canDragOut = Boolean(filePath) && zoom === null;
+  const dragOut = useMediaDragOut({
+    path: filePath ?? "",
+    enabled: canDragOut,
+    getPreviewEl: () => picture.current,
+  });
 
   useEffect(() => {
     const watch = new ResizeObserver(([entry]) => setRoom({ width: entry.contentRect.width, height: entry.contentRect.height }));
@@ -82,14 +91,21 @@ export function ZoomPicture({ src, name, sharp = false, plain = false, onBroken 
           ref={picture}
           src={src}
           alt={name}
+          data-drag-file={canDragOut ? filePath : undefined}
+          data-dragging={dragOut.dragging ? "true" : undefined}
           // Fitting, it can be dragged into another app. Zoomed in, dragging moves it.
-          draggable={zoom === null}
+          draggable={filePath ? dragOut.dragProps.draggable : zoom === null}
+          onDragStart={filePath ? dragOut.dragProps.onDragStart : undefined}
+          onDragEnd={filePath ? dragOut.dragProps.onDragEnd : undefined}
           onLoad={(e) => setSize({ width: e.currentTarget.naturalWidth || 300, height: e.currentTarget.naturalHeight || 150 })}
           onError={onBroken}
-          onPointerDown={onPointerDown}
+          onPointerDown={(e) => {
+            onPointerDown(e);
+            if (canDragOut) dragOut.dragProps.onPointerDown(e);
+          }}
           onPointerMove={onPointerMove}
           onClick={(e) => {
-            if (drag.current?.moved) return;
+            if (drag.current?.moved || dragOut.wasDragged()) return;
             zoomTo(zoom !== null ? null : fit < 0.8 ? 1 : fit * 2, e.clientX, e.clientY);
           }}
           style={size && shown ? { width: size.width * shown, height: size.height * shown } : undefined}

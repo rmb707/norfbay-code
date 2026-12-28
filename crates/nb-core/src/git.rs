@@ -16,7 +16,7 @@ pub use signing::signed;
 use crate::behind::{self, OfGit, TOO_MUCH};
 use crate::outside::{self, Sandbox};
 use crate::repository::{self, Repository, USUALLY, WHOEVER_OWNS_IT, wait_for};
-use crate::{files, git_version, inside};
+use crate::{files, git_version, inside, running};
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +55,12 @@ impl Temporary {
         std::fs::create_dir_all(&folder).map(|()| Self(folder))
     }
 
+    /// For the copy at `top`, which is moved to `put_aside(top)` before it is deleted.
+    pub fn for_removing(top: &Path) -> Result<Self> {
+        let folder = put_aside(top).parent().expect("it is in a folder of its own").to_path_buf();
+        std::fs::create_dir_all(&folder).map(|()| Self(folder))
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -69,6 +75,15 @@ impl Drop for Temporary {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// Where a copy that is removed goes first. It follows from its name, because a sandbox that was just being built has the
+/// copy under this one then, and has to know that it is the same.
+pub fn put_aside(top: &Path) -> PathBuf {
+    let name = hex::encode(Sha256::digest(top.as_os_str().as_encoded_bytes()));
+    let home = crate::nb_home_dir();
+    home.canonicalize().unwrap_or(home).join(TEMPORARY).join(name).join("copy")
+}
+
 /// For a look at all files of a project, which takes as long as the work after it.
 const LOOK_LIMIT: Duration = Duration::from_secs(45);
 
@@ -407,7 +422,7 @@ fn difference(before: &[String], now: &[String]) -> Vec<String> {
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// What the user allowed in a repository, and the text they saw last.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Yes {
     digests: Vec<String>,
     shown: Vec<String>,
@@ -480,7 +495,9 @@ fn write_down(all: impl IntoIterator<Item = Allowed>) -> anyhow::Result<()> {
         allowed.insert(decides);
     }
     files::write(&programs_file(), &programs)?;
-    files::write(&allowed_file(), &allowed)
+    let res = files::write(&allowed_file(), &allowed);
+    invalidate_git_caches();
+    res
 }
 
 /// The same for what agents follow there too. One of the two can be kept without the other.
@@ -510,7 +527,13 @@ pub(crate) fn each<'a, T>(
 pub(crate) fn allow_no_longer(copy: &Path) -> anyhow::Result<()> {
     let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut allowed: BTreeSet<PathBuf> = files::read(&allowed_file());
-    if allowed.remove(copy) { files::write(&allowed_file(), &allowed) } else { Ok(()) }
+    if allowed.remove(copy) {
+        let res = files::write(&allowed_file(), &allowed);
+        invalidate_git_caches();
+        res
+    } else {
+        Ok(())
+    }
 }
 
 /// Once, after the update that brought this check: projects from before keep working as they did.
@@ -523,6 +546,55 @@ pub fn allow_known_projects(roots: Vec<String>) {
             }
         });
     }
+}
+
+struct CachedJsonFile<T> {
+    path: PathBuf,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    value: T,
+}
+
+fn json_file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+static ALLOWED_CACHE: std::sync::LazyLock<std::sync::RwLock<Option<CachedJsonFile<BTreeSet<PathBuf>>>>> =
+    std::sync::LazyLock::new(std::sync::RwLock::default);
+static PROGRAMS_CACHE: std::sync::LazyLock<std::sync::RwLock<Option<CachedJsonFile<BTreeMap<PathBuf, Yes>>>>> =
+    std::sync::LazyLock::new(std::sync::RwLock::default);
+
+fn read_allowed_cached() -> BTreeSet<PathBuf> {
+    let path = allowed_file();
+    let stamp = json_file_stamp(&path);
+    if let Some(cached) = ALLOWED_CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && cached.path == path
+        && cached.stamp == stamp
+    {
+        return cached.value.clone();
+    }
+    let value: BTreeSet<PathBuf> = files::read(&path);
+    *ALLOWED_CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedJsonFile { path, stamp, value: value.clone() });
+    value
+}
+
+fn read_programs_cached() -> BTreeMap<PathBuf, Yes> {
+    let path = programs_file();
+    let stamp = json_file_stamp(&path);
+    if let Some(cached) = PROGRAMS_CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && cached.path == path
+        && cached.stamp == stamp
+    {
+        return cached.value.clone();
+    }
+    let value: BTreeMap<PathBuf, Yes> = files::read(&path);
+    *PROGRAMS_CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedJsonFile { path, stamp, value: value.clone() });
+    value
+}
+
+fn invalidate_git_caches() {
+    *ALLOWED_CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *PROGRAMS_CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn allowed_file() -> PathBuf {
@@ -1047,7 +1119,7 @@ impl Guard {
         let since = place.since();
         let was_sandboxed = outside::was_sandboxed(&place.top, &place.original).is_some();
         let Place { repository, top, inside, .. } = place;
-        let allowed: BTreeSet<PathBuf> = files::read(&allowed_file());
+        let allowed = read_allowed_cached();
         let copy = outside::copy_of(&top);
         let from_outside = copy.as_ref().is_some_and(|copy| !allowed.contains(copy) || outside::is_open(copy));
         let stays_out = copy.is_some() || inside.is_some();
@@ -1067,7 +1139,7 @@ impl Guard {
         }
         let mut guard = Self { top: top.clone(), settings: first.collect(), since, ..Self::default() }.keep_off(&all, repository.as_ref());
         if let Some(repository) = repository.filter(|_| is_allowed && !guard.left_out.is_empty()) {
-            let yes = files::read::<BTreeMap<PathBuf, Yes>>(&programs_file()).remove(repository.decides());
+            let yes = read_programs_cached().remove(repository.decides());
             let run = guard.what_they_run(guard.since.as_deref());
             if run.digest != TOO_MUCH && yes.as_ref().is_some_and(|yes| yes.digests.contains(&run.digest)) {
                 // Nobody expects a hook of the project when NB Code does something by itself.
@@ -1229,17 +1301,13 @@ impl Guard {
         if paths.iter().any(|path| Path::new(path).ends_with(".gitattributes")) {
             return Ok(true);
         }
-        let list = Temporary::new()?;
-        let names = list.join("names");
-        std::fs::write(&names, paths.join("\0"))?;
         let mut git = Command::new("git");
         let args = ["check-attr", "-z", "--stdin", "filter"];
         git.args(args).current_dir(&self.top);
         self.apply_here(&mut git, &args);
-        let asked = put_inside(git, self.inside.as_ref())?.stdin(std::fs::File::open(&names)?).kill_on_drop(true).output();
-        let answer = tokio::time::timeout(repository::LIMIT, asked)
-            .await
-            .map_err(|_| Error::other("Git took too long to look at this project."))??;
+        let mut git = put_inside(git, self.inside.as_ref())?;
+        let late = |error: Error| if error.kind() == ErrorKind::TimedOut { Error::other(repository::TOO_LONG) } else { error };
+        let answer = running::output_of(&mut git, Some(paths.join("\0").as_bytes()), repository::LIMIT).await.map_err(late)?;
         if !answer.status.success() {
             return Err(Error::other(String::from_utf8_lossy(&answer.stderr).trim().to_string()));
         }
@@ -1794,6 +1862,28 @@ mod tests {
         assert!(!left_out.iter().any(|line| line.contains("sample")), "{left_out:?}");
     }
 
+    /// Git reads its settings from more files than the one of the repository, and each can change after a look at all of them.
+    #[tokio::test]
+    async fn settings_that_change_right_after_a_look_are_looked_at_again() {
+        let hostile = Hostile::new();
+        let git_folder = hostile.project.join(".git");
+        hostile.plain(&["config", "include.path", "more"]);
+        hostile.plain(&["config", "extensions.worktreeConfig", "true"]);
+        let setting = |name: &str| format!("[core]\n\tfsmonitor = \"{}\"\n", hostile.program(name));
+        for file in ["more", "config.worktree"] {
+            assert!(hostile.run(&["status", "--porcelain"]).await.status.success());
+            assert_eq!(hostile.ran(), [""; 0], "{file}");
+            std::fs::write(git_folder.join(file), setting(file)).unwrap();
+            assert!(hostile.run(&["status", "--porcelain"]).await.status.success());
+            assert_eq!(hostile.ran(), [""; 0], "{file} came after the look");
+            assert!(left_out(&hostile.project).await.iter().any(|line| line.starts_with("core.fsmonitor = ")), "{file}");
+            // The trap works: this is what Git does on its own.
+            let _ = Command::new("git").arg("status").current_dir(&hostile.project).output().unwrap();
+            assert_eq!(hostile.ran(), [file]);
+            std::fs::remove_file(git_folder.join(file)).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_merge_without_its_driver_still_merges() {
         let hostile = Hostile::new();
@@ -2233,7 +2323,7 @@ mod tests {
         let asked = question(project).await.unwrap();
         assert!(asked.sandboxed && asked.stay_off.is_empty(), "{asked:?}");
         assert!(asked.changed && asked.programs == ["filter.own.clean = sh tools/clean.sh", "pre-commit hook"], "{asked:?}");
-        assert!(asked.text.starts_with("tools/check.sh, 4 lines:\n+ echo of the agent >> "), "{}", asked.text);
+        assert!(asked.text.replace('\\', "/").starts_with("tools/check.sh, 4 lines:\n+ echo of the agent >> "), "{}", asked.text);
 
         std::fs::write(&script, format!("{before}echo again >> '{}'\n", hostile.root.join("ran").display())).unwrap();
         assert!(allow_this(project, &asked.digest).unwrap_err().to_string().contains("changed again"));
@@ -2455,7 +2545,8 @@ mod tests {
         for (command, is_plain) in [
             ("ssh", true),
             ("ssh -i ~/.ssh/work -oIdentitiesOnly=yes", true),
-            ("ssh -F /etc/ssh/other -p 2222", true),
+            // Without a drive it isn't a whole path on Windows.
+            ("ssh -F /etc/ssh/other -p 2222", cfg!(unix)),
             ("ssh -F ssh_config", false),
             ("ssh -F /work/shop/ssh_config", false),
             ("ssh -F /work/other/../shop/ssh_config", false),

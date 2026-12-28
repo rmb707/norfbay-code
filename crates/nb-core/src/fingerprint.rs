@@ -91,6 +91,13 @@ pub fn bring_forward(pid: u32) -> bool {
     mac::bring_forward(pid)
 }
 
+/// Whether a program can show windows or only works in the background. Nothing for one that the Mac has not heard from, as when
+/// it has only just begun.
+#[cfg(target_os = "macos")]
+pub fn shows_windows(pid: u32) -> Option<bool> {
+    mac::shows_windows(pid)
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::Refused;
@@ -136,6 +143,7 @@ mod mac {
         fn nb_touch_cancel(prompt: u64);
         fn nb_touch_free(bytes: *mut u8, size: isize);
         fn nb_bring_forward(pid: i32) -> bool;
+        fn nb_shows_windows(pid: i32) -> i32;
     }
 
     fn size(bytes: &[u8]) -> isize {
@@ -230,6 +238,13 @@ mod mac {
 
     pub fn bring_forward(pid: u32) -> bool {
         unsafe { nb_bring_forward(pid as i32) }
+    }
+
+    pub fn shows_windows(pid: u32) -> Option<bool> {
+        match unsafe { nb_shows_windows(pid as i32) } {
+            -1 => None,
+            known => Some(known == 1),
+        }
     }
 }
 

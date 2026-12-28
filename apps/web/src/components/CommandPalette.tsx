@@ -30,6 +30,7 @@ import {
   Globe,
   History,
   Keyboard,
+  Lasso,
   Layers,
   Link2,
   MessageSquare,
@@ -64,6 +65,7 @@ import { projectName } from "../modelLabels";
 import { useModalDialog } from "../hooks/useModalDialog";
 import { toggleMute, useAlerts } from "../notices/alerts";
 import { KEYS, keysHere } from "../shortcuts";
+import { openShowAndTell, shortcutText, useShowAndTell } from "../show/showAndTell";
 import { openPullRequest } from "../pulls/pulls";
 import { STATUS, threadStatus } from "../threadStatus";
 import type { ProjectTreeNode, SubagentLane, Thread, ThreadChange } from "../types";
@@ -231,12 +233,14 @@ export function CommandPalette({
   // A project can name an action like a command of NB Code, such as Setup.
   }).map((row) => row && { ...row, id: `action:${row.title}` });
   const settled = thread?.status === "completed";
+  const show = useShowAndTell().status;
   const isMuted = useAlerts()?.muted_threads.some(({ id }) => id === thread?.id);
   const actions = [
     projectId && act("New thread", projectId === NO_PROJECT ? "Without a project" : "In this project", SquarePen, () => onNewThread(projectId), KEYS.newThread),
     projectId !== NO_PROJECT && act("Ask without a project", "A new thread that needs no folder", MessagesSquare, () => onNewThread(NO_PROJECT)),
     thread?.project_id === NO_PROJECT && act("Turn this thread into a project", "With its messages and files", FolderPlus, () => onTurnIntoProject(thread)),
     act("Add a project", "New folder, existing folder or a repository", Plus, onCreateProject),
+    show && { ...act("Show and tell", "Circle something in any app and tell the agent about it", Lasso, () => void openShowAndTell(thread?.id, onNotify)), aside: shortcutText(show.shortcut) },
     act("Search messages", "In every thread", Search, () => onSearchMessages(""), KEYS.searchAll),
     act("Next thread that needs me", "Approvals, questions, errors and unread replies", BellRing, onJumpNextAttention, KEYS.nextAttention),
     ...(thread && thread.kind !== "master"

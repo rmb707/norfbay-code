@@ -253,7 +253,7 @@ impl Store {
 
     fn swarm_entries(&self, project_id: &str) -> Result<[(&'static str, Vec<Value>); 5]> {
         let now = now();
-        let conn = self.connection();
+        let conn = self.read_conn();
         let list = |sql: &str| rows(&conn, sql, [project_id]);
         Ok([
             ("announce", list("SELECT id, author, kind, message, created_at FROM swarm_announce WHERE project_id = ?1 ORDER BY created_at DESC")?),
@@ -609,18 +609,44 @@ pub fn changes_board(tool: &str) -> bool {
     tool.starts_with("nb_swarm_") && tool != "nb_swarm_read"
 }
 
+/// Lets others have what a single stopped lane or archived thread reserved or claimed, in O(1).
+pub(crate) fn free_caller(conn: &Connection, caller_id: &str) -> rusqlite::Result<()> {
+    if caller_id.is_empty() {
+        return Ok(());
+    }
+    conn.prepare_cached("DELETE FROM swarm_claims WHERE caller = ?1")?.execute([caller_id])?;
+    conn.prepare_cached(
+        "UPDATE swarm_subtasks SET status = 'open', assignee = NULL, lane_id = NULL, caller = '', expires_at = '', updated_at = ?1
+         WHERE status = 'claimed' AND caller = ?2",
+    )?
+    .execute(params![now(), caller_id])?;
+    Ok(())
+}
+
 /// Lets others have what helpers reserved or took once they stop, and chats once they are archived or deleted.
 pub(crate) fn free_what_nobody_uses(conn: &Connection) -> rusqlite::Result<()> {
+    let has_claims: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM swarm_claims WHERE caller <> '' LIMIT 1)")?.query_row([], |r| r.get(0))?;
+    let has_claimed_tasks: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM swarm_subtasks WHERE status = 'claimed' AND caller <> '' LIMIT 1)")?
+        .query_row([], |r| r.get(0))?;
+    if !has_claims && !has_claimed_tasks {
+        return Ok(());
+    }
     let stopped = "caller <> '' AND caller NOT IN (SELECT id FROM threads WHERE status <> 'archived')
          AND caller NOT IN (SELECT id FROM subagent_lanes WHERE status IN ('running', 'queued', 'awaiting_approval'))";
-    conn.execute(&format!("DELETE FROM swarm_claims WHERE {stopped}"), [])?;
-    conn.execute(
-        &format!(
-            "UPDATE swarm_subtasks SET status = 'open', assignee = NULL, lane_id = NULL, caller = '', expires_at = '', updated_at = ?1
-             WHERE status = 'claimed' AND {stopped}"
-        ),
-        [now()],
-    )?;
+    if has_claims {
+        conn.execute(&format!("DELETE FROM swarm_claims WHERE {stopped}"), [])?;
+    }
+    if has_claimed_tasks {
+        conn.execute(
+            &format!(
+                "UPDATE swarm_subtasks SET status = 'open', assignee = NULL, lane_id = NULL, caller = '', expires_at = '', updated_at = ?1
+                 WHERE status = 'claimed' AND {stopped}"
+            ),
+            [now()],
+        )?;
+    }
     Ok(())
 }
 

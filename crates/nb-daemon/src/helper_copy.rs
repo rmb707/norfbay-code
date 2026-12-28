@@ -53,6 +53,7 @@ pub async fn prepare(state: &Arc<AppState>, project: &Project, lane: &mut Subage
     if !writes(lane) && lane.crew_id.is_none() {
         return Ok(());
     }
+    let _git_permit = crate::governor::acquire_git_op().await;
     if let (Some(path), Some(branch)) = (&lane.worktree_path, &lane.branch)
         && thread_worktrees::has_branch(&home, branch).await?
     {
@@ -188,7 +189,11 @@ pub async fn seal_reader(state: &Arc<AppState>, project: &Project, lane: &Subage
 pub async fn alone_in(folder: &Path) -> OwnedMutexGuard<()> {
     static FOLDERS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
     let folder = top_level(folder).await;
-    let lock = FOLDERS.lock().expect("folder locks").entry(folder).or_default().clone();
+    let lock = {
+        let mut folders = FOLDERS.lock().expect("folder locks");
+        folders.retain(|_, lock| Arc::strong_count(lock) > 1);
+        folders.entry(folder).or_default().clone()
+    };
     lock.lock_owned().await
 }
 

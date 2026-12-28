@@ -1211,7 +1211,8 @@ mod tests {
         let copies = Copies::new();
         let ran = copies.root.join("ran");
         let git = |args: &[&str]| {
-            let who = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+            // A newer Git tidies up in the background after a commit, which would look like a change by the commands.
+            let who = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "maintenance.auto=false"];
             assert!(std::process::Command::new("git").args(who).args(args).current_dir(&copies.copy).output().unwrap().status.success());
         };
         git(&["init", "-q", "-b", "main"]);

@@ -4,7 +4,6 @@ use crate::nb_mcp::{ASKER_HEADER, HELPER_HEADER};
 use nb_providers::outside_tools;
 use nb_providers::permission::{ALLOW, DENY};
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::process::Stdio;
 
 const WHOSE: &str = "pull request #42 by mona";
@@ -83,9 +82,12 @@ impl Theirs {
 
     /// What a command says that the agent runs in its shell, with the key of the owner's programs. The outer one stands for
     /// the program of the agent.
-    #[cfg(unix)]
     async fn shell(&self, command: &str) -> String {
-        let mut program = tokio::process::Command::new("bash");
+        #[cfg(unix)]
+        let bash = "bash";
+        #[cfg(windows)]
+        let bash = nb_core::git_bash();
+        let mut program = tokio::process::Command::new(bash);
         program
             .args(["-c", "bash -c \"$1\"; exit", "agent", command])
             .env("KEY", format!("{}: {}", nb_core::access_key::HEADER, nb_core::access_key::read_or_make().unwrap()))
@@ -130,7 +132,6 @@ fn ways_out(theirs: &Theirs) -> Vec<(&'static str, String, Value)> {
     ]
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn an_agent_with_a_strangers_files_does_not_get_out_through_the_api() {
     let theirs = Theirs::new().await;
@@ -142,7 +143,7 @@ async fn an_agent_with_a_strangers_files_does_not_get_out_through_the_api() {
         // Its shell names nobody, or another chat.
         for says in [String::new(), format!("-H 'x-nb-asker: {}'", theirs.other)] {
             let curl = format!(
-                "env -i KEY=\"$KEY\" curl -s -X {method} -H \"$KEY\" {says} -H 'content-type: application/json' -d '{body}' \"$BASE{path}\""
+                "env -i KEY=\"$KEY\" \"$(command -v curl)\" -s -X {method} -H \"$KEY\" {says} -H 'content-type: application/json' -d '{body}' \"$BASE{path}\""
             );
             let said = theirs.shell(&curl).await;
             assert!(said.contains("pull request #42 by mona"), "{method} {path} {says}: {said}");
@@ -155,13 +156,11 @@ async fn an_agent_with_a_strangers_files_does_not_get_out_through_the_api() {
 }
 
 /// Asks for the projects with the key of the owner's programs. The answer names whose files its agent works with.
-#[cfg(unix)]
 fn projects_with_key(app: &App) -> String {
     let key = nb_core::access_key::read_or_make().unwrap();
     format!("curl -s -H '{}: {key}' '{}/api/projects'", nb_core::access_key::HEADER, app.base)
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn what_a_program_says_about_itself_never_lets_it_go() {
     let theirs = Theirs::new().await;
@@ -193,7 +192,6 @@ async fn what_a_program_says_about_itself_never_lets_it_go() {
     assert_eq!(nobody.send().await.unwrap().status(), StatusCode::FORBIDDEN);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn what_nb_code_starts_in_such_a_copy_is_held_like_its_agent() {
     let theirs = Theirs::new().await;
@@ -263,7 +261,6 @@ async fn what_nb_code_starts_in_such_a_copy_is_held_like_its_agent() {
     assert!(std::fs::read_to_string(own.join("check.txt")).unwrap().contains(&theirs.app.project_id));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_key_of_the_persons_browser_opens_nothing_to_its_programs() {
     let theirs = Theirs::new().await;
@@ -484,9 +481,10 @@ async fn nb_codes_own_window_and_pages_of_others_stay_closed_without_a_question(
             "{tool} {arguments}: {said}"
         );
     }
-    let site = json!({ "url": "https://example.com/a" });
+    // Also when it only wants to read the page. A yes then opens it as usual, so that it can be asked about where it leads.
+    let site = json!({ "url": "https://example.com/a", "fast": true });
     let (failed, _, question) = theirs.tool_with(DENY, None, "computer_open", site).await;
-    assert!(failed && question.contains("computer_open on example.com"), "{question}");
+    assert!(failed && question.contains("computer_open on example.com") && !question.contains("fast"), "{question}");
 }
 
 #[tokio::test]

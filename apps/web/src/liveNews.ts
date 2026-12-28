@@ -40,13 +40,17 @@ export class LiveNews {
 
   /** Without a status, the thread does nothing itself. */
   thread(id: string, at: number, status: ThreadLiveStatus | null, detail: string | null) {
+    this.threads.delete(id);
     this.threads.set(id, { at, doing: status && { live_status: status, live_detail: detail, live_from_helpers: false } });
+    if (this.threads.size > 512) this.threads.delete(this.threads.keys().next().value!);
   }
 
   /** False when this is the first that is said of it since it began. */
   helper(id: string, at: number, doing: string): boolean {
     const known = this.helpers.has(id);
+    this.helpers.delete(id);
     this.helpers.set(id, { at, doing });
+    if (this.helpers.size > 1024) this.helpers.delete(this.helpers.keys().next().value!);
     return known;
   }
 
@@ -56,7 +60,9 @@ export class LiveNews {
   }
 
   folder(path: string, at: number, lines: Lines) {
+    this.folders.delete(path);
     this.folders.set(path, { at, lines });
+    if (this.folders.size > 256) this.folders.delete(this.folders.keys().next().value!);
   }
 
   /** A message that was saved, or taken back when there is no item. */

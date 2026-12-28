@@ -1,4 +1,5 @@
 use crate::mcp_client::{HttpSession, NeedsSignIn, SessionGone, StdioServer, initialize_message};
+use crate::mcp_shared::{Launch, Sharing};
 use crate::types::ToolDef;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -21,6 +22,8 @@ const LIST_LIMIT: Duration = Duration::from_secs(30);
 const CALL_LIMIT: Duration = Duration::from_secs(300);
 /// A program unused for this long is stopped the next time any server is needed.
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// Hard cap on simultaneously pooled stdio MCP child processes across all projects/chats.
+const MAX_STDIO_POOL: usize = 16;
 
 /// Where the browser returns after a sign-in. Always this daemon: others may run on this computer too.
 pub fn oauth_callback_url() -> String {
@@ -1212,6 +1215,39 @@ impl McpManager {
         Ok(session)
     }
 
+    /// Proactively evicts idle stdio MCP child processes when host memory/CPU pressure rises.
+    /// Returns the number of processes evicted.
+    pub async fn evict_idle_stdio(&self, aggressive: bool) -> usize {
+        let idle_cutoff = if aggressive { Duration::from_secs(15) } else { Duration::from_secs(120) };
+        let mut evicted = Vec::new();
+        {
+            let mut pool = self.stdio_pool.lock().expect("mcp pool lock");
+            let mut drop_keys = Vec::new();
+            for (k, server) in pool.iter() {
+                if !server.is_running() || server.idle() >= idle_cutoff {
+                    drop_keys.push(k.clone());
+                }
+            }
+            for k in drop_keys {
+                if let Some(server) = pool.remove(&k) {
+                    evicted.push(server);
+                }
+            }
+            // Under aggressive pressure, also trim the pool down to at most 4 warmest servers.
+            let target = if aggressive { 4 } else { MAX_STDIO_POOL };
+            while pool.len() > target {
+                let oldest = pool.iter().max_by_key(|(_, server)| server.idle()).map(|(k, _)| k.clone());
+                let Some(k) = oldest else { break };
+                if let Some(server) = pool.remove(&k) {
+                    evicted.push(server);
+                }
+            }
+        }
+        let count = evicted.len();
+        drop(evicted);
+        count + crate::mcp_shared::end_idle(aggressive)
+    }
+
     async fn stdio_server(&self, cfg: &McpServerConfig, cwd: &str) -> Result<Arc<StdioServer>> {
         // In a copy from outside it would take a stranger's program for one of its own, also when their files may run. One that
         // already ran there before they came isn't the same.
@@ -1228,7 +1264,20 @@ impl McpManager {
         let empty = is_apart.then(|| outside::empty_folder(&new_id("mcp"))).transpose().context("there is no empty folder for it")?;
         let start_in = empty.as_ref().map_or(cwd.into(), |empty| empty.to_string_lossy().into_owned());
         let server = Arc::new(StdioServer::start(&command, &args, &start_in, env, empty.map(Temporary::made)).await?);
-        Ok(self.stdio_pool.lock().expect("mcp pool lock").entry(key).or_insert(server).clone())
+        let mut evicted = Vec::new();
+        let entry = {
+            let mut pool = self.stdio_pool.lock().expect("mcp pool lock");
+            while pool.len() >= MAX_STDIO_POOL {
+                let oldest = pool.iter().max_by_key(|(_, s)| s.idle()).map(|(k, _)| k.clone());
+                let Some(k) = oldest else { break };
+                if let Some(old) = pool.remove(&k) {
+                    evicted.push(old);
+                }
+            }
+            pool.entry(key).or_insert(server).clone()
+        };
+        drop(evicted);
+        Ok(entry)
     }
 
     /// What a local connector is started with, keys included.
@@ -1249,11 +1298,21 @@ impl McpManager {
 
     /// The user's connectors for an agent that runs them itself, as the agent protocol describes them.
     /// One that isn't ready is left out: it must not keep the agent from starting.
-    pub async fn for_agent(&self, project_id: &str, takes_http: bool) -> Vec<Value> {
+    /// Those that run once are taken over by `sharing`.
+    pub(crate) async fn for_agent(&self, project_id: &str, takes_http: bool, mut sharing: Option<&mut Sharing>) -> Vec<Value> {
         let left_out = self.left_out_of(project_id);
         let mut servers = Vec::new();
+        let mut shared = Vec::new();
         for cfg in self.list().into_iter().filter(|cfg| cfg.enabled && normalize_key(&cfg.name) != "nb-code") {
             if (cfg.transport == "http" && !takes_http) || left_out.contains(&normalize_key(&cfg.name)) {
+                continue;
+            }
+            if cfg.transport != "http"
+                && let Some(sharing) = sharing.as_deref_mut()
+                && let Ok(Ok((command, args, env))) = tokio::time::timeout(Duration::from_secs(5), self.stdio_launch(&cfg)).await
+                && let Some(url) = sharing.offer(Launch { command, args, env: env.into_iter().collect() })
+            {
+                shared.push((cfg.name, url));
                 continue;
             }
             match tokio::time::timeout(std::time::Duration::from_secs(5), self.server_for_agent(&cfg)).await {
@@ -1261,6 +1320,9 @@ impl McpManager {
                 Ok(Err(error)) => tracing::warn!("connector {} was left out for an agent: {error:#}", cfg.name),
                 Err(_) => tracing::warn!("connector {} was left out for an agent: its key took too long", cfg.name),
             }
+        }
+        if let Some(sharing) = sharing {
+            servers.extend(shared.iter().map(|(name, url)| sharing.acp_server(name, url)));
         }
         servers
     }
@@ -1344,11 +1406,11 @@ pub(crate) mod tests {
         let (here, elsewhere) = (nb_core::new_id("proj"), nb_core::new_id("proj"));
         assert_eq!(manager.use_in_project(&here, "huggingface", false).unwrap().into_iter().collect::<Vec<_>>(), ["hugging-face"]);
         assert!(manager.check_project(&here, "hugging_face").unwrap_err().to_string().contains("switched off in this project"));
-        assert!(manager.for_agent(&here, true).await.is_empty());
+        assert!(manager.for_agent(&here, true, None).await.is_empty());
         assert!(manager.check_project(&elsewhere, "hugging_face").is_ok());
-        assert_eq!(manager.for_agent(&elsewhere, true).await.len(), 1);
+        assert_eq!(manager.for_agent(&elsewhere, true, None).await.len(), 1);
         assert!(manager.use_in_project(&here, "Hugging_Face", true).unwrap().is_empty());
-        assert_eq!(manager.for_agent(&here, true).await.len(), 1);
+        assert_eq!(manager.for_agent(&here, true, None).await.len(), 1);
         assert!(manager.use_in_project(&here, "nobody", false).is_err());
     }
 

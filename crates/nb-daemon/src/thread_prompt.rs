@@ -292,6 +292,9 @@ pub fn about_app(tools: &Tools) -> String {
     } else {
         lines.push("To show the user a picture or video, put `![Caption](/absolute/path/to/file.png)` into your final reply.".into());
     }
+    if tools.any(&["computer_open"]).is_some() {
+        lines.push("To show a browser you opened here, leave it open and put its live_markdown link on a line by itself. Only this chat can show it.".into());
+    }
     lines.push("Link files and lines with `[file.ts](file:///abs/path/file.ts#L10-L20)`, so the user can open them here.".into());
     lines.push("Say little between your steps. The app shows them next to your answer.".into());
     if let Some(ask) = tools.any(&["ask_user", "nb_ask_user"]) {

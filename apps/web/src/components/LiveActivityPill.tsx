@@ -56,16 +56,16 @@ export function LiveActivityPill({
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
       if (document.hidden) {
-        timer = setTimeout(refresh, 2500);
+        timer = setTimeout(refresh, 4000);
         return;
       }
       try {
         const payload = await api.activityLive();
         if (!mounted) return;
         setItems(payload.items ?? []);
-        timer = setTimeout(refresh, (payload.items?.length ?? 0) > 0 || hasHintActive ? 2500 : 10000);
+        timer = setTimeout(refresh, (payload.items?.length ?? 0) > 0 || hasHintActive ? 4000 : 12000);
       } catch {
-        if (mounted) timer = setTimeout(refresh, hasHintActive ? 2500 : 10000);
+        if (mounted) timer = setTimeout(refresh, hasHintActive ? 4000 : 12000);
       }
     };
     refresh();
@@ -158,7 +158,7 @@ export function LiveActivityPill({
             <span data-live-breakdown="true" className="text-[11px] tabular-nums text-[var(--fg-subtle)]">{words}</span>
           </div>
           <div className="max-h-[360px] overflow-y-auto divide-y divide-[var(--border)]">
-            {shown.map((item) => {
+            {shown.slice(0, 60).map((item) => {
               const canStop = item.kind === "browser" || (item.kind === "subagent" && !!item.project_id);
               return (
                 <div key={`${item.kind}-${item.id}`} className="px-4 py-3">
@@ -180,6 +180,11 @@ export function LiveActivityPill({
                 </div>
               );
             })}
+            {shown.length > 60 && (
+              <div className="px-4 py-2.5 text-center text-[11px] tabular-nums text-[var(--fg-subtle)]">
+                +{(shown.length - 60).toLocaleString()} more active
+              </div>
+            )}
           </div>
         </div>
       )}

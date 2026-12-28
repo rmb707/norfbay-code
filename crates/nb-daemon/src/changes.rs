@@ -20,7 +20,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -488,7 +488,20 @@ fn matches_in(line: &str, needle: &str) -> usize {
 
 async fn count_in_diff(top: &Path, args: &[&str], needle: &str, counts: &mut BTreeMap<String, usize>) -> Result<()> {
     let mut git = nb_core::git::command(top, args).await?;
-    let mut child = nb_core::running::start(git.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()))?;
+    git.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut tries = nb_core::running::Tries::default();
+    loop {
+        let done = count_once(&mut git, needle, counts).await?;
+        if !tries.again(&git, &done).await {
+            return Ok(());
+        }
+    }
+}
+
+/// Without what Git printed, which is counted already.
+async fn count_once(git: &mut tokio::process::Command, needle: &str, counts: &mut BTreeMap<String, usize>) -> Result<Output> {
+    let mut child = nb_core::running::start(git)?;
+    let problems = nb_core::running::beginning(child.stderr.take().context("git has no error output")?, 8 * 1024);
     let mut lines = BufReader::with_capacity(256 * 1024, child.stdout.take().context("git has no output")?);
     let reading = async {
         let (mut line, mut head, mut path) = (Vec::new(), String::new(), None);
@@ -520,8 +533,9 @@ async fn count_in_diff(top: &Path, args: &[&str], needle: &str, counts: &mut BTr
         }
         Ok::<_, anyhow::Error>(child.wait().await?)
     };
-    tokio::time::timeout(FIND_TIMEOUT, reading).await.context("Searching the changes took too long.")??;
-    Ok(())
+    let both = async { tokio::try_join!(reading, async { Ok(problems.await?) }) };
+    let (status, stderr) = tokio::time::timeout(FIND_TIMEOUT, both).await.context("Searching the changes took too long.")??;
+    Ok(Output { status, stdout: Vec::new(), stderr })
 }
 
 #[derive(Deserialize)]
@@ -616,7 +630,7 @@ pub async fn find_api(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git_diff::tests::{TempGitRepo, names, repo_with};
+    use crate::git_diff::tests::{TempGitRepo, names, repo_with, repo_with_warnings};
 
     /// What `list` says about each file: path, letters, lines added and removed.
     async fn listed(repo: &TempGitRepo, span: Option<&Span>) -> Vec<(String, String, usize, usize)> {
@@ -753,6 +767,14 @@ mod tests {
         );
         let from = repo.run_git(&["rev-parse", "HEAD"]).trim().to_string();
         assert_eq!(find(&repo.path, Some(&Span { from, to: None }), "needle", false).await.unwrap(), found);
+    }
+
+    #[tokio::test]
+    async fn many_warnings_do_not_stop_a_search() {
+        let repo = repo_with_warnings("find-warnings");
+        let found = find(&repo.path, None, "needle", false).await.unwrap();
+        assert_eq!((found.files.len(), found.files.values().sum::<usize>(), found.partial), (1000, 1000, false));
+        assert_eq!(list(&repo.path, None, false).await.unwrap().files.len(), 1000);
     }
 
     #[tokio::test]

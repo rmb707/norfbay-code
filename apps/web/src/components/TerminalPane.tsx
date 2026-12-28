@@ -645,7 +645,7 @@ function ProjectTerminals({
     const run = tabs.find((t) => t.id === id)?.run;
     if (run) {
       startedHere.add(id);
-      void projectActions.run(projectId, run.thread_id, run.action).catch((e) => handleStatus(id, "failed", errorText(e)));
+      void projectActions.run(projectId, run.thread_id, run.action, run).catch((e) => handleStatus(id, "failed", errorText(e)));
       return;
     }
     void api.closeTerminal(projectId, id).catch(() => {});

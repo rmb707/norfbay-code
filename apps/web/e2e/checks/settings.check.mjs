@@ -78,6 +78,10 @@ export default async function ({ sandbox, chrome, check }) {
   check("unless the person lets it go on with another one", (await eventually(() => saved().harness.failover_on_quota_limit === true)) && (await whenUsedUp("Go on with another one")));
   await press("Wait");
   check("and it waits again after that", await eventually(() => saved().harness.failover_on_quota_limit === false));
+  const atOnce = `document.querySelector('select[aria-label="Agents at once"]')`;
+  check("the memory decides how many helpers work at once", (await page.ev(`${atOnce}.selectedOptions[0].innerText`)) === "As many as the memory allows");
+  await page.ev(`(()=>{const list=${atOnce};Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(list,'8');list.dispatchEvent(new Event('change',{bubbles:true}))})()`);
+  check("until the person chooses a number", (await eventually(() => saved().harness.most_helpers === 8)) && (await page.ev(`${atOnce}.value`)) === "8");
   await page.ev("window.__fetch=window.fetch;window.fetch=(url,init)=>init?.method==='PUT'?Promise.reject(new Error('The disk is full')):window.__fetch(url,init)");
   await flip("Keep one copy of each project");
   check("a failed save says why", await page.until("document.querySelector('[data-settings-modal] main [role=alert]')?.innerText.includes('The disk is full')"));
@@ -87,12 +91,12 @@ export default async function ({ sandbox, chrome, check }) {
   let undone = 0;
   for (let i = 0; i < 25; i++) {
     await Promise.all([
-      sandbox.api("PUT", "/api/settings/harness", { ...harness, max_concurrent_lanes: 4 + (i % 13) }),
+      sandbox.api("PUT", "/api/settings/harness", { ...harness, most_helpers: 4 + (i % 13) }),
       sandbox.api("PUT", "/api/settings/privacy", { ...privacy, rclone_remote: `r${i}` }),
       sandbox.api("PUT", "/api/team/config", { member_name: `n${i}` }),
     ]);
     const now = saved();
-    if (now.harness.max_concurrent_lanes !== 4 + (i % 13) || now.privacy.rclone_remote !== `r${i}` || now.team.member_name !== `n${i}`) undone++;
+    if (now.harness.most_helpers !== 4 + (i % 13) || now.privacy.rclone_remote !== `r${i}` || now.team.member_name !== `n${i}`) undone++;
   }
   check("changes saved at the same moment are all kept", !undone, `${undone} of 25 lost`);
   await section("providers");

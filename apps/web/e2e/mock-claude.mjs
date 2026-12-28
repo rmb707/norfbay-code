@@ -1,7 +1,8 @@
 // Plays Claude Code: `claude --print` with JSON on both ends, with the messages the real one sends. What it does is
 // written in the message it gets: [[build NAME]] leaves a command running until the file NAME is there, [[hold NAME]]
 // works until then, and hears what is said meanwhile when it is done. A file NAME.next starts another build at the end.
-// [[sh COMMAND]] runs a command like its Bash tool, [[nb TOOL]] calls one of NB Code's tools, and both answer with what came back.
+// [[sh COMMAND]] runs a command like its Bash tool, [[nb TOOL]] calls one of NB Code's tools,
+// [[nb TOOL of SERVER]] one of another server's, and all answer with what came back.
 // [[full NAME]] fills its context and sums it up until the file is there. [[too long]] finds no room until it was told /compact.
 // [[finish REASON]] ends its answer for this reason.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -52,10 +53,14 @@ async function fill(until) {
   summedUp("auto", 361_000);
 }
 
-async function useTool(name) {
-  const { connect } = await import("./helpers.mjs");
-  const { command, args: its, env } = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers["nb-code"];
-  const nb = connect(command, its, env);
+async function useTool(name, server = "nb-code") {
+  const { connect, connectTo } = await import("./helpers.mjs");
+  // The real one fills in its environment too.
+  const config = readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8").replace(/\$\{(\w+)\}/g, (_, name) => process.env[name]);
+  const own = `${process.env.CLAUDE_CONFIG_DIR ?? process.env.HOME}/.claude.json`;
+  const servers = { ...(existsSync(own) && JSON.parse(readFileSync(own, "utf8")).mcpServers), ...JSON.parse(config).mcpServers };
+  const { url, headers, command, args: its, env } = servers[server];
+  const nb = url ? connectTo(url, headers) : connect(command, its, env);
   const { failed, text } = await nb.call(name);
   nb.close();
   return `${failed ? "failed" : "worked"}: ${text.slice(0, 300)}`;
@@ -89,14 +94,14 @@ async function work() {
     }
     if (full) await fill(full);
     if (hold) await there(hold);
-    const [, command] = text.match(/\[\[sh (.+?)\]\]/) ?? [], [, tool] = text.match(/\[\[nb (\S+)\]\]/) ?? [];
+    const [, command] = text.match(/\[\[sh (.+?)\]\]/) ?? [], [, tool, server] = text.match(/\[\[nb (\S+?)(?: of (\S+))?\]\]/) ?? [];
     if (command) {
       const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" });
       answer(`exit ${status}: ${stdout}${stderr}`);
       continue;
     }
     if (tool) {
-      answer(await useTool(tool));
+      answer(await useTool(tool, server));
       continue;
     }
     if (file) build(file);

@@ -57,7 +57,7 @@ export function ProjectActions({ at, projectTitle, onUseSettings, onClose }: {
   };
   const run = (action: ProjectAction, digest?: string) =>
     act(action.id, async () => {
-      const { run } = await projectActions.run(projectId, threadId, action.id, digest);
+      const { run } = await projectActions.run(projectId, threadId, action.id, action.run, digest);
       onClose();
       if (at.stay) return;
       startedHere.add(run.id);

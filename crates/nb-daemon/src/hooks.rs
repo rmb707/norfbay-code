@@ -336,19 +336,21 @@ mod tests {
         let (state, project, chat) = crate::orchestrator::tests::make_test_state();
         let folder = std::env::temp_dir().canonicalize().unwrap().join(new_id("nb-hook"));
         std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("mine"), "").unwrap();
         let path = folder.display().to_string();
         state.store.promote_project_root(&project.id, &path).unwrap();
-        let hook =
-            json!({ "id": "h", "event": "run_finished", "command": "pwd; echo \"$NB_PROJECT_PATH\"", "enabled": true, "timeout_s": 20 });
+        // Git Bash writes the same folder in another way than Windows does.
+        let command = "echo \"<$(ls)>\"; echo \"$NB_PROJECT_PATH\"";
+        let hook = json!({ "id": "h", "event": "run_finished", "command": command, "enabled": true, "timeout_s": 20 });
         let hook: Hook = serde_json::from_value(hook).unwrap();
         use nb_core::SandboxMode;
         for (mode, there) in [(SandboxMode::Off, true), (SandboxMode::WorkspaceWrite, false)] {
             state.store.set_thread_sandbox_mode(&chat.id, Some(mode)).unwrap();
             let (_, output) = run(&hook, &Details::new(&state, hook.event, &chat.id, &project.id, "")).await.unwrap();
-            let (started_in, told) = output.split_once('\n').unwrap();
-            assert_eq!((started_in == path, told), (there, path.as_str()), "{mode}: {output}");
+            let (files, told) = output.split_once('\n').unwrap();
+            assert_eq!((files, told), (if there { "<mine>" } else { "<>" }, path.as_str()), "{mode}: {output}");
         }
-        std::fs::remove_dir(folder).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[tokio::test]
@@ -359,10 +361,14 @@ mod tests {
         std::fs::write(copy.join("theirs"), "").unwrap();
         let path = copy.to_string_lossy().into_owned();
         state.store.set_thread_worktree(&thread.id, Some(&path), None, None).unwrap();
+        // Git Bash has names of its own for the folders of Windows.
+        let where_it_is = if cfg!(windows) { "cygpath -w \"$(pwd -P)\"" } else { "pwd -P" };
         let hook = Hook {
             id: "h".into(),
             event: HookEvent::RunFinished,
-            command: "echo \"in $(pwd -P) with $(ls -A | wc -l) at <$NB_PROJECT_PATH> <$NB_OUTSIDE_COPY>\"; cat; echo x > left".into(),
+            command: format!(
+                "echo \"in $({where_it_is}) with $(ls -A | wc -l) at <$NB_PROJECT_PATH> <$NB_OUTSIDE_COPY>\"; cat; echo x > left"
+            ),
             project_id: None,
             enabled: true,
             timeout_s: 20,
@@ -389,9 +395,14 @@ mod tests {
             for _ in 0..2 {
                 let said = says().await;
                 let words: Vec<_> = said.split_whitespace().take(7).collect();
-                assert_eq!([words[3], words[5], words[6]], ["0", &format!("<{}>", words[1]), "<1>"], "{said}");
-                assert!(words[1].contains("/empty/hook") && !said.contains(&path) && said.contains("\"outside_copy\":true"), "{said}");
-                assert!(said.contains(&format!("\"project_path\":\"{}\"", words[1])), "{said}");
+                let told = words[5].trim_matches(['<', '>']);
+                // Windows takes both slashes.
+                assert_eq!((words[3], PathBuf::from(told), words[6]), ("0", PathBuf::from(words[1]), "<1>"), "{said}");
+                assert!(
+                    words[1].replace('\\', "/").contains("/empty/hook") && !said.contains(&path) && said.contains("\"outside_copy\":true"),
+                    "{said}"
+                );
+                assert!(said.contains(&format!("\"project_path\":{}", json!(told))), "{said}");
                 assert!(!PathBuf::from(words[1]).exists() && !copy.join("left").exists());
             }
         }
@@ -400,10 +411,12 @@ mod tests {
 
     #[tokio::test]
     async fn slow_hooks_are_stopped() {
+        // Another run of the tests may be waiting for its own.
+        let nap = format!("sleep 31.{:010}", std::process::id());
         let hook = Hook {
             id: "h".into(),
             event: HookEvent::RunFinished,
-            command: "sleep 31.7 & sleep 31.7; true".into(),
+            command: format!("{nap} & {nap}; true"),
             project_id: None,
             enabled: true,
             timeout_s: 1,
@@ -419,7 +432,7 @@ mod tests {
             outside_copy: false,
         };
         assert!(run(&hook, &details).await.unwrap_err().to_string().contains("stopped after 1s"));
-        assert!(!crate::user_shell::is_running("sleep 31.7"), "the hook's processes are still running");
+        assert!(!crate::user_shell::is_running(&nap), "the hook's processes are still running");
     }
 
     #[test]

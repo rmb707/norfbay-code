@@ -5,6 +5,7 @@ import { pullRequests, type PullRequestLink } from "./pulls";
 export type ThreadPull = PullRequestLink & { linked: boolean };
 
 const known = new Map<string, ThreadPull[]>();
+const MAX_KNOWN_PULLS = 32;
 const NONE: ThreadPull[] = [];
 
 /** The pull requests of the open thread, newest first. They come with it, and change as the daemon learns more. */
@@ -15,7 +16,12 @@ export function useThreadPulls(threadId: string | null): ThreadPull[] {
     if (!threadId) return;
     let current = true;
     const show = (list: ThreadPull[]) => {
+      known.delete(threadId);
       known.set(threadId, list);
+      if (known.size > MAX_KNOWN_PULLS) {
+        const oldest = known.keys().next().value;
+        if (oldest !== undefined) known.delete(oldest);
+      }
       if (current) setPulls({ threadId, list });
     };
     setPulls({ threadId, list: known.get(threadId) ?? NONE });
@@ -34,7 +40,10 @@ export function useThreadPulls(threadId: string | null): ThreadPull[] {
     const onChange = (e: Event) => {
       if ((e as CustomEvent<{ threadId?: string }>).detail?.threadId === threadId) quietly(false);
     };
-    const onTurn = () => quietly(true);
+    const onTurn = (e: Event) => {
+      const finishedTid = (e as CustomEvent<{ threadId?: string }>).detail?.threadId;
+      if (!finishedTid || finishedTid === threadId) quietly(true);
+    };
     window.addEventListener("nb-pull-requests-changed", onChange);
     window.addEventListener("nb-turn-complete", onTurn);
     return () => {

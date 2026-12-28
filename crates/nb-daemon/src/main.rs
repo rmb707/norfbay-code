@@ -1,3 +1,5 @@
+nb_core::these_are_tests!();
+
 mod access;
 mod account;
 mod activity;
@@ -17,9 +19,11 @@ mod away;
 mod background;
 mod branching;
 mod browser_api;
+mod browser_pairs;
 mod changes;
 mod check_in;
 mod checkpoints;
+mod claim;
 mod cli_cmd;
 mod code_api;
 mod code_host;
@@ -29,7 +33,9 @@ mod commits;
 mod compaction;
 mod company;
 mod company_sign_in;
+mod computers;
 mod copy_setup;
+mod crashes;
 mod crew;
 mod delivery;
 mod dev_servers;
@@ -49,6 +55,7 @@ mod git_settings;
 mod github;
 mod goals;
 mod going_on;
+mod governor;
 mod health;
 mod helper_copy;
 mod helper_work;
@@ -97,6 +104,7 @@ mod phone;
 mod plan_mode;
 #[cfg(windows)]
 mod private_folder;
+mod private_preview;
 mod processes;
 mod project_actions;
 mod project_brief;
@@ -117,7 +125,11 @@ mod saved_prompts;
 mod sent_messages;
 mod sent_once;
 mod setup;
+mod shared_mcp_api;
+#[cfg(unix)]
+mod shared_work;
 mod shortcuts_api;
+mod show;
 mod sign_in_api;
 mod skills;
 mod socket_user;
@@ -143,14 +155,18 @@ mod untracked;
 mod updater;
 mod usage_api;
 mod user_shell;
+mod virtual_desktop;
 mod voice;
 mod web_pairing;
 mod web_push;
 mod webhooks;
+mod window_events;
 
 use anyhow::Context;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpSocket;
 use tracing_subscriber::EnvFilter;
@@ -288,7 +304,8 @@ fn resolve_default_web_dist() -> PathBuf {
     std::env::current_exe().ok().and_then(|exe| Some(exe.ancestors().nth(3)?.join("apps/web/dist"))).unwrap_or(release_dist)
 }
 
-/// macOS lets an app open 256 files, and every window, terminal, agent and connection needs some.
+/// macOS defaults an app to 256 open files, and 200 chats + 2,000 subagents need tens of thousands.
+/// Probe up to 65,536 first, falling back gracefully to 10,240 if the kernel rejects higher soft limits.
 fn allow_many_open_files() {
     #[cfg(unix)]
     {
@@ -296,9 +313,16 @@ fn allow_many_open_files() {
         // SAFETY: both calls only read or write `limit`.
         unsafe {
             if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
-                // macOS refuses more than this, even when it says there is no limit.
-                limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(10_240));
-                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                for target in [65_536u64, 32_768, 10_240] {
+                    let desired = limit.rlim_cur.max(limit.rlim_max.min(target as libc::rlim_t));
+                    if desired <= limit.rlim_cur {
+                        break;
+                    }
+                    let attempt = libc::rlimit { rlim_cur: desired, rlim_max: limit.rlim_max };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &attempt) == 0 {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -314,26 +338,6 @@ fn keep_home_private(home: &std::path::Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     private_folder::keep(home)?;
     Ok(())
-}
-
-/// One daemon per folder: a second one, on another port, would take the running work of the first for
-/// work that a crash cut off. The system gives the lock back when a daemon ends, however it ends.
-fn claim_home(home: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    use std::fs::TryLockError;
-    let path = home.join("nbd.lock");
-    let lock = std::fs::File::create(&path).with_context(|| format!("could not create {}", path.display()))?;
-    // The daemon before this one may still be ending its work.
-    for _ in 0..50 {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(100)),
-            Err(TryLockError::Error(e)) => {
-                tracing::warn!("could not check whether another NB Code uses {}: {e}", home.display());
-                return Ok(lock);
-            }
-        }
-    }
-    anyhow::bail!("NB Code is already running with the folder {}. Quit it first, or set NB_CODE_HOME to another folder.", home.display())
 }
 
 /// Whether this was started with `nohup`, to go on after its terminal closes.
@@ -358,17 +362,29 @@ async fn quit_requested() {
         let mut requests: Vec<_> = requests.into_iter().filter_map(|kind| signal(kind).ok()).collect();
         futures::future::select_all(requests.iter_mut().map(|request| Box::pin(request.recv()))).await;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::windows;
+        let (Ok(mut stop), Ok(mut closed), Ok(mut shutdown)) = (windows::ctrl_break(), windows::ctrl_close(), windows::ctrl_shutdown())
+        else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = stop.recv() => {}
+            _ = closed.recv() => {}
+            _ = shutdown.recv() => {}
+        }
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // SAFETY: the runtime's threads are idle, so nothing reads the environment.
+fn main() -> anyhow::Result<()> {
+    // SAFETY: no worker threads have been spawned yet, so nothing reads the environment concurrently.
     unsafe { nb_core::apply_fleet_env() };
-    // Fast-path CLI & built-in MCP stdio modes BEFORE tracing writes anything to stdout!
+    // Fast-path CLI & built-in MCP stdio modes BEFORE constructing the multi-threaded daemon runtime!
+    // Using a 1-thread current_thread runtime cuts `nbd mcp-stdio` from 18 OS threads to 1 OS thread
+    // and avoids multi-MB thread stack / arena overhead per agent.
     let raw_args: Vec<String> = std::env::args().collect();
     let invoked_as_nb = raw_args
         .first()
@@ -383,25 +399,37 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(riku::run_child(&raw_args[2..]));
     }
     if raw_args.get(1).map(String::as_str) == Some("mcp-stdio") {
-        return nb_mcp::run_mcp_stdio(daemon_url).await;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        return rt.block_on(nb_mcp::run_mcp_stdio(daemon_url));
     }
     if invoked_as_nb {
-        if let Some(code) = cli_cmd::try_run(&raw_args[1..], &daemon_url).await {
-            std::process::exit(code);
-        }
-        return nb_mcp::run_nb_cli(&raw_args[1..], daemon_url).await;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        return rt.block_on(async move {
+            if let Some(code) = cli_cmd::try_run(&raw_args[1..], &daemon_url).await {
+                std::process::exit(code);
+            }
+            nb_mcp::run_nb_cli(&raw_args[1..], daemon_url).await
+        });
     }
     if raw_args.get(1).map(String::as_str) == Some("cli") {
-        if let Some(code) = cli_cmd::try_run(&raw_args[2..], &daemon_url).await {
-            std::process::exit(code);
-        }
-        return nb_mcp::run_nb_cli(&raw_args[2..], daemon_url).await;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        return rt.block_on(async move {
+            if let Some(code) = cli_cmd::try_run(&raw_args[2..], &daemon_url).await {
+                std::process::exit(code);
+            }
+            nb_mcp::run_nb_cli(&raw_args[2..], daemon_url).await.map_err(|error| anyhow::anyhow!(nb_mcp::as_nb_code(&format!("{error:#}"))))
+        });
     }
     // Or `nbd --help` would start a server on the user's own data.
     if let Some(argument) = raw_args.get(1) {
         anyhow::bail!("nbd is NB Code's server and does not know \"{argument}\". For commands, run: nb help");
     }
 
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(run_daemon())
+}
+
+async fn run_daemon() -> anyhow::Result<()> {
     hydrate_full_shell_path();
     std::sync::LazyLock::force(&health::STARTED);
     tracing_subscriber::fmt()
@@ -422,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
         std::env::remove_var("NB_CODE_THREAD_ID");
         std::env::remove_var("NB_CODE_LANE_ID");
         std::env::remove_var(nb_core::started::CHAT);
+        std::env::remove_var(nb_core::started::AGENT);
         std::env::remove_var(nb_core::started::FOLDER);
         std::env::remove_var("NB_CODE_ASK_AS");
         std::env::remove_var("NB_CODE_ONLY_READS");
@@ -464,7 +493,20 @@ async fn main() -> anyhow::Result<()> {
     socket.bind(addr).with_context(|| format!("could not use {addr}; is NB Code already running?"))?;
 
     keep_home_private(&nb_core::nb_home_dir())?;
-    let _claim = claim_home(&nb_core::nb_home_dir())?;
+    let _claim = claim::home(&nb_core::nb_home_dir())?;
+    let is_ready = Arc::new(AtomicBool::new(false));
+    let asked_to_end = tokio::spawn({
+        let is_ready = is_ready.clone();
+        async move {
+            quit_requested().await;
+            crashes::asked_to_end();
+            // Before that there is no work to end, and starting can take a while.
+            if !is_ready.load(Ordering::SeqCst) {
+                std::process::exit(0);
+            }
+        }
+    });
+    let _watch = crashes::watch();
     // Questions to agents that were still open when it was ended the hard way.
     for left_over in [nb_providers::OPEN_QUESTIONS, nb_core::git::TEMPORARY] {
         let _ = std::fs::remove_dir_all(nb_core::nb_home_dir().join(left_over));
@@ -615,6 +657,7 @@ async fn main() -> anyhow::Result<()> {
     account::open(state.events_tx.clone()).await;
     activity::keep_up();
     let app = api::router(state.clone());
+    nb_mcp::set_in_process_router(app_view::internal_url(), app.clone(), addr, state.clone());
     let user_cfg = nb_core::load_user_settings();
 
     // Only if turned on: other computers in the tailnet can exchange who works on what.
@@ -641,6 +684,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("NB Code (NorfBay Code) daemon listening on http://{addr}");
     let listener = socket.listen(1024)?;
+    show::spawn(state.clone(), format!("http://{addr}"));
     // For someone who started this by hand. The log would keep the address, which lets one browser in.
     if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         println!("Open NB Code in your browser: {}", state.devices.link()?);
@@ -653,9 +697,10 @@ async fn main() -> anyhow::Result<()> {
     });
     // The access guard needs to know who opened each connection.
     let server = axum::serve(listener, app.into_make_service_with_connect_info::<access::Peer>());
+    is_ready.store(true, Ordering::SeqCst);
     tokio::select! {
         served = async { server.await } => served?,
-        () = quit_requested() => {
+        _ = asked_to_end => {
             tracing::info!("Quitting: ending running work");
             account::shut_down();
             state.shut_down().await;

@@ -5,7 +5,7 @@
 use crate::browser::{CdpClient, WORLD, renew_tabs, show_tab, start_over};
 use crate::browser_asks::Asker;
 use crate::browser_by_hand::{BEGINS_AGAIN, BINDING as TELLS, FOCUSED_JS, IS_OPEN_JS, is_filled_in_js, is_password_js};
-use crate::browser_live::LOADED_AGAIN;
+use crate::browser_live::{LOADED_AFTER_NO, LOADED_AGAIN};
 use crate::browser_sign_in::{Ready, is_ready, loses_entries, may_have_script};
 use anyhow::{Context, Result};
 use futures::future::BoxFuture;
@@ -31,7 +31,8 @@ const IGNORES_FOR: Duration = Duration::from_secs(2);
 /// Where a page's clicks and keys are stopped.
 #[derive(Default)]
 pub(crate) struct Held {
-    sites: Vec<String>,
+    /// The sites where a script of an agent may be, and whether the page sends nothing after a no.
+    guards: (Vec<String>, bool),
     /// Chrome's name for the script that tells every new page of it.
     script: Option<String>,
 }
@@ -48,10 +49,11 @@ pub(crate) async fn watch(cdp: &Arc<CdpClient>, asker: &Arc<Asker>) {
         .replace("IS_FILLED_IN", &is_filled_in_js())
         .replace("IS_PASSWORD", &is_password_js())
         .replace("FOCUSED", FOCUSED_JS);
-    let sites = asker.scripted_for(cdp.target());
-    let source = format!("{script}\nnbWindow.guards({});", json!(sites));
+    let mut closed = cdp.gate.closed();
+    let guards = (asker.scripted_for(cdp.target()), cdp.gate.is_closed());
+    let source = format!("{script}\nnbWindow.guards({}, {});", json!(guards.0), guards.1);
     cdp.tell(None, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": source, "worldName": WORLD, "runImmediately": true }));
-    cdp.held.lock().await.sites = sites; // What `hold` tells comes later on every page, so it wins.
+    cdp.held.lock().await.guards = guards; // What `hold` tells comes later on every page, so it wins.
     // On its own, because the task below can be waiting until an agent is done.
     let (page, mut types) = (Arc::downgrade(cdp), cdp.events());
     tokio::spawn(async move {
@@ -76,6 +78,10 @@ pub(crate) async fn watch(cdp: &Arc<CdpClient>, asker: &Arc<Asker>) {
             tokio::select! {
                 // Also one that an agent ran in another session of this profile.
                 Ok(()) = scripts.changed() => {
+                    let Some(cdp) = page.upgrade() else { return };
+                    hold(&cdp, &asker).await;
+                }
+                Ok(_) = closed.changed() => {
                     let Some(cdp) = page.upgrade() else { return };
                     hold(&cdp, &asker).await;
                 }
@@ -111,15 +117,16 @@ pub(crate) async fn hold(cdp: &CdpClient, asker: &Asker) {
         return;
     }
     let mut held = cdp.held.lock().await;
-    let sites = asker.scripted_for(cdp.target());
-    if held.sites == sites {
+    let guards = (asker.scripted_for(cdp.target()), cdp.gate.is_closed());
+    if held.guards == guards {
         return;
     }
-    let script = json!({ "source": format!("nbWindow.guards({})", json!(sites)), "worldName": WORLD, "runImmediately": true });
+    let script =
+        json!({ "source": format!("nbWindow.guards({}, {})", json!(guards.0), guards.1), "worldName": WORLD, "runImmediately": true });
     // Whoever waits for this can stop waiting, and then the page has it all the same.
-    let before = std::mem::replace(&mut held.sites, sites);
+    let before = std::mem::replace(&mut held.guards, guards);
     let Ok(added) = cdp.call_patiently("Page.addScriptToEvaluateOnNewDocument", script).await else {
-        held.sites = before;
+        held.guards = before;
         return;
     };
     if let Some(older) = std::mem::replace(&mut held.script, added["identifier"].as_str().map(String::from)) {
@@ -140,7 +147,7 @@ impl Drop for Acts<'_> {
 
 pub(crate) async fn acts(cdp: &CdpClient) -> Acts<'_> {
     // While a page is told of a site, this doesn't wait for it: a busy one never answers.
-    if cdp.held.try_lock().is_ok_and(|held| held.sites.is_empty()) {
+    if cdp.held.try_lock().is_ok_and(|held| held.guards == Default::default()) {
         return Acts(None);
     }
     let acts = Acts(Some(cdp));
@@ -168,13 +175,14 @@ pub(crate) fn ignores_input(cdp: &CdpClient, ignore: bool) {
 }
 
 async fn load_again(cdp: &Arc<CdpClient>, asker: &Asker, why: &str) -> Result<Ready> {
-    if !may_have_script(cdp, asker).await? {
+    let is_closed = cdp.gate.is_closed();
+    if !is_closed && !may_have_script(cdp, asker).await? {
         // It came from a frame that has another port, for example.
         cdp.tell_worlds("nbWindow.sites = []");
         return Ok(Ready::Yes);
     }
     // What the script beside the page saw can be in a frame that NB Code can't look into from here.
-    if why.is_empty() && is_ready(cdp).await? {
+    if why.is_empty() && !is_closed && is_ready(cdp).await? {
         return Ok(Ready::Yes);
     }
     // An agent can still be at work here, and waiting for it takes a while.
@@ -187,7 +195,11 @@ async fn load_again(cdp: &Arc<CdpClient>, asker: &Asker, why: &str) -> Result<Re
         return Ok(Ready::Asks);
     }
     let _answering = s.cdp.answering(false).await;
-    let begins = format!("nbWindow.waits = true; nbWindow.says({}); {TELLS}({})", json!(LOADED_AGAIN), json!(BEGINS_AGAIN));
+    let begins = format!(
+        "nbWindow.waits = true; nbWindow.says({}); {TELLS}({})",
+        json!(if is_closed { LOADED_AFTER_NO } else { LOADED_AGAIN }),
+        json!(BEGINS_AGAIN)
+    );
     let source = format!("if (self === top && location.href !== 'about:blank') {{ {begins}; }}");
     let script = cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source, "worldName": WORLD })).await?;
     let is_over = AtomicBool::new(false);

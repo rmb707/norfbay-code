@@ -54,11 +54,12 @@ pub struct NewThread {
 }
 
 pub async fn open(state: &Arc<AppState>, project: &Project, opener: &Opener, new: NewThread) -> Result<Thread> {
-    let place = match new.place {
+    let mut place = match new.place {
         Some(place) => place,
         None => environments::default_of(state, &project.id)?.unwrap_or_default(),
     };
     environments::may_open(state, &project.id, opener, &place)?;
+    crate::computers::settle(state, &mut place, opener.is_agent, new.provider_id.as_deref()).await?;
     // The copy comes first, so a failure leaves no thread behind that would work in the project folder.
     let copy = match new.copy {
         None if place != Environment::Local => {

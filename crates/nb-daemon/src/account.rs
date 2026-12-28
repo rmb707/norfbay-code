@@ -161,7 +161,7 @@ pub struct Account {
     kept: Mutex<Kept>,
     token: Mutex<Option<CachedToken>>,
     begun: Mutex<Vec<(Instant, Begun)>>,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     pub live: Arc<Mutex<Live>>,
     cmd_tx: mpsc::UnboundedSender<Command>,
     sync_tx: watch::Sender<u64>,
@@ -197,7 +197,7 @@ impl Account {
     fn create(
         file: PathBuf,
         secrets: SecretStore,
-        events: broadcast::Sender<Value>,
+        events: broadcast::Sender<Arc<Value>>,
         timing: Timing,
         relay_override: Option<String>,
         issuer_override: Option<String>,
@@ -256,7 +256,7 @@ impl Account {
     }
 
     pub fn notify_changed(&self) {
-        let _ = self.events.send(json!({ "event": { "type": "account_changed" } }));
+        let _ = self.events.send(Arc::new(json!({ "event": { "type": "account_changed" } })));
     }
 
     pub fn is_link_wanted(&self) -> bool {
@@ -731,7 +731,7 @@ impl Account {
 }
 
 /// Initializes the NorfBay account store and starts the background link supervisor.
-pub async fn open(events: broadcast::Sender<Value>) {
+pub async fn open(events: broadcast::Sender<Arc<Value>>) {
     let (account, cmd_rx, sync_rx, shutdown_rx) =
         Account::create(own_file(), SecretStore::Keychain, events, Timing::default(), None, None, None);
     account.load_from_disk().await;
@@ -967,7 +967,7 @@ pub(crate) fn test_routes(account: Arc<Account>) -> Router {
 #[cfg(test)]
 pub(crate) fn new_for_test(
     file: PathBuf,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     timing: Timing,
     relay: String,
     issuer: String,

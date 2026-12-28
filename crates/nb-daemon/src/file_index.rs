@@ -22,7 +22,7 @@ const FRESH: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_millis(150);
 /// A list this old isn't shown at all.
 const TOO_OLD: Duration = Duration::from_secs(300);
-const PROJECTS_KEPT: usize = 8;
+const PROJECTS_KEPT: usize = 64;
 const MOST_WALKED: usize = 100_000;
 
 type Names = Arc<Vec<String>>;

@@ -1,3 +1,5 @@
+nb_core::these_are_tests!();
+
 pub mod code_index;
 pub mod code_text;
 pub mod compiler;

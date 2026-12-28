@@ -3,7 +3,10 @@
 // computer, because it answers before the empty page has taken the place of the old one. With NB_BROWSER_EMPTIES_AFTER it
 // drops nothing, and takes that many milliseconds to empty the first page instead. With NB_BROWSER_ARRIVES_AFTER the page
 // that follows takes that long to appear after its website answered, and as long again to answer once it is there. With
-// NB_BROWSER_DEAD_TAB the first tab that is to be filmed never answers that.
+// NB_BROWSER_DEAD_TAB the first tab that is to be filmed never answers that. With NB_BROWSER_FORGETS_PICTURES the first page
+// that someone looks at never sends one, as when it is asked just while the next page arrives. With NB_BROWSER_HELPS_AFTER
+// that many milliseconds pass until NB Code can ask a page anything. With NB_BROWSER_LOSES_PICTURES a picture that was asked
+// for less than half a second before the next page opens in the same tab never comes.
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -28,6 +31,10 @@ const pass = (to) => (message) => to.write(Buffer.concat([message, Buffer.from([
 const stops = new Set(), empties = new Set(); // connections to pages
 let slow = Number(process.env.NB_BROWSER_EMPTIES_AFTER ?? 0), waits; // what a page that is slow to become empty hears meanwhile
 let isDead = !!process.env.NB_BROWSER_DEAD_TAB;
+let forgets = !!process.env.NB_BROWSER_FORGETS_PICTURES;
+const asked = process.env.NB_BROWSER_LOSES_PICTURES && new Map(); // pictures that can still get lost, and the connection of each
+const tabs = new Map(); // of connections
+const helpsAfter = Number(process.env.NB_BROWSER_HELPS_AFTER ?? 0);
 let late = Number(process.env.NB_BROWSER_ARRIVES_AFTER ?? 0), wasEmpty = false, isComing = false;
 const profile = process.argv.find((one) => one.startsWith("--user-data-dir=")).split("=")[1];
 
@@ -41,6 +48,13 @@ function standsStill(ms) {
 messages(createReadStream(null, { fd: 3 }).on("end", () => chrome.stdio[3].end()), (message) => {
   const { id, method, params, sessionId } = JSON.parse(message);
   if (isDead && method === "Page.startScreencast") return void (isDead = false);
+  if (forgets && method === "Page.startScreencast" && params.maxWidth > 16) return void (forgets = false); // Smaller ones nobody sees.
+  if (helpsAfter && method === "Page.createIsolatedWorld" && params.worldName === "nb-live") return void setTimeout(pass(chrome.stdio[3]), helpsAfter, message);
+  if (asked && method === "Page.captureScreenshot") {
+    asked.set(id, sessionId);
+    return void setTimeout(() => asked.delete(id) && pass(chrome.stdio[3])(message), 500);
+  }
+  if (asked && method === "Page.navigate") asked.forEach((of, picture) => tabs.get(of) === tabs.get(sessionId) && asked.delete(picture));
   if (waits && waits.of === sessionId) return waits.messages.push(message);
   if (empties.delete(sessionId)) {
     console.error(`dropped ${method}`);
@@ -64,6 +78,10 @@ messages(createReadStream(null, { fd: 3 }).on("end", () => chrome.stdio[3].end()
   pass(chrome.stdio[3])(message);
 });
 messages(chrome.stdio[4], (message) => {
+  if (asked && message.includes('"Target.attachedToTarget"')) {
+    const { params } = JSON.parse(message);
+    tabs.set(params.sessionId, params.targetInfo.targetId);
+  }
   if (isComing && message.includes('"Page.frameNavigated"') && !message.includes('"about:blank"')) {
     standsStill(late);
     late = 0;

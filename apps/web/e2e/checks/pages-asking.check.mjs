@@ -202,13 +202,16 @@ export default async function ({ sandbox, check, window = false }) {
       "a worker": "new Worker(URL.createObjectURL(new Blob([`fetch('${location.origin}/order/worker',{method:'POST'})`])));1",
       "a page it opens": opens("popup"),
       "a blank page it opens": "const w=window.open('');w.fetch(location.origin+'/order/blank',{method:'POST'});new Promise(r=>setTimeout(r,600))",
-      // The one before is what the agent sees by now, and it has no address of its own.
       "a page that a blank one opens": opens("from-blank"),
       "an async function": "(async()=>{await 1;fetch('/order/async',{method:'POST'})})();1",
     };
     for (const [door, script] of Object.entries(doors)) {
-      await home();
-      await click(500);
+      // The first click shows the agent what the script before had opened. That was loaded again after the no, and a blank page belongs to no site then.
+      for (const _ of [1, 2]) { await home(); await click(500); }
+      if (door === "a page that a blank one opens") {
+        await run("window.open('');1");
+        for (const _ of [1, 2]) await click(500);
+      }
       done = await asks(run(script));
       await later();
       check(`a script asks when it sends something through ${door}`, done.questions[0]?.includes("/order/") && !got.length, [done, got.splice(0)]);

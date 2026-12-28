@@ -206,6 +206,7 @@ export const ThreadRow = memo(function ThreadRow({
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [showAllLanes, setShowAllLanes] = useState(false);
   const [chosen, choose] = useUnfolded(tn.thread.id, "list");
 
   const t = tn.thread;
@@ -502,22 +503,49 @@ export const ThreadRow = memo(function ThreadRow({
         </div>
       )}
 
-      {lanesShown.length > 0 && (
-        <div className="ml-[18px] mt-0.5 space-y-0.5 border-l border-[var(--border)] pl-2">
-          {lanesShown
-            .filter((lane) => !lanesShown.some((parent) => parent.id === lane.parent_lane_id))
-            .map((lane) => {
-              const helpers = lanesShown.filter((child) => child.parent_lane_id === lane.id);
-              const row = (l: SubagentLane) => <LaneRow key={l.id} lane={l} selected={l.id === selectedLaneId} now={now} onSelect={on.onSelectLane} />;
+      {lanesShown.length > 0 && (() => {
+        // O(L) parent-child index + default inline cap so 200 threads x 10 subagents never mount 2,000 spinning SVGs at once.
+        const INLINE_CAP = 8;
+        const laneIds = new Set(lanesShown.map((l) => l.id));
+        const childrenByParent = new Map<string, SubagentLane[]>();
+        const roots: SubagentLane[] = [];
+        for (const lane of lanesShown) {
+          if (lane.parent_lane_id && laneIds.has(lane.parent_lane_id)) {
+            const list = childrenByParent.get(lane.parent_lane_id);
+            if (list) list.push(lane);
+            else childrenByParent.set(lane.parent_lane_id, [lane]);
+          } else {
+            roots.push(lane);
+          }
+        }
+        const cappedRoots = showAllLanes || roots.length <= INLINE_CAP ? roots : roots.slice(0, INLINE_CAP);
+        const hiddenCount = roots.length - cappedRoots.length;
+        const row = (l: SubagentLane) => <LaneRow key={l.id} lane={l} selected={l.id === selectedLaneId} now={now} onSelect={on.onSelectLane} />;
+        return (
+          <div className="ml-[18px] mt-0.5 space-y-0.5 border-l border-[var(--border)] pl-2">
+            {cappedRoots.map((lane) => {
+              const helpers = childrenByParent.get(lane.id);
               return (
                 <div key={lane.id} className="space-y-0.5">
                   {row(lane)}
-                  {helpers.length > 0 && <div className="ml-3 space-y-0.5 border-l border-[var(--border)]/80 pl-2">{helpers.map(row)}</div>}
+                  {helpers && helpers.length > 0 && (
+                    <div className="ml-3 space-y-0.5 border-l border-[var(--border)]/80 pl-2">{helpers.map(row)}</div>
+                  )}
                 </div>
               );
             })}
-        </div>
-      )}
+            {hiddenCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAllLanes(true)}
+                className="w-full rounded-md px-2 py-0.5 text-left text-[10.5px] font-medium tabular-nums text-[var(--fg-subtle)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
+              >
+                +{hiddenCount} more agent{hiddenCount === 1 ? "" : "s"}
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 });

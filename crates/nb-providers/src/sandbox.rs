@@ -601,8 +601,7 @@ impl SandboxPolicy {
         let named = |text: &str| local_ports::named_in(text).collect::<Vec<_>>();
         let own_port = crate::shell_policy::own_port().parse().ok();
         let mut open = self.ports.clone();
-        // Such as a proxy.
-        open.extend(std::env::vars_os().flat_map(|(_, value)| named(&value.to_string_lossy())));
+        open.extend(named_around(std::env::vars_os().map(|(_, value)| value), own_port));
         if let Some(names) = &self.agent {
             // Its model, its tools and the servers it is connected to can be on this computer. An agent can't change where
             // that is written.
@@ -622,6 +621,13 @@ impl SandboxPolicy {
         others.extend(own_port.filter(|port| !open.contains(port)));
         Ok(others)
     }
+}
+
+/// What the variables NB Code was started with say is on this computer, such as a proxy. They can also name NB Code itself,
+/// which that doesn't open to a command.
+fn named_around(values: impl IntoIterator<Item = std::ffi::OsString>, own_port: Option<u16>) -> Vec<u16> {
+    let named = values.into_iter().flat_map(|value| local_ports::named_in(&value.to_string_lossy()).collect::<Vec<_>>());
+    named.filter(|port| Some(*port) != own_port).collect()
 }
 
 impl Plan {
@@ -749,8 +755,12 @@ fn mark(name: &str) -> String {
 }
 
 /// Whether a program is in the sandbox of this chat, or of the project with this `name_of`. No program can change that.
-#[cfg(target_os = "macos")]
 pub(crate) fn is_in(pid: i32, name: &str) -> bool {
+    is_in_any(pid, &[name])
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_in_any(pid: i32, names: &[impl AsRef<str>]) -> bool {
     unsafe extern "C" {
         fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, filter: libc::c_int, ...) -> libc::c_int;
     }
@@ -761,7 +771,7 @@ pub(crate) fn is_in(pid: i32, name: &str) -> bool {
         unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), GLOBAL_NAME, name.as_ptr()) == 0 }
     };
     // A program in no sandbox may ask for everything.
-    allows(name) && !allows("none")
+    !allows("none") && names.iter().any(|name| allows(name.as_ref()))
 }
 
 /// An empty folder that is mounted for it.
@@ -771,13 +781,13 @@ fn mark(name: &str) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn is_in(pid: i32, name: &str) -> bool {
-    let mark = format!(" {} ", mark(name).display());
-    std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).is_ok_and(|mounts| mounts.contains(&mark))
+pub(crate) fn is_in_any(pid: i32, names: &[impl AsRef<str>]) -> bool {
+    let Ok(mounts) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) else { return false };
+    names.iter().any(|name| mounts.contains(&format!(" {} ", mark(name.as_ref()).display())))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn is_in(_: i32, _: &str) -> bool {
+pub(crate) fn is_in_any(_: i32, _: &[impl AsRef<str>]) -> bool {
     false
 }
 
@@ -1081,12 +1091,14 @@ impl SandboxPolicy {
         // What something is mounted on can't be moved away.
         let is_closed = |folder: &PathBuf| plan.closed.iter().any(|closed| folder.starts_with(closed));
         let pinned: Vec<PathBuf> = plan.pinned.iter().filter(|folder| !is_closed(folder)).cloned().collect();
-        // What Git knows about another copy goes with it, at any moment. Whoever could take it away to have it left out here
-        // could as well make a new copy now, which isn't in the plan either.
+        // What Git knows about another copy goes with it, at any moment, and with the last one the folder around them. Whoever
+        // could take it away to have it left out here could as well make a new copy now, which isn't in the plan either.
         let (copies, own) = (git_folder(&self.folder).map(|git| git.join("worktrees")), own_folder_of(&real(&self.folder)));
         let may_go = |path: &&PathBuf| {
-            let is_copy = copies.as_ref().is_some_and(|copies| path.starts_with(copies) && path != &copies);
-            is_copy && !own.as_ref().is_some_and(|own| path.starts_with(own))
+            // Git has a lock only while it writes. Once it is gone, nothing takes the place of the settings any more.
+            let is_lock = path.extension().is_some_and(|end| end == "lock");
+            let is_about_copies = copies.as_ref().is_some_and(|copies| path.starts_with(copies));
+            is_lock || is_about_copies && !own.as_ref().is_some_and(|own| path.starts_with(own) || own.starts_with(path))
         };
         for (how, how_if_there, paths) in [("--bind", "--bind-try", &pinned), ("--ro-bind", "--ro-bind-try", &plan.kept)] {
             let (theirs, stays): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(may_go);
@@ -1210,10 +1222,14 @@ mod linux {
         }
 
         /// What is only there to read may be removed at any moment, such as the copy of a helper that has ended. When bubblewrap
-        /// hasn't got there yet, it goes on without. Afterwards the kernel adds a word to the name of the folder.
+        /// hasn't got there yet, it goes on without. Afterwards the folder has the name under which NB Code put it aside, and
+        /// once it is deleted the kernel adds a word to that.
         pub fn show(&mut self, paths: &[PathBuf]) {
             let before = self.meant.len();
             self.bind("--ro-bind-try", paths);
+            for path in paths {
+                self.mean(&nb_core::git::put_aside(path), path);
+            }
             for at in before..self.meant.len() {
                 let mut words = self.meant[at].splitn(3, |byte| *byte == b' ');
                 if let (Some(system), Some(folder), Some(place)) = (words.next(), words.next(), words.next()) {
@@ -1550,9 +1566,12 @@ mod tests {
         fn chat(&self) -> String {
             self.0.file_name().unwrap().to_string_lossy().into_owned()
         }
+    }
 
+    /// Windows has no sandbox to run these in.
+    #[cfg(unix)]
+    impl Place {
         /// Runs one after the other, the way an agent does that prepares something for its next command.
-        #[cfg(unix)]
         async fn after_each_other(&self, mode: SandboxMode, scripts: &[&str]) {
             for script in scripts {
                 self.run_in(&self.policy(mode), script).await;
@@ -1598,6 +1617,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn git(folder: &Path, args: &[&str]) {
         let own = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
         assert!(std::process::Command::new("git").args(own).args(args).current_dir(folder).output().unwrap().status.success(), "{args:?}");
@@ -1617,6 +1637,26 @@ mod tests {
         assert_eq!((files_only.usual(WorkspaceWrite), files_only.usual(WorkspaceWriteOffline)), (WorkspaceWrite, Off));
     }
 
+    /// The other tests start something in it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn nothing_starts_in_a_sandbox_that_windows_does_not_have() {
+        let place = Place::new();
+        let start = |policy: SandboxPolicy| {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/c", "echo x> made"]).current_dir(place.0.join("project"));
+            policy.apply(&mut cmd).map(|()| cmd)
+        };
+        for mode in [WorkspaceWrite, WorkspaceWriteOffline] {
+            for policy in [place.policy(mode), place.policy(mode).for_agent(&["claude"]).in_chat(Some(&place.chat()))] {
+                let refused = start(policy).unwrap_err().to_string();
+                assert!(refused.contains("This computer has no sandbox") && refused.contains("turn the sandbox off"), "{refused}");
+            }
+        }
+        assert!(start(place.policy(Off)).unwrap().status().await.unwrap().success() && place.0.join("project/made").exists());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_writes_only_in_the_project() {
         let place = Place::new();
@@ -1641,6 +1681,7 @@ mod tests {
         assert!(!place.0.join("others/new.txt").exists() && !place.0.join("made").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn keys_stay_hidden() {
         let place = Place::new();
@@ -1683,6 +1724,7 @@ mod tests {
     }
 
     /// The files of all messages are in one folder, so an agent has those of its chat in another.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_agent_sees_the_files_of_its_own_chat() {
         let place = Place::new();
@@ -1701,6 +1743,7 @@ mod tests {
     }
 
     /// An agent can say what is in the environment of a command it has NB Code start.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_environment_is_no_way_out() {
         let place = Place::new();
@@ -1729,6 +1772,7 @@ mod tests {
         assert!(["PATH", "HOME", "KEYBOARD", "NB_CODE_HOME"].iter().all(|name| !command.is_secret(name)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_worktree_can_commit_but_not_change_what_git_starts() {
         let with_worktree = || {
@@ -1853,6 +1897,47 @@ mod tests {
         git(&project, &["worktree", "remove", "--force", copies[0].to_str().unwrap()]);
         let done = look.stdin(std::process::Stdio::null()).output().await.unwrap();
         assert_eq!(String::from_utf8_lossy(&done.stdout), "mine\nmine\n", "{}", String::from_utf8_lossy(&done.stderr));
+
+        // With the last one Git also removes the folder where it keeps what it knows about them.
+        let mut look = Command::new("/bin/cat");
+        look.arg("page.txt").current_dir(&project).env("HOME", place.0.join("owner"));
+        place.policy(WorkspaceWrite).apply(&mut look).unwrap();
+        git(&project, &["worktree", "remove", "--force", copies[1].to_str().unwrap()]);
+        assert!(!project.join(".git/worktrees").exists());
+        let done = look.stdin(std::process::Stdio::null()).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&done.stdout), "mine\n", "{}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    /// The user's own Git, or that of another helper, has just changed the settings.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lock_of_git_that_goes_away_stops_nothing() {
+        let place = Place::new();
+        let project = place.0.join("project");
+        std::fs::write(project.join("page.txt"), "mine\n").unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-qm", "start"]);
+        git(&project, &["worktree", "add", "-q", "--detach", real(&place.0).join("one").to_str().unwrap()]);
+        for lock in ["config.lock", "config.worktree.lock", "worktrees/one/config.worktree.lock"] {
+            let lock = project.join(".git").join(lock);
+            std::fs::write(&lock, "").unwrap();
+            for stays in [true, false] {
+                let mut look = Command::new("/bin/sh");
+                look.args(["-c", "cat page.txt; echo mine > \"$1\"", "sh"])
+                    .arg(&lock)
+                    .current_dir(&project)
+                    .env("HOME", place.0.join("owner"));
+                place.policy(WorkspaceWrite).apply(&mut look).unwrap();
+                if !stays {
+                    std::fs::remove_file(&lock).unwrap();
+                }
+                let done = look.stdin(std::process::Stdio::null()).output().await.unwrap();
+                assert_eq!(String::from_utf8_lossy(&done.stdout), "mine\n", "{}", String::from_utf8_lossy(&done.stderr));
+                assert!(!stays || std::fs::read(&lock).unwrap().is_empty(), "one that is there is closed: {}", lock.display());
+            }
+            let _ = std::fs::remove_file(&lock);
+        }
     }
 
     /// Also between two steps: bubblewrap has it in place, and the shell that compares what is there hasn't looked yet.
@@ -1865,10 +1950,33 @@ mod tests {
         git(&project, &["init", "-q", "-b", "main"]);
         git(&project, &["add", "."]);
         git(&project, &["commit", "-qm", "start"]);
-        // The sandbox has a folder of its own in this place, so what is mounted in it stays there without its source.
+        // The sandbox has folders of its own in these places, so what is mounted in them stays there without its source.
         let copy = real(Path::new("/tmp")).join(nb_core::new_id("nb-copy"));
-        git(&project, &["worktree", "add", "-q", "--detach", copy.to_str().unwrap()]);
+        goes_away_while_built(&place, &copy, || git(&project, &["worktree", "remove", "--force", copy.to_str().unwrap()])).await;
 
+        // NB Code moves its own ones away first.
+        std::fs::create_dir_all(nb_core::nb_home_dir().join("worktrees")).unwrap();
+        let copy = real(&nb_core::nb_home_dir()).join("worktrees").join(nb_core::new_id("sandbox-test"));
+        let aside = nb_core::git::put_aside(&copy);
+        let gone = nb_core::git::Temporary::for_removing(&copy).unwrap();
+        goes_away_while_built(&place, &copy, || std::fs::rename(&copy, &aside).unwrap()).await;
+        std::fs::remove_dir_all(&aside).unwrap();
+        goes_away_while_built(&place, &copy, || {
+            std::fs::rename(&copy, &aside).unwrap();
+            drop(gone);
+        })
+        .await;
+    }
+
+    /// Makes `copy`, and has it go once bubblewrap has mounted it.
+    #[cfg(target_os = "linux")]
+    async fn goes_away_while_built(place: &Place, copy: &Path, goes: impl FnOnce()) {
+        let project = place.0.join("project");
+        git(&project, &["worktree", "prune"]);
+        git(&project, &["worktree", "add", "-q", "--detach", copy.to_str().unwrap()]);
+        for file in ["ready", "go"] {
+            let _ = std::fs::remove_file(project.join(file));
+        }
         let mut look = Command::new("/bin/cat");
         look.arg("page.txt").current_dir(&project).env("HOME", place.0.join("owner"));
         place.policy(WorkspaceWrite).apply(&mut look).unwrap();
@@ -1885,7 +1993,7 @@ mod tests {
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(20), is_ready).await.expect("bubblewrap starts");
-        git(&project, &["worktree", "remove", "--force", copy.to_str().unwrap()]);
+        goes();
         std::fs::write(project.join("go"), "").unwrap();
         let done = held.wait_with_output().await.unwrap();
         assert_eq!(String::from_utf8_lossy(&done.stdout), "mine\n", "{}", String::from_utf8_lossy(&done.stderr));
@@ -1932,6 +2040,7 @@ mod tests {
     }
 
     /// Each has to have the file that Git makes in it, because an agent can write down any folder as one.
+    #[cfg(unix)]
     #[test]
     fn only_a_real_worktree_is_one() {
         let place = Place::new();
@@ -1962,6 +2071,7 @@ mod tests {
     }
 
     /// However deep it is, and however many folders an agent makes before it.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_repository_far_down_in_the_project_is_protected() {
         let far = "a/b/c/d/e/f/g/h";
@@ -1976,6 +2086,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_next_git_status_starts_nothing_of_an_agent() {
         let config = "printf '[core]\\n\\tfsmonitor = touch ../started; false\\n' >>";
@@ -2038,6 +2149,7 @@ mod tests {
         assert!(place.run("git init -q . && mkdir made && cd made && git init -q . && git config a.b c").await.0, "a new one is its own");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn other_programs_are_left_alone() {
         let place = Place::new();
@@ -2195,6 +2307,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
     }
 
     /// Chats work in copies that are in NB Code's own folder, next to its database.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_project_in_nb_codes_folder_sees_only_itself() {
         let nb = nb_core::nb_home_dir();
@@ -2233,6 +2346,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
         assert!(plan.hidden_around.contains(&nb) && !plan.writable.iter().any(|path| nb.starts_with(path)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn offline_reaches_nothing() {
         let place = Place::new();
@@ -2253,6 +2367,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
     }
 
     /// A database, Docker or the browser of another agent lets in whoever is on this computer.
+    #[cfg(unix)]
     #[tokio::test]
     async fn servers_of_other_programs_are_closed_and_its_own_are_not() {
         let place = Place::new();
@@ -2306,6 +2421,14 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
     }
 
     #[test]
+    fn the_address_nb_code_was_given_does_not_open_it_to_commands() {
+        let values = ["http://127.0.0.1:3128", "127.0.0.1:7337", "http://localhost:7337"].map(std::ffi::OsString::from);
+        assert_eq!(named_around(values.clone(), Some(7337)), [3128]);
+        assert!(named_around(values, None).contains(&7337));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_agent_reaches_the_model_and_the_servers_in_its_settings() {
         let place = Place::new();
         let own = place.0.join("owner/agent");
@@ -2347,6 +2470,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
     }
 
     /// Whatever an agent leaves in the folder of the person, another one can run outside.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_coding_agent_has_a_folder_of_its_own() {
         let place = Place::new();
@@ -2400,6 +2524,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
     }
 
     /// One that can't be told of another folder writes its conversations there, and nothing else.
+    #[cfg(unix)]
     #[tokio::test]
     async fn another_agent_writes_only_its_conversations() {
         let place = Place::new();
@@ -2418,6 +2543,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
     }
 
     /// The next `npx` or build outside would run what a command changed there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn what_was_downloaded_for_others_can_not_be_changed() {
         let place = Place::new();
@@ -2511,6 +2637,7 @@ tempfile.mkstemp(dir=os.fsdecode(name.value))'"#;
         unsafe { (libc::close(ours), libc::close(theirs)) };
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_closed_folder_stays_closed_in_the_project() {
         let place = Place::new();

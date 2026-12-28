@@ -195,8 +195,10 @@ impl Reply {
                         }
                         _ => continue,
                     }
-                    let whole = self.blocks[at][field].as_str().unwrap_or_default().to_string() + piece;
-                    self.blocks[at][field] = whole.into();
+                    match &mut self.blocks[at][field] {
+                        Value::String(whole) => whole.push_str(piece),
+                        nothing => *nothing = piece.into(),
+                    }
                 }
             }
             "message_delta" => {
@@ -262,16 +264,110 @@ impl Reply {
     }
 }
 
+/// Zero-copy borrowed serializer for an Anthropic tool entry with exact alphabetical key order
+/// (`description`, `input_schema`, `name`) matching `serde_json::Map`.
+struct WireAnthropicTool<'a>(&'a ToolDef);
+
+impl serde::Serialize for WireAnthropicTool<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("description", &self.0.description)?;
+        map.serialize_entry("input_schema", &self.0.parameters)?;
+        map.serialize_entry("name", &self.0.name)?;
+        map.end()
+    }
+}
+
+struct WireAnthropicSystemBlock<'a>(&'a str);
+
+impl serde::Serialize for WireAnthropicSystemBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("cache_control", &json!({ "type": "ephemeral" }))?;
+        map.serialize_entry("text", self.0)?;
+        map.serialize_entry("type", "text")?;
+        map.end()
+    }
+}
+
+enum AnthropicField<'a> {
+    Value(Value),
+    System(&'a str),
+    Messages(&'a [Value]),
+    Tools(&'a [std::sync::Arc<ToolDef>]),
+}
+
+impl serde::Serialize for AnthropicField<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        match self {
+            Self::Value(v) => v.serialize(serializer),
+            Self::System(text) => {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&WireAnthropicSystemBlock(text))?;
+                seq.end()
+            }
+            Self::Messages(msgs) => msgs.serialize(serializer),
+            Self::Tools(tools) => {
+                let mut seq = serializer.serialize_seq(Some(tools.len()))?;
+                for tool in *tools {
+                    seq.serialize_element(&WireAnthropicTool(tool))?;
+                }
+                seq.end()
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_anthropic_body_bytes(
+    model: &str,
+    max_tokens: u64,
+    system_prompt: &str,
+    tools: &[std::sync::Arc<ToolDef>],
+    messages: &[Value],
+    output_effort: Option<&str>,
+    speed: Option<&str>,
+    adaptive_thinking: bool,
+) -> Result<Vec<u8>> {
+    let mut body = std::collections::BTreeMap::<&'static str, AnthropicField<'_>>::new();
+    body.insert("cache_control", AnthropicField::Value(json!({ "type": "ephemeral" })));
+    body.insert("max_tokens", AnthropicField::Value(json!(max_tokens)));
+    body.insert("messages", AnthropicField::Messages(messages));
+    body.insert("model", AnthropicField::Value(json!(model)));
+    if let Some(effort) = output_effort {
+        body.insert("output_config", AnthropicField::Value(json!({ "effort": effort })));
+    }
+    if let Some(speed) = speed {
+        body.insert("speed", AnthropicField::Value(json!(speed)));
+    }
+    body.insert("stream", AnthropicField::Value(json!(true)));
+    if !system_prompt.trim().is_empty() {
+        body.insert("system", AnthropicField::System(system_prompt));
+    }
+    if adaptive_thinking {
+        body.insert("thinking", AnthropicField::Value(json!({ "type": "adaptive", "display": "summarized" })));
+    }
+    if !tools.is_empty() {
+        body.insert("tools", AnthropicField::Tools(tools));
+    }
+    serde_json::to_vec(&body).context("failed to serialize Anthropic request body")
+}
+
 async fn read_reply(
     request: RequestBuilder,
     name: &str,
     url: &str,
     attempt: u32,
+    pace: Duration,
     outcome: &mut TurnOutcome,
     tx: &mpsc::Sender<StreamEvent>,
 ) -> Result<Reply, http::Failure> {
     let is_temporary = |status: u16, _: &str| matches!(status, 408 | 429 | 500 | 502..=504 | 529);
-    let mut events = http::Events::new(http::send(request, name, url, attempt, is_temporary).await?);
+    let sent = http::send(request, name, url, attempt, is_temporary).await?;
+    let mut events = if pace.is_zero() { http::Events::new(sent) } else { http::Events::of_reply(sent, pace) };
     let mut reply = Reply::default();
     let again = |reply: &Reply| reply.is_empty().then(|| http::backoff(attempt));
     loop {
@@ -347,30 +443,9 @@ pub async fn run_anthropic_turn(
 
     let most = info.max_tokens.unwrap_or(FALLBACK_MAX_TOKENS);
     let max_tokens = nb_core::sanitize_max_tokens(req.max_output_tokens).map_or(most, |chosen| most.min(chosen.into()));
-    let mut body = json!({
-        "model": model,
-        "max_tokens": max_tokens,
-        "stream": true,
-        // Caches the growing conversation, so each tool round doesn't pay for all of it again.
-        "cache_control": { "type": "ephemeral" },
-    });
-    if !req.system_prompt.trim().is_empty() {
-        body["system"] = json!([{ "type": "text", "text": req.system_prompt, "cache_control": { "type": "ephemeral" } }]);
-    }
-    if !req.tools.is_empty() {
-        let tool = |tool: &ToolDef| json!({ "name": tool.name, "description": tool.description, "input_schema": tool.parameters });
-        body["tools"] = req.tools.iter().map(tool).collect();
-    }
-    if let Some(effort) = effort_for(&req.effort, &info) {
-        body["output_config"] = json!({ "effort": effort });
-    }
-    if speeds(&base, &model).iter().any(|speed| speed.id == req.speed) {
-        body["speed"] = json!(req.speed);
-    }
-    if info.adaptive_thinking {
-        // Current models hide their thinking unless asked for a summary.
-        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
-    }
+    let mut send_effort = effort_for(&req.effort, &info);
+    let mut send_speed = speeds(&base, &model).iter().any(|speed| speed.id == req.speed);
+    let pace = http::pace_of(&req);
 
     let mut outcome = TurnOutcome { node: host, ..Default::default() };
     if let Some(window) = info.window {
@@ -379,22 +454,32 @@ pub async fn run_anthropic_turn(
     let mut rounds = ToolRounds::default();
     let mut attempt = 0;
     loop {
-        body["messages"] = json!(messages);
-        let request = with_key(http::stream_client().post(&url), &key).json(&body);
-        let mut reply = match read_reply(request, &provider.display_name, &url, attempt, &mut outcome, &tx).await {
+        // Serialize borrowed body once per attempt and drop temporary structures before streaming.
+        let request = {
+            let speed = send_speed.then_some(req.speed.as_str());
+            let body_bytes = build_anthropic_body_bytes(
+                &model,
+                max_tokens,
+                &req.system_prompt,
+                &req.tools,
+                &messages,
+                send_effort.as_deref(),
+                speed,
+                info.adaptive_thinking,
+            )?;
+            with_key(http::stream_client().post(&url), &key).header(reqwest::header::CONTENT_TYPE, "application/json").body(body_bytes)
+        };
+        let mut reply = match read_reply(request, &provider.display_name, &url, attempt, pace, &mut outcome, &tx).await {
             Ok(reply) => reply,
             Err(failure) => {
                 // Only a server that doesn't describe its models can be asked for something it lacks.
-                if failure.status == Some(400)
-                    && info.efforts.is_none()
-                    && failure.body.contains("effort")
-                    && body.as_object_mut().is_some_and(|body| body.remove("output_config").is_some())
+                if failure.status == Some(400) && info.efforts.is_none() && failure.body.contains("effort") && send_effort.take().is_some()
                 {
                     continue;
                 }
                 // Fast answers have a limit of their own, and not every key may ask for them.
                 if (failure.status == Some(429) || (matches!(failure.status, Some(400 | 403)) && failure.body.contains("speed")))
-                    && body.as_object_mut().is_some_and(|body| body.remove("speed").is_some())
+                    && std::mem::take(&mut send_speed)
                 {
                     outcome.think("Fast mode isn't available right now, so Claude answers at its usual speed.\n\n", &tx).await;
                     continue;
@@ -736,5 +821,63 @@ mod tests {
             reply.count(&usage, &mut outcome, &tx).await;
         }
         assert_eq!(outcome.tokens(), Tokens { read: 43_802, cached: 42_000, cache_writes: 1_800, written: 367 });
+    }
+
+    #[test]
+    fn zero_copy_anthropic_body_matches_legacy_value_builder_byte_for_byte() {
+        let model = "claude-opus-5-6";
+        let max_tokens = 16_384u64;
+        let system_prompt = "You are a careful engineer.";
+        let all_caps = nb_core::CapabilitySet {
+            can_read_files: true,
+            can_write_files: true,
+            can_run_shell: true,
+            can_run_mutating_shell: true,
+            can_web_search: true,
+            can_dispatch_subagents: true,
+            can_desktop_input: true,
+            requires_worktree: false,
+            requires_observation_binding: false,
+            requires_evidence_gate: false,
+        };
+        let tools = crate::tools::builtin_tool_defs_shared(&all_caps, false);
+        let messages = vec![json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Inspect this screenshot" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+            ]
+        })];
+
+        for (effort, speed, adaptive) in [(Some("high"), Some("fast"), true), (None, None, false), (Some("max"), None, true)] {
+            let mut old_body = json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "stream": true,
+                "cache_control": { "type": "ephemeral" },
+            });
+            if !system_prompt.trim().is_empty() {
+                old_body["system"] = json!([{ "type": "text", "text": system_prompt, "cache_control": { "type": "ephemeral" } }]);
+            }
+            if !tools.is_empty() {
+                let tool = |tool: &ToolDef| json!({ "name": tool.name, "description": tool.description, "input_schema": tool.parameters });
+                old_body["tools"] = tools.iter().map(|t| tool(t)).collect();
+            }
+            if let Some(effort) = effort {
+                old_body["output_config"] = json!({ "effort": effort });
+            }
+            if let Some(speed) = speed {
+                old_body["speed"] = json!(speed);
+            }
+            if adaptive {
+                old_body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+            }
+            old_body["messages"] = json!(messages);
+            let old_bytes = serde_json::to_vec(&old_body).unwrap();
+
+            let new_bytes =
+                build_anthropic_body_bytes(model, max_tokens, system_prompt, &tools, &messages, effort, speed, adaptive).unwrap();
+            assert_eq!(new_bytes, old_bytes, "Anthropic wire JSON bytes or key order diverged");
+        }
     }
 }

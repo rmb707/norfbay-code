@@ -46,16 +46,16 @@ function open(at) {
 
 export async function putGitHub(sandbox, { dir }) {
   const at = join(sandbox.root, "github");
-  const bin = join(sandbox.home, ".local/bin");
+  const bin = join(sandbox.person, ".local/bin");
   mkdirSync(at);
   mkdirSync(bin, { recursive: true });
   const script = (path, text) => { writeFileSync(path, `#!/bin/sh\n${text}\n`); chmodSync(path, 0o755); };
   script(join(bin, "gh"), `STAND_IN='${at}' exec '${process.execPath}' '${HERE}' "$@"`);
   // git thinks that it talks SSH to github.com.
   script(join(at, "ssh"), `[ "$1" = -G ] && exit 1\nfor last; do :; done\ncase "$last" in *upload-pack*) exec git upload-pack '${at}/site.git' ;; *receive-pack*) exec git receive-pack '${at}/site.git' ;; esac\nexit 1`);
-  writeFileSync(join(sandbox.home, ".gitconfig"), `[user]\n\tname = Mona\n\temail = mona@example.com\n[core]\n\tsshCommand = ${at}/ssh\n`);
+  writeFileSync(join(sandbox.person, ".gitconfig"), `[user]\n\tname = Mona\n\temail = mona@example.com\n[core]\n\tsshCommand = ${at}/ssh\n`);
 
-  const local = (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=Mona", "-c", "user.email=mona@example.com", ...args], { ...quiet, env: { ...process.env, GIT_CONFIG_GLOBAL: undefined, HOME: sandbox.home } }).trim();
+  const local = (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=Mona", "-c", "user.email=mona@example.com", ...args], { ...quiet, env: { ...process.env, GIT_CONFIG_GLOBAL: undefined, HOME: sandbox.person } }).trim();
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", join(at, "site.git")]);
   local("remote", "add", "origin", `git@github.com:${REPO}.git`);
   local("push", "-q", "origin", "main");

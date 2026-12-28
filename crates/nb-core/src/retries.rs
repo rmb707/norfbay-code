@@ -1,5 +1,6 @@
 //! Work that a provider refused for now and that goes on by itself later: a thread, or a helper. It is kept here so
 //! that closing the app doesn't end the wait.
+use crate::TimelineItem;
 use crate::store::Store;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -67,7 +68,10 @@ fn retry_from_row(row: &Row) -> rusqlite::Result<Retry> {
 
 impl Store {
     pub fn retry(&self, id: &str) -> Result<Option<Retry>> {
-        let found = self.connection().query_row("SELECT id, lane_id, at_ms, body FROM retries WHERE id = ?1", params![id], retry_from_row);
+        let found = self
+            .read_conn()
+            .prepare_cached("SELECT id, lane_id, at_ms, body FROM retries WHERE id = ?1")?
+            .query_row(params![id], retry_from_row);
         Ok(found.optional()?)
     }
 
@@ -86,7 +90,7 @@ impl Store {
 
     /// Those that wait, the next one first.
     pub fn waiting_retries(&self) -> Result<Vec<Retry>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached("SELECT id, lane_id, at_ms, body FROM retries WHERE at_ms IS NOT NULL ORDER BY at_ms, id")?;
         let waiting = stmt.query_map([], retry_from_row)?.collect::<rusqlite::Result<_>>()?;
         Ok(waiting)
@@ -114,13 +118,20 @@ impl Store {
         Ok(())
     }
 
-    /// Lets a helper wait instead of ending. `false` when it was stopped meanwhile.
-    pub fn lane_waits(&self, lane_id: &str, activity: &str) -> Result<bool> {
-        let waits = self.connection().execute(
-            "UPDATE subagent_lanes SET status = 'queued', activity_detail = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
-            params![lane_id, activity, Utc::now().to_rfc3339()],
-        )?;
-        Ok(waits > 0)
+    /// Lets a helper wait instead of ending, and saves what it said until then in the same step: whoever sees that it
+    /// waits finds that too. `false` when it was stopped meanwhile, and then nothing is saved.
+    pub fn lane_waits(&self, lane_id: &str, activity: &str, said: &[TimelineItem]) -> Result<bool> {
+        let mut stopped = false;
+        let saved = self.append_with(said, |tx| {
+            let waits = tx.execute(
+                "UPDATE subagent_lanes SET status = 'queued', activity_detail = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
+                params![lane_id, activity, Utc::now().to_rfc3339()],
+            )?;
+            stopped = waits == 0;
+            anyhow::ensure!(!stopped, "the helper was stopped meanwhile");
+            Ok(())
+        });
+        if stopped { Ok(false) } else { saved.map(|()| true) }
     }
 
     /// Takes a message out of the conversation, with the snapshot of the files made for it. A try that was refused

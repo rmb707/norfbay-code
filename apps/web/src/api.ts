@@ -4,6 +4,7 @@ import type { Area, Origin, Spot } from "./browser/pageNotes";
 import type { PageLook } from "./browser/SizeMenu";
 import { isHostedWebOrigin } from "./daemonTransport";
 import type { OwnModels } from "./modelLabels";
+import { giveAnswer } from "./answers";
 import type { Once } from "./outbox";
 import type { WorkToolStep } from "./workLog";
 import type { Draft } from "./composer/drafts";
@@ -15,6 +16,7 @@ import type {
   AutomationDraft,
   AutonomyPolicy,
   BoatStatusPayload,
+  Bookmark,
   BrowserObservation,
   BrowserProfileInfo,
   BrowserSessionSummary,
@@ -55,6 +57,7 @@ import type {
   SavedMemory,
   ModelGovernanceConfig,
   OlderPassword,
+  Place,
   ProfileCookieDomainSummary,
   Project,
   ProjectStatePayload,
@@ -130,7 +133,7 @@ export function errorText(err: unknown): string {
 
 /** The newest answer from an address, kept so the daemon can say "unchanged" instead of sending it again. */
 const lastAnswer = new Map<string, { tag: string; body: unknown }>();
-const ANSWERS_KEPT = 24;
+const ANSWERS_KEPT = 12;
 
 /** On another device the browser keeps the answers too, to show at the next start. On this computer that would only wear out the disk. */
 const browserKeeps = () =>
@@ -558,9 +561,11 @@ export const api = {
       checks?: string[];
     },
   ) =>
-    jsonFetch<{ ok: boolean; plan: import("./components/PlanCard").ThreadPlan }>(
+    giveAnswer<{ ok: boolean; plan: import("./components/PlanCard").ThreadPlan }>(
       `/api/threads/${encodeURIComponent(threadId)}/plans/${encodeURIComponent(planId)}/approve`,
-      { method: "POST", body: JSON.stringify(body) },
+      body,
+      // The website can be newer than the NB Code that takes it, and an older one would start the plan twice.
+      !isHostedWebOrigin(),
     ),
   revisePlan: (threadId: string, planId: string, feedback: string) =>
     jsonFetch<{ ok: boolean; plan: import("./components/PlanCard").ThreadPlan }>(
@@ -771,14 +776,13 @@ export const api = {
     }),
   submitThreadInput: (
     threadId: string,
-    body: { answer: string; request_id?: string },
+    body: { answer: string; request_id?: string; reply_id?: string },
   ) =>
-    jsonFetch<{ ok: boolean; mode: "same_turn_input" | "reply_turn"; request_id?: string }>(
+    giveAnswer<{ ok: boolean; mode: "same_turn_input" | "reply_turn"; request_id?: string }>(
       `/api/threads/${encodeURIComponent(threadId)}/input`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      },
+      body,
+      // Without a question's id it is a next message. The website can be newer than the NB Code that takes it.
+      Boolean(body.request_id) || !isHostedWebOrigin(),
     ),
   /** Puts a thread under another one, or on its own again. */
   leadThread: (threadId: string, leaderId: string | null) =>
@@ -1189,8 +1193,8 @@ export const api = {
     jsonFetch<{ available: boolean; binary?: string | null; sessions: BrowserSessionSummary[] }>(
       "/api/browser/sessions",
     ),
-  browserCreate: (body: { label?: string; url?: string; profile_id?: string; width?: number; height?: number; mobile?: boolean; beside?: string }) =>
-    jsonFetch<{ observation: BrowserObservation }>("/api/browser/sessions", {
+  browserCreate: (body: { label?: string; url?: string; profile_id?: string; width?: number; height?: number; mobile?: boolean; beside?: string }, thread?: string | null) =>
+    jsonFetch<{ observation: BrowserObservation }>(thread ? `/api/browser/sessions?thread=${encodeURIComponent(thread)}` : "/api/browser/sessions", {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -1198,6 +1202,19 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/browser/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
     }),
+  /** The pages someone may mean who types this. For nothing typed, those of the sites they use most. */
+  browserPlaces: (account: string, find: string) => jsonFetch<{ places: Place[] }>(`/api/browser/places?${new URLSearchParams({ account, find })}`),
+  /** The newest first. `before` gives the next part. */
+  browserHistory: (account: string, find: string, before?: number) =>
+    jsonFetch<{ places: Place[] }>(`/api/browser/places/history?${new URLSearchParams({ account, find, ...(before && { before: String(before) }) })}`),
+  /** One page, or all without `url`. */
+  browserForget: (account: string, url?: string) => jsonFetch<{ ok: boolean }>(`/api/browser/places/history?${new URLSearchParams({ account, ...(url && { url }) })}`, { method: "DELETE" }),
+  browserBookmarks: () => jsonFetch<{ bookmarks: Bookmark[] }>("/api/browser/places/bookmarks"),
+  browserKeep: (bookmark: Bookmark) => jsonFetch<{ new: number }>("/api/browser/places/bookmarks", { method: "POST", body: JSON.stringify(bookmark) }),
+  browserUnkeep: (url: string) => jsonFetch<{ ok: boolean }>(`/api/browser/places/bookmarks?of=${encodeURIComponent(url)}`, { method: "DELETE" }),
+  /** Takes over what another browser has: a profile of Chrome on NB Code's computer, or what was in a file. */
+  browserImport: (from: { chrome: { folder: string; account: string } } | { bookmarks: Bookmark[] }) =>
+    jsonFetch<{ bookmarks: number; pages: number }>("/api/browser/places/import", { method: "POST", body: JSON.stringify(from) }),
   /** A picture of something on a page, and where in the project it was written. */
   browserCloser: (sessionId: string, body: { spot: Spot; project_id: string; thread_id: string | null }) =>
     jsonFetch<Origin & { picture: string; shown: Area }>(`/api/browser/sessions/${encodeURIComponent(sessionId)}/closer`, { method: "POST", body: JSON.stringify(body) }),
@@ -1222,6 +1239,7 @@ export const api = {
       action: string;
       url?: string;
       index?: number;
+      tab?: string;
       text?: string;
       key?: string;
       x?: number;
@@ -1363,10 +1381,7 @@ export const api = {
   dismissFinding: (findingId: string) =>
     jsonFetch<{ ok: boolean }>(`/api/findings/${findingId}/dismiss`, { method: "POST" }),
   decideApproval: (approvalId: string, approved: boolean) =>
-    jsonFetch<unknown>(`/api/approvals/${approvalId}/decide`, {
-      method: "POST",
-      body: JSON.stringify({ approved }),
-    }),
+    giveAnswer<unknown>(`/api/approvals/${approvalId}/decide`, { approved }),
   syncDrive: () => jsonFetch<DriveSyncStatus>("/api/training/sync", { method: "POST" }),
   devServers: (projectId: string, worktree?: string | null) =>
     jsonFetch<{ servers: DevServer[] }>(

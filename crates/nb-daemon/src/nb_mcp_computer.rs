@@ -1,12 +1,13 @@
 //! MCP tools for websites and desktops, the same ones the built-in agents have.
 
 use crate::nb_mcp::{
-    ANSWER_WAIT, ToolImage, api_json_ok, api_json_ok_with_timeout, callers_project, opt_str, percent_encode, req_str, save_picture,
-    truncate_chars, wants_image,
+    ANSWER_WAIT, ToolImage, api_json_ok, api_json_ok_with_timeout, callers_project, calling_thread_id, opt_str, percent_encode, req_str,
+    save_picture, truncate_chars, wants_image,
 };
 use crate::nb_mcp_control::check_capability;
 use anyhow::{Context, Result, bail};
 use nb_core::Capability;
+use nb_providers::nb_browser::FastFetchRequest;
 use nb_providers::{MAX_ELEMENTS, is_page_error};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -19,6 +20,10 @@ pub fn definitions() -> Vec<Value> {
         .into_iter()
         .map(|tool| json!({ "name": tool.name, "description": tool.description, "inputSchema": tool.parameters }))
         .collect();
+    for tool in tools.iter_mut().filter(|tool| tool["name"] == "computer_observe" || tool["name"] == "computer_targets") {
+        tool["inputSchema"]["properties"]["host"]["description"] =
+            json!("A host from computer_targets, or thread-desktop for this chat's isolated Linux program.");
+    }
     for tool in tools.iter_mut().filter(|tool| tool["name"] == "computer_open" || tool["name"] == "computer_act") {
         tool["inputSchema"]["properties"]["include_image"] = json!({
             "type": "boolean",
@@ -66,7 +71,20 @@ async fn check_rights(base_url: &str, name: &str, args: &Value) -> Result<()> {
     }
 }
 
+/// The caller supplies neither the thread nor the project for an isolated window.
+pub(crate) async fn desktop_path(base_url: &str) -> Result<(String, String)> {
+    let thread = calling_thread_id().context("A background program needs a thread.")?;
+    let project = callers_project(base_url).await?.context("The thread needs a project.")?;
+    check_capability(base_url, Capability::Computer, &project).await?;
+    let path = format!("/api/projects/{}/threads/{}/desktop", percent_encode(&project), percent_encode(&thread));
+    Ok((project, path))
+}
+
 async fn targets(base_url: &str, args: &Value) -> Result<Value> {
+    if args["host"] == "thread-desktop" {
+        let (_, path) = desktop_path(base_url).await?;
+        return api_json_ok(base_url, Method::GET, &path, None).await;
+    }
     let get = |path: &'static str| async move {
         // What can't be reached doesn't hide the rest.
         api_json_ok(base_url, Method::GET, path, None).await.unwrap_or_else(|e| json!({ "error": format!("{e:#}") }))
@@ -78,6 +96,9 @@ async fn targets(base_url: &str, args: &Value) -> Result<Value> {
         get("/api/computer/permissions"),
     );
     crate::app_view::strip_queries(&mut pages); // most of these belong to other chats
+    for page in pages["sessions"].as_array_mut().into_iter().flatten() {
+        page["icon"].take();
+    }
     let mut found = json!({ "pages": pages, "profiles": profiles, "desktops": desktops, "mac": mac });
     if let Some(host) = opt_str(args, "host") {
         found["windows"] =
@@ -88,6 +109,10 @@ async fn targets(base_url: &str, args: &Value) -> Result<Value> {
 
 async fn open(base_url: &str, page: Option<String>, args: &Value, images: &mut Vec<ToolImage>) -> Result<Value> {
     let url = req_str(args, "url")?;
+    if args["fast"] == true {
+        let body = json!({ "url": FastFetchRequest::of(args)?.url });
+        return api_json_ok_with_timeout(base_url, Method::POST, "/api/browser/fast-fetch", Some(body), Some(ANSWER_WAIT)).await;
+    }
     let mut body = json!({ "url": url });
     let path = match page {
         Some(page) => {
@@ -131,6 +156,9 @@ async fn look_at_page(base_url: &str, page: &str, args: &Value, images: &mut Vec
 }
 
 async fn look_at_desktop(base_url: &str, args: &Value, images: &mut Vec<ToolImage>) -> Result<Value> {
+    if args["host"] == "thread-desktop" {
+        return look_at_program(base_url, args, images).await;
+    }
     let mut body = json!({ "host": "mac", "app": "Desktop", "with_screenshot": wants_image(args, true) });
     for key in ["host", "app", "window_id", "pid", "window_title"] {
         if !args[key].is_null() {
@@ -170,7 +198,76 @@ async fn act_on_page(base_url: &str, page: &str, args: &Value, images: &mut Vec<
     page_result(&reply, args, images).await
 }
 
+async fn look_at_program(base_url: &str, args: &Value, images: &mut Vec<ToolImage>) -> Result<Value> {
+    let (_, path) = desktop_path(base_url).await?;
+    let window = api_json_ok(base_url, Method::GET, &path, None).await?;
+    let session = &window["session"];
+    let id = session["id"].as_str().context("Open an approved background program in this thread first.")?;
+    let address = format!("{path}/frame?session={}&json=true", percent_encode(id));
+    let mut seen = api_json_ok(base_url, Method::GET, &address, None).await?;
+    let frame = seen["frame"].as_u64().context("The program hasn't drawn a picture.")?;
+    if wants_image(args, true) {
+        let Value::String(data) = seen["png"].take() else { bail!("No picture of the program is available.") };
+        images.push(ToolImage::png(data));
+    }
+    Ok(json!({
+        "host": "thread-desktop", "state_id": format!("window:{id}:{frame}"), "app": session["name"],
+        "image_w": session["width"], "image_h": session["height"], "used_by": session["used_by"],
+        "note": "Use computer_act with this state_id. Observe again after the person takes over."
+    }))
+}
+
+async fn act_on_program(base_url: &str, target: &str, args: &Value) -> Result<Value> {
+    let (_, path) = desktop_path(base_url).await?;
+    let (session, frame) = target.split_once(':').context("Observe the background program again.")?;
+    let frame: u64 = frame.parse()?;
+    let mut act = match req_str(args, "action")?.as_str() {
+        "click" => json!({"do":"click"}),
+        "right_click" => json!({"do":"click", "button":"right"}),
+        "double_click" => json!({"do":"click", "count":2}),
+        "move" => json!({"do":"pointer", "press":"move"}),
+        "scroll" => {
+            let notches = |key: &str| args[key].as_f64().unwrap_or(0.0).round() as i32;
+            let (dx, dy) = (notches("dx"), notches("dy").saturating_neg());
+            if (dx, dy) == (0, 0) {
+                bail!("Give at least one whole notch of the scroll wheel.");
+            }
+            json!({"do":"scroll", "dx":dx, "dy":dy})
+        }
+        "type" => json!({"do":"text", "text":args["text"]}),
+        "key" => {
+            let chord = req_str(args, "key")?;
+            let mut parts = chord.split('+');
+            let key = match parts.next_back().unwrap_or_default() {
+                "Esc" => "Escape",
+                "Return" => "Enter",
+                other => other,
+            };
+            let held: Vec<_> = parts
+                .map(|part| match part.to_lowercase().as_str() {
+                    "control" | "ctrl" => "ctrl".into(),
+                    "command" | "cmd" | "meta" => "super".into(),
+                    "option" => "alt".into(),
+                    other => other.to_string(),
+                })
+                .collect();
+            json!({"do":"key", "key":key, "modifiers":held})
+        }
+        _ => bail!("Background programs accept clicks, movement, scrolling, text and keys."),
+    };
+    if matches!(act["do"].as_str(), Some("pointer" | "click" | "scroll")) {
+        for key in ["x", "y"] {
+            let pixel = args[key].as_f64().filter(|n| *n >= 0.0).context("Give the position in the picture.")?;
+            act[key] = json!(pixel.round() as u32);
+        }
+    }
+    api_json_ok(base_url, Method::POST, &format!("{path}/input"), Some(json!({"session":session,"frame":frame,"act":act}))).await
+}
+
 async fn act_on_desktop(base_url: &str, args: &Value) -> Result<Value> {
+    if let Some(target) = args["state_id"].as_str().and_then(|id| id.strip_prefix("window:")) {
+        return act_on_program(base_url, target, args).await;
+    }
     if opt_str(args, "state_id").is_none() {
         bail!("Say where: `session_id` for a page, or the `state_id` of your last computer_observe for a desktop.");
     }
@@ -197,6 +294,9 @@ async fn close(base_url: &str, args: &Value) -> Result<Value> {
 async fn page_result(reply: &Value, args: &Value, images: &mut Vec<ToolImage>) -> Result<Value> {
     let seen = &reply["observation"];
     let mut summary = summarize_page(seen, MAX_ELEMENTS, true);
+    if let Some(id) = seen["session_id"].as_str() {
+        summary["live_markdown"] = json!(format!("[Watch live](nb-browser://{id})"));
+    }
     if wants_image(args, false)
         && let Some(picture) = seen["screenshot_jpeg_base64"].as_str().filter(|s| !s.is_empty())
     {

@@ -25,10 +25,18 @@ export function crash(home) {
   for (const pid of drawing(home)) try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
 }
 
+/** Everything that runs on this computer. */
+export function programs() {
+  const [program, ...how] = process.platform === "win32"
+    ? ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | % { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }"]
+    : ["ps", "axww", "-o", "pid,ppid,command"];
+  const running = execFileSync(program, how, { encoding: "utf8", maxBuffer: 64 << 20 }).split("\n");
+  return running.map((line) => ({ pid: parseInt(line, 10), parent: parseInt(line.trim().split(/\s+/)[1], 10), line }));
+}
+
 /** The Chromes whose folder starts like this, with all programs that belong to each. */
 export function chromes(folder) {
-  const running = execFileSync("ps", ["axww", "-o", "pid,command"], { encoding: "utf8", maxBuffer: 64 << 20 }).split("\n");
-  const found = running.map((line) => ({ pid: parseInt(line, 10), folder: line.match(/--user-data-dir=(\S+)/)?.[1], isMain: !line.includes(" --type=") }));
+  const found = programs().map((one) => ({ ...one, folder: one.line.match(/--user-data-dir=(\S+)/)?.[1], isMain: !one.line.includes(" --type=") }));
   return found.filter((one) => one.folder?.startsWith(folder));
 }
 
@@ -51,6 +59,29 @@ export const button = (text, scope = "document") => `[...(${scope}?.querySelecto
 /** Page expression for the open dialog. */
 export const DIALOG = `document.querySelector('[role="dialog"][aria-modal="true"]')`;
 
+function toolSaid({ result, error }) {
+  if (error) return { failed: true, text: error.message };
+  const text = result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  let data;
+  try { data = JSON.parse(result.content[0].text); } catch {}
+  return { failed: result.isError, text, data, picture: result.content.find((block) => block.type === "image")?.data };
+}
+
+/** An MCP client over HTTP, as agents that share NB Code's tools use it. */
+export function connectTo(url, headers) {
+  const request = async (method, params) => {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const text = await response.text();
+    const line = text.split("\n").find((line) => line.startsWith("data:"));
+    try { return JSON.parse(line ? line.slice(5) : text); } catch { return { error: { message: text } }; }
+  };
+  return { request, call: async (name, args = {}) => toolSaid(await request("tools/call", { name, arguments: args })), close() {} };
+}
+
 /** An MCP client over stdio, for `nbd mcp-stdio` and the Python client. */
 export function connect(command, args, env) {
   const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
@@ -71,12 +102,7 @@ export function connect(command, args, env) {
   const called = new Set();
   const call = async (name, args = {}) => {
     called.add(name);
-    const { result, error } = await request("tools/call", { name, arguments: args });
-    if (error) return { failed: true, text: error.message };
-    const text = result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
-    let data;
-    try { data = JSON.parse(result.content[0].text); } catch {}
-    return { failed: result.isError, text, data, picture: result.content.find((block) => block.type === "image")?.data };
+    return toolSaid(await request("tools/call", { name, arguments: args }));
   };
   const cancel = (id) => { waiting.delete(id); write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })); };
   return { request, call, cancel, write, stray, called, close: () => child.kill() };
@@ -88,3 +114,6 @@ export function trainOwnModels({ home }) {
   const settings = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(file, JSON.stringify({ ...settings, own_models: { prefix: "acme-", badge: "ACM", title: "Acme's own model" } }));
 }
+
+/** What a person holds down for the shortcuts of this system: for `page.key`, and as a mouse click has it. */
+export const [HELD, HELD_BIT] = process.platform === "darwin" ? ["m", 4] : ["c", 2];

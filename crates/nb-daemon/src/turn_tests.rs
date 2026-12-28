@@ -48,6 +48,8 @@ mod outside_commands;
 mod outside_tools;
 #[path = "retry_tests.rs"]
 mod retry;
+#[path = "show_tests.rs"]
+mod show;
 
 /// A stream that ends in this stays open, as if the model went on thinking.
 const NEVER_ENDS: &str = ": thinking\n\n";
@@ -76,7 +78,10 @@ impl Model {
     async fn complete(State(model): State<Arc<Model>>, Json(body): Json<Value>) -> impl IntoResponse {
         *model.conversation.lock().unwrap() = body["messages"].to_string();
         let last = body["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or_default();
-        model.prompts.lock().unwrap().push(last["content"].as_str().unwrap_or_default().into());
+        // With pictures it comes in parts.
+        let parts = last["content"].as_array().into_iter().flatten();
+        let words = last["content"].as_str().or(parts.filter_map(|part| part["text"].as_str()).next());
+        model.prompts.lock().unwrap().push(words.unwrap_or_default().into());
         loop {
             let next = model.script.lock().unwrap().pop_front();
             if let Some((status, body)) = next {
@@ -177,16 +182,27 @@ const AGENT: &str = r#"case "$*" in
     while read -r line; do
         id=${line#*\"id\":}; id=${id%%[,\}]*}
         case "$line" in
-        *'"session/new"'*) ok '{"sessionId":"session-1"}';;
+        *'"session/new"'*) is_new=yes; ok '{"sessionId":"session-1"}';;
         *'"session/load"'*) printf 'resume\nsession-1\n' >> args.$n; ok '{}';;
         *'"session/prompt"'*)
+            # One program can hear several prompts, and each counts as a run.
+            if [ -e prompt.$n ]; then
+                while ! mkdir run.$n 2>/dev/null; do n=$((n+1)); done
+                [ -n "$is_new" ] || printf 'resume\nsession-1\n' > args.$n
+            fi
+            is_new=
             echo "$line" > prompt.$n.part; mv prompt.$n.part prompt.$n
-            until_file says.$n
-            echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"reply $n\"}}}}"
-            until_file go.$n; ok '{"stopReason":"end_turn"}';;
+            asked=$id
+            {
+                until_file says.$n
+                echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"session-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"reply $n\"}}}}"
+                until_file go.$n; ok '{"stopReason":"end_turn"}'
+            } & reply=$!;;
+        *'"session/cancel"'*) kill $reply && { id=$asked; ok '{"stopReason":"cancelled"}'; };;
         *) ok '{}';;
         esac
     done
+    kill $reply
     exit;;
 esac
 cat > prompt.$n.part; mv prompt.$n.part prompt.$n
@@ -1040,8 +1056,11 @@ async fn only_a_thread_that_is_gone_is_called_not_found() {
     assert_eq!(status(&app.thread_id).await, StatusCode::OK);
     let db = rusqlite::Connection::open(app.workspace.join("nb.sqlite")).unwrap();
     db.execute_batch("PRAGMA legacy_alter_table = ON; ALTER TABLE threads RENAME TO threads_away").unwrap();
+    // Until something changes, the app answers from memory.
+    app.state.bump_ui_version();
     assert_eq!(status(&app.thread_id).await, StatusCode::INTERNAL_SERVER_ERROR);
     db.execute_batch("ALTER TABLE threads_away RENAME TO threads").unwrap();
+    app.state.bump_ui_version();
     assert_eq!(status(&app.thread_id).await, StatusCode::OK);
     assert_eq!(status("thr_none").await, StatusCode::NOT_FOUND);
 }
@@ -1109,11 +1128,20 @@ async fn what_a_helper_did_until_its_agent_went_away_is_kept() {
         std::fs::write(std::path::Path::new(lane.worktree_path.as_deref().unwrap()).join("report.md"), "half").unwrap();
         let words = json!({ "choices": [{ "delta": { "content": "Chapter one is written." } }] });
         let gone = json!({ "error": { "message": "the model was unloaded" } });
+        // Whoever hears that it failed, such as the agent that waits for it, reads right away what it had done.
+        let (store, project, id) = (app.state.store.clone(), app.project_id.clone(), lane.id.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(60);
+            while store.get_lane(&id).unwrap().unwrap().status != "failed" {
+                assert!(std::time::Instant::now() < end, "it never failed");
+            }
+            store.list_timeline(&project, None, Some(&id), 20).unwrap().pop().unwrap()
+        });
         app.model.answer(StatusCode::OK, &format!("data: {words}\n\ndata: {gone}\n\n"));
+        let said = read.await.unwrap();
         app.until_lane(&lane.id, "failed").await;
 
         assert_eq!(app.lane(&lane.id).receipt.unwrap().changed_files, ["report.md"]);
-        let said = app.state.store.list_timeline(&app.project_id, None, Some(&lane.id), 20).unwrap().pop().unwrap();
         assert!(said.content.starts_with("Chapter one is written.\n\nFiles changed so far: `report.md`"), "{}", said.content);
         assert!(said.content.contains("the model was unloaded"), "{}", said.content);
 
@@ -1125,6 +1153,25 @@ async fn what_a_helper_did_until_its_agent_went_away_is_kept() {
         app.until_lane(&lane.id, "completed").await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_helper_that_is_stopped_while_its_failure_is_saved_stays_stopped() {
+    let app = app_on_disk().await;
+    let lane = app.helper("Write the report").await.unwrap();
+    app.until_asked(1).await;
+    // It is saved in two tries, with a moment between them.
+    let _full = fill_the_disk(&app);
+    let words = json!({ "choices": [{ "delta": { "content": "Chapter one is written." } }] });
+    let gone = json!({ "error": { "message": "the model was unloaded" } });
+    app.model.answer(StatusCode::OK, &format!("data: {words}\n\ndata: {gone}\n\n"));
+    app.until("its reply has ended", |a| !a.state.running_lanes.read().unwrap().contains_key(&lane.id)).await;
+    assert_eq!(app.lane(&lane.id).status, "running", "that isn't saved yet");
+    cancel_subagent_lane_cascade(&app.state, &lane.id).unwrap();
+    app.until("both tries are over", |a| !a.state.unsaved.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = app.lane(&lane.id);
+    assert_eq!((now.status.as_str(), now.receipt.is_none()), ("cancelled", true));
 }
 
 #[tokio::test]
@@ -1198,9 +1245,7 @@ async fn helpers_started_together_respect_the_limit() {
     with_test_worktrees_root(worktrees, async {
         let titles: Vec<String> = (0..nb_core::MAX_ACTIVE_CHILDREN_PER_PARENT + 3).map(|i| format!("Part {i}")).collect();
         let started = futures::future::join_all(titles.iter().map(|title| app.helper(title))).await;
-        // The one for the whole project goes by the memory of this computer.
-        let limit = nb_core::MAX_ACTIVE_CHILDREN_PER_PARENT.min(nb_core::load_user_settings().harness.max_concurrent_lanes);
-        assert_eq!(started.iter().filter(|lane| lane.is_ok()).count(), limit);
+        assert_eq!(started.iter().filter(|lane| lane.is_ok()).count(), nb_core::MAX_ACTIVE_CHILDREN_PER_PARENT);
     })
     .await;
 }
@@ -1817,7 +1862,7 @@ tasks '[]'; state running; say 'It works'; state idle"#,
     crate::background::watch(app.state.clone());
     let mut events = app.state.events_tx.subscribe();
     let shows = || app.state.live_threads.read().unwrap().get(&app.thread_id).cloned().unwrap_or_default();
-    let ends = |events: &mut tokio::sync::broadcast::Receiver<Value>| {
+    let ends = |events: &mut tokio::sync::broadcast::Receiver<Arc<Value>>| {
         let all = std::iter::from_fn(|| events.try_recv().ok());
         all.filter_map(|it| it["event"]["type"].as_str().map(String::from)).filter(|kind| kind.starts_with("turn_")).collect::<Vec<_>>()
     };
@@ -2639,9 +2684,273 @@ async fn the_list_counts_changed_lines_only_where_something_goes_on() {
     assert_eq!(counted(&app, &threads).await, [0, 2, 4], "a window that was in view all along did not come back");
 }
 
+#[tokio::test]
+async fn cached_tree_and_thread_state_show_updated_helper_labels() {
+    let app = app().await;
+    let lane = app.helper("Label Check").await.unwrap();
+    app.state.set_live_lane_activity(&lane.id, "Reading files");
+
+    let base = app.base.clone();
+    let get_json = |path: String| {
+        let url = format!("{base}{path}");
+        async move {
+            let resp = own_client().get(url).send().await.unwrap();
+            assert!(resp.status().is_success());
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+
+    // Prime both /api/workspace/tree and /api/threads/:id/state caches.
+    let tree1 = get_json("/api/workspace/tree".into()).await;
+    let state1 = get_json(format!("/api/threads/{}/state", app.thread_id)).await;
+    assert!(tree1.to_string().contains("Reading files"), "tree1: {tree1}");
+    assert!(state1.to_string().contains("Reading files"), "state1: {state1}");
+
+    // Update only the live RAM helper label (no SQLite write): both cached responses must reflect it immediately.
+    app.state.set_live_lane_activity(&lane.id, "Running cargo test");
+    let tree2 = get_json("/api/workspace/tree".into()).await;
+    let state2 = get_json(format!("/api/threads/{}/state", app.thread_id)).await;
+    assert!(tree2.to_string().contains("Running cargo test"), "stale cached tree: {tree2}");
+    assert!(state2.to_string().contains("Running cargo test"), "stale cached thread_state: {state2}");
+}
+
+#[tokio::test]
+async fn one_read_connection_pool_never_deadlocks_thread_state_or_helper_start() {
+    let app = app_on_disk().await;
+    app.state.store.set_read_pool_cap(1);
+
+    let state_resp =
+        tokio::time::timeout(Duration::from_secs(5), own_client().get(format!("{}/api/threads/{}/state", app.base, app.thread_id)).send())
+            .await
+            .expect("thread_state deadlocked on a 1-connection read pool")
+            .unwrap();
+    assert!(state_resp.status().is_success());
+
+    let lane = tokio::time::timeout(Duration::from_secs(5), app.helper("Single conn"))
+        .await
+        .expect("helper start deadlocked on a 1-connection read pool")
+        .unwrap();
+    app.model.say("Done.");
+    app.until_lane(&lane.id, "completed").await;
+}
+
+#[tokio::test]
+async fn spawn_lane_admission_is_atomic_against_toctou_caps_and_duplicates() {
+    let app = app_on_disk().await;
+    let limit = nb_core::MAX_ACTIVE_CHILDREN_PER_PARENT;
+
+    // Fire 8 duplicate-title spawns concurrently: strictly one must be admitted.
+    let dups = futures::future::join_all((0..8).map(|_| app.helper("Same Title"))).await;
+    assert_eq!(dups.iter().filter(|r| r.is_ok()).count(), 1, "expected strictly one duplicate winner");
+
+    // Fire overlapping waves of distinct spawns across short staggers so later arrivals race against
+    // earlier spawns committing to SQLite WAL and dropping their in-flight reservations.
+    let mut handles = Vec::new();
+    for wave in 0..3 {
+        for i in 0..10 {
+            let state = app.state.clone();
+            let pid = app.project_id.clone();
+            let tid = app.thread_id.clone();
+            let title = format!("Wave-{wave}-Item-{i}");
+            handles.push(tokio::spawn(async move {
+                if wave > 0 {
+                    tokio::time::sleep(Duration::from_millis((wave as u64) * 3)).await;
+                }
+                spawn_subagent_lane(
+                    state,
+                    &pid,
+                    Some(tid),
+                    None,
+                    AgentRole::Scout,
+                    title,
+                    "Check".into(),
+                    Some("scripted".into()),
+                    Some("m".into()),
+                    None,
+                    vec![],
+                )
+                .await
+            }));
+        }
+    }
+    let mut admitted = 1usize; // "Same Title"
+    for h in handles {
+        if h.await.unwrap().is_ok() {
+            admitted += 1;
+        }
+    }
+    assert_eq!(admitted, limit, "concurrent staggered spawns must never bypass cap {limit}");
+    assert_eq!(app.state.store.active_lanes_for_admission(&app.project_id).unwrap().len(), limit);
+}
+
+#[tokio::test]
+async fn helper_with_cross_project_parent_ignores_other_project_folder_and_keeps_events_buffer() {
+    assert_eq!(crate::orchestrator::EVENTS_KEPT, 16_384);
+    let app = app().await;
+    let other_dir = std::env::temp_dir().join(nb_core::new_id("nb-other-proj"));
+    let other_wt = other_dir.join("wt-secret");
+    std::fs::create_dir_all(&other_wt).unwrap();
+    let mut other_proj = app.state.store.get_project(&app.project_id).unwrap().unwrap();
+    other_proj.id = nb_core::new_id("proj");
+    other_proj.title = "Other".into();
+    other_proj.workspace_root = other_dir.display().to_string();
+    let other_proj = app.state.store.upsert_project(&other_proj).unwrap();
+    let other_thread = app
+        .state
+        .store
+        .create_thread(&other_proj.id, nb_core::ThreadKind::Task, "Foreign".into(), Some("scripted".into()), Some("m".into()), None, None)
+        .unwrap();
+    app.state.store.set_thread_worktree(&other_thread.id, other_wt.to_str(), Some("nb/foreign"), None).unwrap();
+
+    // A lane in app.project_id pointing at a thread from another_proj must NOT resolve that other project's folder.
+    let mut foreign_lane = app.helper("Cross Check").await.unwrap();
+    app.model.say("Cross check done.");
+    app.until_lane(&foreign_lane.id, "completed").await;
+    app.chat_hears_of_helper().await;
+    foreign_lane.parent_thread_id = Some(other_thread.id.clone());
+    assert!(crate::crew::works_in(&app.state, &foreign_lane).is_none());
+    assert!(crate::crew::folder_of_thread(&app.state, &foreign_lane).is_none());
+
+    // A plain (non-crew) helper of a Plan chat must NOT be treated as working inside that thread via `works_in`,
+    // whereas a crew helper IS.
+    app.state.store.set_thread_mode(&app.thread_id, Some(nb_core::TurnMode::Plan), None, None).unwrap();
+    let mut plain_lane = app.helper("Plan Plain").await.unwrap();
+    app.model.say("Plan plain done.");
+    app.until_lane(&plain_lane.id, "completed").await;
+    assert!(crate::crew::works_in(&app.state, &plain_lane).is_none());
+    plain_lane.crew_id = Some("crew_1".into());
+    assert!(crate::crew::works_in(&app.state, &plain_lane).is_some_and(|t| t.mode.only_reads()));
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+#[tokio::test]
+async fn thread_wait_yields_askers_permit_not_targets_so_waiting_leads_never_deadlock() {
+    let _gov_guard = crate::governor::lock_for_test().await;
+    struct ResetLimit;
+    impl Drop for ResetLimit {
+        fn drop(&mut self) {
+            crate::governor::force_new_process_limit_for_test(0);
+        }
+    }
+    let _reset = ResetLimit;
+    const L: usize = 4;
+    crate::governor::force_new_process_limit_for_test(L);
+
+    let app = app().await;
+    // Create L worker threads and mark each as actively running until its worker task gets a permit.
+    let mut workers = Vec::with_capacity(L);
+    let mut worker_runs = Vec::with_capacity(L);
+    for i in 0..L {
+        let wt = app
+            .state
+            .store
+            .create_thread(
+                &app.project_id,
+                nb_core::ThreadKind::Task,
+                format!("Worker-{i}"),
+                Some("scripted".into()),
+                Some("m".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        let run = app.state.begin_run(&wt.id, "scripted", "m").unwrap();
+        workers.push(wt.id);
+        worker_runs.push(run);
+    }
+
+    // First verify that calling `/api/threads/{target}/wait` with NO asker does NOT yield the target's permit.
+    let target_key = crate::governor::owner_key(None, Some(&workers[0])).unwrap();
+    let target_permit = crate::governor::acquire_new_process_for(true, Some(target_key.clone())).await;
+    let anon_wait = tokio::spawn({
+        let base = app.base.clone();
+        let tid = workers[0].clone();
+        async move { own_client().post(format!("{base}/api/threads/{tid}/wait")).json(&json!({ "timeout_secs": 1 })).send().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!crate::governor::is_owner_yielded(&target_key), "waited-for thread's permit must never be yielded");
+    drop(target_permit);
+    let _ = anon_wait.await;
+
+    // Now hold ALL L interactive slots with L lead chats that each wait on one of the L worker threads
+    // via `POST /api/threads/{worker}/wait` (with `caller_thread_id`). Each worker needs a NewProcess
+    // permit before it finishes — without yielding the asker's permit, all L leads deadlock.
+    let mut lead_handles = Vec::with_capacity(L);
+    for (i, (worker_id, run_id)) in workers.into_iter().zip(worker_runs.into_iter()).enumerate() {
+        let base = app.base.clone();
+        let state = app.state.clone();
+        lead_handles.push(tokio::spawn(async move {
+            let lead_id = format!("thr_lead_{i}");
+            let lead_key = crate::governor::owner_key(None, Some(&lead_id)).unwrap();
+            let _lead_permit = crate::governor::acquire_new_process_for(true, Some(lead_key.clone())).await;
+            let worker_task = tokio::spawn({
+                let wid = worker_id.clone();
+                let st = state.clone();
+                async move {
+                    // Worker cannot start until at least one waiting lead yields its interactive slot.
+                    let _wp = crate::governor::acquire_new_process_for(true, Some(format!("thread:{wid}"))).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    st.end_run(&wid, run_id);
+                }
+            });
+            let resp = own_client()
+                .post(format!("{base}/api/threads/{worker_id}/wait"))
+                .json(&json!({ "timeout_secs": 5, "caller_thread_id": lead_id }))
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+            let body: Value = resp.json().await.unwrap();
+            assert_ne!(body["status"], "working", "worker must settle once lead yields: {body}");
+            worker_task.await.unwrap();
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(4), futures::future::join_all(lead_handles))
+        .await
+        .expect("L waiting lead chats deadlocked against L worker chats");
+    crate::governor::settles("all given back", |now| now.active_heavy_cli == 0).await;
+}
+
+#[tokio::test]
+async fn lanes_wait_prefers_asker_key_over_lane_parent() {
+    let _gov_guard = crate::governor::lock_for_test().await;
+    let app = app().await;
+    let lane = app.helper("Observed Helper").await.unwrap();
+    let parent_key = crate::governor::owner_key(None, Some(&app.thread_id)).unwrap();
+    let bystander_id = "thr_bystander";
+    let bystander_key = crate::governor::owner_key(None, Some(bystander_id)).unwrap();
+
+    let _parent_permit = crate::governor::acquire_new_process_for(true, Some(parent_key.clone())).await;
+    let _bystander_permit = crate::governor::acquire_new_process_for(true, Some(bystander_key.clone())).await;
+
+    // Bystander waits on parent's lane with `caller_thread_id`: MUST yield bystander, NOT parent!
+    let wait_task = tokio::spawn({
+        let base = app.base.clone();
+        let lid = lane.id.clone();
+        async move {
+            own_client()
+                .post(format!("{base}/api/lanes/wait"))
+                .json(&json!({ "lane_ids": [lid], "timeout_secs": 60, "caller_thread_id": bystander_id }))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    app.until("bystander yields while waiting on another chat's lane", |_| crate::governor::is_owner_yielded(&bystander_key)).await;
+    assert!(!crate::governor::is_owner_yielded(&parent_key), "parent must not be yielded when another asker waits");
+
+    app.model.say("Helper done.");
+    let resp = tokio::time::timeout(Duration::from_secs(60), wait_task).await.unwrap().unwrap();
+    assert!(resp.status().is_success());
+    app.until_lane(&lane.id, "completed").await;
+    assert!(!crate::governor::is_owner_yielded(&bystander_key), "bystander permit must resume after wait");
+}
+
 #[path = "goal_tests.rs"]
 mod goals;
 
+#[path = "in_between_tests.rs"]
+mod in_between;
 #[path = "leading_tests.rs"]
 mod leading;
 

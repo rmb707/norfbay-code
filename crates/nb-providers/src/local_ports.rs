@@ -25,7 +25,6 @@ pub(crate) fn named_in(text: &str) -> impl Iterator<Item = u16> {
 #[cfg(target_os = "macos")]
 mod system {
     use super::*;
-    use std::os::unix::ffi::OsStrExt;
 
     /// Each port something listens on, and whether that runs in `folder`.
     pub fn listening(folder: &Path) -> io::Result<Vec<(u16, bool)>> {
@@ -66,16 +65,7 @@ mod system {
     }
 
     fn runs_in(program: i32, folder: &Path) -> bool {
-        // SAFETY: zeros are a valid value, `size` is its length, and the system ends the path with a zero.
-        let path = unsafe {
-            let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
-            let size = size_of::<libc::proc_vnodepathinfo>() as i32;
-            if libc::proc_pidinfo(program, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) != size {
-                return false;
-            }
-            std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()).to_bytes().to_vec()
-        };
-        Path::new(std::ffi::OsStr::from_bytes(&path)).starts_with(folder)
+        nb_core::started::works_in(program).is_some_and(|at| at.starts_with(folder))
     }
 }
 

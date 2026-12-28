@@ -12,9 +12,14 @@
 # --sign and --publish need:
 #   NB_SIGN_IDENTITY    "Developer ID Application: Name (TEAM)", as `security find-identity -v` shows it
 #   NB_NOTARY_PROFILE   the name given to `xcrun notarytool store-credentials`
+# For the installers that run in one line (install.sh, install.ps1, Homebrew, Scoop, winget, npm):
+#   NB_OTHER_FILES      folder with the Windows and Linux installers of this version, as
+#                       scripts/build-installer.mjs names them. A stable release can't be published without them
 # Optional:
 #   NB_UPDATE_FEED      https address where feed.json will be. The app looks there for updates
 #   NB_DOWNLOAD_BASE    https address of the folder with the files, if that is not the GitHub release
+#   NB_TESTED_TREE      what the dry run printed on another computer after its tests. For exactly that source this
+#                       one runs only the tests of code that has a part for macOS
 set -euo pipefail
 # An agent inside NB Code passes on the settings of the running app. Nothing here may use its folder or port.
 unset NB_CODE_HOME NB_CODE_BIND NB_CODE_INTERNAL_URL NB_CODE_ROLE NB_CODE_WEB_DIST NB_CODE_THREAD_ID
@@ -89,6 +94,12 @@ if mode == "check" and wrong:
 PY
 }
 
+# The tests of every source file with a part for macOS, as names for `cargo test`.
+mac_tests() {
+  git grep -lE 'target_os = "macos"|target_vendor = "apple"|consts::OS' -- 'crates/*/src/*.rs' 'apps/web/src-tauri/src/*.rs' |
+    sed -E 's|.*/src/||; s|\.rs$||; s|/mod$||; s|_tests$||; s|/|::|g; s|$|::|' | sort -u
+}
+
 # Later versions are tested against the database of this one: people can go back to it.
 record_database() {
   NB_RECORD_DATABASE=1 cargo test --quiet --locked -p nb-core --lib the_database_of_this_version_is_recorded
@@ -107,7 +118,10 @@ fi
 # --- Everything that can be wrong is checked before the long build ---
 [ -z "$(git status --porcelain)" ] || fail "There are changes that are not committed. A release is built from a commit only."
 version_files check
-SHA=$(git rev-parse --short HEAD)
+SHA=$(git rev-parse --short=9 HEAD)
+TREE=$(git rev-parse 'HEAD^{tree}')
+[ -z "${NB_TESTED_TREE:-}" ] || [ "$NB_TESTED_TREE" = "$TREE" ] ||
+  fail "NB_TESTED_TREE is the source of another commit. This one is $TREE."
 # The time of the commit, so that a commit always gives the same build.
 BUILT_AT=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)
 REPO=$(python3 -c 'import json; print(json.load(open("releases/manifest.json"))["repo"])')
@@ -138,6 +152,14 @@ fi
 if [ "$MODE" = "publish" ]; then
   [ -n "$(git ls-remote origin "refs/tags/v$VERSION")" ] || fail "Push the tag first: git push origin 'v$VERSION'"
   if gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then fail "v$VERSION is already published."; fi
+fi
+OTHERS="${NB_OTHER_FILES:-}"
+if [ -n "$OTHERS" ]; then
+  OTHERS=$(cd "$OTHERS" && pwd -P) || fail "There is no folder NB_OTHER_FILES=$NB_OTHER_FILES."
+  python3 scripts/package-release.py "$VERSION" "$OTHERS" --others
+elif [ "$MODE" = "publish" ] && [ "$CHANNEL" = "stable" ]; then
+  # The one-line installers come from the newest release, so it has to have all of them.
+  fail "Set NB_OTHER_FILES to the folder with the Windows and Linux installers of $VERSION."
 fi
 
 echo "=== NB Code $VERSION ($CHANNEL), commit $SHA, $MODE ==="
@@ -172,7 +194,16 @@ with open(out, "w") as f:
     f.write("\n")
 PY
 cd "$CHECKOUT"
-cargo test --workspace --locked
+if [ -n "${NB_TESTED_TREE:-}" ]; then
+  MAC_TESTS=()
+  while read -r name; do MAC_TESTS+=("$name"); done < <(mac_tests)
+  [ "${#MAC_TESTS[@]}" -gt 0 ] || fail "No tests for macOS were found."
+  cargo test --workspace --locked -- "${MAC_TESTS[@]}"
+  cargo test --locked -p nb-daemon --test attacks
+else
+  cargo test --workspace --locked
+  echo "The tests passed for NB_TESTED_TREE=$TREE"
+fi
 record_database
 git diff --quiet -- crates/nb-core/src/testdata ||
   fail "The database changed after --prepare. Run scripts/release.sh $VERSION --prepare --channel $CHANNEL again, then commit."
@@ -249,13 +280,14 @@ if [ "$MODE" != "dry-run" ]; then
   spctl --assess --type execute "$APP"
 fi
 
-NAME="NB-Code-v$VERSION-macos-arm64.tar.gz"
+NAME="NB-Code-macos-arm64.tar.gz"
 if [ "$CAN_BUILD_APP" -eq 1 ]; then
   # Without this, tar adds a "._" file for every file.
   COPYFILE_DISABLE=1 tar -czf "$OUT/$NAME" -C "$OUT" "NB Code.app"
   shasum -a 256 "$OUT/$NAME" | awk '{print $1}' > "$OUT/$NAME.sha256"
 
-  # What people download for the first time. Its name has no version, so that one link always gives the newest.
+  # What people download for the first time. No file of a release has the version in its name, so that one link
+  # always gives the newest.
   DMG="$OUT/NB-Code-macos-arm64.dmg"
   mkdir "$OUT/disk"
   ditto "$APP" "$OUT/disk/NB Code.app"
@@ -290,11 +322,26 @@ with open(os.path.join(out, "feed.json"), "w") as f:
     f.write("\n")
 PY
 
+# --- The installers that run in one line, and the packages for Homebrew, Scoop, winget and npm ---
+UPLOADS=()
+if [ "$CAN_BUILD_APP" -eq 1 ]; then
+  UPLOADS=("$DMG" "$OUT/$NAME" "$OUT/$NAME.sha256")
+  if [ -n "$OTHERS" ]; then
+    for file in NB-Code-windows-x64-setup.exe NB-Code-linux-x64.AppImage NB-Code-linux-x64.deb; do
+      cp "$OTHERS/$file" "$OUT/$file"
+      UPLOADS+=("$OUT/$file")
+    done
+    python3 scripts/package-release.py "$VERSION" "$OUT"
+    UPLOADS+=("$OUT/SHA256SUMS" "$OUT/install.sh" "$OUT/install.ps1")
+  fi
+fi
+
 if [ "$MODE" = "publish" ]; then
   FLAGS=(--repo "$REPO" --verify-tag --title "NB Code $VERSION: $HEADLINE" --notes-file "$OUT/release-notes.md")
   if [ "$CHANNEL" = "beta" ]; then FLAGS+=(--prerelease); fi
-  gh release create "v$VERSION" "$DMG" "$OUT/$NAME" "$OUT/$NAME.sha256" "$OUT/feed.json" "${FLAGS[@]}"
+  gh release create "v$VERSION" "${UPLOADS[@]}" "$OUT/feed.json" "${FLAGS[@]}"
   echo "Published NB Code $VERSION."
+  [ -z "$OTHERS" ] || echo "Homebrew, Scoop, winget and npm come next: $OUT/packages, see CONTRIBUTING.md."
 elif [ "$MODE" = "sign" ]; then
   echo "Ready in $OUT. Upload feed.json last, so that nobody is sent to a file that is not there yet."
 elif [ "$CAN_BUILD_APP" -eq 1 ]; then

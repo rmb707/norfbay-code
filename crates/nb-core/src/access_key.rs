@@ -9,8 +9,10 @@ use reqwest::header::HeaderValue;
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Url, redirect};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 /// The header it goes in.
 pub const HEADER: &str = "x-nb-key";
@@ -28,9 +30,30 @@ pub fn random() -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
+type CachedKey = (Option<SystemTime>, u64, String);
+static KEY_CACHE: LazyLock<RwLock<HashMap<PathBuf, CachedKey>>> = LazyLock::new(RwLock::default);
+
 fn read(home: &Path) -> Option<String> {
-    let key: String = serde_json::from_slice(&std::fs::read(home.join(FILE)).ok()?).ok()?;
-    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+    let path = home.join(FILE);
+    let meta = std::fs::metadata(&path).ok()?;
+    let stamp = (meta.modified().ok(), meta.len());
+    if let Some(hit) = KEY_CACHE.read().unwrap_or_else(PoisonError::into_inner).get(&path)
+        && hit.0 == stamp.0
+        && hit.1 == stamp.1
+    {
+        return Some(hit.2.clone());
+    }
+    let key: String = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut cache = KEY_CACHE.write().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(path, (stamp.0, stamp.1, key.clone()));
+        Some(key)
+    } else {
+        None
+    }
 }
 
 /// The key of this NB Code, made when it starts for the first time.
@@ -46,7 +69,9 @@ fn read_or_make_in(home: &Path) -> Result<String> {
         return Ok(key);
     }
     let key = random()?;
-    files::write_without_copy(&home.join(FILE), &key)?;
+    let path = home.join(FILE);
+    files::write_without_copy(&path, &key)?;
+    KEY_CACHE.write().unwrap_or_else(PoisonError::into_inner).remove(&path);
     Ok(key)
 }
 

@@ -3,9 +3,10 @@
 
 use crate::browser::{BrowserController, message};
 use crate::browser_by_hand::types_openly;
-use crate::browser_desk::{Control, Desk, OpenPage};
+use crate::browser_desk::{Control, Desk, Held, OpenPage, Viewer};
 use crate::browser_notes::Spot;
 use crate::browser_pipe::Message;
+use crate::browser_places::without_password;
 use crate::browser_sign_in::Ready;
 use crate::tools::file_to_upload;
 use anyhow::{Context, Result};
@@ -78,6 +79,24 @@ pub enum LiveInput {
         x: f64,
         y: f64,
     },
+    /// Asks what the pointer looks like here and where a click leads, which comes back as a `pointer` note.
+    Pointer {
+        x: f64,
+        y: f64,
+    },
+    /// Stops what the page still loads.
+    Stop,
+    /// Asks for the link at this place, which comes back as a `link` note, to open it in another tab.
+    Link {
+        x: f64,
+        y: f64,
+    },
+    /// Asks what the right-click just now was about, which comes back as a `menu` note. Chrome shows its own menu in a
+    /// window that pictures of the page leave out.
+    Menu {
+        x: f64,
+        y: f64,
+    },
     /// Remembers what a note is about: the thing at a place, or what a box holds. Comes back as a `picked` note.
     Pick {
         id: String,
@@ -138,6 +157,7 @@ impl LiveInput {
             | Self::Text { .. }
             | Self::Choose { .. }
             | Self::Files { .. }
+            | Self::Stop
             | Self::LoadAgain => Effect::Acts,
             _ => Effect::None,
         }
@@ -150,6 +170,11 @@ impl LiveInput {
 
     fn is_press(&self) -> bool {
         matches!(self, Self::Mouse { kind: MouseKind::Pressed, .. })
+    }
+
+    /// Whether they hear why nothing happens. Not for each key and each step of the wheel.
+    fn expects_answer(&self) -> bool {
+        self.is_press() || matches!(self, Self::TakeOver | Self::GiveBack | Self::Answer { .. })
     }
 
     /// Whether this can bring the field that they type into next, as Enter does in many forms.
@@ -169,6 +194,9 @@ impl LiveInput {
     fn question(&self) -> Option<String> {
         Some(match self {
             Self::Hover { x, y } => format!("nb.hover({x}, {y})"),
+            Self::Pointer { x, y } => format!("nb.pointer({x}, {y})"),
+            Self::Link { x, y } => format!("nb.link({x}, {y})"),
+            Self::Menu { x, y } => format!("nb.menu({x}, {y})"),
             Self::Pick { id, spot } => {
                 let pick = match spot {
                     Spot::At { x, y } => format!("nb.pick({}, {x}, {y})", json!(id)),
@@ -223,6 +251,7 @@ impl LiveInput {
                 ("Input.dispatchKeyEvent", press)
             }
             Self::Text { text } => ("Input.insertText", json!({ "text": text })),
+            Self::Stop => ("Page.stopLoading", json!({})),
             Self::Copy => ("Runtime.evaluate", json!({ "expression": SELECTED_TEXT, "returnByValue": true })),
             Self::Choices { x, y } => {
                 ("Runtime.evaluate", json!({ "expression": format!("({CHOICES})({x}, {y})"), "returnByValue": true }))
@@ -257,6 +286,7 @@ const CONTROL: u32 = 2;
 const META: u32 = 4;
 const SHIFT: u32 = 8;
 
+const ELSEWHERE: &str = "This page was taken over in another window or on another device. Give it back there first";
 const STOPPED: &str = "The browser stopped, or its window was closed.";
 
 /// What `browser_page.js` is part of, beside the page's own scripts.
@@ -268,10 +298,14 @@ const ON_THE_WAY: u32 = 2;
 const READY_WITHIN: Duration = Duration::from_secs(20);
 pub(crate) const LOADED_AGAIN: &str =
     "The page was loaded again, so that no agent's script can read what you type. Click the field and type it there.";
+pub(crate) const LOADED_AFTER_NO: &str =
+    "The page was loaded again, because an agent's script still ran in it after your no. Go on from here.";
 /// How long a page counts as looked at while someone types in it. It can change by itself.
 const LOOKED_AT: Duration = Duration::from_secs(1);
 /// A page that didn't change for this long gets one picture in full sharpness.
 const STILL: Duration = Duration::from_millis(140);
+/// Chrome sends the first picture of a page long before this.
+const DRAWS_WITHIN: Duration = Duration::from_millis(250);
 /// A page asks for a file right after a click, if at all. In a window of its own, the usual dialog opens at other times.
 const ASKS_FOR_FILE: Duration = Duration::from_secs(3);
 /// How long a click waits until Chrome would tell of that. The click takes a faster way to a busy page.
@@ -280,6 +314,9 @@ const HEARS_WITHIN: Duration = Duration::from_secs(2);
 // Which of the calls an answer belongs to. The answers to all others are finished notes, or nothing.
 const WORLD: u32 = 1;
 const HEARS_OF_FILES: u32 = 2;
+
+/// How many questions wait for a page that can't answer yet.
+const MOST_EARLY: usize = 16;
 
 fn call(id: u32, method: &str, params: Value) -> Message {
     Message(json!({ "id": id, "method": method, "params": params }))
@@ -299,6 +336,9 @@ struct Pictures {
     waiting: Option<(String, Value)>,
     last: u64,
     still_at: Option<Instant>,
+    /// When a page without a picture is asked for one again. Chrome forgets the first time if it is just then on its way from
+    /// one page to the next, and the page would stay empty for good.
+    blank_until: Option<Instant>,
     /// A sharp picture was asked for, and the page has not changed since.
     sharp: bool,
 }
@@ -338,9 +378,20 @@ impl Pictures {
     }
 }
 
-/// Whether the person has to say if the page is loaded again before they type a password.
-fn asks_to_load(asks: bool) -> LiveEvent {
-    LiveEvent::Note(json!({ "type": "load_again", "asks": asks }))
+/// Whether the person has to say if the page is loaded again before they type a password, or before anything they do in it
+/// is sent.
+fn asks_to_load(asks: bool, is_closed: bool) -> LiveEvent {
+    LiveEvent::Note(json!({ "type": "load_again", "asks": asks, "closed": is_closed }))
+}
+
+/// Who has the page. `yours` says whether this view may use it and give it back while a person has it.
+fn control_note(held: &Held, view: u64) -> Value {
+    let mut note = json!(held.control);
+    note["type"] = json!("control");
+    if held.control == Control::Person {
+        note["yours"] = json!(!held.elsewhere(view));
+    }
+    note
 }
 
 fn picture(data: &str) -> Result<LiveEvent> {
@@ -357,7 +408,7 @@ impl BrowserController {
     ) -> Result<()> {
         let mut input = Inputs { arrives: input, kept: VecDeque::new() };
         let desk = self.desk(session_id)?;
-        let _viewer = desk.viewer();
+        let viewer = desk.viewer();
         let mut page = desk.page.subscribe();
         let mut view = 0;
         loop {
@@ -365,7 +416,7 @@ impl BrowserController {
             tokio::select! {
                 // A link opened another page, or this one closed and an older one is shown.
                 Ok(()) = page.changed() => {}
-                ended = watch_one(self, &desk, &shown, &mut view, &mut input, &output) => return ended,
+                ended = watch_one(self, &desk, &viewer, &shown, &mut view, &mut input, &output) => return ended,
             }
         }
     }
@@ -396,6 +447,7 @@ impl Inputs {
 async fn watch_one(
     browser: &BrowserController,
     desk: &Arc<Desk>,
+    viewer: &Viewer,
     page: &OpenPage,
     view: &mut u32,
     input: &mut Inputs,
@@ -403,6 +455,7 @@ async fn watch_one(
 ) -> Result<()> {
     let mut watching = page.cdp.watching();
     let mut control = desk.control();
+    let mut wanted = viewer.wanted();
     let mut downloads = page.cdp.downloads.all.subscribe();
     downloads.mark_changed();
     let mut problems = page.cdp.problems.subscribe();
@@ -427,9 +480,12 @@ async fn watch_one(
     let mut pictures = Pictures { view: *view, ..Pictures::default() };
     if *view > 0 {
         to_page.send(screencast(*view)).context(STOPPED)?;
+        pictures.blank_until = Some(Instant::now() + DRAWS_WITHIN);
     }
     let (arrived, mut sharp) = mpsc::unbounded_channel();
     let mut context = None;
+    // What was asked before the page can answer. Nobody clicks a second time to find out.
+    let mut early: Vec<String> = Vec::new();
     let mut asked_for_file = None;
     let mut may_ask_until: Option<Instant> = None;
     let mut waits_until: Option<Instant> = None;
@@ -439,19 +495,35 @@ async fn watch_one(
     let mut is_ready = true;
     // It should be loaded again, which would lose what is filled in. The page before this one can have asked too.
     let mut asks = false;
-    output.send(asks_to_load(false)).await?;
+    output.send(asks_to_load(false, false)).await?;
     loop {
         tokio::select! {
             action = input.next(), if waits_until.is_none() => {
                 let Some(action) = action else { return Ok(()) };
-                match action.effect() {
-                    Effect::Acts if !desk.person_acts() => continue,
-                    Effect::Hovers if matches!(desk.who(), Control::Agent(_)) => continue,
-                    _ => {}
-                }
+                viewer.is_heard();
                 let takes_over = matches!(action, LiveInput::TakeOver);
+                let goes_on = match &action {
+                    LiveInput::TakeOver => viewer.take_over(),
+                    LiveInput::GiveBack => viewer.give_back(),
+                    LiveInput::Answer { .. } => viewer.answers(),
+                    // It scrolls the page.
+                    LiveInput::Find { .. } => !viewer.is_elsewhere(),
+                    action => match action.effect() {
+                        Effect::Acts => viewer.acts(),
+                        Effect::Hovers => !viewer.is_elsewhere() && !matches!(desk.who(), Control::Agent(_)),
+                        Effect::None => true,
+                    },
+                };
+                if !goes_on {
+                    if action.expects_answer() && viewer.is_elsewhere() {
+                        output.send(LiveEvent::Note(json!({ "type": "failed", "message": ELSEWHERE }))).await?;
+                    }
+                    continue;
+                }
+                if takes_over || action.effect() == Effect::Acts {
+                    page.cdp.gate.until_off().await;
+                }
                 if takes_over {
-                    desk.take_over();
                     looked_at = None;
                 }
                 is_ready |= action.is_press();
@@ -461,16 +533,18 @@ async fn watch_one(
                 let agrees = matches!(action, LiveInput::LoadAgain);
                 let is_due = looked_at.is_none_or(|at| at.elapsed() > LOOKED_AT);
                 if agrees || (takes_over || action.is_press() || action.types()) && is_due {
+                    let is_closed = page.cdp.gate.is_closed();
                     let prepares = browser.prepare_for_owner(&desk.asker.session_id, &page.cdp, agrees);
                     let prepared = tokio::time::timeout(READY_WITHIN, prepares).await.context("The page does not answer. Try again").flatten();
                     let (asks_now, problem) = match prepared {
                         Ok(Ready::Yes) => (false, None),
                         Ok(Ready::Asks) => (true, None),
-                        Ok(Ready::LoadedAgain) => (false, Some(LOADED_AGAIN.into())),
+                        Ok(Ready::LoadedAgain) => (false, Some(if is_closed { LOADED_AFTER_NO } else { LOADED_AGAIN }.into())),
                         Err(e) => (asks, Some(e.to_string())),
                     };
-                    if std::mem::replace(&mut asks, asks_now) != asks_now {
-                        output.send(asks_to_load(asks_now)).await?;
+                    // Nothing happens at their clicks then, so they hear it at each.
+                    if std::mem::replace(&mut asks, asks_now) != asks_now || (asks_now && is_closed) {
+                        output.send(asks_to_load(asks_now, is_closed)).await?;
                     }
                     looked_at = Some(Instant::now());
                     if let Some(problem) = problem {
@@ -479,9 +553,13 @@ async fn watch_one(
                         output.send(LiveEvent::Note(json!({ "type": "failed", "message": problem }))).await?;
                         continue;
                     }
+                    // Someone else can have taken over while the page got ready.
+                    if action.effect() == Effect::Acts && !viewer.acts() {
+                        continue;
+                    }
                 }
                 if asks && action.types() && !types_openly(&page.cdp).await {
-                    output.send(asks_to_load(true)).await?;
+                    output.send(asks_to_load(true, page.cdp.gate.is_closed())).await?;
                     continue;
                 }
                 if action.presses() {
@@ -495,8 +573,10 @@ async fn watch_one(
                     desk.asker.owner_clicks();
                 }
                 if let Some(question) = action.question() {
-                    if let Some(context) = &context {
-                        to_page.send(message(None, "Runtime.evaluate", json!({ "expression": question, "contextId": context, "returnByValue": true }))).context(STOPPED)?;
+                    match context {
+                        Some(context) => to_page.send(ask(context, &question)).context(STOPPED)?,
+                        None if !matches!(action, LiveInput::Hover { .. }) && early.len() < MOST_EARLY => early.push(question),
+                        None => {}
                     }
                     continue;
                 }
@@ -507,9 +587,8 @@ async fn watch_one(
                     // Chrome lets only a connection that saw the question open answer it, and this one may be newer.
                     LiveInput::Answer { accept, text } => watching.answer(accept, &text.unwrap_or_default()),
                     LiveInput::GiveBack => {
-                        desk.give_back();
                         if std::mem::take(&mut asks) {
-                            output.send(asks_to_load(false)).await?;
+                            output.send(asks_to_load(false, false)).await?;
                         }
                     }
                     LiveInput::Files { paths } => {
@@ -530,6 +609,7 @@ async fn watch_one(
                         if std::mem::replace(view, width) != width {
                             pictures.view = width;
                             to_page.send(screencast(width)).context(STOPPED)?;
+                            pictures.blank_until = Some(Instant::now() + DRAWS_WITHIN);
                         }
                     }
                     LiveInput::Drawn => {
@@ -552,10 +632,11 @@ async fn watch_one(
                 output.send(LiveEvent::Note(question.unwrap_or_else(|| json!({ "type": "answered" })))).await?;
             }
             Ok(()) = control.changed() => {
-                let mut note = json!(*control.borrow_and_update());
-                note["type"] = json!("control");
+                let note = control_note(&control.borrow_and_update(), viewer.id);
                 output.send(LiveEvent::Note(note)).await?;
             }
+            // Another view wants the page. Its owner's screen says "drawn" to a picture, if it's still there.
+            Ok(()) = wanted.changed() => pictures.still_at = Some(Instant::now()),
             Ok(()) = downloads.changed() => {
                 let note = json!({ "type": "downloads", "files": *downloads.borrow_and_update() });
                 output.send(LiveEvent::Note(note)).await?;
@@ -585,6 +666,10 @@ async fn watch_one(
                     });
                 }
             }
+            () = tokio::time::sleep_until(pictures.blank_until.unwrap_or_else(Instant::now)), if pictures.blank_until.is_some() => {
+                pictures.blank_until = None;
+                to_page.send(screencast(*view)).context(STOPPED)?;
+            }
             Some(data) = sharp.recv() => {
                 if pictures.sharp {
                     output.send(picture(&data)?).await?;
@@ -606,10 +691,11 @@ async fn watch_one(
                 }
                 if asks && event["method"] == "Page.frameNavigated" && params["frame"]["id"] == main_frame {
                     asks = false;
-                    output.send(asks_to_load(false)).await?;
+                    output.send(asks_to_load(false, false)).await?;
                 }
                 let note = match event["method"].as_str() {
                     Some("Page.screencastFrame") => {
+                        pictures.blank_until = None;
                         let about = |name: &str| params["metadata"][name].as_f64().unwrap_or(0.0);
                         let size = (about("deviceWidth"), about("deviceHeight"));
                         // Chrome gives the page another size while it draws a part of it. Nobody should see that.
@@ -639,10 +725,14 @@ async fn watch_one(
                     }
                     Some("Page.frameNavigated") if params["frame"]["id"] == main_frame => {
                         context = None;
+                        early.clear(); // It was about the page before.
                         to_page.send(world()).context(STOPPED)?;
-                        json!({ "type": "address", "url": params["frame"]["url"] })
+                        if *view > 0 {
+                            pictures.blank_until = Some(Instant::now() + DRAWS_WITHIN);
+                        }
+                        went_to(&params["frame"]["url"])
                     }
-                    Some("Page.navigatedWithinDocument") if on_main_frame => json!({ "type": "address", "url": params["url"] }),
+                    Some("Page.navigatedWithinDocument") if on_main_frame => went_to(&params["url"]),
                     Some("Page.frameStartedLoading") if on_main_frame => json!({ "type": "loading", "loading": true }),
                     Some("Page.frameStoppedLoading") if on_main_frame => json!({ "type": "loading", "loading": false }),
                     // An agent's own upload also shows up here.
@@ -658,6 +748,9 @@ async fn watch_one(
                         context = event["result"]["executionContextId"].as_i64();
                         if let Some(context) = context {
                             to_page.send(message(None, "Runtime.evaluate", json!({ "expression": PAGE_JS, "contextId": context }))).context(STOPPED)?;
+                            for question in early.drain(..) {
+                                to_page.send(ask(context, &question)).context(STOPPED)?;
+                            }
                         }
                         continue;
                     }
@@ -668,6 +761,17 @@ async fn watch_one(
             }
         }
     }
+}
+
+/// Asks what `PAGE_JS` knows about the page.
+fn ask(context: i64, question: &str) -> Message {
+    let params = json!({ "expression": question, "contextId": context, "returnByValue": true, "awaitPromise": true });
+    message(None, "Runtime.evaluate", params)
+}
+
+/// Where the page is now.
+fn went_to(url: &Value) -> Value {
+    json!({ "type": "address", "url": without_password(url.as_str().unwrap_or_default()) })
 }
 
 #[cfg(test)]

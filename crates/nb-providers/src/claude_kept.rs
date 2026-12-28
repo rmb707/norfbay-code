@@ -7,6 +7,7 @@ use crate::outside_commands::StepsAtWork;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -50,7 +51,12 @@ pub enum BackgroundNews {
 }
 
 /// The thread, and what is new there.
-static NEWS: LazyLock<broadcast::Sender<(String, BackgroundNews)>> = LazyLock::new(|| broadcast::channel(256).0);
+static NEWS: LazyLock<broadcast::Sender<(String, BackgroundNews)>> = LazyLock::new(|| broadcast::channel(2048).0);
+
+/// Maximum idle kept Claude CLI processes kept warm simultaneously.
+const MAX_KEPT: usize = 8;
+
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub fn background_news() -> broadcast::Receiver<(String, BackgroundNews)> {
     NEWS.subscribe()
@@ -102,9 +108,13 @@ pub(crate) fn heed_ended(event: &Value, coming: &mut StepsAtWork) {
 const IN_BACKGROUND: &str = "background ";
 
 struct Waiting {
+    generation: u64,
+    kept_at: Instant,
     /// What it was started with. A reply that needs something else gets a new process.
     setup: String,
     tasks: Vec<BackgroundTask>,
+    /// One of its tasks has ended, so it goes on by itself in a moment, or has begun to.
+    goes_on: bool,
     wanted: oneshot::Sender<()>,
     claude: JoinHandle<Option<Kept>>,
 }
@@ -119,6 +129,19 @@ enum Entry {
     },
 }
 
+impl Entry {
+    fn is(&self, generation: u64) -> bool {
+        matches!(self, Self::Idle(waiting) if waiting.generation == generation)
+    }
+
+    fn has_nothing_to_do(&self) -> Option<&Waiting> {
+        match self {
+            Self::Idle(waiting) if waiting.tasks.is_empty() && !waiting.goes_on => Some(waiting),
+            _ => None,
+        }
+    }
+}
+
 /// The waiting processes by the thread they serve in NB Code.
 static WAITING: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Mutex::default);
 
@@ -127,15 +150,64 @@ fn waiting() -> MutexGuard<'static, HashMap<String, Entry>> {
 }
 
 pub(crate) fn keep(kept: Kept, chat: String, setup: String) {
-    let mut waiting = waiting();
-    let (wanted, wait) = oneshot::channel();
-    let tasks = kept.tasks.clone();
-    let claude = tokio::spawn(idle(kept, chat.clone(), wait));
-    waiting.insert(chat, Entry::Idle(Waiting { setup, tasks, wanted, claude }));
+    let mut evicted = Vec::new();
+    {
+        let mut waiting = waiting();
+        let generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+        let (wanted, wait) = oneshot::channel();
+        let tasks = kept.tasks.clone();
+        let goes_on = kept.began.is_some() || !kept.ended.is_empty();
+        let claude = tokio::spawn(idle(kept, chat.clone(), generation, wait));
+        let entry = Waiting { generation, kept_at: Instant::now(), setup, tasks, goes_on, wanted, claude };
+        if let Some(Entry::Idle(old)) = waiting.insert(chat, Entry::Idle(entry)) {
+            evicted.push(old);
+        }
+        // Evict oldest task-free idle processes first if we exceed MAX_KEPT so RAM stays bounded.
+        while waiting.len() > MAX_KEPT {
+            let victim = waiting
+                .iter()
+                .filter_map(|(k, e)| Some((k, e.has_nothing_to_do()?)))
+                .min_by_key(|(_, w)| w.kept_at)
+                .map(|(k, _)| k.clone());
+            let Some(k) = victim else { break };
+            if let Some(Entry::Idle(old)) = waiting.remove(&k) {
+                evicted.push(old);
+            }
+        }
+    }
+    for old in evicted {
+        drop(old.wanted);
+    }
+}
+
+/// Evicts idle kept Claude processes with no running background tasks under memory pressure.
+pub(crate) async fn evict_idle(aggressive: bool) -> usize {
+    let min_age = if aggressive { Duration::from_secs(5) } else { Duration::from_secs(60) };
+    let now = Instant::now();
+    let victims: Vec<(String, Waiting)> = {
+        let mut waiting = waiting();
+        let keys: Vec<String> = waiting
+            .iter()
+            .filter(|(_, e)| e.has_nothing_to_do().is_some_and(|w| now.saturating_duration_since(w.kept_at) >= min_age))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let idle = |entry| match entry {
+            Entry::Idle(waiting) => Some(waiting),
+            Entry::Compacting { .. } => None,
+        };
+        keys.into_iter().filter_map(|k| waiting.remove(&k).and_then(idle).map(|w| (k, w))).collect()
+    };
+    let count = victims.len();
+    for (chat, Waiting { wanted, claude, .. }) in victims {
+        drop(wanted);
+        let _ = claude.await;
+        let _ = NEWS.send((chat, BackgroundNews::Changed));
+    }
+    count
 }
 
 /// Returns the process once a reply wants it.
-async fn idle(mut kept: Kept, chat: String, mut wanted: oneshot::Receiver<()>) -> Option<Kept> {
+async fn idle(mut kept: Kept, chat: String, generation: u64, mut wanted: oneshot::Receiver<()>) -> Option<Kept> {
     let news = |news| NEWS.send((chat.clone(), news)).ok();
     let mut ended = std::mem::take(&mut kept.ended);
     let mut until = if kept.began.is_some() {
@@ -160,13 +232,17 @@ async fn idle(mut kept: Kept, chat: String, mut wanted: oneshot::Receiver<()>) -
                     let over = kept.tasks.iter().filter(|task| !left.iter().any(|other| other.id == task.id));
                     ended.extend(over.map(|task| task.what.clone()));
                     kept.tasks = left;
-                    if let Some(Entry::Idle(waiting)) = waiting().get_mut(&chat) {
+                    if let Some(Entry::Idle(waiting)) = waiting().get_mut(&chat).filter(|entry| entry.is(generation)) {
                         waiting.tasks.clone_from(&kept.tasks);
+                        waiting.goes_on = !ended.is_empty();
                     }
                     news(BackgroundNews::Changed);
                 } else if goes_on(&event) {
                     kept.began = Some(event);
                     until = Instant::now() + REPLY_WITHIN;
+                    if let Some(Entry::Idle(waiting)) = waiting().get_mut(&chat).filter(|entry| entry.is(generation)) {
+                        waiting.goes_on = true;
+                    }
                     news(BackgroundNews::GoesOn { ended: std::mem::take(&mut ended) });
                 }
                 if kept.tasks.is_empty() && kept.began.is_none() {
@@ -176,17 +252,17 @@ async fn idle(mut kept: Kept, chat: String, mut wanted: oneshot::Receiver<()>) -
             () = sleep_until(until) => break,
         }
     }
-    // Without its idle entry a reply or compaction asked for the process just now.
-    let removed = {
+    // Remove only if our generation is still the live entry; otherwise a reply took or replaced it.
+    let removed_self = {
         let mut map = waiting();
-        if matches!(map.get(&chat), Some(Entry::Idle(_))) {
+        if map.get(&chat).is_some_and(|entry| entry.is(generation)) {
             map.remove(&chat);
             true
         } else {
             false
         }
     };
-    if !removed {
+    if !removed_self {
         return wanted.await.ok().map(|()| kept);
     }
     news(BackgroundNews::Changed);
@@ -462,6 +538,41 @@ pub(crate) fn is_waiting(chat: &str) -> bool {
 mod tests {
     use super::*;
     use tokio::process::Command;
+
+    #[tokio::test]
+    async fn one_whose_work_has_ended_makes_no_room_before_it_goes_on() {
+        let chat = nb_core::new_id("kept-goes-on");
+        let mut cmd = Command::new("/bin/sh");
+        let ends = r#"until [ -e "$0/over" ]; do sleep 0.02; done
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+until [ -e "$0/goes-on" ]; do sleep 0.02; done
+echo '{"type":"system","subtype":"session_state_changed","state":"running"}'; read -r _"#;
+        let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(&chat));
+        std::fs::create_dir_all(&*folder).unwrap();
+        cmd.args(["-c", ends]).arg(&*folder);
+        let cli = CliProcess::start(&mut cmd).unwrap();
+        let build = json!({ "tasks": [{ "task_id": "build", "description": "make" }] });
+        let kept = Kept { cli, tasks: BackgroundTask::listed(&build), began: None, ended: Vec::new(), coming: StepsAtWork::new() };
+        let mut news = background_news();
+        keep(kept, chat.clone(), "s1".into());
+        let may_end = || waiting().get(&chat).expect("it waits").has_nothing_to_do().is_some();
+        let mut heard = async || {
+            loop {
+                let (from, news) = tokio::time::timeout(Duration::from_secs(5), news.recv()).await.unwrap().unwrap();
+                if from == chat {
+                    return news;
+                }
+            }
+        };
+        assert!(!may_end());
+        std::fs::write(folder.join("over"), "").unwrap();
+        assert_eq!(heard().await, BackgroundNews::Changed);
+        assert!(left_running(&chat).is_empty() && !may_end(), "it says what came of it in a moment");
+        std::fs::write(folder.join("goes-on"), "").unwrap();
+        assert_eq!(heard().await, BackgroundNews::GoesOn { ended: vec!["make".into()] });
+        assert!(!may_end(), "its reply is about to open");
+        end(&chat).await;
+    }
 
     #[tokio::test]
     async fn take_waits_while_kept_claude_is_compacting() {

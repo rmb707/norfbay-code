@@ -81,12 +81,29 @@ export function classifyTool(tool: WorkToolStep): StepKind {
   return "other";
 }
 
+const PARSED_ARGS_CACHE = new Map<string, Record<string, unknown> | null>();
+const MAX_PARSED_ARGS_CACHE = 512;
+
+function parseArgsCached(raw: string): Record<string, unknown> | null | undefined {
+  if (!raw) return null;
+  if (PARSED_ARGS_CACHE.has(raw)) return PARSED_ARGS_CACHE.get(raw);
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (PARSED_ARGS_CACHE.size >= MAX_PARSED_ARGS_CACHE) {
+      const oldest = PARSED_ARGS_CACHE.keys().next().value;
+      if (oldest !== undefined) PARSED_ARGS_CACHE.delete(oldest);
+    }
+    PARSED_ARGS_CACHE.set(raw, parsed);
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
 /** One text value from a tool's arguments. Old versions cut them off, so they may not be valid JSON. */
 export function argument(tool: WorkToolStep, names: string[]): string {
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    parsed = JSON.parse(tool.arguments || "{}") as Record<string, unknown> | null;
-  } catch {
+  const parsed = parseArgsCached(tool.arguments || "");
+  if (parsed === undefined) {
     const field = new RegExp(`"(?:${names.join("|")})"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(tool.arguments);
     if (!field) return "";
     try {

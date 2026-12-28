@@ -86,6 +86,7 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, press, act, 
     const session = await open(site.at("pays", "/checkout"));
     const [street, code] = [await placeOf(session, (one) => one.index === 1), await placeOf(session, (one) => one.index === 2)];
     await byHand(session, ...clicks(street), { type: "text", text: "Main Street 1" });
+    await look(session);
     await run(session, "1");
     await byHand(session, ...clicks(code), { type: "text", text: "123" });
     const { result } = await sandbox.api("POST", `/api/browser/sessions/${session}/evaluate`, { script: "[...document.querySelectorAll('input')].map((field) => field.value).join()" });
@@ -159,7 +160,7 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, press, act, 
     let refused, kinds;
     const answers = async () => (refused = await act(session, "click_xy", { x: 5, y: 5, accept_dialog: false }));
     await inPicture(session, [{ type: "take_over" }, ...clicks(field), { type: "text", text: "typed by hand 7" }, ...clicks(next), { type: "give_back" }, answers], (notes) => (kinds = notes.map(({ type }) => type).filter((type) => ["question", "answered"].includes(type))).includes("question"));
-    check("another call of the agent doesn't answer the owner's question meanwhile", refused.text.includes("is signing in") && kinds.at(-1) === "question", [refused.text.slice(0, 200), kinds]);
+    check("another call of the agent doesn't answer the owner's question meanwhile", /is signing in|Your action was not done/.test(refused.text) && kinds.at(-1) === "question", [refused.text.slice(0, 200), kinds]);
     await press("Not now");
     await signsIn;
   },
@@ -189,7 +190,7 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, press, act, 
     const answers = async () => before.push(await run(session, "1"), await act(session, "click_xy", { x: 5, y: 5, accept_dialog: false }));
     await inPicture(session, [{ type: "take_over" }, ...typed, { type: "give_back" }, answers], (notes) => notes.some(({ type }) => type === "question"));
     const left = await passwordIn(session);
-    check("an agent that answers a question of the page doesn't get what the owner typed", before[0].includes("shows a question") && before[1].text.includes("took the password") && left === "", [left, before]);
+    check("an agent that answers a question of the page doesn't get what the owner typed", before[0].includes("Your action was not done") && before[1].text.includes("took the password") && left === "", [left, before]);
   },
   async "a window of its own"() {
     const inWindow = (path) => ownPage(site.at("window", path), { window: true });

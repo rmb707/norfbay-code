@@ -137,25 +137,6 @@ fn part_count(value: &[u8]) -> Option<usize> {
     std::str::from_utf8(value).ok()?.strip_prefix(PARTS)?.parse().ok()
 }
 
-/// The service and account of every item that `secret-tool search` lists. Which of the two outputs they are in
-/// differs between versions, and so does their order.
-#[cfg(any(target_os = "linux", test))]
-fn parse_secret_tool_search(output: &str, start: &str) -> Vec<(String, String)> {
-    let (mut found, mut service, mut account) = (Vec::new(), None, None);
-    for line in output.lines() {
-        if let Some(value) = line.strip_prefix("attribute.service = ") {
-            service = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("attribute.account = ") {
-            account = Some(value.to_string());
-        }
-        if service.is_some() && account.is_some() {
-            found.extend(service.take().zip(account.take()));
-        }
-    }
-    found.retain(|(service, _)| service.starts_with(start));
-    found
-}
-
 /// The name of a secret in the Windows Credential Manager, which has one value for each. So the account is in it, and no
 /// two pairs of service and account share a name.
 #[cfg(any(target_os = "windows", test))]
@@ -520,129 +501,142 @@ mod windows_cred {
 
 #[cfg(target_os = "linux")]
 mod linux_secret_service {
-    use super::{parse_secret_tool_search, private_file};
-    use anyhow::{Context, Result, bail};
-    use std::io::Write;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
+    use super::private_file;
+    use anyhow::{Context, Result, anyhow};
+    use secret_service::{EncryptionType, Error, SecretService};
+    use std::cell::LazyCell;
+    use std::collections::HashMap;
     use std::sync::OnceLock;
+    use std::time::Duration;
 
-    fn has_dbus_session() -> bool {
-        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
-            return true;
-        }
-        // SAFETY: always succeeds and touches no memory.
-        let uid = unsafe { libc::getuid() };
-        Path::new(&format!("/run/user/{uid}/bus")).exists()
+    /// A keyring can open a dialog first, which asks for its password.
+    const WITH_DIALOG: Duration = Duration::from_secs(60);
+    const WITHOUT_DIALOG: Duration = Duration::from_secs(5);
+
+    /// Gives up after `wait`, because without a desktop nobody answers a dialog.
+    fn ask<T: Send>(what: &str, wait: Duration, question: impl AsyncFnOnce(&SecretService) -> Result<T> + Send) -> Result<T> {
+        // The caller's thread can already be running async code, and then it can't wait for more of it.
+        let answer = std::thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+                    let answer = async { question(&SecretService::connect(EncryptionType::Dh).await?).await };
+                    tokio::time::timeout(wait, answer).await.context("the keyring did not answer")?
+                })
+            });
+            asked.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        answer.map_err(|why: anyhow::Error| anyhow!("Linux Secret Service could not {what}: {why}"))
     }
 
-    /// `secret-tool` waits for as long as a dialog of the keyring is open, and without a desktop nobody answers it.
-    fn secret_tool(seconds: &str) -> Command {
-        let mut command = Command::new("timeout");
-        command.args([seconds, "secret-tool"]).stdin(Stdio::null());
-        command
+    /// What `secret-tool` calls them too, so it finds the same secrets.
+    fn attributes<'a>(service: &'a str, account: Option<&'a str>) -> HashMap<&'a str, &'a str> {
+        let mut all = HashMap::from([("application", "nb-code"), ("service", service)]);
+        all.extend(account.map(|account| ("account", account)));
+        all
     }
 
-    fn store(seconds: &str, service: &str, account: &str, secret: &str) -> Result<()> {
-        let label = format!("NB Code: {service}");
-        let mut child = secret_tool(seconds)
-            .args(["store", "--label", &label, "application", "nb-code", "service", service, "account", account])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("could not run secret-tool")?;
-        // Never pass secret values in command-line arguments.
-        child.stdin.take().expect("stdin is piped").write_all(secret.as_bytes())?;
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            let why = if out.status.code() == Some(124) { "the keyring did not answer" } else { said.trim() };
-            bail!("Linux Secret Service could not save “{service}”: {why}");
-        }
-        Ok(())
-    }
-
-    /// Whether a keyring takes what is saved. Servers often have the tool and nothing behind it, or a keyring that
-    /// nobody can unlock. With a screen there is someone who can, and what they saved before is in there.
+    /// Whether a keyring takes what is saved. Servers often have one that nobody can unlock. With a screen there is
+    /// someone who can, and what they saved before is in there.
     pub fn available() -> bool {
         static ANSWERS: OnceLock<bool> = OnceLock::new();
         *ANSWERS.get_or_init(|| {
-            if !has_dbus_session() || crate::find_cli("secret-tool").is_none() || find("nb-code-probe", None).is_err() {
-                return false;
-            }
-            if ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty())) {
-                return true;
-            }
-            let works = store("5", "nb-code-probe", "nb-code", "probe").is_ok();
+            const PROBE: &str = "nb-code-probe";
+            let has_screen =
+                ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+            let wait = if has_screen { WITH_DIALOG } else { WITHOUT_DIALOG };
+            let works = find(wait, PROBE, None).is_ok() && (has_screen || store(wait, PROBE, "nb-code", "probe").is_ok());
             if works {
-                let _ = secret_tool("5").args(["clear", "application", "nb-code", "service", "nb-code-probe"]).output();
+                if !has_screen {
+                    let _ = remove(wait, PROBE, None);
+                }
+                move_in();
             }
             works
         })
     }
 
-    /// What was saved before this computer had a keyring is in the private file.
-    pub fn read(service: &str, account: Option<&str>) -> Result<Option<String>> {
-        Ok(find(service, account)?.or(private_file::read(service, account)?))
+    /// What was saved while there was no keyring is in the private file. It stays there while the keyring is locked:
+    /// nobody expects a dialog about keys that they are not using.
+    fn move_in() {
+        let is_open = LazyCell::new(|| {
+            ask("say whether it is open", WITHOUT_DIALOG, async |keyring| Ok(!keyring.get_default_collection().await?.is_locked().await?))
+                .unwrap_or(false)
+        });
+        let _ = private_file::hand_over(|service, account, secret| {
+            *is_open
+                && store(WITHOUT_DIALOG, service, account, secret).is_ok()
+                && find(WITHOUT_DIALOG, service, Some(account)).is_ok_and(|found| found.as_deref() == Some(secret))
+        });
     }
 
-    fn find(service: &str, account: Option<&str>) -> Result<Option<String>> {
-        let mut cmd = secret_tool("60");
-        cmd.args(["lookup", "application", "nb-code", "service", service]);
-        if let Some(account) = account {
-            cmd.args(["account", account]);
+    fn find(wait: Duration, service: &str, account: Option<&str>) -> Result<Option<String>> {
+        ask(&format!("read “{service}”"), wait, async |keyring| {
+            let found = keyring.search_items(attributes(service, account)).await?;
+            let Some(item) = found.unlocked.first().or(found.locked.first()) else { return Ok(None) };
+            item.unlock().await?;
+            Ok(Some(String::from_utf8(item.get_secret().await?).ok().context("it is not text")?))
+        })
+    }
+
+    fn store(wait: Duration, service: &str, account: &str, secret: &str) -> Result<()> {
+        ask(&format!("save “{service}”"), wait, async |keyring| {
+            let collection = match keyring.get_default_collection().await {
+                Err(Error::NoResult) => keyring.create_collection("Default keyring", "default").await?,
+                found => found?,
+            };
+            collection.unlock().await?;
+            let label = format!("NB Code: {service}");
+            collection.create_item(&label, attributes(service, Some(account)), secret.as_bytes(), true, "text/plain").await?;
+            Ok(())
+        })
+    }
+
+    fn remove(wait: Duration, service: &str, account: Option<&str>) -> Result<bool> {
+        ask(&format!("delete “{service}”"), wait, async |keyring| {
+            let found = keyring.search_items(attributes(service, account)).await?;
+            for item in found.unlocked.iter().chain(&found.locked) {
+                item.unlock().await?;
+                item.delete().await?;
+            }
+            Ok(!found.unlocked.is_empty() || !found.locked.is_empty())
+        })
+    }
+
+    /// What the keyring did not take is still in the private file, and newer than what it has.
+    pub fn read(service: &str, account: Option<&str>) -> Result<Option<String>> {
+        match private_file::read(service, account)? {
+            None => find(WITH_DIALOG, service, account),
+            secret => Ok(secret),
         }
-        let out = cmd.output().context("could not run secret-tool")?;
-        if out.status.success() {
-            let value = String::from_utf8(out.stdout).with_context(|| format!("“{service}” is not text"))?;
-            return Ok(Some(value));
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if out.status.code() == Some(1) && stderr.trim().is_empty() {
-            return Ok(None);
-        }
-        bail!("Linux Secret Service could not read “{service}”: {}", stderr.trim())
     }
 
     pub fn write(service: &str, account: &str, secret: &str) -> Result<()> {
-        store("60", service, account, secret)?;
+        store(WITH_DIALOG, service, account, secret)?;
         private_file::delete(service, Some(account))?;
+        move_in();
         Ok(())
     }
 
     pub fn delete(service: &str, account: Option<&str>) -> Result<bool> {
         let was_in_file = private_file::delete(service, account)?;
-        if find(service, account)?.is_none() {
-            return Ok(was_in_file);
-        }
-        let mut cmd = secret_tool("60");
-        cmd.args(["clear", "application", "nb-code", "service", service]);
-        if let Some(account) = account {
-            cmd.args(["account", account]);
-        }
-        let out = cmd.output().context("could not run secret-tool")?;
-        if !out.status.success() {
-            bail!("Linux Secret Service could not delete “{service}”: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(true)
+        Ok(remove(WITH_DIALOG, service, account)? || was_in_file)
     }
 
     pub fn account(service: &str) -> Result<Option<String>> {
-        Ok(names(service)?.into_iter().find(|(svc, _)| svc == service).map(|(_, acc)| acc))
+        Ok(names(service)?.into_iter().find(|(name, _)| name == service).map(|(_, account)| account))
     }
 
     pub fn names(start: &str) -> Result<Vec<(String, String)>> {
-        let out = secret_tool("60").args(["search", "--all", "application", "nb-code"]).output().context("could not run secret-tool")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if out.status.code() == Some(1) && stderr.trim().is_empty() {
-                return private_file::names(start);
+        let mut found = ask("list what is saved", WITH_DIALOG, async |keyring| {
+            let items = keyring.search_items(HashMap::from([("application", "nb-code")])).await?;
+            let mut found = Vec::new();
+            for item in items.unlocked.iter().chain(&items.locked) {
+                let mut attributes = item.get_attributes().await?;
+                found.extend(attributes.remove("service").zip(attributes.remove("account")));
             }
-            bail!("Linux Secret Service could not list “{start}”: {}", stderr.trim());
-        }
-        let listed = [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).join("\n");
-        let mut found = parse_secret_tool_search(&listed, start);
+            Ok(found)
+        })?;
+        found.retain(|(service, _)| service.starts_with(start));
         found.extend(private_file::names(start)?);
         found.sort();
         found.dedup();
@@ -655,9 +649,6 @@ mod private_file {
     use anyhow::{Context, Result};
     use serde::{Deserialize, Serialize};
     use std::path::PathBuf;
-    use std::sync::Mutex;
-
-    static LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Serialize, Deserialize)]
     struct Saved {
@@ -686,11 +677,23 @@ mod private_file {
     }
 
     fn change<T>(edit: impl FnOnce(&mut Vec<Saved>) -> T) -> Result<T> {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(crate::nb_home_dir())?;
+        // Another NB Code may be saving too. The system gives the lock back when a process ends, however it ends.
+        let lock = std::fs::File::create(path().with_extension("lock"))?;
+        lock.lock().context("could not wait for another NB Code that is saving a key")?;
         let mut all = load()?;
         let result = edit(&mut all);
         write_without_copy(&path(), &all)?;
         Ok(result)
+    }
+
+    /// Offers everything in here to `takes`, and keeps only what it did not take.
+    #[cfg(target_os = "linux")]
+    pub fn hand_over(mut takes: impl FnMut(&str, &str, &str) -> bool) -> Result<()> {
+        if load()?.is_empty() {
+            return Ok(());
+        }
+        change(|all| all.retain(|saved| !takes(&saved.service, &saved.account, &saved.secret)))
     }
 
     pub fn read(service: &str, account: Option<&str>) -> Result<Option<String>> {
@@ -820,20 +823,7 @@ else:
     }
 
     #[test]
-    fn parses_linux_secret_tool_search_and_windows_targets() {
-        let sample = "\
-[/org/freedesktop/secrets/collection/login/1]
-label = NB Code: dev.nbcode.openai
-attribute.application = nb-code
-attribute.service = dev.nbcode.openai
-attribute.account = default
-[/org/freedesktop/secrets/collection/login/2]
-label = NB Code: other.key
-attribute.application = nb-code
-attribute.service = other.key
-attribute.account = me
-";
-        assert_eq!(super::parse_secret_tool_search(sample, "dev.nbcode."), vec![("dev.nbcode.openai".into(), "default".into())]);
+    fn windows_names_and_parts_are_told_apart() {
         assert_eq!(super::windows_target_name("dev.nbcode.openai", "me"), "nb-code:dev.nbcode.openai:me");
         assert_ne!(super::windows_target_name("a:b", "c"), super::windows_target_name("a", "b:c"));
         assert_eq!(super::part_count(b"nb-code-parts:3"), Some(3));
@@ -874,5 +864,80 @@ attribute.account = me
         assert!(super::names(&svc).unwrap().contains(&(svc.clone(), "alice".into())));
         assert!(super::delete(&svc, Some("alice")).unwrap());
         assert!(!super::delete(&svc, Some("alice")).unwrap());
+    }
+
+    #[test]
+    fn processes_that_save_at_once_lose_nothing() {
+        const WRITER: &str = "NB_TEST_KEY_WRITER";
+        let start = "dev.nbcode.test.at-once.";
+        if let Ok(writer) = std::env::var(WRITER) {
+            return (0..10).for_each(|n| super::write(&format!("{start}{writer}"), &n.to_string(), "a key").unwrap());
+        }
+        let started = ["a", "b", "c", "d"].map(|writer| {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.args(["--exact", "keychain::tests::processes_that_save_at_once_lose_nothing"]).env(WRITER, writer).spawn().unwrap()
+        });
+        for mut writer in started {
+            assert!(writer.wait().unwrap().success());
+        }
+        let saved = super::names(start).unwrap();
+        assert_eq!(saved.len(), 40);
+        for (service, account) in saved {
+            assert!(super::delete(&service, Some(&account)).unwrap());
+        }
+    }
+
+    /// With a real keyring, on a bus of its own. This process has neither, so the test starts itself again with both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_keyring_keeps_secrets_and_takes_over_those_in_the_file() {
+        use super::{linux_secret_service as keyring, private_file};
+        const INSIDE: &str = "NB_TEST_IN_KEYRING";
+        if std::env::var_os(INSIDE).is_none() {
+            if ["dbus-run-session", "gnome-keyring-daemon"].iter().any(|name| crate::find_cli(name).is_none()) {
+                return println!("not checked: this computer has no keyring to try");
+            }
+            let home = std::env::temp_dir().join(crate::new_id("keyring"));
+            std::fs::create_dir(&home).unwrap();
+            let done = std::process::Command::new("dbus-run-session")
+                .args(["sh", "-c", r#"printf secret | gnome-keyring-daemon --unlock --components=secrets && exec "$0" --exact "$1""#])
+                .arg(std::env::current_exe().unwrap())
+                .arg("keychain::tests::a_linux_keyring_keeps_secrets_and_takes_over_those_in_the_file")
+                .envs(["HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "NB_CODE_HOME"].map(|name| (name, &home)))
+                .env(INSIDE, "1")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .status();
+            // The keyring may still be ending in there.
+            let _ = std::fs::remove_dir_all(home);
+            return assert!(done.unwrap().success());
+        }
+        let read = |service, account| keyring::read(service, account).unwrap();
+        let long = "pässwörd 🔑\n".repeat(600);
+        private_file::write("dev.nbcode.one", "me", &long).unwrap();
+        private_file::write("dev.nbcode.two", "me", "from the file").unwrap();
+        assert!(keyring::available());
+        assert_eq!(private_file::names("").unwrap(), [], "nothing stays in the file");
+        assert_eq!(read("dev.nbcode.one", Some("me")).as_deref(), Some(long.as_str()));
+
+        keyring::write("dev.nbcode.two", "me", "replaced").unwrap();
+        keyring::write("dev.nbcode.two", "you", "yours").unwrap();
+        assert_eq!(
+            (read("dev.nbcode.two", Some("me")).as_deref(), read("dev.nbcode.two", Some("you")).as_deref()),
+            (Some("replaced"), Some("yours"))
+        );
+        assert!(read("dev.nbcode.two", None).is_some() && read("dev.nbcode.two", Some("nobody")).is_none());
+        let named = |service: &str, account: &str| (service.to_string(), account.to_string());
+        assert_eq!(keyring::names("dev.nbcode.t").unwrap(), [named("dev.nbcode.two", "me"), named("dev.nbcode.two", "you")]);
+        assert_eq!(keyring::account("dev.nbcode.one").unwrap().as_deref(), Some("me"));
+
+        private_file::write("dev.nbcode.two", "me", "saved over SSH").unwrap();
+        assert_eq!(read("dev.nbcode.two", Some("me")).as_deref(), Some("saved over SSH"), "the file has the newer one");
+        assert!(keyring::delete("dev.nbcode.two", Some("me")).unwrap() && !keyring::delete("dev.nbcode.two", Some("me")).unwrap());
+        assert_eq!(read("dev.nbcode.two", None).as_deref(), Some("yours"), "the other one stays");
+
+        // Most callers run async code.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert!(runtime.block_on(async { keyring::read("dev.nbcode.one", None) }).unwrap().is_some());
     }
 }

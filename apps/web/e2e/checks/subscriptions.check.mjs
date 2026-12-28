@@ -72,6 +72,8 @@ export default async function ({ sandbox, chrome, check }) {
   settings({ usage_command: "~/.local/bin/fake-usage-cli --json", usage_labels: { "compute-hours": "Cloud machines", "extra-hub": "Spare accounts" } });
 
   await api("POST", "/api/settings/providers", { id: "team-hub", display_name: "Team Hub", driver: "claude_cli", enabled: true, default_model: "claude-opus-5-6", allowed_models: ["claude-opus-5-6"] });
+  // A new NB Code only has it where its program is installed.
+  await api("POST", "/api/settings/providers", { id: "antigravity", display_name: "Antigravity", driver: "antigravity_acp", enabled: true, default_model: "gemini-4-neon", allowed_models: [] });
   await api("POST", "/api/settings/providers", { id: "near", display_name: "NEAR", driver: "open_ai_compat", enabled: true, provider_tier: "open_router", base_url: serviceUrl, api_key: "sk-made-up", default_model: "tiny", allowed_models: ["tiny"] });
   await api("POST", "/api/settings/local-nodes", { id: "tower", name: "Test Tower", base_url: serviceUrl, model: "tiny", context_window: 131072, slots: 2, kv_quant: "q8_0", default_effort: "high", enabled: true, priority: 1 });
   await sandbox.restart("SIGTERM");

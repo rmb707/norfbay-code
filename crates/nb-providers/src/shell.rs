@@ -236,7 +236,7 @@ mod tests {
         let file = std::env::temp_dir().join(nb_core::new_id("nb-shell"));
         // With `set -m` it gets a process group of its own, as test runners and dev servers do for what they start.
         // zsh can't do that without a terminal.
-        let command = format!("bash -c 'set -m; sleep 60 & echo pid $! > {}; wait'", file.display());
+        let command = format!("bash -c 'set -m; sleep 60 & echo pid $! > \"{}\"; wait'", file.display());
         let turn = tokio::spawn(async move { sh(&command, 60).await });
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(&file)

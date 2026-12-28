@@ -16,6 +16,9 @@ const FOCUSABLE_SELECTOR = [
 /** Open dialogs, the newest last. Only that one reacts to Escape and Tab. */
 const openDialogs: RefObject<HTMLElement | null>[] = [];
 
+/** How many are open. When there are more than before, one lies over what was there. */
+export const dialogsOpen = () => openDialogs.length;
+
 const layerOf = (dialog: HTMLElement | null | undefined) => dialog?.closest<HTMLElement>(".nb-overlay") ?? dialog;
 const heightOf = (layer: HTMLElement) => Number(getComputedStyle(layer).zIndex) || 0;
 

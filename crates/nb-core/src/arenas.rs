@@ -287,12 +287,12 @@ impl Store {
     }
 
     pub fn get_arena(&self, arena_id: &str) -> Result<Option<ComparisonArenaRecord>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         load_arena(&conn, arena_id)
     }
 
     pub fn find_arena_by_candidate_thread(&self, thread_id: &str) -> Result<Option<ComparisonArenaRecord>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let arena_id: Option<String> = conn
             .query_row("SELECT arena_id FROM arena_candidates WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 1", params![thread_id], |r| {
                 r.get(0)

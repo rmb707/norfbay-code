@@ -5,7 +5,7 @@ import { ConfirmButton, FIELD, QUIET, SECONDARY, SettingsGroup, SettingsRow } fr
 import { Switch } from "../components/Switch";
 import { playSubtleChime } from "../utils/notifications";
 import { changeAlerts, loadAlerts, mute, useAlerts, type AlertDevice, type AlertRules } from "./alerts";
-import { inDesktopApp, noticeAccess, setSound, turnOff, turnOn, useThisDevice } from "./device";
+import { APP_NOTICES, inDesktopApp, inMobileApp, noticeAccess, setSound, turnOff, turnOn, useThisDevice } from "./device";
 
 const KINDS: Array<["needs_you" | "failed" | "watched", string, string]> = [
   ["needs_you", "Approvals and questions", "An agent can't go on without you"],
@@ -80,6 +80,7 @@ export function NotificationSettings({ onError, onSetUpPhone }: { onError: (mess
   const hint =
     obstacle(access) ||
     (busy === "device" ? "Setting this up. It can take a few seconds"
+    : inMobileApp() ? APP_NOTICES
     : !isOn ? "When you are looking at something else, or NB Code is closed"
     : here?.problem ? <span className="text-[var(--danger)]">{here.problem}</span>
     : device.way === "page" && !inDesktopApp() ? "Only while NB Code is open here. This browser's push service can't be used, which would also reach you when it is closed"

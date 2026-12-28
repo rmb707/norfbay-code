@@ -21,7 +21,7 @@ use nb_core::{
 use nb_providers::permission::{ALLOW, DENY, OR_SAY, Permission};
 use nb_providers::{
     BrowserController, CancelLaneFn, ChatMessage, ComputerController, McpManager, MessageFrom, ModelRequest, PlanStepEntry, SpawnLaneFn,
-    SteeringInbox, StreamEvent, ToolContext, builtin_tool_defs_for,
+    SteeringInbox, StreamEvent, ToolContext,
 };
 use nb_training::{TrainingCaptureInput, TrainingLake};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,8 @@ pub fn pending_update_resume_path() -> PathBuf {
 
 /// How long after a planned restart the chats still go on by themselves.
 pub const RESUME_WITHIN_MS: i64 = 30 * 60 * 1000;
+/// Whoever listens to what happens and falls further behind than this misses some of it.
+pub const EVENTS_KEPT: usize = 16_384;
 
 /// What an update stopped, for `claim_pending_update_resume` to go on with.
 /// Ignores stale manifests older than `RESUME_WITHIN_MS` so ancient crashes never auto-replay.
@@ -158,7 +160,7 @@ pub struct ActiveRunSnapshot {
     pub older_steps: String,
     /// The ids of the steps in `older_steps`.
     #[serde(skip)]
-    pub older_ids: Vec<String>,
+    pub older_ids: HashSet<String>,
     /// The tool whose call the model is writing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting: Option<String>,
@@ -192,7 +194,54 @@ pub struct ActiveRunSnapshot {
     pub stop_asked: bool,
 }
 
+/// The part of a reply that is saved above a message, as it was before that.
+struct Part {
+    text: String,
+    reasoning: String,
+    notes: Vec<WorkNote>,
+    older_steps: String,
+    older_ids: HashSet<String>,
+    tools: Vec<ActiveToolStep>,
+}
+
 impl ActiveRunSnapshot {
+    /// Counts all it has so far as saved.
+    fn take_part(&mut self) -> Part {
+        let part = Part {
+            text: std::mem::take(&mut self.text),
+            reasoning: std::mem::take(&mut self.reasoning),
+            notes: std::mem::take(&mut self.notes),
+            older_steps: std::mem::take(&mut self.older_steps),
+            older_ids: std::mem::take(&mut self.older_ids),
+            tools: std::mem::take(&mut self.tools),
+        };
+        self.saved_text.push_str(&part.text);
+        self.saved_reasoning.push(part.reasoning.clone());
+        self.saved_notes += part.notes.len();
+        self.saved_tools.extend(part.older_ids.iter().cloned());
+        self.saved_tools.extend(part.tools.iter().map(|step| step.id.clone()));
+        part
+    }
+
+    /// It could not be saved, so it comes before what was written since.
+    fn put_back(&mut self, part: Part) {
+        let ids: HashSet<&String> = part.older_ids.iter().chain(part.tools.iter().map(|step| &step.id)).collect();
+        self.saved_tools.retain(|id| !ids.contains(id));
+        self.saved_notes = self.saved_notes.saturating_sub(part.notes.len());
+        if let Some(at) = self.saved_reasoning.iter().rposition(|saved| *saved == part.reasoning) {
+            self.saved_reasoning.remove(at);
+        }
+        if let Some(at) = self.saved_text.rfind(&part.text) {
+            self.saved_text.replace_range(at..at + part.text.len(), "");
+        }
+        self.text.insert_str(0, &part.text);
+        self.reasoning.insert_str(0, &part.reasoning);
+        self.notes.splice(0..0, part.notes);
+        self.older_steps.insert_str(0, &part.older_steps);
+        self.older_ids.extend(part.older_ids);
+        self.tools.splice(0..0, part.tools);
+    }
+
     pub fn steps(&self) -> usize {
         self.older_steps.len() + self.tools.len()
     }
@@ -222,7 +271,7 @@ impl ActiveRunSnapshot {
         let older = self.tools.len().saturating_sub(STEPS_IN_FULL);
         for step in self.tools.drain(..older) {
             self.older_steps.push(StepKind::of(&step.name, &step.arguments).letter(step.is_error));
-            self.older_ids.push(step.id);
+            self.older_ids.insert(step.id);
         }
     }
 
@@ -345,6 +394,40 @@ impl ActiveRunSnapshot {
     }
 }
 
+/// Pre-serialized HTTP JSON payload cached in RAM for zero-SQL, zero-serde read fast paths.
+#[derive(Clone)]
+pub struct CachedPayload {
+    pub version: (u64, u64, u64, u64),
+    /// When somebody began to put it together. `version` was read after that.
+    pub began: std::time::Instant,
+    pub bytes: axum::body::Bytes,
+    pub etag: String,
+}
+
+#[derive(Clone)]
+pub struct TreeRootTarget {
+    pub root: String,
+    pub thread_ids: Vec<String>,
+    pub has_live_inline_lane: bool,
+}
+
+#[derive(Clone)]
+pub struct CachedTreePayload {
+    pub payload: CachedPayload,
+    pub targets: Vec<TreeRootTarget>,
+}
+
+#[derive(Default)]
+pub struct ReadResponseCache {
+    pub tree: std::sync::Mutex<Option<CachedTreePayload>>,
+    /// Held by the one request that builds the answer, while those that ask for the same wait for it.
+    pub tree_turn: tokio::sync::Mutex<()>,
+    pub activity_live: std::sync::Mutex<Option<CachedPayload>>,
+    pub activity_turn: tokio::sync::Mutex<()>,
+    pub projects: std::sync::Mutex<HashMap<(bool, bool), CachedPayload>>,
+    pub thread_states: std::sync::Mutex<HashMap<(String, usize, Option<String>, bool), CachedPayload>>,
+}
+
 pub struct AppState {
     pub store: Store,
     pub obsidian: Option<ObsidianBridge>,
@@ -355,8 +438,16 @@ pub struct AppState {
     pub web_dist_dir: PathBuf,
     /// Real-time activity per thread_id -> (status: "working"|"input"|"approval"|"done"|"error", detail)
     pub live_threads: RwLock<HashMap<String, (String, String)>>,
-    /// Live in-flight turn snapshots per thread_id so ANY UI view/reload immediately sees the Live Work Rail!
-    pub active_runs: RwLock<HashMap<String, ActiveRunSnapshot>>,
+    /// Live in-flight turn snapshots sharded per thread_id so 200 concurrent streams never contend on one write lock.
+    pub active_runs: RwLock<HashMap<String, Arc<RwLock<ActiveRunSnapshot>>>>,
+    /// In-memory live activity detail for running subagent lanes (eliminates thousands of SQLite commits/sec).
+    pub live_lane_activity: RwLock<HashMap<String, String>>,
+    /// Notified whenever any subagent lane changes state (wakes event-driven `/api/lanes/wait` immediately).
+    pub lane_settled: Arc<tokio::sync::Notify>,
+    /// Monotonic counter bumped on every live in-memory UI/activity/run state change.
+    pub ui_version: AtomicU64,
+    /// Per-instance mutation-versioned pre-serialized response cache for hot UI & MCP read APIs.
+    pub read_cache: Arc<ReadResponseCache>,
     /// Monotonic counter guarding active run cleanup so aborted/older turns never clobber a newer turn.
     pub run_seq: AtomicU64,
     /// Live Tokio AbortHandles per active thread turn so Stop/Cancel kills turns & child CLIs immediately!
@@ -369,7 +460,7 @@ pub struct AppState {
     pub question_turns: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub unsaved: std::sync::Mutex<Vec<crate::unsaved::UnsavedReply>>,
     /// Single multiplexed broadcast channel backing GET /api/events/ws (eliminates HTTP/1.1 6-socket SSE starvation!)
-    pub events_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
+    pub events_tx: tokio::sync::broadcast::Sender<Arc<serde_json::Value>>,
     /// Live Tokio AbortHandles per running subagent lane so users can Stop/Cancel cleanly!
     pub running_lanes: RwLock<HashMap<String, RunningLane>>,
     /// Automations whose run is being started right now
@@ -401,9 +492,48 @@ pub struct AppState {
     pub to_tell: Mutex<HashMap<String, Vec<String>>>,
     /// Lazy per-workspace LSP diagnostics bridge.
     pub lsp: Arc<crate::lsp::LspManager>,
+    /// The small chat over other apps.
+    pub show: crate::show::Show,
+}
+
+/// Held while the copy of a chat's running turn is written or removed, so that none is written after its turn has ended.
+fn copies_of_turns(thread_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    static TURNS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(thread_id, &mut hasher);
+    TURNS[(std::hash::Hasher::finish(&hasher) % 64) as usize].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl CachedPayload {
+    /// Whether it can be given to someone who asked at `asked`, when `version` was the newest: nothing changed since, or it was
+    /// put together after they asked. So those who ask at once share one, and nobody gets what was before their own change.
+    pub fn answers(&self, asked: std::time::Instant, version: (u64, u64, u64, u64)) -> bool {
+        self.version == version || self.began >= asked
+    }
 }
 
 impl AppState {
+    /// Composite version tuple across SQLite writes, live RAM state (including helper activity labels),
+    /// git diff cache, and user settings.
+    pub fn read_version(&self) -> (u64, u64, u64, u64) {
+        (
+            self.store.data_version(),
+            self.ui_version.load(Ordering::Acquire).wrapping_add(self.store.activity_version()),
+            crate::git_diff::diff_stats_version(),
+            nb_core::settings::settings_version(),
+        )
+    }
+
+    /// True while a heavy concurrent burst (≥8 simultaneous chats/subagents) is active, enabling
+    /// 150ms singleflight coalescing for background UI polling while keeping idle reads 0ms-fresh.
+    pub fn under_heavy_load(&self) -> bool {
+        self.active_runs.read().expect("active_runs lock").len() + self.running_lanes.read().expect("running_lanes lock").len() >= 8
+    }
+
+    pub fn bump_ui_version(&self) {
+        self.ui_version.fetch_add(1, Ordering::Release);
+    }
+
     /// An open question outranks work that goes on beside it, such as the reply of the agent whose helper asked.
     pub fn set_thread_activity(&self, thread_id: &str, status: &str, detail: impl Into<String>) {
         if status == "working" && self.pending_inputs.read().expect("pending_inputs lock").contains_key(thread_id) {
@@ -415,6 +545,7 @@ impl AppState {
             let mut live = self.live_threads.write().expect("live_threads lock");
             let before = live.insert(thread_id.to_string(), now.clone());
             if before.as_ref() != Some(&now) {
+                self.bump_ui_version();
                 self.tell_activity(thread_id, Some(&now));
             }
             before
@@ -434,6 +565,7 @@ impl AppState {
             let mut live = self.live_threads.write().expect("live_threads lock");
             let before = live.remove(thread_id);
             if before.is_some() {
+                self.bump_ui_version();
                 self.tell_activity(thread_id, None);
             }
             before
@@ -441,6 +573,40 @@ impl AppState {
         if before.is_some_and(|(status, _)| status != "working") {
             crate::organize::remember_unread(self, thread_id, None);
         }
+    }
+
+    /// Updates in-memory live activity detail for a running lane without writing to SQLite.
+    pub fn set_live_lane_activity(&self, lane_id: &str, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.store.set_live_lane_activity(lane_id, detail.clone());
+        self.live_lane_activity.write().expect("live_lane_activity lock").insert(lane_id.to_string(), detail);
+    }
+
+    /// Removes in-memory live activity detail when a lane settles and wakes any waiting callers.
+    pub fn clear_live_lane_activity(&self, lane_id: &str) {
+        self.store.clear_live_lane_activity(lane_id);
+        self.live_lane_activity.write().expect("live_lane_activity lock").remove(lane_id);
+        self.lane_settled.notify_waiters();
+    }
+
+    /// Overlays live in-memory activity onto a lane loaded from SQLite if it is still running.
+    pub fn overlay_lane_activity(&self, lane: &mut SubagentLane) {
+        if lane.status == "running"
+            && let Some(detail) = self.live_lane_activity.read().expect("live_lane_activity lock").get(&lane.id)
+        {
+            lane.activity_detail = Some(detail.clone());
+        }
+    }
+
+    /// Lightweight helper for `tell_of_helpers` — clones only recent tool call metadata, never the full 150 KB turn text.
+    fn active_run_tools_brief(&self, thread_id: &str) -> Vec<(String, String, i64, Option<i64>)> {
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned();
+        let Some(slot) = slot else { return Vec::new() };
+        let run = slot.read().expect("active_run lock");
+        if run.finishing {
+            return Vec::new();
+        }
+        run.tools.iter().map(|t| (t.name.clone(), t.arguments.clone(), t.started_at_ms, t.duration_ms)).collect()
     }
 
     /// Claims the thread for one turn. Every turn starts here, so two sends can never run side by
@@ -454,15 +620,16 @@ impl AppState {
         nb_providers::outside_tools::asks_again(thread_id);
         runs.insert(
             thread_id.to_string(),
-            ActiveRunSnapshot {
+            Arc::new(RwLock::new(ActiveRunSnapshot {
                 run_id,
                 thread_id: thread_id.to_string(),
                 started_at_ms: Utc::now().timestamp_millis(),
                 provider_id: provider_id.to_string(),
                 model: model.to_string(),
                 ..Default::default()
-            },
+            })),
         );
+        self.bump_ui_version();
         Some(run_id)
     }
 
@@ -472,7 +639,8 @@ impl AppState {
 
     /// Whether a turn has the thread, and not only a `ThreadHold`.
     pub fn turn_runs(&self, thread_id: &str) -> bool {
-        self.active_runs.read().expect("active_runs lock").get(thread_id).is_some_and(|run| !run.provider_id.is_empty())
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned();
+        slot.is_some_and(|s| !s.read().expect("active_run lock").provider_id.is_empty())
     }
 
     pub fn any_busy(&self) -> bool {
@@ -480,12 +648,19 @@ impl AppState {
     }
 
     pub fn is_current_run(&self, thread_id: &str, run_id: u64) -> bool {
-        self.active_runs.read().expect("active_runs lock").get(thread_id).is_some_and(|r| r.run_id == run_id)
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned();
+        slot.is_some_and(|s| s.read().expect("active_run lock").run_id == run_id)
     }
 
     /// Waits until the chat has no open question. Hold what it returns until yours is closed.
     pub async fn question_turn(&self, thread_id: &str) -> OwnedMutexGuard<()> {
-        let turn = self.question_turns.lock().expect("question turns lock").entry(thread_id.into()).or_default().clone();
+        let turn = {
+            let mut map = self.question_turns.lock().expect("question turns lock");
+            if map.len() > 256 {
+                map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            map.entry(thread_id.into()).or_default().clone()
+        };
         turn.lock_owned().await
     }
 
@@ -509,9 +684,10 @@ impl AppState {
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending_inputs.write().expect("pending_inputs lock").insert(thread_id.to_string(), (prompt.clone(), tx));
-        if let Some(run) = self.active_runs.write().expect("active_runs lock").get_mut(thread_id) {
-            run.pending_input = Some(prompt.clone());
+        if let Some(slot) = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned() {
+            slot.write().expect("active_run lock").pending_input = Some(prompt.clone());
         }
+        self.bump_ui_version();
         (prompt, rx)
     }
 
@@ -544,8 +720,11 @@ impl AppState {
             }
             guard.remove(thread_id)
         };
-        if let Some(run) = self.active_runs.write().expect("active_runs lock").get_mut(thread_id) {
-            run.pending_input = None;
+        if let Some(slot) = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned() {
+            slot.write().expect("active_run lock").pending_input = None;
+        }
+        if entry.is_some() {
+            self.bump_ui_version();
         }
         entry
     }
@@ -622,20 +801,29 @@ impl AppState {
     }
 
     pub fn record_active_event_for_run(&self, thread_id: &str, run_id: u64, ev: &StreamEvent) {
-        let mut guard = self.active_runs.write().expect("active_runs lock");
-        let Some(run) = guard.get_mut(thread_id).filter(|run| run.run_id == run_id) else {
-            return;
-        };
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned();
+        let Some(slot) = slot else { return };
         if let StreamEvent::Error { code, message, .. } = ev {
             self.aqua_health.record_if_sec_trust_fault(code, message);
         }
-        run.record(ev);
+        let mut run = slot.write().expect("active_run lock");
+        if run.run_id == run_id {
+            run.record(ev);
+            // Text & reasoning deltas never appear in workspace_tree, projects, or activity_live;
+            // only non-delta transitions bump global `ui_version` so caches stay hot during 200-chat streaming.
+            if !matches!(ev, StreamEvent::TextDelta { .. } | StreamEvent::ReasoningDelta { .. }) {
+                self.bump_ui_version();
+            }
+        }
     }
 
     /// Remembers how far the agent's own session is, at once, because a turn can end at any moment.
     pub fn reached(&self, thread_id: &str, run_id: u64, point: nb_providers::SessionPoint) {
-        if let Some(run) = self.active_runs.write().expect("active_runs lock").get_mut(thread_id).filter(|run| run.run_id == run_id) {
-            run.session = Some(point);
+        if let Some(slot) = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned() {
+            let mut run = slot.write().expect("active_run lock");
+            if run.run_id == run_id {
+                run.session = Some(point);
+            }
         }
         self.save_running_turn(thread_id, run_id);
     }
@@ -643,12 +831,18 @@ impl AppState {
     /// The model is done: closes the turn to Stop and steering, and returns what it has so far. `None`
     /// when the turn was stopped meanwhile. The thread stays claimed until `end_run`.
     pub fn claim_finish(&self, thread_id: &str, run_id: u64) -> Option<ActiveRunSnapshot> {
-        let mut runs = self.active_runs.write().expect("active_runs lock");
-        let run = runs.get_mut(thread_id).filter(|r| r.run_id == run_id && !r.finishing)?;
-        run.finishing = true;
-        let snapshot = run.clone();
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned()?;
+        let snapshot = {
+            let mut run = slot.write().expect("active_run lock");
+            if run.run_id != run_id || run.finishing {
+                return None;
+            }
+            run.finishing = true;
+            run.clone()
+        };
         self.active_run_aborts.write().expect("active_run_aborts lock").remove(thread_id);
         self.end_steering(thread_id);
+        self.bump_ui_version();
         Some(snapshot)
     }
 
@@ -672,13 +866,20 @@ impl AppState {
         Some(steering)
     }
 
-    /// Frees the thread for its next turn.
+    /// Frees the thread for its next turn. Never holds `active_runs` across SQLite I/O.
     pub fn end_run(&self, thread_id: &str, run_id: u64) {
-        let mut runs = self.active_runs.write().expect("active_runs lock");
-        if runs.get(thread_id).is_some_and(|r| r.run_id == run_id) {
-            runs.remove(thread_id);
+        let removed = {
+            let mut runs = self.active_runs.write().expect("active_runs lock");
+            if runs.get(thread_id).is_some_and(|s| s.read().expect("active_run lock").run_id == run_id) {
+                runs.remove(thread_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.bump_ui_version();
             nb_providers::outside_tools::asks_again(thread_id);
-            let _ = self.store.clear_running_turn(thread_id);
+            self.forget_running_turn(thread_id, run_id);
             self.browser.agent_left(thread_id);
         }
     }
@@ -686,34 +887,59 @@ impl AppState {
     /// Cancels the turn and everything it runs, and returns what it has so far and what it was started with.
     /// `None` when nothing runs or the reply is already being saved.
     pub fn stop_run(&self, thread_id: &str) -> Option<(ActiveRunSnapshot, Option<ActiveRunSteering>)> {
-        let mut runs = self.active_runs.write().expect("active_runs lock");
-        let run = runs.get_mut(thread_id)?;
-        if run.finishing {
-            run.stop_asked = true;
-            return None;
-        }
+        let snapshot = {
+            let mut runs = self.active_runs.write().expect("active_runs lock");
+            let slot = runs.get(thread_id)?.clone();
+            {
+                let mut run = slot.write().expect("active_run lock");
+                if run.finishing {
+                    run.stop_asked = true;
+                    return None;
+                }
+            }
+            let removed = runs.remove(thread_id)?;
+
+            removed.read().expect("active_run lock").clone()
+        };
         if let Some(handle) = self.active_run_aborts.write().expect("active_run_aborts lock").remove(thread_id) {
             handle.abort();
         }
         let steering = self.end_steering(thread_id);
         self.pending_inputs.write().expect("pending_inputs lock").remove(thread_id);
-        let _ = self.store.clear_running_turn(thread_id);
+        self.bump_ui_version();
+        self.forget_running_turn(thread_id, snapshot.run_id);
         self.browser.agent_left(thread_id);
-        Some((runs.remove(thread_id)?, steering))
+        Some((snapshot, steering))
     }
 
     /// Whether stop came too late for the turn that is being saved.
     pub fn stop_was_asked(&self, thread_id: &str) -> bool {
-        self.active_runs.read().expect("active_runs lock").get(thread_id).is_some_and(|run| run.stop_asked)
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned();
+        slot.is_some_and(|s| s.read().expect("active_run lock").stop_asked)
+    }
+
+    /// Serializes the active run snapshot for `thread_id` if `run_id` still owns it, without doing DB I/O.
+    pub fn running_turn_snapshot(&self, thread_id: &str, run_id: u64) -> Option<String> {
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned()?;
+        let run = slot.read().expect("active_run lock");
+        (run.run_id == run_id).then(|| serde_json::to_string(&*run).ok()).flatten()
     }
 
     /// Copies the turn to the database, so a crash keeps what was written up to now.
+    /// Serializes under per-thread read lock and performs SQLite I/O after releasing all locks.
     pub fn save_running_turn(&self, thread_id: &str, run_id: u64) {
-        let runs = self.active_runs.read().expect("active_runs lock");
-        if let Some(run) = runs.get(thread_id).filter(|r| r.run_id == run_id)
-            && let Ok(snapshot) = serde_json::to_string(run)
-        {
+        let _turn = copies_of_turns(thread_id);
+        if let Some(snapshot) = self.running_turn_snapshot(thread_id, run_id) {
             let _ = self.store.save_running_turn(thread_id, &snapshot);
+        }
+    }
+
+    /// The turn has ended, so a crash has nothing of it to keep. The next one may already have its own copy there.
+    pub(crate) fn forget_running_turn(&self, thread_id: &str, run_id: u64) {
+        let _turn = copies_of_turns(thread_id);
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned();
+        if slot.is_none_or(|slot| slot.read().expect("active_run lock").run_id == run_id) {
+            let _ = self.store.clear_running_turn(thread_id);
         }
     }
 
@@ -728,23 +954,28 @@ impl AppState {
         let kept = self.store.restore(ready)?;
         self.store.forget_all_retries()?;
         self.live_threads.write().expect("live_threads lock").clear();
+        self.live_lane_activity.write().expect("live_lane_activity lock").clear();
+        self.bump_ui_version();
         Ok(Some(kept))
     }
 
     /// Ends every turn, subagent, agent browser and project action before the app goes away, so nothing works on unseen.
     /// The next start saves what the turns had written and marks the subagents for a retry.
     pub async fn shut_down(&self) {
-        let ended: Vec<_> = {
+        let (runs, ended): (Vec<(String, u64, Option<tokio::task::AbortHandle>)>, Vec<_>) = {
             let runs = self.active_runs.read().expect("active_runs lock");
-            for (thread_id, run) in runs.iter() {
-                if let Ok(snapshot) = serde_json::to_string(run) {
-                    let _ = self.store.save_running_turn(thread_id, &snapshot);
-                }
-            }
             let turns = self.active_run_aborts.read().expect("active_run_aborts lock");
             let lanes = self.running_lanes.read().expect("running_lanes lock");
-            turns.values().chain(lanes.values().map(|lane| &lane.task)).cloned().chain(crate::coding_agents::running()).collect()
+            let runs = runs.iter().map(|(id, slot)| (id.clone(), slot.read().expect("active_run lock").run_id, turns.get(id).cloned()));
+            let aborts =
+                turns.values().chain(lanes.values().map(|lane| &lane.task)).cloned().chain(crate::coding_agents::running()).collect();
+            (runs.collect(), aborts)
         };
+        // Each is saved right before it ends, because those that are still to come go on writing.
+        for (thread_id, run_id, turn) in runs {
+            self.save_running_turn(&thread_id, run_id);
+            turn.iter().for_each(tokio::task::AbortHandle::abort);
+        }
         ended.iter().for_each(tokio::task::AbortHandle::abort);
         self.save_what_waits();
         // Chrome writes down where its owner is signed in, which can take a moment.
@@ -760,6 +991,8 @@ impl AppState {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), nb_providers::all_ended()).await;
+        // Replies that were cut off have noted by now what they used.
+        crate::metering::save_usage(&self.store);
     }
 
     /// How agents' tools ask the language servers.
@@ -779,7 +1012,9 @@ impl AppState {
 
     /// The turn running on a thread, as the page shows it.
     pub fn get_active_run(&self, thread_id: &str) -> Option<ActiveRunSnapshot> {
-        self.active_runs.read().expect("active_runs lock").get(thread_id).filter(|run| !run.finishing).cloned()
+        let slot = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned()?;
+        let run = slot.read().expect("active_run lock");
+        (!run.finishing).then(|| run.clone())
     }
 
     pub fn active_run_count(&self) -> usize {
@@ -795,7 +1030,7 @@ impl AppState {
     /// Opens the turn to Stop and steering. `false` when it was stopped before it got this far.
     pub fn open_run(&self, thread_id: &str, run_id: u64, steering: ActiveRunSteering, handle: tokio::task::AbortHandle) -> bool {
         let runs = self.active_runs.read().expect("active_runs lock");
-        if runs.get(thread_id).is_none_or(|r| r.run_id != run_id) {
+        if runs.get(thread_id).is_none_or(|s| s.read().expect("active_run lock").run_id != run_id) {
             return false;
         }
         self.active_run_aborts.write().expect("active_run_aborts lock").insert(thread_id.to_string(), handle);
@@ -858,8 +1093,8 @@ impl AppState {
 
     /// Remembers a message that the model of the running turn has yet to read.
     fn is_unread(&self, thread_id: &str, message: UnreadMessage) {
-        if let Some(run) = self.active_runs.write().expect("active_runs lock").get_mut(thread_id) {
-            run.unread.push(message);
+        if let Some(slot) = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned() {
+            slot.write().expect("active_run lock").unread.push(message);
         }
     }
 
@@ -879,8 +1114,8 @@ impl AppState {
         if !is_back {
             return Ok(None);
         }
-        if let Some(run) = self.active_runs.write().expect("active_runs lock").get_mut(thread_id) {
-            run.unread.retain(|message| message.id != message_id);
+        if let Some(slot) = self.active_runs.read().expect("active_runs lock").get(thread_id).cloned() {
+            slot.write().expect("active_run lock").unread.retain(|message| message.id != message_id);
         }
         let message = self.store.take_out(thread_id, message_id)?;
         if let Some(message) = &message {
@@ -900,57 +1135,65 @@ impl AppState {
     /// The model has read the first `count` messages sent while it worked. What it wrote and did until then is saved above those
     /// messages, so the conversation keeps the order things happened in. Returns what was saved.
     pub fn messages_read(&self, thread_id: &str, project_id: &str, count: usize) -> Vec<TimelineItem> {
-        let mut runs = self.active_runs.write().expect("active_runs lock");
-        let Some(run) = runs.get_mut(thread_id).filter(|run| !run.finishing) else {
-            return vec![];
+        let slot = match self.active_runs.read().expect("active_runs lock").get(thread_id).cloned() {
+            Some(s) => s,
+            None => return vec![],
         };
-        let count = count.min(run.unread.len());
-        let Some(first) = run.unread.drain(..count).next() else {
-            return vec![];
-        };
-        if !run.has_begun() {
-            return vec![];
-        }
         let Ok(epoch) = self.store.get_active_epoch(project_id) else {
             return vec![];
         };
-        for step in run.tools.iter_mut().filter(|step| step.status == "running") {
-            step.status = "done".into();
-        }
-        let steps = run.steps();
-        let part = TimelineItem {
-            id: new_id("msg"),
-            project_id: project_id.to_string(),
-            epoch_id: epoch.id,
-            thread_id: Some(thread_id.to_string()),
-            lane_id: None,
-            role: "assistant".into(),
-            content: match run.text.trim() {
-                "" => format!("Completed {steps} step{}.", if steps == 1 { "" } else { "s" }),
-                text => text.to_string(),
-            },
-            metadata_json: run.work(serde_json::json!({ "goes_on": true })),
-            tokens_in: 0,
-            tokens_out: 0,
-            cached_tokens: 0,
-            provider_id: Some(run.provider_id.clone()),
-            model: Some(run.model.clone()),
-            node: run.node.clone(),
-            latency_ms: None,
-            created_at: first.sent_at - TimeDelta::milliseconds(1),
+        // No copy of the turn is written until the part is in the conversation: it would have lost those words, and so would a crash.
+        let _turn = copies_of_turns(thread_id);
+        let (parts, moved, rest) = {
+            let mut guard = slot.write().expect("active_run lock");
+            let run = &mut *guard;
+            if run.finishing {
+                return vec![];
+            }
+            let count = count.min(run.unread.len());
+            let Some(first) = run.unread.drain(..count).next() else {
+                return vec![];
+            };
+            if !run.has_begun() {
+                return vec![];
+            }
+            for step in run.tools.iter_mut().filter(|step| step.status == "running") {
+                step.status = "done".into();
+            }
+            let steps = run.steps();
+            let part = TimelineItem {
+                id: new_id("msg"),
+                project_id: project_id.to_string(),
+                epoch_id: epoch.id,
+                thread_id: Some(thread_id.to_string()),
+                lane_id: None,
+                role: "assistant".into(),
+                content: match run.text.trim() {
+                    "" => format!("Completed {steps} step{}.", if steps == 1 { "" } else { "s" }),
+                    text => text.to_string(),
+                },
+                metadata_json: run.work(serde_json::json!({ "goes_on": true })),
+                tokens_in: 0,
+                tokens_out: 0,
+                cached_tokens: 0,
+                provider_id: Some(run.provider_id.clone()),
+                model: Some(run.model.clone()),
+                node: run.node.clone(),
+                latency_ms: None,
+                created_at: first.sent_at - TimeDelta::milliseconds(1),
+            };
+            // At once, because while it is saved the reply goes on, and Stop takes what is left of it.
+            let parts = run.with_thoughts(part);
+            let moved = run.take_part();
+            (parts, moved, serde_json::to_string(run))
         };
-        let parts = run.with_thoughts(part);
-        if let Err(e) = self.store.append_together(&parts) {
-            // It stays in the live reply and is saved with the rest.
+        let saved = rest.map_err(Into::into).and_then(|rest| self.store.append_part(&parts, thread_id, &rest));
+        if let Err(e) = saved {
+            // It is back in the live reply and is saved with the rest.
             tracing::warn!("could not save the first part of a reply in {thread_id}: {e:#}");
+            slot.write().expect("active_run lock").put_back(moved);
             return vec![];
         }
-        run.saved_text.push_str(&std::mem::take(&mut run.text));
-        run.saved_reasoning.push(std::mem::take(&mut run.reasoning));
-        run.saved_notes += std::mem::take(&mut run.notes).len();
-        run.older_steps.clear();
-        run.saved_tools.append(&mut run.older_ids);
-        run.saved_tools.extend(run.tools.drain(..).map(|step| step.id));
         parts
     }
 
@@ -962,7 +1205,7 @@ impl AppState {
     /// Open boards of this project load again.
     pub fn board_changed(&self, project_id: &str) {
         let event = serde_json::json!({ "type": "swarm_updated", "project_id": project_id });
-        let _ = self.events_tx.send(serde_json::json!({ "project_id": project_id, "event": event }));
+        let _ = self.events_tx.send(Arc::new(serde_json::json!({ "project_id": project_id, "event": event })));
     }
 
     /// Puts a merge on the project's shared board, so agents that start later know of it.
@@ -986,11 +1229,12 @@ impl AppState {
     }
 
     pub fn emit_ws_event(&self, thread_id: &str, project_id: &str, event: serde_json::Value) {
-        let _ = self.events_tx.send(serde_json::json!({
+        self.bump_ui_version();
+        let _ = self.events_tx.send(Arc::new(serde_json::json!({
             "thread_id": thread_id,
             "project_id": project_id,
             "event": event,
-        }));
+        })));
     }
 
     /// Adds a line to a conversation that is for the person and not for the model.
@@ -1040,8 +1284,10 @@ impl AppState {
         resume_reason: Option<&str>,
         reason_detail: Option<&str>,
     ) -> PendingUpdateResume {
+        crate::leading::app_closes(self);
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let active_snaps: Vec<ActiveRunSnapshot> = self.active_runs.read().expect("active_runs lock").values().cloned().collect();
+        let active_snaps: Vec<ActiveRunSnapshot> =
+            self.active_runs.read().expect("active_runs lock").values().map(|slot| slot.read().expect("active_run lock").clone()).collect();
 
         let mut threads = Vec::new();
         for snap in active_snaps {
@@ -1368,42 +1614,97 @@ pub async fn spawn_lane(
     let (provider, model) = route_for(&state, &project, &profile, gov, chat, provider_override, model_override, member).await?;
     let effort = gov.resolve_effort(effort_override.as_deref().unwrap_or(&profile.default_effort));
 
-    // Counted and added one at a time, or helpers started together would all fit under the limits.
-    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _starting = STARTING.lock().await;
-    let max_concurrent = user_cfg.harness.max_concurrent_lanes.clamp(4, 64);
-    let existing_lanes = state.store.list_lanes(&project.id).unwrap_or_default();
-    let is_active_status = |s: &str| s == "running" || s == "queued";
-    let project_active = existing_lanes.iter().filter(|l| is_active_status(&l.status)).count();
-    if project_active >= max_concurrent {
-        anyhow::bail!(
-            "Concurrency cap reached: {project_active}/{max_concurrent} active subagent lanes in this project. Call `wait_subagents` first."
-        );
+    // Atomic per-project admission & reservation: holds a per-project mutex across the single indexed
+    // active-lanes read and in-flight reservation insert, deduplicating by `lane_id` so a lane that
+    // commits to SQLite and releases its reservation can never slip through a TOCTOU window.
+    // Slow `helper_copy::prepare()` and WAL writes stay outside the mutex so projects and spawns run in parallel.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct LaneReservation {
+        id: String,
+        parent_thread_id: Option<String>,
+        parent_lane_id: Option<String>,
+        crew_id: Option<String>,
+        title_lower: String,
+    }
+    type ProjectInflight = Arc<Mutex<Vec<LaneReservation>>>;
+    static PROJECT_INFLIGHT_SPAWNS: std::sync::LazyLock<Mutex<HashMap<String, ProjectInflight>>> = std::sync::LazyLock::new(Mutex::default);
+    struct ReservationGuard {
+        bucket: ProjectInflight,
+        id: String,
+    }
+    impl Drop for ReservationGuard {
+        fn drop(&mut self) {
+            self.bucket.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.id != self.id);
+        }
     }
 
+    let max_concurrent = user_cfg.harness.helpers_at_once();
+    // An agent that starts helpers without end stops here, however much memory there is. A high number is a choice.
+    let per_parent_cap = MAX_ACTIVE_CHILDREN_PER_PARENT.max(user_cfg.harness.most_helpers.unwrap_or(0).min(max_concurrent) / 8);
     let trimmed_title = title.trim().to_string();
-    let parent_active_siblings: Vec<&SubagentLane> = existing_lanes
-        .iter()
-        .filter(|l| {
-            is_active_status(&l.status)
-                && l.parent_lane_id == parent_lane_id
-                && (parent_lane_id.is_some() || l.parent_thread_id == resolved_parent_thread)
-        })
-        .collect();
-    if parent_active_siblings.len() >= MAX_ACTIVE_CHILDREN_PER_PARENT {
-        anyhow::bail!(
-            "Per-parent fanout cap reached ({MAX_ACTIVE_CHILDREN_PER_PARENT} active child subagents). Call `wait_subagents` before spawning more."
-        );
-    }
+    let title_lower = trimmed_title.to_lowercase();
     let crew_id = member.map(|member| member.id.clone());
-    let is_same = |l: &&&SubagentLane| l.crew_id == crew_id && l.title.trim().eq_ignore_ascii_case(&trimmed_title);
-    if let Some(dup) = parent_active_siblings.iter().find(is_same) {
-        anyhow::bail!(
-            "An active child subagent titled `{}` (`{}`) is already running. Call `wait_subagents` instead of spawning a duplicate.",
-            dup.title,
-            dup.id
-        );
-    }
+    let lane_id = new_id("lane");
+
+    let project_bucket = {
+        let mut map = PROJECT_INFLIGHT_SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(project.id.clone()).or_insert_with(|| Arc::new(Mutex::new(Vec::new()))).clone()
+    };
+
+    let _reservation_guard = {
+        let mut inflight = project_bucket.lock().unwrap_or_else(|e| e.into_inner());
+        // Read DB INSIDE the per-project admission lock so any spawn that already committed and dropped
+        // its reservation is guaranteed visible in SQLite WAL, while any spawn still in-flight is in `inflight`.
+        let db_active = state.store.active_lanes_for_admission(&project.id)?;
+        let db_ids: HashSet<&str> = db_active.iter().map(|(id, _, _, _, _)| id.as_str()).collect();
+        let inflight_only: Vec<&LaneReservation> = inflight.iter().filter(|r| !db_ids.contains(r.id.as_str())).collect();
+
+        let project_active = db_active.len() + inflight_only.len();
+        if project_active >= max_concurrent {
+            anyhow::bail!(
+                "Concurrency cap reached: {project_active}/{max_concurrent} active subagent lanes in this project. Call `wait_subagents` first."
+            );
+        }
+
+        let is_same_parent = |ptid: Option<&str>, plid: Option<&str>| {
+            plid == parent_lane_id.as_deref() && (parent_lane_id.is_some() || ptid == resolved_parent_thread.as_deref())
+        };
+        let db_siblings: Vec<&(String, Option<String>, Option<String>, Option<String>, String)> =
+            db_active.iter().filter(|(_, ptid, plid, _, _)| is_same_parent(ptid.as_deref(), plid.as_deref())).collect();
+        let inflight_siblings: Vec<&LaneReservation> =
+            inflight_only.iter().copied().filter(|r| is_same_parent(r.parent_thread_id.as_deref(), r.parent_lane_id.as_deref())).collect();
+
+        let sibling_count = db_siblings.len() + inflight_siblings.len();
+        if sibling_count >= per_parent_cap {
+            anyhow::bail!(
+                "Per-parent fanout cap reached ({per_parent_cap} active child subagents). Call `wait_subagents` before spawning more."
+            );
+        }
+        if let Some((dup_id, _, _, _, dup_title)) =
+            db_siblings.iter().find(|(_, _, _, cid, t)| *cid == crew_id && t.trim().eq_ignore_ascii_case(&trimmed_title))
+        {
+            anyhow::bail!(
+                "An active child subagent titled `{}` (`{}`) is already running. Call `wait_subagents` instead of spawning a duplicate.",
+                dup_title,
+                dup_id
+            );
+        }
+        if let Some(dup) = inflight_siblings.iter().find(|r| r.crew_id == crew_id && r.title_lower == title_lower) {
+            anyhow::bail!(
+                "An active child subagent titled `{}` (`{}`) is already running. Call `wait_subagents` instead of spawning a duplicate.",
+                trimmed_title,
+                dup.id
+            );
+        }
+        inflight.push(LaneReservation {
+            id: lane_id.clone(),
+            parent_thread_id: resolved_parent_thread.clone(),
+            parent_lane_id: parent_lane_id.clone(),
+            crew_id: crew_id.clone(),
+            title_lower,
+        });
+        ReservationGuard { bucket: project_bucket.clone(), id: lane_id.clone() }
+    };
 
     if profile.capabilities.requires_evidence_gate && gates.is_empty() && role == AgentRole::Reviewer {
         gates.push(helper_work::check("Verdict", helper_work::VERDICT, None));
@@ -1411,7 +1712,7 @@ pub async fn spawn_lane(
 
     let now = Utc::now();
     let mut lane = SubagentLane {
-        id: new_id("lane"),
+        id: lane_id,
         project_id: project.id.clone(),
         parent_epoch_id: epoch.id.clone(),
         parent_thread_id: resolved_parent_thread,
@@ -1438,30 +1739,42 @@ pub async fn spawn_lane(
         updated_at: now,
     };
     helper_copy::prepare(&state, &project, &mut lane).await?;
-    // First, because a helper reads its task from here.
-    state.store.append_timeline(&lane_prompt(&lane, epoch.id.clone(), prompt))?;
-    state.store.create_lane(&lane)?;
-    state.store.save_lane_auto_route(&lane.id, is_auto)?;
-
-    state.emit_ws_event(
-        lane.parent_thread_id.as_deref().unwrap_or(""),
-        &lane.project_id,
-        serde_json::json!({
-            "type": "lane_updated",
-            "lane_id": lane.id,
-            "status": "running",
-            "live_activity": "Starting…",
-            "title": lane.title,
-            "agent_role": lane.agent_role.as_str(),
-            "provider_id": lane.provider_id,
-            "model": lane.model,
-        }),
-    );
-
-    // Run the subagent asynchronously in background and register its AbortHandle for Stop/Cancel!
-    launch_lane_task(state, project, epoch.id, lane.clone(), profile, provider);
-
-    Ok(lane)
+    // Persist prompt + lane + auto_route via the group-commit WAL writer (batches bursts of up to
+    // 64 concurrent subagent spawns into ONE SQLite transaction without spawning blocking threads).
+    let prompt_item = lane_prompt(&lane, epoch.id.clone(), prompt);
+    // Whoever asks for it can be stopped while it is saved. What was saved would then be at work for good, with nobody who
+    // does it. So this goes on without them.
+    let (wanted, _asks) = tokio::sync::oneshot::channel::<()>();
+    let starts = tokio::spawn(async move {
+        state.store.create_lane_with_prompt_and_route_async(lane.clone(), prompt_item, is_auto).await?;
+        drop(_reservation_guard);
+        state.set_live_lane_activity(&lane.id, "Starting…");
+        state.emit_ws_event(
+            lane.parent_thread_id.as_deref().unwrap_or(""),
+            &lane.project_id,
+            serde_json::json!({
+                "type": "lane_updated",
+                "lane_id": lane.id,
+                "status": "running",
+                "live_activity": "Starting…",
+                "title": lane.title,
+                "agent_role": lane.agent_role.as_str(),
+                "provider_id": lane.provider_id,
+                "model": lane.model,
+            }),
+        );
+        // Run the subagent asynchronously in background and register its AbortHandle for Stop/Cancel!
+        launch_lane_task(state.clone(), project, epoch.id, lane.clone(), profile, provider, true);
+        // Stop ends the helpers it finds, and may have looked before this one was there.
+        let chat_is_stopped = lane.by_agent && lane.parent_thread_id.as_deref().is_some_and(|id| crate::api::is_stopped(&state, id));
+        let is_cancelled = || state.store.get_lane(&lane.id).ok().flatten().is_some_and(|lane| lane.status == "cancelled");
+        if wanted.is_closed() || chat_is_stopped || is_cancelled() {
+            cancel_subagent_lane_cascade(&state, &lane.id)?;
+            anyhow::bail!("It was stopped before it began.");
+        }
+        Ok(lane)
+    });
+    starts.await.context("NB Code made a mistake while it started the helper")?
 }
 
 fn lane_prompt(lane: &SubagentLane, epoch_id: String, content: String) -> TimelineItem {
@@ -1627,6 +1940,7 @@ fn launch_lane_task(
     lane: SubagentLane,
     profile: AgentProfile,
     provider: ProviderInstanceConfig,
+    is_fresh_lane: bool,
 ) {
     let lane_id = lane.id.clone();
     let key = lane.id.clone();
@@ -1637,13 +1951,22 @@ fn launch_lane_task(
     let done_so_far = work.clone();
     // Held until the task is registered, so it cannot end first and leave its handle behind.
     let mut running = state.running_lanes.write().expect("running_lanes lock");
+    // Its chat can have moved into a container since it was allowed. A chat that moves looks here once that is written down.
+    let chat = lane.parent_thread_id.as_deref().map(|id| state.store.get_thread(id)).transpose();
+    let may = chat.and_then(|chat| crate::environments::may_have_helper(&state, &project.id, chat.flatten().as_ref(), false));
+    if let Err(e) = may {
+        drop(running);
+        tokio::spawn(async move { did_not_begin(&state, &lane, &format!("It did not start: {e:#}")).await });
+        return;
+    }
     let task = tokio::spawn(async move {
         let _files = helper_copy::files_of(&lane_id).await;
-        let run = execute_lane_background(task_state.clone(), project, epoch_id, lane, profile, provider, done_so_far);
+        let run = execute_lane_background(task_state.clone(), project, epoch_id, lane, profile, provider, done_so_far, is_fresh_lane);
         if std::panic::AssertUnwindSafe(run).catch_unwind().await.is_err() && claim_lane_finish(&task_state, &lane_id) {
             let activity = "Stopped by an internal error. Retry to run it again.";
             let _ = task_state.store.update_lane_state(&lane_id, "failed", None, None);
             let _ = task_state.store.update_lane_activity(&lane_id, Some(activity));
+            task_state.clear_live_lane_activity(&lane_id);
             let _ = task_state.store.release_lane_team_leases(&lane_id);
             answer_for(&task_state, &lane_id, "failed", "NB Code made a mistake while this was running.").await;
             if let Ok(Some(lane)) = task_state.store.get_lane(&lane_id) {
@@ -1661,6 +1984,19 @@ fn launch_lane_task(
     if let Some(earlier) = running.insert(key, RunningLane { task: task.abort_handle(), work }) {
         earlier.task.abort();
     }
+}
+
+/// Writes down that a helper failed before it could do anything, and says so where it was asked for.
+pub async fn did_not_begin(state: &Arc<AppState>, lane: &SubagentLane, why: &str) {
+    let saved = state.store.update_lane_state(&lane.id, "failed", None, None);
+    if let Err(e) = saved.and_then(|_| state.store.update_lane_activity(&lane.id, Some(why))) {
+        tracing::warn!("{} failed, and that could not be saved: {e:#}", lane.id);
+    }
+    state.clear_live_lane_activity(&lane.id);
+    let _ = state.store.release_lane_team_leases(&lane.id);
+    tell_parent(state, lane, why).await;
+    helper_ended(state, lane, "failed");
+    state.board_changed(&lane.project_id);
 }
 
 /// Ends the helpers that were at work when NB Code closed, and says so where a named agent was called. After an update
@@ -1848,6 +2184,7 @@ pub fn cancel_subagent_lane_cascade(state: &Arc<AppState>, lane_id: &str) -> any
             let reason = if idx == 0 { "Stopped" } else { "Stopped with the one that asked for it" };
             let _ = state.store.update_lane_state(tid, "cancelled", None, None);
             let _ = state.store.update_lane_activity(tid, Some(reason));
+            state.clear_live_lane_activity(tid);
             let _ = state.store.release_lane_team_leases(tid);
             for open in state.store.list_pending_approvals().unwrap_or_default() {
                 if open.lane_id.as_deref() == Some(tid.as_str()) {
@@ -2202,7 +2539,7 @@ async fn send_lane_message_with_activity(
         }),
     );
 
-    launch_lane_task(state, project, lane.parent_epoch_id.clone(), lane.clone(), profile, provider);
+    launch_lane_task(state, project, lane.parent_epoch_id.clone(), lane.clone(), profile, provider, false);
     Ok(lane)
 }
 
@@ -2342,21 +2679,24 @@ pub fn spawn_lane_stream_drain(
     let (lane_id, project_id) = (lane.id.clone(), lane.project_id.clone());
     let parent_thread_id = lane.parent_thread_id.clone().unwrap_or_default();
     tokio::spawn(async move {
-        let show = |label: &str| {
-            let _ = state.store.update_lane_activity(&lane_id, Some(label));
-            state.emit_ws_event(
-                &parent_thread_id,
-                &project_id,
-                serde_json::json!({
-                    "type": "lane_updated",
-                    "lane_id": lane_id,
-                    "status": "running",
-                    "live_activity": label,
-                }),
-            );
+        let show = |label: &str, emit_ws: bool| {
+            // Keep live lane activity strictly in memory during execution to avoid 6,000+ SQLite WAL commits/sec.
+            state.set_live_lane_activity(&lane_id, label);
+            if emit_ws {
+                state.emit_ws_event(
+                    &parent_thread_id,
+                    &project_id,
+                    serde_json::json!({
+                        "type": "lane_updated",
+                        "lane_id": lane_id,
+                        "status": "running",
+                        "live_activity": label,
+                    }),
+                );
+            }
         };
         let mut last_label = String::new();
-        let mut last_write = std::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(std::time::Instant::now);
+        let mut last_ws = std::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(std::time::Instant::now);
         let mut tools_at_work = 0_usize;
         let mut model_was_asked = true;
         loop {
@@ -2366,7 +2706,8 @@ pub fn spawn_lane_stream_drain(
                     Err(_) => {
                         model_was_asked = false;
                         last_label = format!("{}{WAITS_FOR_ITS_TURN}", prefix.as_deref().unwrap_or_default());
-                        show(&last_label);
+                        show(&last_label, true);
+                        last_ws = std::time::Instant::now();
                         continue;
                     }
                 },
@@ -2398,10 +2739,13 @@ pub fn spawn_lane_stream_drain(
             }
             if let Some((lbl, urgent)) = format_lane_stream_activity(&ev, prefix.as_deref()) {
                 let changed = lbl != last_label;
-                if urgent || (changed && last_write.elapsed() >= Duration::from_millis(500)) {
-                    show(&lbl);
+                if changed {
+                    let emit_ws = urgent || last_ws.elapsed() >= Duration::from_millis(1500);
+                    show(&lbl, emit_ws);
                     last_label = lbl;
-                    last_write = std::time::Instant::now();
+                    if emit_ws {
+                        last_ws = std::time::Instant::now();
+                    }
                 }
             }
             // The label says it, but the request itself is in the open chat, and the helper can go on for a while.
@@ -2494,7 +2838,11 @@ fn receipt_home(state: &AppState, project_id: &str, epoch_id: &str, lane: &Subag
 }
 
 /// Whether an answer belongs to the work of another agent. The person can have taken over the task since it began.
+/// A lane created by the person (`lane.by_agent == false`) never flips to `true`, so skip SQLite in that common case.
 fn is_by_agent(state: &AppState, lane: &SubagentLane) -> bool {
+    if !lane.by_agent {
+        return false;
+    }
     state.store.get_lane(&lane.id).ok().flatten().map_or(lane.by_agent, |now| now.by_agent)
 }
 
@@ -2551,6 +2899,17 @@ fn so_far(text: &str, changed_files: &[String]) -> String {
     said
 }
 
+struct LaneExecArgs {
+    state: Arc<AppState>,
+    project: Project,
+    epoch_id: String,
+    lane: SubagentLane,
+    profile: AgentProfile,
+    provider: ProviderInstanceConfig,
+    work: LaneWork,
+    is_fresh_lane: bool,
+}
+
 async fn execute_lane_background(
     state: Arc<AppState>,
     project: Project,
@@ -2559,9 +2918,50 @@ async fn execute_lane_background(
     profile: AgentProfile,
     provider: ProviderInstanceConfig,
     work: LaneWork,
+    is_fresh_lane: bool,
 ) {
+    // Box arguments and acquire the real-cost governor slot BEFORE boxing/entering `execute_lane_body`
+    // so 2,000 queued subagents hold only a tiny ~1 KB future instead of embedding the full provider stack.
+    // Helpers that may work in a program with others wait in `metering::run_metered_with_permit` instead, where
+    // `req` and `tool_ctx` say which one.
+    let args = Box::new(LaneExecArgs { state, project, epoch_id, lane, profile, provider, work, is_fresh_lane });
+    let thread = args.lane.parent_thread_id.as_deref().and_then(|id| args.state.store.get_thread(id).ok().flatten());
+    let lane_permit = if nb_providers::may_share(&args.provider, &args.project, thread.as_ref()) {
+        None
+    } else {
+        let cost = crate::governor::turn_cost_for(&args.provider, false);
+        let owner_key = crate::governor::owner_key(Some(&args.lane.id), args.lane.parent_thread_id.as_deref());
+        let acquire = crate::governor::acquire_turn_for(cost, false, owner_key);
+        tokio::pin!(acquire);
+        Some(tokio::select! {
+            permit = &mut acquire => permit,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                args.state.set_live_lane_activity(&args.lane.id, "Waiting for memory");
+                acquire.await
+            }
+        })
+    };
+    Box::pin(execute_lane_body(args, lane_permit)).await;
+}
+
+async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::governor::GatePermit>) {
+    let LaneExecArgs { state, project, epoch_id, lane, profile, provider, work, is_fresh_lane } = *args;
+    let user_cfg = nb_core::load_user_settings();
     nb_providers::outside_tools::asks_again(&lane.id);
-    let member = lane.crew_id.as_deref().and_then(|id| state.store.crew_member(id).ok().flatten());
+    let (member, parent_thread, learned, shared) = state.store.with_pinned_read(|| {
+        let member = lane.crew_id.as_deref().and_then(|id| state.store.crew_member(id).ok().flatten());
+        let parent_thread = lane.parent_thread_id.as_deref().and_then(|tid| state.store.get_thread(tid).ok().flatten());
+        let learned = state.store.get_master_board(&project.id).map(|board| board.learned).unwrap_or_default();
+        let shared = if state.store.has_swarm_entries(&project.id) {
+            state.store.swarm_brief(&project.id, &format!("{} {}", lane.title, lane.prompt)).unwrap_or_else(|e| {
+                tracing::warn!("could not read the board for {}: {e:#}", lane.id);
+                String::new()
+            })
+        } else {
+            String::new()
+        };
+        (member, parent_thread, learned, shared)
+    });
     let thread_folder =
         crate::crew::folder_of_thread(&state, &lane).map_or_else(|| project.workspace_root.clone(), |folder| folder.display().to_string());
     let cwd = match &lane.worktree_path {
@@ -2620,7 +3020,7 @@ async fn execute_lane_background(
         report_lane_worktree(&state, &lane, lane.activity_detail.as_deref().unwrap_or("Starting…"));
     }
 
-    let team_cfg = nb_core::load_user_settings().team;
+    let team_cfg = &user_cfg.team;
     let project_repo_slug = crate::team::repo_slug_for_project(&project);
     crate::team::refresh_local_presence(
         &state,
@@ -2631,7 +3031,6 @@ async fn execute_lane_background(
     )
     .await;
 
-    let parent_thread = lane.parent_thread_id.as_deref().and_then(|tid| state.store.get_thread(tid).ok().flatten());
     let effective_sandbox_mode = project.effective_sandbox_mode(parent_thread.as_ref());
 
     let tool_ctx = ToolContext {
@@ -2661,20 +3060,25 @@ async fn execute_lane_background(
         diagnostics: Some(state.diagnostics_callback()),
     };
 
-    // Replay the lane's full isolated history so steering & approval resumes keep full context!
-    let prior_items = state.store.list_timeline(&project.id, None, Some(&lane.id), 60).unwrap_or_default();
-    let mut messages: Vec<ChatMessage> = prior_items
-        .into_iter()
-        .filter(|i| i.role == "user" || i.role == "assistant")
-        .map(|i| ChatMessage { content: i.told().into_owned(), role: i.role, reasoning: None, tool_calls: None, tool_call_id: None })
-        .collect();
-    // A long history no longer reaches back to the task itself.
-    if messages.first().is_none_or(|m| m.content != lane.prompt) {
-        messages.insert(
-            0,
-            ChatMessage { role: "user".into(), content: lane.prompt.clone(), reasoning: None, tool_calls: None, tool_call_id: None },
-        );
-    }
+    // Replay the lane's full isolated history when steering/resuming; brand-new lanes already know their single prompt.
+    let mut messages: Vec<ChatMessage> = if is_fresh_lane {
+        vec![ChatMessage { role: "user".into(), content: lane.prompt.clone(), reasoning: None, tool_calls: None, tool_call_id: None }]
+    } else {
+        let prior_items = state.store.list_timeline(&project.id, None, Some(&lane.id), 60).unwrap_or_default();
+        let mut msgs: Vec<ChatMessage> = prior_items
+            .into_iter()
+            .filter(|i| i.role == "user" || i.role == "assistant")
+            .map(|i| ChatMessage { content: i.told().into_owned(), role: i.role, reasoning: None, tool_calls: None, tool_call_id: None })
+            .collect();
+        // A long history no longer reaches back to the task itself.
+        if msgs.first().is_none_or(|m| m.content != lane.prompt) {
+            msgs.insert(
+                0,
+                ChatMessage { role: "user".into(), content: lane.prompt.clone(), reasoning: None, tool_calls: None, tool_call_id: None },
+            );
+        }
+        msgs
+    };
 
     if let Some(note) = setup_note
         && let Some(last) = messages.last_mut()
@@ -2683,7 +3087,8 @@ async fn execute_lane_background(
     }
 
     // With the same kind of agent as before it still has its own conversation, and only hears what is new.
-    let resume_session_id = state.store.lane_session(&lane.id, &crate::api::provider_driver_tag(&provider)).ok().flatten();
+    let resume_session_id =
+        if is_fresh_lane { None } else { state.store.lane_session(&lane.id, &crate::api::provider_driver_tag(&provider)).ok().flatten() };
     let lesson = crate::crew::lesson_for(&state, &lane, Path::new(&cwd), &lane.prompt).filter(|_| resume_session_id.is_none());
     let whose = memory_api::whose_work(&state, lane.parent_thread_id.as_deref(), &cwd);
     let guidance = memory_api::guidance(
@@ -2711,15 +3116,10 @@ async fn execute_lane_background(
         }
     }
 
-    let learned = state.store.get_master_board(&project.id).map(|board| board.learned).unwrap_or_default();
     // The newest are at the end.
     let learned: Vec<String> = learned.iter().rev().take(8).map(|rule| format!("- {rule}")).collect();
     let learned =
         if learned.is_empty() { String::new() } else { format!("\n\n## What this project taught so far\n{}", learned.join("\n")) };
-    let shared = state.store.swarm_brief(&project.id, &format!("{} {}", lane.title, lane.prompt)).unwrap_or_else(|e| {
-        tracing::warn!("could not read the board for {}: {e:#}", lane.id);
-        String::new()
-    });
 
     let shows = match &member {
         Some(member) => member.proof_with(nb_core::Hands::of(lane.agent_role)),
@@ -2727,7 +3127,7 @@ async fn execute_lane_background(
         None if lane.agent_role == AgentRole::Reviewer => nb_core::playbooks::Proof::Disproved,
         None => nb_core::playbooks::Proof::Checks,
     };
-    let max_output_tokens = nb_core::load_user_settings().model_governance.max_output_tokens_for(&provider.id, &lane.model);
+    let max_output_tokens = user_cfg.model_governance.max_output_tokens_for(&provider.id, &lane.model);
     let here = crate::crew::Here {
         folder: &cwd,
         thread_folder: &thread_folder,
@@ -2748,7 +3148,7 @@ async fn execute_lane_background(
         effort: lane.effort.clone(),
         system_prompt,
         messages,
-        tools: builtin_tool_defs_for(&effective_caps, true),
+        tools: tool_ctx.tools(),
         extra_body: provider.extra_body.clone(),
         max_output_tokens,
         context_window_override: None,
@@ -2803,7 +3203,16 @@ async fn execute_lane_background(
         drop(tx);
         Err(anyhow::anyhow!("nothing answers at its address"))
     } else {
-        run_metered(&state, whose(), &active_provider, req.clone(), Some(tool_ctx.clone()), tx).await
+        crate::metering::run_metered_with_permit(
+            &state,
+            whose(),
+            &active_provider,
+            req.clone(),
+            Some(tool_ctx.clone()),
+            tx,
+            _lane_permit.as_ref(),
+        )
+        .await
     };
     finish_drain(drain).await;
     if let Err(ref primary_err) = result {
@@ -2957,30 +3366,6 @@ async fn execute_lane_background(
             if !claim_lane_finish(&state, &lane.id) {
                 return;
             }
-            let _ = state.store.forget_retry(&lane.id);
-            // Persist subagent reasoning + response in its isolated lane timeline
-            if !outcome.reasoning_text.is_empty() {
-                let _ = state
-                    .save_reply(vec![TimelineItem {
-                        id: new_id("msg"),
-                        project_id: project.id.clone(),
-                        epoch_id: epoch_id.clone(),
-                        thread_id: None,
-                        lane_id: Some(lane.id.clone()),
-                        role: "reasoning".into(),
-                        content: outcome.reasoning_text.clone(),
-                        metadata_json: "{}".into(),
-                        tokens_in: 0,
-                        tokens_out: outcome.reasoning_tokens,
-                        cached_tokens: 0,
-                        provider_id: Some(active_provider.id.clone()),
-                        model: Some(active_model.clone()),
-                        node: outcome.node.clone(),
-                        latency_ms: Some(outcome.latency_ms),
-                        created_at: Utc::now(),
-                    }])
-                    .await;
-            }
             let persisted_assistant_text = if !outcome.assistant_text.trim().is_empty() {
                 outcome.assistant_text.clone()
             } else if outcome.finish_reason == "awaiting_approval" {
@@ -2996,27 +3381,6 @@ async fn execute_lane_background(
                 outcome.assistant_text.clone()
             };
             let assistant_meta = build_lane_assistant_metadata(&outcome);
-            let _ = state
-                .save_reply(vec![TimelineItem {
-                    id: new_id("msg"),
-                    project_id: project.id.clone(),
-                    epoch_id: epoch_id.clone(),
-                    thread_id: None,
-                    lane_id: Some(lane.id.clone()),
-                    role: "assistant".into(),
-                    content: persisted_assistant_text.clone(),
-                    metadata_json: assistant_meta.to_string(),
-                    tokens_in: outcome.prompt_tokens,
-                    tokens_out: outcome.completion_tokens,
-                    cached_tokens: outcome.cached_tokens,
-                    provider_id: Some(active_provider.id.clone()),
-                    model: Some(active_model.clone()),
-                    node: outcome.node.clone(),
-                    latency_ms: Some(outcome.latency_ms),
-                    created_at: Utc::now(),
-                }])
-                .await;
-
             let receipt = LaneReceipt {
                 status: final_status.into(),
                 summary: persisted_assistant_text.chars().take(600).collect(),
@@ -3029,24 +3393,53 @@ async fn execute_lane_background(
                 tokens_out: outcome.completion_tokens,
                 elapsed_ms: outcome.latency_ms,
             };
-
             let completion_activity = match final_status {
                 "awaiting_approval" => "Awaiting approval".to_string(),
                 "needs_verification" => "A check failed".to_string(),
-                _ if outcome.completion_tokens > 0 => {
-                    format!("Completed · {} tok", outcome.completion_tokens)
-                }
-                _ if outcome.prompt_tokens > 0 => {
-                    format!("Completed · {} tok", outcome.prompt_tokens)
-                }
+                _ if outcome.completion_tokens > 0 => format!("Completed · {} tok", outcome.completion_tokens),
+                _ if outcome.prompt_tokens > 0 => format!("Completed · {} tok", outcome.prompt_tokens),
                 _ => "Completed".to_string(),
             };
 
-            // A no to what it asks for stops it too, and can come while its reply is saved.
-            if !state.store.end_lane(&lane.id, final_status, &evaluated_gates, &receipt).unwrap_or(true) {
-                return;
+            let mut completion_items = Vec::with_capacity(3);
+            if !outcome.reasoning_text.is_empty() {
+                completion_items.push(TimelineItem {
+                    id: new_id("msg"),
+                    project_id: project.id.clone(),
+                    epoch_id: epoch_id.clone(),
+                    thread_id: None,
+                    lane_id: Some(lane.id.clone()),
+                    role: "reasoning".into(),
+                    content: outcome.reasoning_text.clone(),
+                    metadata_json: "{}".into(),
+                    tokens_in: 0,
+                    tokens_out: outcome.reasoning_tokens,
+                    cached_tokens: 0,
+                    provider_id: Some(active_provider.id.clone()),
+                    model: Some(active_model.clone()),
+                    node: outcome.node.clone(),
+                    latency_ms: Some(outcome.latency_ms),
+                    created_at: Utc::now(),
+                });
             }
-            let _ = state.store.update_lane_activity(&lane.id, Some(&completion_activity));
+            completion_items.push(TimelineItem {
+                id: new_id("msg"),
+                project_id: project.id.clone(),
+                epoch_id: epoch_id.clone(),
+                thread_id: None,
+                lane_id: Some(lane.id.clone()),
+                role: "assistant".into(),
+                content: persisted_assistant_text.clone(),
+                metadata_json: assistant_meta.to_string(),
+                tokens_in: outcome.prompt_tokens,
+                tokens_out: outcome.completion_tokens,
+                cached_tokens: outcome.cached_tokens,
+                provider_id: Some(active_provider.id.clone()),
+                model: Some(active_model.clone()),
+                node: outcome.node.clone(),
+                latency_ms: Some(outcome.latency_ms),
+                created_at: Utc::now(),
+            });
 
             // Fold compact receipt strictly into the exact parent:
             // - Depth-1 child -> folds into its parent Lead Subagent's timeline (ZERO Master spam!)
@@ -3091,25 +3484,71 @@ async fn execute_lane_background(
             let receipt_home = receipt_home(&state, &project.id, &epoch_id, &lane);
             // While it waits for an approval, its place in the thread says so. It answers after that.
             let answers = member.is_none() || final_status != "awaiting_approval";
-            let items = answers.then(|| TimelineItem {
-                id: new_id("msg"),
-                project_id: receipt_home.project_id,
-                epoch_id: receipt_home.epoch_id,
-                thread_id: receipt_home.thread_id.clone(),
-                lane_id: receipt_home.lane_id,
-                role: "receipt".into(),
-                content: if member.is_some() { persisted_assistant_text } else { report },
-                metadata_json: details.to_string(),
-                tokens_in: outcome.prompt_tokens,
-                tokens_out: outcome.completion_tokens,
-                cached_tokens: outcome.cached_tokens,
-                provider_id: Some(active_provider.id.clone()),
-                model: Some(active_model.clone()),
-                node: outcome.node.clone(),
-                latency_ms: Some(outcome.latency_ms),
-                created_at: Utc::now(),
-            });
-            let _ = state.save_reply(items.into_iter().collect()).await;
+            if answers {
+                completion_items.push(TimelineItem {
+                    id: new_id("msg"),
+                    project_id: receipt_home.project_id,
+                    epoch_id: receipt_home.epoch_id,
+                    thread_id: receipt_home.thread_id.clone(),
+                    lane_id: receipt_home.lane_id,
+                    role: "receipt".into(),
+                    content: if member.is_some() { persisted_assistant_text } else { report },
+                    metadata_json: details.to_string(),
+                    tokens_in: outcome.prompt_tokens,
+                    tokens_out: outcome.completion_tokens,
+                    cached_tokens: outcome.cached_tokens,
+                    provider_id: Some(active_provider.id.clone()),
+                    model: Some(active_model.clone()),
+                    node: outcome.node.clone(),
+                    latency_ms: Some(outcome.latency_ms),
+                    created_at: Utc::now(),
+                });
+            }
+
+            // Fast path: persist lane completion, retry/lease cleanup, and all timeline items in ONE
+            // group-committed WAL transaction. If SQLite refuses the write (e.g. disk full or locked),
+            // fall back to `state.save_reply` so the reply is retried and remains visible in the lane
+            // timeline (`state.unsaved`) rather than dropped, then call `end_lane` so a cancel in
+            // between is never overwritten.
+            let finish_res = state
+                .store
+                .finish_lane_atomic_async(
+                    lane.id.clone(),
+                    final_status.to_string(),
+                    Some(completion_activity.clone()),
+                    evaluated_gates.clone(),
+                    receipt.clone(),
+                    completion_items.clone(),
+                )
+                .await;
+            let ended_ok = match finish_res {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let (lane_items, receipt_items): (Vec<TimelineItem>, Vec<TimelineItem>) =
+                        completion_items.into_iter().partition(|item| item.lane_id.as_deref() == Some(lane.id.as_str()));
+                    let saved = state.save_reply(lane_items).await;
+                    let ended = state.store.end_lane(&lane.id, final_status, Some(&evaluated_gates), &receipt).unwrap_or(false);
+                    if ended {
+                        let _ = state.store.forget_retry(&lane.id);
+                        let _ = state.store.release_lane_team_leases(&lane.id);
+                        let _ = state.store.update_lane_activity(
+                            &lane.id,
+                            Some(&match &saved {
+                                Ok(()) => completion_activity.clone(),
+                                Err(why) => crate::unsaved::not_saved(why),
+                            }),
+                        );
+                        if !receipt_items.is_empty() {
+                            let _ = state.save_reply(receipt_items).await;
+                        }
+                    }
+                    ended
+                }
+            };
+            state.clear_live_lane_activity(&lane.id);
+            if !ended_ok {
+                return;
+            }
 
             state.emit_ws_event(
                 lane.parent_thread_id.as_deref().or(receipt_home.thread_id.as_deref()).unwrap_or(""),
@@ -3133,8 +3572,6 @@ async fn execute_lane_background(
 
             helper_ended(&state, &lane, final_status);
 
-            // Release any auto-acquired soft file leases for this lane and publish a redacted Team Receipt!
-            let _ = state.store.release_lane_team_leases(&lane.id);
             state.board_changed(&project.id);
             crate::team::publish_local_turn_receipt(
                 &state,
@@ -3150,30 +3587,32 @@ async fn execute_lane_background(
             crate::team::refresh_local_presence(&state, &project, "idle", "", &crate::team::engine_label_for_provider(&active_provider.id))
                 .await;
 
-            // Capture redacted trajectory into native Training Lake with real gate outcome!
-            state.training.capture(TrainingCaptureInput {
-                project_id: project.id.clone(),
-                project_title: project.title.clone(),
-                epoch_id,
-                lane_id: Some(lane.id.clone()),
-                agent_role: lane.agent_role.as_str().into(),
-                is_open_weight: active_provider.is_open_weight,
-                provider_id: active_provider.id.clone(),
-                model: active_model.clone(),
-                effort: lane.effort.clone(),
-                node: outcome.node,
-                system_prompt: req.system_prompt,
-                user_prompt: lane.prompt,
-                reasoning: outcome.reasoning_text,
-                assistant_response: outcome.assistant_text,
-                notes: outcome.notes,
-                tool_trace: outcome.tool_trace,
-                outcome: Some(if all_passed { "passed_gates".into() } else { "failed_gates".into() }),
-                tokens_in: outcome.prompt_tokens,
-                tokens_out: outcome.completion_tokens,
-                cached_tokens: outcome.cached_tokens,
-                latency_ms: outcome.latency_ms,
-            });
+            // Capture redacted trajectory into native Training Lake only when explicitly enabled.
+            if user_cfg.privacy.local_training_capture {
+                state.training.capture(TrainingCaptureInput {
+                    project_id: project.id.clone(),
+                    project_title: project.title.clone(),
+                    epoch_id,
+                    lane_id: Some(lane.id.clone()),
+                    agent_role: lane.agent_role.as_str().into(),
+                    is_open_weight: active_provider.is_open_weight,
+                    provider_id: active_provider.id.clone(),
+                    model: active_model.clone(),
+                    effort: lane.effort.clone(),
+                    node: outcome.node,
+                    system_prompt: req.system_prompt,
+                    user_prompt: lane.prompt,
+                    reasoning: outcome.reasoning_text,
+                    assistant_response: outcome.assistant_text,
+                    notes: outcome.notes,
+                    tool_trace: outcome.tool_trace,
+                    outcome: Some(if all_passed { "passed_gates".into() } else { "failed_gates".into() }),
+                    tokens_in: outcome.prompt_tokens,
+                    tokens_out: outcome.completion_tokens,
+                    cached_tokens: outcome.cached_tokens,
+                    latency_ms: outcome.latency_ms,
+                });
+            }
         }
         Err(e) => {
             let work = work.lock().expect("lane work lock").clone();
@@ -3235,12 +3674,8 @@ async fn execute_lane_background(
             }
             if let Some(retry) = retry {
                 let activity = crate::retries::in_words(&retry);
-                if !state.store.lane_waits(&lane.id, &activity).unwrap_or(false) {
-                    let _ = state.store.forget_retry(&lane.id);
-                    return;
-                }
                 // What it wrote and changed until then: it goes on from there. A try that got nowhere adds nothing.
-                if work.has_begun() || !tried_before {
+                let said = if work.has_begun() || !tried_before {
                     let details = serde_json::json!({
                         "interrupted": true,
                         "failure": failure,
@@ -3254,7 +3689,24 @@ async fn execute_lane_background(
                         metadata_json: work.work(details),
                         ..lane_prompt(&lane, epoch_id.clone(), said.trim().into())
                     };
-                    let _ = state.save_reply(work.with_thoughts(reply)).await;
+                    work.with_thoughts(reply)
+                } else {
+                    vec![]
+                };
+                let waits = match state.store.lane_waits(&lane.id, &activity, &said) {
+                    Ok(waits) => waits,
+                    // Its words can't be saved now. It waits all the same, and they are kept until that works again.
+                    Err(_) => {
+                        let waits = state.store.lane_waits(&lane.id, &activity, &[]).unwrap_or(false);
+                        if waits {
+                            let _ = state.save_reply(said).await;
+                        }
+                        waits
+                    }
+                };
+                if !waits {
+                    let _ = state.store.forget_retry(&lane.id);
+                    return;
                 }
                 let _ = state.store.release_lane_team_leases(&lane.id);
                 state.board_changed(&project.id);
@@ -3280,12 +3732,10 @@ async fn execute_lane_background(
                 tokens_out: 0,
                 elapsed_ms: 0,
             };
-            let _ = state.store.update_lane_state(&lane.id, "failed", None, Some(&receipt));
-            let _ = state.store.update_lane_activity(&lane.id, Some(&fail_activity));
-
             // Append a clear visible error entry into the lane's own timeline so clicking a failed
             // lane shows the exact error instead of a blank screen!
             // What it wrote and changed until then comes first: a retry goes on from there.
+            // Saved before the helper counts as failed, so that whoever hears of that finds it.
             let mut lane_err_md = so_far(&work.text, &changed_files);
             lane_err_md.push_str(&format!(
                 "\n\n**Subagent Failed** (`{}/{}`)\n\n{}\n\nUse **Retry** or **Escalate** above to re-run on another healthy provider.",
@@ -3318,6 +3768,13 @@ async fn execute_lane_background(
                     created_at: Utc::now(),
                 }))
                 .await;
+
+            let ended = state.store.end_lane(&lane.id, "failed", None, &receipt).unwrap_or(true);
+            state.clear_live_lane_activity(&lane.id);
+            if !ended {
+                return;
+            }
+            let _ = state.store.update_lane_activity(&lane.id, Some(&fail_activity));
 
             // Fold a compact failure receipt into the exact parent thread / parent lane so the
             // parent immediately sees the subagent failed instead of staying silent!
@@ -3432,13 +3889,20 @@ pub(crate) fn helper_ended(state: &Arc<AppState>, lane: &SubagentLane, status: &
         return;
     };
     // It goes on once the person allowed what it asks for.
-    if status == "awaiting_approval" || !WOKE_FOR.lock().expect("woke_for lock").insert(lane.id.clone()) {
+    let inserted = {
+        let mut woke = WOKE_FOR.lock().expect("woke_for lock");
+        if woke.len() > 10_000 {
+            woke.clear();
+        }
+        woke.insert(lane.id.clone())
+    };
+    if status == "awaiting_approval" || !inserted {
         return;
     }
     let one = Ended { lane_id: lane.id.clone(), at_ms: Utc::now().timestamp_millis() };
     // An agent that waits for it right now gets the result from there.
-    let steps = state.get_active_run(&thread_id).map(|run| run.tools).unwrap_or_default();
-    if steps.iter().any(|step| looks_at(step, &one) && step.duration_ms.is_none()) {
+    let steps = state.active_run_tools_brief(&thread_id);
+    if steps.iter().any(|step| looks_at_brief(step, &one) && step.3.is_none()) {
         return;
     }
     let is_first = {
@@ -3456,23 +3920,32 @@ pub(crate) fn helper_ended(state: &Arc<AppState>, lane: &SubagentLane, status: &
 async fn tell_of_helpers(state: &Arc<AppState>, thread_id: &str) {
     let began = std::time::Instant::now();
     loop {
-        let steps = state.get_active_run(thread_id).map(|run| run.tools).unwrap_or_default();
+        let steps = state.active_run_tools_brief(thread_id);
+        let waiting: Vec<String> = {
+            let all = ON_THEIR_WAY.lock().expect("on_their_way lock");
+            let Some(of_thread) = all.get(thread_id) else { return };
+            of_thread.iter().map(|one| one.lane_id.clone()).collect()
+        };
+        // Every chat needs that lock, so nobody waits for the store while it is held.
+        let is_over = |id: &String| state.store.get_lane(id).ok().flatten().is_some_and(|lane| is_over(&lane.status));
+        let ended: HashMap<String, bool> = waiting.into_iter().map(|id| (id.clone(), is_over(&id))).collect();
         let (news, is_looking) = {
             let mut all = ON_THEIR_WAY.lock().expect("on_their_way lock");
             let Some(of_thread) = all.get_mut(thread_id) else { return };
-            let is_looking = of_thread.iter().any(|one| steps.iter().any(|step| looks_at(step, one) && step.duration_ms.is_none()));
+            let is_looking = of_thread.iter().any(|one| steps.iter().any(|step| looks_at_brief(step, one) && step.3.is_none()));
             of_thread.retain(|one| {
-                let has_read = steps.iter().any(|step| looks_at(step, one) && step.duration_ms.is_some());
-                let has_ended = state.store.get_lane(&one.lane_id).ok().flatten().is_some_and(|lane| is_over(&lane.status));
-                has_ended && !has_read
+                let has_read = steps.iter().any(|step| looks_at_brief(step, one) && step.3.is_some());
+                // One that ended since the store was asked stays for the next look.
+                ended.get(&one.lane_id).is_none_or(|ended| *ended) && !has_read
             });
             if of_thread.is_empty() {
                 all.remove(thread_id);
                 break;
             }
-            (of_thread.iter().map(|one| one.lane_id.clone()).collect::<Vec<_>>(), is_looking)
+            let news = of_thread.iter().map(|one| one.lane_id.clone()).filter(|id| ended.contains_key(id));
+            (news.collect::<Vec<_>>(), is_looking)
         };
-        if !is_looking && began.elapsed() >= ENDED_TOGETHER && hand_over_news(state, thread_id, &news).await {
+        if !is_looking && !news.is_empty() && began.elapsed() >= ENDED_TOGETHER && hand_over_news(state, thread_id, &news).await {
             let mut all = ON_THEIR_WAY.lock().expect("on_their_way lock");
             let Some(of_thread) = all.get_mut(thread_id) else { return };
             of_thread.retain(|one| !news.contains(&one.lane_id));
@@ -3497,13 +3970,17 @@ fn is_over(status: &str) -> bool {
 }
 
 /// Whether a step of the agent shows it how this helper ended: it waits for its helpers, or asks for this one by name.
-fn looks_at(step: &ActiveToolStep, one: &Ended) -> bool {
-    if step.name.contains("spawn") || step.duration_ms.is_some_and(|took| step.started_at_ms + took < one.at_ms) {
+fn looks_at_brief((name, arguments, started_at_ms, duration_ms): &(String, String, i64, Option<i64>), one: &Ended) -> bool {
+    if name.contains("spawn") || duration_ms.is_some_and(|took| started_at_ms + took < one.at_ms) {
         return false;
     }
-    let names_some = step.arguments.contains("lane_");
-    step.arguments.contains(&one.lane_id)
-        || (!names_some && ["wait_subagents", "list_subagents"].iter().any(|tool| step.name.contains(tool)))
+    let names_some = arguments.contains("lane_");
+    arguments.contains(&one.lane_id) || (!names_some && ["wait_subagents", "list_subagents"].iter().any(|tool| name.contains(tool)))
+}
+
+#[cfg(test)]
+fn looks_at(step: &ActiveToolStep, one: &Ended) -> bool {
+    looks_at_brief(&(step.name.clone(), step.arguments.clone(), step.started_at_ms, step.duration_ms), one)
 }
 
 /// `false` while an agent is at work that can't hear anything before its reply is done.
@@ -3763,6 +4240,11 @@ pub fn default_app_state(web_dist_dir: PathBuf) -> anyhow::Result<Arc<AppState>>
     let devices = crate::devices::Devices::open(nb_core::nb_home_dir().join("devices.json"));
     let alerts = crate::alerts::Alerts::open(nb_core::nb_home_dir().join("alerts.json"), was_used_before);
 
+    let computer = ComputerController::new();
+    let can_show = cfg!(target_os = "macos") && computer.has_screen_helper();
+    let show = crate::show::Show::new(nb_core::load_user_settings().show_and_tell, can_show);
+    crate::governor::install_helper_wait_hook();
+
     Ok(Arc::new(AppState {
         store,
         obsidian,
@@ -3773,18 +4255,22 @@ pub fn default_app_state(web_dist_dir: PathBuf) -> anyhow::Result<Arc<AppState>>
         web_dist_dir,
         live_threads: RwLock::new(unread),
         active_runs: RwLock::new(HashMap::new()),
+        live_lane_activity: RwLock::new(HashMap::new()),
+        lane_settled: Arc::new(tokio::sync::Notify::new()),
+        ui_version: AtomicU64::new(1),
+        read_cache: Arc::default(),
         run_seq: AtomicU64::new(0),
         active_run_aborts: RwLock::new(HashMap::new()),
         active_run_steering: RwLock::new(HashMap::new()),
         pending_inputs: RwLock::new(HashMap::new()),
-        events_tx: tokio::sync::broadcast::channel(2048).0,
+        events_tx: tokio::sync::broadcast::channel(EVENTS_KEPT).0,
         running_lanes: RwLock::new(HashMap::new()),
         starting_automations: RwLock::new(HashSet::new()),
         sending_queues: Default::default(),
         question_turns: Default::default(),
         unsaved: Default::default(),
         browser: Arc::new(BrowserController::new()),
-        computer: Arc::new(ComputerController::new()),
+        computer: Arc::new(computer),
         mcp: Arc::new(McpManager::new()),
         keychain_hub: Arc::new(crate::keychain_vault::KeychainPromptHub::default()),
         aqua_health: Arc::new(crate::aqua_health::AquaSessionHealth::capture_at_boot()),
@@ -3798,6 +4284,7 @@ pub fn default_app_state(web_dist_dir: PathBuf) -> anyhow::Result<Arc<AppState>>
         web: crate::web_pairing::WebPairingStore::open_default(),
         to_tell: Default::default(),
         lsp: crate::lsp::LspManager::new(),
+        show,
     }))
 }
 
@@ -3856,6 +4343,7 @@ pub mod tests {
             extra_body: None,
             api_key_ref: None,
         };
+        crate::governor::install_helper_wait_hook();
         let state = Arc::new(AppState {
             store,
             obsidian: None,
@@ -3866,11 +4354,15 @@ pub mod tests {
             web_dist_dir: PathBuf::from("/tmp"),
             live_threads: RwLock::new(HashMap::new()),
             active_runs: RwLock::new(HashMap::new()),
+            live_lane_activity: RwLock::new(HashMap::new()),
+            lane_settled: Arc::new(tokio::sync::Notify::new()),
+            ui_version: AtomicU64::new(1),
+            read_cache: Arc::default(),
             run_seq: AtomicU64::new(0),
             active_run_aborts: RwLock::new(HashMap::new()),
             active_run_steering: RwLock::new(HashMap::new()),
             pending_inputs: RwLock::new(HashMap::new()),
-            events_tx: tokio::sync::broadcast::channel(256).0,
+            events_tx: tokio::sync::broadcast::channel(2048).0,
             running_lanes: RwLock::new(HashMap::new()),
             starting_automations: RwLock::new(HashSet::new()),
             sending_queues: Default::default(),
@@ -3891,6 +4383,7 @@ pub mod tests {
             web: crate::web_pairing::WebPairingStore::open(std::env::temp_dir().join(new_id("web-pairing"))),
             to_tell: Default::default(),
             lsp: crate::lsp::LspManager::new(),
+            show: crate::show::Show::new(Default::default(), true),
         });
         (state, proj, master)
     }
@@ -4124,7 +4617,7 @@ pub mod tests {
     async fn run_lane(state: &Arc<AppState>, project: &Project, lane: &SubagentLane, provider: ProviderInstanceConfig) {
         let profile = state.profile_for(lane.agent_role);
         let (epoch_id, work) = (lane.parent_epoch_id.clone(), LaneWork::default());
-        let run = execute_lane_background(state.clone(), project.clone(), epoch_id, lane.clone(), profile, provider, work.clone());
+        let run = execute_lane_background(state.clone(), project.clone(), epoch_id, lane.clone(), profile, provider, work.clone(), false);
         let task = {
             let mut running = state.running_lanes.write().unwrap();
             let task = tokio::spawn(run);
@@ -4172,7 +4665,7 @@ pub mod tests {
         addr
     }
 
-    fn drain_ws_events(rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>) -> Vec<serde_json::Value> {
+    fn drain_ws_events(rx: &mut tokio::sync::broadcast::Receiver<Arc<serde_json::Value>>) -> Vec<Arc<serde_json::Value>> {
         let mut out = Vec::new();
         while let Ok(v) = rx.try_recv() {
             out.push(v);
@@ -4185,7 +4678,7 @@ pub mod tests {
         let (state, _proj, master) = make_test_state();
         let mut windows = state.events_tx.subscribe();
         let mut told = || -> Vec<(serde_json::Value, serde_json::Value)> {
-            let of_it = |e: &serde_json::Value| e["event"]["type"] == "activity" && e["event"]["of"] == master.id;
+            let of_it = |e: &Arc<serde_json::Value>| e["event"]["type"] == "activity" && e["event"]["of"] == master.id;
             let events = drain_ws_events(&mut windows).into_iter().filter(of_it);
             events.map(|e| (e["event"]["status"].clone(), e["event"]["detail"].clone())).collect()
         };

@@ -14,12 +14,13 @@ const load = (data) => createImageBitmap(new Blob([Uint8Array.from(atob(data), (
 /** A picture of the video at most this often, and only when something moves. */
 const EVERY = 80;
 const RIPPLE = 450;
-const CODEC = "vp09.00.40.08";
+// Recordings travel between devices. The Mac VP9 decoder can stop on a backward seek.
+const PREFERRED = "vp8";
 
 const film = {
-  chunks: [], presses: [], pointer: null, image: null, at: 0, keyAt: -Infinity, changed: false,
+  chunks: [], presses: [], pointer: null, image: null, at: 0, encodedAt: 0, keyAt: -Infinity, changed: false,
 
-  start(width, height) {
+  async start(width, height) {
     // The video's own size is even in both directions, as the codec wants it.
     this.canvas = new OffscreenCanvas(width & ~1, height & ~1);
     this.encoder = new VideoEncoder({
@@ -31,7 +32,10 @@ const film = {
       error: (error) => (this.problem = String(error)),
     });
     const { width: w, height: h } = this.canvas;
-    this.encoder.configure({ codec: CODEC, width: w, height: h, bitrate: Math.round(Math.max(800_000, w * h * 2.4)), framerate: 1000 / EVERY, latencyMode: "quality" });
+    const settings = { width: w, height: h, bitrate: Math.round(Math.max(800_000, w * h * 2.4)), framerate: 1000 / EVERY, latencyMode: "quality" };
+    const { supported } = await VideoEncoder.isConfigSupported({ ...settings, codec: PREFERRED });
+    this.codec = supported ? PREFERRED : "vp09.00.40.08";
+    this.encoder.configure({ ...settings, codec: this.codec });
   },
 
   draw(at) {
@@ -69,7 +73,10 @@ const film = {
 
   async encode(at) {
     this.draw(at);
-    const keyFrame = at - this.keyAt >= 4000; // so that a player can start in the middle
+    // A still page can go seconds without a frame. Start a fresh group at each burst
+    // so seeking to a step never depends on a distant frame across the gap.
+    const keyFrame = at - this.keyAt >= 1000 || at - this.encodedAt > 2 * EVERY;
+    this.encodedAt = at;
     if (keyFrame) this.keyAt = at;
     const frame = new VideoFrame(this.canvas, { timestamp: at * 1000 });
     this.encoder.encode(frame, { keyFrame });
@@ -96,7 +103,7 @@ const film = {
       this.image?.close();
       this.image = await load(image);
       if (!this.encoder) {
-        this.start(this.image.width, this.image.height);
+        await this.start(this.image.width, this.image.height);
         await this.encode(0); // steps count from the start, so the video does too
       }
     }
@@ -111,7 +118,7 @@ const film = {
     await this.until(at);
     await this.encode(Math.max(this.at + 1, at)); // the last picture stays until the end
     await this.encoder.flush();
-    return { width: this.canvas.width, height: this.canvas.height, chunks: this.chunks };
+    return { codec: this.codec, width: this.canvas.width, height: this.canvas.height, chunks: this.chunks };
   },
 };
 

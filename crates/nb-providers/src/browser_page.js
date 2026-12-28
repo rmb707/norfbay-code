@@ -124,6 +124,28 @@
     return { holder, found };
   };
 
+  // Links on a page that was opened with a name and a password in its address have both as well.
+  const web = (address) => {
+    const url = URL.canParse(address ?? "") ? new URL(address) : null;
+    if (!/^https?:$/.test(url?.protocol)) return null;
+    if (url.origin === location.origin) url.username = url.password = "";
+    return url.href;
+  };
+  const linkAt = (el) => web(el?.closest?.("a[href], area[href]")?.href);
+  const onText = (el, x, y) => {
+    if (el.ownerDocument.defaultView.getComputedStyle(el).userSelect === "none") return false;
+    const outer = place(el), inner = el.getBoundingClientRect();
+    x -= outer.x - inner.x;
+    y -= outer.y - inner.y;
+    const text = el.ownerDocument.caretRangeFromPoint?.(x, y);
+    if (text?.startContainer.nodeType !== Node.TEXT_NODE) return false;
+    text.selectNodeContents(text.startContainer);
+    return [...text.getClientRects()].some((line) => x >= line.left && x <= line.right && y >= line.top && y <= line.bottom);
+  };
+  // Some pages answer a right-click themselves. They have said so once their own listeners are done.
+  let menuShown = false;
+  addEventListener("contextmenu", (event) => setTimeout(() => (menuShown = event.defaultPrevented)), true);
+
   const picked = new Map();
   let findText = "", ranges = [], current = -1;
 
@@ -152,6 +174,37 @@
 
   globalThis.nb = {
     at, describe, place, selector, role, label, visible, picked,
+
+    /** The link at a place, to open it in another tab. `null` when there is none. */
+    link: (x, y) => ({ type: "link", x, y, url: linkAt(at(x, y)) }),
+
+    /** What a right-click at a place is about, or `null` when the page shows a menu of its own. */
+    async menu(x, y) {
+      await new Promise((goOn) => setTimeout(goOn, 40)); // The click can still be on its way.
+      const own = menuShown;
+      menuShown = false;
+      if (own) return null;
+      const el = at(x, y);
+      const image = el?.closest?.("img, picture")?.querySelector?.("img") ?? el?.closest?.("img");
+      const field = el?.closest?.("input, textarea, [contenteditable=''], [contenteditable='true']");
+      const types = field && !/^(button|submit|reset|checkbox|radio|range|color|file|image)$/.test(field.type ?? "");
+      const inField = types && typeof field.selectionStart === "number" && field.type !== "password";
+      const selected = inField ? field.value.slice(field.selectionStart, field.selectionEnd) : String(el?.ownerDocument.getSelection() ?? "");
+      return { type: "menu", x, y, link: linkAt(el), image: web(image?.currentSrc || image?.src), selected: selected.trim().slice(0, 2000), types: Boolean(types) };
+    },
+
+    /** What the pointer looks like at a place, where a click leads, and whether bold and italic mean something there. */
+    pointer(x, y) {
+      const el = at(x, y);
+      const leads = el?.closest?.("a[href], area[href]")?.href;
+      const link = typeof leads === "string" ? leads.replace(/^(\w+:\/\/)[^/?#]*@/, "$1").slice(0, 500) : ""; // without a password in it
+      // One can name pictures. NB Code shows only the kind that comes after them.
+      let cursor = el ? el.ownerDocument.defaultView.getComputedStyle(el).cursor.split(",").pop().trim() : "default";
+      if (cursor === "auto") cursor = onText(el, x, y) ? "text" : "default";
+      let typed = document.activeElement;
+      while (typed?.contentDocument?.activeElement) typed = typed.contentDocument.activeElement;
+      return { type: "pointer", cursor, link, formats: Boolean(typed?.isContentEditable) };
+    },
 
     hover(x, y) {
       const el = at(x, y);

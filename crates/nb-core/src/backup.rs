@@ -407,10 +407,12 @@ impl Store {
         let Some(database) = self.file().filter(|_| !unused.is_empty()) else { return Ok(()) };
         // A backup being made may still hold a message that is gone.
         let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-        let started = {
-            let _nobody_saves = self.connection();
-            SystemTime::now()
-        };
+        let started = SystemTime::now();
+        // Whoever writes a file from now on makes it newer than that.
+        let ahead = self.blobs.ahead();
+        unused.retain(|name| !ahead.contains(name));
+        // What was saved before is in the database once this one has had its turn.
+        drop(self.connection());
         let readable = backups_of(&database).into_iter().filter(|backup| backup.chats.is_some()).map(|backup| backup.path);
         for copy in readable.chain([database.clone()]) {
             let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -510,7 +512,8 @@ mod tests {
         for byte in &mut broken[4096 * 2..4096 * 12] {
             *byte = 7;
         }
-        std::fs::write(&path, &broken).unwrap();
+        // In its place: Windows shortens no file that a program has open like this.
+        std::io::Write::write_all(&mut std::fs::File::options().write(true).open(&path).unwrap(), &broken).unwrap();
         assert!(store.back_up().is_err());
         assert!(store.backup_problem().unwrap().contains("malformed"));
         assert_eq!(store.backups().len(), 2);

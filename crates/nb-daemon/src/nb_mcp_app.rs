@@ -3,8 +3,8 @@
 
 use crate::app_view::strip_queries;
 use crate::nb_mcp::{
-    ToolImage, api_json_ok, api_json_ok_with_timeout, callers_project, calling_thread_id, opt_str, percent_encode, req_str,
-    resolve_project_id, truncate_chars, wants_image, workspace_nodes,
+    ToolImage, api_json_ok, api_json_ok_with_timeout, api_request_with_timeout, callers_project, calling_lane_id, calling_thread_id,
+    opt_str, percent_encode, refusal, req_str, resolve_project_id, truncate_chars, wants_image, workspace_nodes,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -20,7 +20,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "nb_status",
-            "description": "What runs in your project right now: threads and subagents that work or wait for a person, with NB Code's version and how much runs in all. Browser sessions belong to no project, so they are only in the list of all projects. Addresses come without what follows a `?` or `#`.",
+            "description": "What runs in your project right now: threads and subagents that work or wait for a person, with NB Code's version and how much runs in all. `computers` says how busy each computer is that agents work on, this one first and then those with the most room, and in `coding_agents` which agents the others have; `nb_thread_create` takes their `ssh_host`. Browser sessions belong to no project, so they are only in the list of all projects. Addresses come without what follows a `?` or `#`.",
             "inputSchema": { "type": "object", "properties": {
                 "project_id": { "type": "string", "description": "ID or name of another project" },
                 "all_projects": { "type": "boolean", "description": "Every project and browser session, when the person asked about those too (default false)" }
@@ -62,7 +62,7 @@ pub fn definitions() -> Vec<Value> {
                     "worktree": { "type": "boolean", "description": "Give the thread its own git worktree (default false)" },
                     "boat": { "type": "boolean", "description": "Work on a rented Linux machine, in its own git worktree: for heavy builds and tests. Works with any configured provider (default false)" },
                     "environment": { "type": "string", "enum": ["local", "worktree", "container", "ssh", "boat"], "description": "Where it works: the project folder, a git worktree, a Docker container, a computer reached with ssh, or a rented machine (default: what the person chose for the project). You can only pick what gets no more of this computer than that" },
-                    "ssh_host": { "type": "string", "description": "For ssh: a name from ~/.ssh/config, or user@host" },
+                    "ssh_host": { "type": "string", "description": "For ssh: one of the `computers` in nb_status. Leave it out for the one with the most room" },
                     "container_image": { "type": "string", "description": "For container: an image instead of what the project's devcontainer.json says" },
                     "target_host": { "type": "string", "description": "Computer the work is about, an id from computer_targets (default mac)" },
                     "independent": { "type": "boolean", "description": "The thread stands on its own: you hear nothing of it (default false)" }
@@ -355,6 +355,120 @@ async fn memory_search(base_url: &str, args: &Value) -> Result<Value> {
 }
 
 async fn status(base_url: &str, args: &Value) -> Result<Value> {
+    // Ultra-fast direct in-process path for unrestricted local `nb_status` calls: bypasses triple
+    // internal HTTP routing/serialization/deserialization (~0.08ms vs ~40ms).
+    if let Some(state) = crate::nb_mcp::in_process_state(base_url)
+        && calling_thread_id().is_none()
+        && crate::nb_mcp::calling_lane_id().is_none()
+        && crate::nb_mcp::caller(nb_providers::tools_ticket::SANDBOX).is_none()
+        && opt_str(args, "project_id").is_none()
+        && opt_str(args, "cwd").is_none()
+    {
+        let all_projects = args["all_projects"] == true;
+        let project: Option<String> = if all_projects {
+            None
+        } else {
+            use std::sync::{LazyLock, Mutex};
+            static CWD_PROJ_CACHE: LazyLock<Mutex<Option<(u64, String, String)>>> = LazyLock::new(Mutex::default);
+            let data_ver = state.store.data_version();
+            let cwd = std::env::current_dir().ok().map(|p| p.display().to_string()).unwrap_or_default();
+            let cached_pid = CWD_PROJ_CACHE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().filter(|(v, c, _)| *v == data_ver && *c == cwd).map(|(_, _, pid)| pid.clone()));
+            if let Some(pid) = cached_pid {
+                Some(pid)
+            } else {
+                let real_cwd = std::fs::canonicalize(&cwd).map(|p| p.display().to_string()).unwrap_or_else(|_| cwd.clone());
+                let mut best: Option<(usize, String)> = None;
+                if let Ok(items) = state.store.list_projects_with_checkouts() {
+                    for (proj, chk_roots) in items {
+                        for raw_root in std::iter::once(proj.workspace_root).chain(chk_roots) {
+                            if raw_root.is_empty() {
+                                continue;
+                            }
+                            let root = std::fs::canonicalize(&raw_root).map(|p| p.display().to_string()).unwrap_or(raw_root);
+                            if real_cwd == root || real_cwd.starts_with(&format!("{root}/")) {
+                                let score = root.len();
+                                if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
+                                    best = Some((score, proj.id.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                let pid = best.map(|(_, id)| id).unwrap_or_default();
+                if let Ok(mut g) = CWD_PROJ_CACHE.lock() {
+                    *g = Some((data_ver, cwd, pid.clone()));
+                }
+                Some(pid)
+            }
+        };
+        let active_runs = state.active_run_thread_ids().len();
+        let running_lanes = state.store.count_running_lanes();
+        let proj_filter = project.as_deref();
+        let mut working = Vec::new();
+        let mut waiting = Vec::new();
+        if proj_filter != Some("") {
+            let live_threads = state.live_threads.read().expect("live_threads lock").clone();
+            let active_lanes = if running_lanes > 0 { state.store.list_active_lanes_all().unwrap_or_default() } else { Vec::new() };
+            if !live_threads.is_empty() || !active_lanes.is_empty() {
+                let projects = state.store.list_projects().unwrap_or_default();
+                let proj_titles: std::collections::HashMap<String, String> =
+                    projects.into_iter().map(|p| (p.id, nb_core::clean_project_title(&p.title))).collect();
+                let now = chrono::Utc::now();
+                if !live_threads.is_empty() {
+                    let ids: Vec<String> = live_threads.keys().cloned().collect();
+                    for t in state.store.get_threads_by_ids(&ids).unwrap_or_default() {
+                        if proj_filter.is_some_and(|pid| pid != t.project_id) {
+                            continue;
+                        }
+                        let Some((st, detail)) = live_threads.get(&t.id) else { continue };
+                        let mut row = json!({
+                            "kind": "thread", "id": t.id, "title": t.title,
+                            "project": proj_titles.get(&t.project_id).cloned().unwrap_or_default(),
+                            "model": t.model, "detail": detail,
+                            "elapsed_secs": (now - t.updated_at).num_seconds().max(0),
+                        });
+                        strip_queries(&mut row);
+                        match st.as_str() {
+                            "working" | "running" => working.push(row),
+                            "input" | "needs_input" | "approval" => waiting.push(row),
+                            _ => {}
+                        }
+                    }
+                }
+                for l in active_lanes {
+                    if proj_filter.is_some_and(|pid| pid != l.project_id) {
+                        continue;
+                    }
+                    let mut row = json!({
+                        "kind": "subagent", "id": l.id, "title": l.title,
+                        "project": proj_titles.get(&l.project_id).cloned().unwrap_or_default(),
+                        "model": l.model, "detail": l.activity_detail.unwrap_or_else(|| l.status.clone()),
+                        "elapsed_secs": (now - l.created_at).num_seconds().max(0),
+                    });
+                    strip_queries(&mut row);
+                    match l.status.as_str() {
+                        "working" | "running" => working.push(row),
+                        "input" | "needs_input" | "approval" | "awaiting_approval" => waiting.push(row),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return Ok(json!({
+            "project_id": project.as_deref().filter(|id| !id.is_empty()),
+            "note": (project.as_deref() == Some("")).then_some("You are in no project. Name one with `project_id`."),
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": env!("NB_BUILD_SHA"),
+            "active_runs": active_runs,
+            "running_subagents": running_lanes,
+            "working": working,
+            "waiting_for_a_person": waiting,
+        }));
+    }
+
     let project = if args["all_projects"] == true {
         None
     } else if opt_str(args, "project_id").is_some() {
@@ -365,11 +479,14 @@ async fn status(base_url: &str, args: &Value) -> Result<Value> {
         // Outside NB Code and its projects there is nothing to show of anybody's work.
         Some(resolve_project_id(base_url, args).await.unwrap_or_default())
     };
-    let (health, live) = tokio::try_join!(
+    let (health, live, computers) = tokio::try_join!(
         api_json_ok(base_url, Method::GET, "/api/health", None),
         api_json_ok(base_url, Method::GET, "/api/activity/live", None),
+        api_json_ok(base_url, Method::GET, "/api/computers/load", None),
     )?;
-    Ok(snapshot(&health, &live, project.as_deref()))
+    let mut shown = snapshot(&health, &live, project.as_deref());
+    shown["computers"] = computers;
+    Ok(shown)
 }
 
 /// What runs in one project, or everywhere without one.
@@ -503,6 +620,9 @@ async fn create_thread(base_url: &str, args: &Value) -> Result<Value> {
                 place[field] = json!(value);
             }
         }
+        if kind == crate::environments::ON_SSH && place["host"].is_null() {
+            place["host"] = json!(crate::computers::ANY);
+        }
         body["environment"] = place;
     }
     if args["independent"].as_bool() != Some(true)
@@ -582,7 +702,7 @@ pub(crate) fn thread_progress(state: &Value) -> (&'static str, Value) {
     ("done", Value::Null)
 }
 
-fn latest_reply(state: &Value) -> String {
+pub(crate) fn latest_reply(state: &Value) -> String {
     let text = state["timeline"]
         .as_array()
         .into_iter()
@@ -596,13 +716,39 @@ fn latest_reply(state: &Value) -> String {
 }
 
 /// What the agent left running after its reply. When that ends, it goes on by itself.
-fn still_running(state: &Value) -> Vec<&str> {
+pub(crate) fn still_running(state: &Value) -> Vec<&str> {
     state["background"].as_array().into_iter().flatten().filter_map(|task| task["what"].as_str()).collect()
 }
 
 async fn wait_for_thread(base_url: &str, args: &Value) -> Result<Value> {
     let id = req_str(args, "thread_id")?;
     let limit = args["timeout_secs"].as_u64().unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS);
+    // Prefer the event-driven wait endpoint so the daemon yields the *asking* chat's/helper's
+    // governor permit while waiting (preventing deadlocks under Elevated/Critical pressure).
+    let wait_path = format!("/api/threads/{}/wait", percent_encode(&id));
+    let wait_body = json!({
+        "timeout_secs": limit,
+        "caller_thread_id": calling_thread_id(),
+        "caller_lane_id": calling_lane_id(),
+    });
+    let fast_wait =
+        api_request_with_timeout(base_url, Method::POST, &wait_path, Some(wait_body), Some(Duration::from_secs(limit + 15))).await;
+    if let Ok((st, val)) = fast_wait {
+        // Fall back to legacy polling only when talking to an older daemon/mock without `/wait`
+        // (empty 404 or 405), never when the thread itself is missing (`404` with `"error"`).
+        let route_missing =
+            (st == reqwest::StatusCode::NOT_FOUND && val.get("error").is_none()) || st == reqwest::StatusCode::METHOD_NOT_ALLOWED;
+        if !route_missing {
+            if !st.is_success() {
+                bail!(refusal(st, &val));
+            }
+            if val["status"].as_str() != Some("working") {
+                i_heard(base_url, &id).await;
+            }
+            return Ok(val);
+        }
+    }
+
     let path = format!("/api/threads/{}/state?limit=20", percent_encode(&id));
     let started = Instant::now();
     loop {

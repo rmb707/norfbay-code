@@ -174,15 +174,15 @@ fn is_shell(name: &str) -> bool {
 
 /// What a program was started with, as far as this needs it.
 #[derive(Debug, Default)]
-struct Words {
+pub(crate) struct Words {
     command: Vec<String>,
     has_environment: bool,
-    started: Started,
+    pub(crate) started: Started,
     daemon: Option<String>,
 }
 
 impl Words {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn new(command: Vec<String>, environment: impl Iterator<Item = String>) -> Self {
         let mut words = Self { command, ..Self::default() };
         for entry in environment {
@@ -197,8 +197,8 @@ impl Words {
     }
 
     /// The program and the file it runs, such as `node film.mjs`. The rest could hold a password.
-    fn name(&self) -> String {
-        let file = |path: &String| path.rsplit('/').next().unwrap_or_default().to_string();
+    pub(crate) fn name(&self) -> String {
+        let file = |path: &String| path.rsplit(std::path::is_separator).next().unwrap_or_default().to_string();
         let program = self.command.first().map(file).unwrap_or_default();
         let is_a_file = |word: &&String| word.len() < 200 && !word.starts_with('-') && !word.contains([' ', '=', '@', ':', '\n']);
         match self.command.get(1).filter(is_a_file).map(file) {
@@ -206,6 +206,27 @@ impl Words {
             _ => program,
         }
     }
+
+    /// Whether it was told to do something with this folder. `/work/fix-2` is another one than `/work/fix`.
+    pub(crate) fn mention(&self, folder: &str) -> bool {
+        let is_longer = |rest: &str| rest.starts_with(|c: char| c.is_alphanumeric() || "-_.+@~%".contains(c));
+        self.command.iter().any(|word| word.match_indices(folder).any(|(at, _)| !is_longer(&word[at + folder.len()..])))
+    }
+
+    /// Whether it is a browser that was told to do without a window.
+    pub(crate) fn is_headless(&self) -> bool {
+        self.command.iter().any(|word| word.starts_with("--headless"))
+    }
+
+    /// Whether it is a shell that nobody gave anything to run. A login shell has a `-` before its name.
+    pub(crate) fn is_a_prompt(&self) -> bool {
+        is_shell(self.name().trim_start_matches('-')) && self.command.iter().skip(1).all(|word| word.starts_with('-'))
+    }
+}
+
+/// Nothing for programs of other users. macOS leaves out what its own programs were started with.
+pub(crate) fn words_of(pid: i32) -> Option<Words> {
+    system::words_of(pid)
 }
 
 /// Everyone that a program works for: what each program above it was started with and what is remembered about it, and last its
@@ -238,13 +259,29 @@ pub(crate) fn memory_of(pid: i32) -> u64 {
 pub fn spawn(state: Arc<AppState>) {
     let Some(all_memory) = nb_core::all_memory() else { return };
     let (tell, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let (pressure_tx, mut pressure_rx) = tokio::sync::mpsc::unbounded_channel::<crate::governor::Pressure>();
     let me = std::process::id() as i32;
     let address = std::env::var("NB_CODE_INTERNAL_URL").unwrap_or_default();
     let watch = move || {
         let mut looks = Looks::default();
+        let mut last_evict = std::time::Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(std::time::Instant::now);
+        let mut prev_pressure = crate::governor::Pressure::Normal;
         loop {
             std::thread::sleep(LOOK_EVERY);
-            if !looks.reads_all(system::is_short(), system::taken(), all_memory) {
+            let taken = system::taken();
+            let vm_level = system::vm_pressure_level();
+            let is_short = vm_level >= 4 || system::is_short();
+            let free_bytes = system::free_memory(all_memory);
+            let pressure = crate::governor::record_sample(free_bytes, all_memory, vm_level, crate::governor::system_load1());
+            if pressure >= crate::governor::Pressure::Elevated
+                && (pressure > prev_pressure || last_evict.elapsed() >= Duration::from_secs(10))
+            {
+                let _ = pressure_tx.send(pressure);
+                last_evict = std::time::Instant::now();
+            }
+            prev_pressure = pressure;
+
+            if !looks.reads_all(is_short, taken, all_memory) {
                 continue;
             }
             if let Some(one) = look(me, &address, all_memory, looks.is_short()) {
@@ -258,6 +295,12 @@ pub fn spawn(state: Arc<AppState>) {
     if let Err(error) = std::thread::Builder::new().name("memory-guard".into()).spawn(watch) {
         tracing::warn!("nothing watches how much memory agents take: {error}");
     }
+    let evict_state = state.clone();
+    tokio::spawn(async move {
+        while let Some(level) = pressure_rx.recv().await {
+            crate::governor::spawn_pressure_eviction(level, evict_state.mcp.clone());
+        }
+    });
     tokio::spawn(async move {
         while let Some(one) = ended.recv().await {
             say(&state, &one);
@@ -369,8 +412,19 @@ mod system {
     }
 
     /// 1 is normal, 2 a warning, 4 critical: the system starts to end programs itself, and not the right ones.
+    pub fn vm_pressure_level() -> u32 {
+        number::<u32>(c"kern.memorystatus_vm_pressure_level").unwrap_or(1)
+    }
+
     pub fn is_short() -> bool {
-        number::<u32>(c"kern.memorystatus_vm_pressure_level").is_some_and(|level| level >= 4)
+        vm_pressure_level() >= 4
+    }
+
+    /// OS-reported free memory for the governor (`kern.memorystatus_level` % of RAM — excludes compressed-page
+    /// double counting so normal macOS compression never looks like memory exhaustion).
+    pub fn free_memory(all_memory: u64) -> Option<u64> {
+        let pct = number::<u32>(c"kern.memorystatus_level")?;
+        Some(((u128::from(all_memory) * u128::from(pct.min(100))) / 100) as u64)
     }
 
     /// All that is neither free nor a file, and what is compressed or swapped out at its full size, because `memory`
@@ -407,6 +461,20 @@ mod system {
         let mut words = rest[start..].split(|&byte| byte == 0).map(|word| String::from_utf8_lossy(word).into_owned());
         let command = words.by_ref().take(count).collect();
         Some(Words::new(command, words))
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) fn vm_pressure_level_from_avail(all: u64, free: u64) -> u32 {
+    if all == 0 {
+        return 1;
+    }
+    if free < all / 20 {
+        4
+    } else if free < all * 15 / 100 {
+        2
+    } else {
+        1
     }
 }
 
@@ -452,10 +520,20 @@ mod system {
         Some(field(text, name)?.split(' ').next()?.parse::<u64>().ok()? * 1024)
     }
 
+    pub fn vm_pressure_level() -> u32 {
+        let Ok(info) = read_to_string("/proc/meminfo") else { return 1 };
+        let (Some(all), Some(free)) = (kilobytes(&info, "MemTotal"), kilobytes(&info, "MemAvailable")) else { return 1 };
+        super::vm_pressure_level_from_avail(all, free)
+    }
+
     pub fn is_short() -> bool {
-        let Ok(info) = read_to_string("/proc/meminfo") else { return false };
-        let (all, free) = (kilobytes(&info, "MemTotal"), kilobytes(&info, "MemAvailable"));
-        all.zip(free).is_some_and(|(all, free)| free < all / 20)
+        vm_pressure_level() >= 4
+    }
+
+    /// OS-reported available memory (`MemAvailable`) for the governor.
+    pub fn free_memory(_all_memory: u64) -> Option<u64> {
+        let info = read_to_string("/proc/meminfo").ok()?;
+        kilobytes(&info, "MemAvailable")
     }
 
     /// `AnonPages` are the pages of `RssAnon`, each counted once. Not `MemAvailable`: it takes pages for free that a
@@ -475,8 +553,115 @@ mod system {
     }
 }
 
+/// Uses Win32 `GlobalMemoryStatusEx` for free memory and Linux-matching pressure thresholds.
+#[cfg(target_os = "windows")]
+mod system {
+    use super::{Program, Words};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PEB, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, RTL_USER_PROCESS_PARAMETERS,
+    };
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    pub fn force_kill(_: i32) {}
+
+    /// Nobody asks what they take, so nothing is ended here.
+    pub fn programs() -> Vec<Program> {
+        let all = crate::processes::with_parents().into_iter();
+        all.map(|(pid, parent)| Program { pid: pid as i32, parent: parent as i32, memory: 0 }).collect()
+    }
+
+    pub fn vm_pressure_level() -> u32 {
+        nb_core::windows_memory_status().map_or(1, |(all, avail)| super::vm_pressure_level_from_avail(all, avail))
+    }
+
+    pub fn is_short() -> bool {
+        vm_pressure_level() >= 4
+    }
+
+    pub fn free_memory(_all_memory: u64) -> Option<u64> {
+        nb_core::windows_memory_status().map(|(_, avail)| avail)
+    }
+
+    /// As little as `programs` says, so that those are not listed every second.
+    pub fn taken() -> Option<u64> {
+        Some(0)
+    }
+
+    /// What stands in the memory of the program itself. Nothing for those of other users, and of an administrator.
+    pub fn words_of(pid: i32) -> Option<Words> {
+        // What `RTL_USER_PROCESS_PARAMETERS` doesn't name, on every Windows of 64 bits.
+        const ENVIRONMENT: usize = size_of::<RTL_USER_PROCESS_PARAMETERS>();
+        const ENVIRONMENT_SIZE: usize = 0x3f0;
+        const MOST: usize = 64 << 20;
+        // SAFETY: a handle that isn't null is open, and nobody else closes it.
+        let program = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid as u32);
+            (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))?
+        };
+        let mut about = PROCESS_BASIC_INFORMATION::default();
+        let size = size_of_val(&about) as u32;
+        // SAFETY: the program is open, and `size` is that of `about`.
+        let status = unsafe {
+            let about = (&raw mut about).cast();
+            NtQueryInformationProcess(program.as_raw_handle(), ProcessBasicInformation, about, size, std::ptr::null_mut())
+        };
+        if status != 0 {
+            return None;
+        }
+        let number = |bytes: &[u8], at: usize| usize::from_ne_bytes(bytes[at..at + size_of::<usize>()].try_into().unwrap());
+        let at = about.PebBaseAddress as usize + std::mem::offset_of!(PEB, ProcessParameters);
+        let given = read(&program, number(&read(&program, at, size_of::<usize>())?, 0), ENVIRONMENT_SIZE + size_of::<usize>())?;
+        let line = std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, CommandLine);
+        let length = u16::from_ne_bytes([given[line], given[line + 1]]);
+        let line = read(&program, number(&given, line + size_of::<usize>()), length.into())?;
+        let environment = read(&program, number(&given, ENVIRONMENT), number(&given, ENVIRONMENT_SIZE).min(MOST))?;
+        let environment = wide(&environment);
+        Some(Words::new(split(&wide(&line)), environment.split(|&letter| letter == 0).map(String::from_utf16_lossy)))
+    }
+
+    fn read(program: &OwnedHandle, at: usize, size: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; size];
+        // SAFETY: `size` is the length of `bytes`. An address that isn't there is only an error.
+        let read =
+            unsafe { ReadProcessMemory(program.as_raw_handle(), at as *const _, bytes.as_mut_ptr().cast(), size, std::ptr::null_mut()) };
+        (read != 0).then_some(bytes)
+    }
+
+    fn wide(bytes: &[u8]) -> Vec<u16> {
+        bytes.chunks_exact(2).map(|two| u16::from_ne_bytes([two[0], two[1]])).collect()
+    }
+
+    /// The words of a command line. One that is empty would be taken for that of NB Code.
+    fn split(line: &[u16]) -> Vec<String> {
+        if line.is_empty() {
+            return Vec::new();
+        }
+        let line: Vec<u16> = line.iter().copied().chain([0]).collect();
+        let mut count = 0;
+        // SAFETY: the line ends with a zero, and so does each of the `count` words that Windows makes of it.
+        unsafe {
+            let words = CommandLineToArgvW(line.as_ptr(), &mut count);
+            if words.is_null() {
+                return Vec::new();
+            }
+            let word = |at: usize| {
+                let word = *words.add(at);
+                let length = (0..).take_while(|letter| *word.add(*letter) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(word, length))
+            };
+            let all = (0..count.max(0) as usize).map(word).collect();
+            LocalFree(words.cast());
+            all
+        }
+    }
+}
+
 /// Nothing is ended here, because no program is ever listed.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod system {
     use super::{Program, Words};
 
@@ -486,8 +671,16 @@ mod system {
         Vec::new()
     }
 
+    pub fn vm_pressure_level() -> u32 {
+        1
+    }
+
     pub fn is_short() -> bool {
         false
+    }
+
+    pub fn free_memory(_all_memory: u64) -> Option<u64> {
+        None
     }
 
     pub fn taken() -> Option<u64> {
@@ -585,6 +778,20 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_not_taken_for_one_with_a_longer_name() {
+        let words = |words: &[&str]| Words::new(words.iter().map(|word| word.to_string()).collect(), std::iter::empty());
+        for word in ["/work/fix", "/work/fix/", "--root=/work/fix", "file:///work/fix/index.html", "/work/fix:/app", "cd '/work/fix' && ls"]
+        {
+            assert!(words(&["node", word]).mention("/work/fix"), "{word}");
+        }
+        for word in ["/work/fix-2/index.html", "/work/fixes", "/work/fix.old", "/work/fi", "fix"] {
+            assert!(!words(&["node", word]).mention("/work/fix"), "{word}");
+        }
+        assert!(words(&["node", "/work/fix-2:/work/fix"]).mention("/work/fix"));
+        assert!(words(&["chrome", "--headless=new"]).is_headless() && !words(&["chrome", "/work/headless"]).is_headless());
+    }
+
+    #[test]
     fn a_name_says_which_command_it_was_and_no_secret() {
         let name = |words: &[&str]| Words::new(words.iter().map(|word| word.to_string()).collect(), std::iter::empty()).name();
         assert_eq!(name(&["node", "qa/clip/film.mjs", "130"]), "node film.mjs");
@@ -648,5 +855,17 @@ mod tests {
     #[test]
     fn the_agent_above_a_command_is_found() {
         assert_eq!(tree(0, 0, 0).above(24, 10).collect::<Vec<_>>(), [23, 22, 21, 20]);
+    }
+
+    #[test]
+    fn vm_pressure_level_from_avail_matches_linux_and_windows_thresholds() {
+        let total = 16 * GB;
+        assert_eq!(vm_pressure_level_from_avail(0, 0), 1);
+        assert_eq!(vm_pressure_level_from_avail(total, total / 2), 1);
+        assert_eq!(vm_pressure_level_from_avail(total, total * 15 / 100), 1);
+        assert_eq!(vm_pressure_level_from_avail(total, total * 15 / 100 - 1), 2);
+        assert_eq!(vm_pressure_level_from_avail(total, total / 20), 2);
+        assert_eq!(vm_pressure_level_from_avail(total, total / 20 - 1), 4);
+        assert_eq!(vm_pressure_level_from_avail(total, 0), 4);
     }
 }

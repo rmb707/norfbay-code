@@ -11,7 +11,7 @@ members = [
 exclude = ["apps/web/src-tauri", "third_party"]
 
 [workspace.package]
-version = "0.15.6"
+version = "0.16.4"
 edition = "2024"
 authors = ["The NB Code authors"]
 license = "MIT"
@@ -51,6 +51,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 walkdir = "2.5"
+
+# A build after an edit takes about a third of the time without the debug info of every type and variable.
+# A panic still names its file and line. For a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build -p nb-daemon`.
+[profile.dev]
+debug = "line-tables-only"
 
 # `nb-attest` for the website, which loads it over the network: see `scripts/attest-wasm.sh`.
 [profile.wasm]

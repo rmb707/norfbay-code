@@ -23,6 +23,14 @@ struct View {
     threads: Vec<Thread>,
     badge: i64,
     menu_bar: bool,
+    go_to: Option<GoTo>,
+}
+
+/// The person wants to see this now, and asked for it outside of the app.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct GoTo {
+    id: String,
+    path: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -68,6 +76,7 @@ pub fn start(app: &AppHandle) {
         // By thread, which notice it is that the system shows.
         let mut shown = HashMap::new();
         let mut is_first = true;
+        let mut went_to = None;
         loop {
             let access = if view.notify { notifications::ask() } else { notifications::Access::Allowed };
             let blocked = access == notifications::Access::Denied;
@@ -84,6 +93,12 @@ pub fn start(app: &AppHandle) {
             };
             if std::mem::take(&mut is_first) {
                 notifications::remove_all();
+            }
+            if let Some(go) = next.go_to.as_ref().filter(|go| went_to.as_ref() != Some(&go.id)) {
+                went_to = Some(go.id.clone());
+                let (handle, path) = (app.clone(), go.path.clone());
+                // Windows belong to the main thread.
+                let _ = app.run_on_main_thread(move || open(&handle, Some(&path)));
             }
             let (over, new) = changes(&shown, &next.notices);
             notifications::remove(&over);
@@ -175,16 +190,17 @@ mod tests {
     #[test]
     fn reads_what_the_daemon_says_and_nothing_from_an_older_one() {
         let view: View = serde_json::from_value(json!({
-            "version": "v1", "notify": true, "badge": 2, "menu_bar": true,
+            "version": "v1", "notify": true, "go_to": { "id": "go_1", "path": "/?thread=t" }, "badge": 2, "menu_bar": true,
             "threads": [{ "id": "t", "title": "Fix login", "project": "Site", "waits": true }],
             "notices": [{ "id": "n", "thread_id": "t", "title": "T", "body": "B", "path": "/?thread=t", "silent": false,
                 "actions": [{ "action": "approve", "title": "Approve" }, { "action": "reply", "type": "text", "title": "Reply", "placeholder": "Your answer" }] }],
         }))
         .unwrap();
         assert!(view.menu_bar && view.threads[0].waits);
+        assert_eq!(view.go_to.unwrap().path, "/?thread=t");
         assert_eq!((view.notices[0].actions[0].kind.as_str(), view.notices[0].actions[1].kind.as_str()), ("", "text"));
         let older: View = serde_json::from_value(json!({ "error": "not found" })).unwrap();
-        assert!(older.version.is_empty() && !older.menu_bar);
+        assert!(older.version.is_empty() && !older.menu_bar && older.go_to.is_none());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! Git says so itself. Whatever NB Code would read in another way than Git does is a way for a project to have one
 //! repository looked at and another one used, with hooks that nobody was shown.
 
+use crate::running::Tries;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
@@ -10,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-/// A project can name a pipe as one of its settings files. Reading that never ends.
-pub(crate) const LIMIT: Duration = Duration::from_secs(5);
+/// A project can name a pipe as one of its settings files. Reading that never ends. On a busy computer an ordinary answer
+/// can take more than five seconds, and whoever asked would go without.
+pub(crate) const LIMIT: Duration = Duration::from_secs(20);
+pub(crate) const TOO_LONG: &str = "Git took too long to look at this project.";
 
 /// These name a repository for Git, and count more than the folder it is in.
 pub(crate) const NAMES: [&str; 3] = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"];
@@ -217,9 +220,16 @@ pub(crate) async fn output(git: impl Into<tokio::process::Command>) -> Result<Ou
 }
 
 pub(crate) async fn output_within(git: impl Into<tokio::process::Command>, limit: Duration) -> Result<Output> {
-    let running = git.into().stdin(Stdio::null()).kill_on_drop(true).output();
-    let late = |_| Error::new(ErrorKind::TimedOut, "Git took too long to look at this project.");
-    tokio::time::timeout(limit, running).await.map_err(late)?
+    let mut git = git.into();
+    git.stdin(Stdio::null()).kill_on_drop(true);
+    let mut tries = Tries::default();
+    loop {
+        let late = |_| Error::new(ErrorKind::TimedOut, TOO_LONG);
+        let done = tokio::time::timeout(limit, git.output()).await.map_err(late)??;
+        if !tries.again(&git, &done).await {
+            return Ok(done);
+        }
+    }
 }
 
 /// Waits for `work` in code that isn't async, which can itself be called from code that is.

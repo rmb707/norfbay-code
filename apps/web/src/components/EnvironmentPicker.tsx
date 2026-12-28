@@ -1,9 +1,12 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Box, Check, ChevronDown, Laptop, Loader2, Server, ShieldAlert, Square } from "lucide-react";
 import { errorText, jsonFetch } from "../api";
 import { keepOnScreen, useMenu } from "../hooks/useMenu";
 import type { Thread } from "../types";
+import type { SshHost } from "../machines";
+import type { Shown } from "./LoseAnyway";
 import { FIELD, PRIMARY, SECONDARY, Segmented, SettingsGroup, SettingsRow } from "./SettingsRows";
+import { factsOf, SshHosts, useKnownHosts } from "./SshHosts";
 import { Switch } from "./Switch";
 import { Tooltip } from "./Tooltip";
 
@@ -37,7 +40,7 @@ interface Places {
   docker: { running: boolean; version: string | null; error: string | null };
   default_image: string;
   devcontainer: Devcontainer | { error: string } | null;
-  ssh_hosts: { name: string; address: string | null; user: string | null }[];
+  ssh_hosts: SshHost[];
   boat: boolean;
 }
 
@@ -51,8 +54,8 @@ const ofProject = (id: string) => `/api/projects/${encodeURIComponent(id)}/envir
 const ofThread = (id: string) => `/api/threads/${encodeURIComponent(id)}/environment`;
 const send = <T,>(method: string, path: string, body?: unknown) => jsonFetch<T>(path, { method, body: JSON.stringify(body ?? {}) });
 
-export const chooseEnvironment = (threadId: string, environment: Environment, anyway: boolean) =>
-  send<{ thread: Thread }>("PUT", ofThread(threadId), { environment, anyway });
+export const chooseEnvironment = (threadId: string, environment: Environment, anyway: boolean, goesOn: Shown[]) =>
+  send<{ thread: Thread }>("PUT", ofThread(threadId), { environment, anyway, goes_on: goesOn });
 
 const CHANGED = "nb-environment-changed";
 /** Said by the app when the daemon reports something about where a thread works. */
@@ -81,6 +84,7 @@ export function EnvironmentPicker({
   onChoose,
   className,
   below = false,
+  trouble,
   children,
 }: {
   projectId: string;
@@ -90,6 +94,8 @@ export function EnvironmentPicker({
   className: string;
   /** Opens downwards. */
   below?: boolean;
+  /** Why the thread could not start where it works now. */
+  trouble?: string;
   children?: ReactNode;
 }) {
   const { open, setOpen, wrapRef, triggerRef, menuRef } = useMenu();
@@ -99,6 +105,7 @@ export function EnvironmentPicker({
   const [host, setHost] = useState("");
   const [image, setImage] = useState("");
   const [offline, setOffline] = useState(false);
+  const known = useKnownHosts(open);
 
   const look = () => jsonFetch<Places>(ofProject(projectId) + (threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "")).then(setPlaces);
   useEffect(() => {
@@ -109,6 +116,13 @@ export function EnvironmentPicker({
     setOffline(value.kind === "container" && Boolean(value.offline));
     look().catch((e) => setError(errorText(e)));
   }, [open]);
+
+  // The menu can be longer than what fits, and why a choice didn't count stands at its end. What loads above it later
+  // must not push it out of sight.
+  const whyRef = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    whyRef.current?.scrollIntoView({ block: "nearest" });
+  }, [error, places, known]);
 
   const doing = async (work: () => Promise<unknown>) => {
     setBusy(true);
@@ -172,6 +186,12 @@ export function EnvironmentPicker({
             </p>
           ) : (
             <>
+              {trouble && (
+                <p data-environment-trouble="true" className="mx-1.5 mb-1 flex items-start gap-1.5 rounded-lg bg-[var(--danger)]/10 px-2 py-1.5 text-[11px] text-[var(--danger)]">
+                  <AlertTriangle className="mt-0.5 size-3 shrink-0" />
+                  <span className="min-w-0 break-words">{trouble}</span>
+                </p>
+              )}
               <button type="button" {...row(value.kind === "container")} data-environment-option="container" onClick={() => container()}>
                 <Box className="size-4 shrink-0 text-[var(--fg-muted)]" />
                 <span className="min-w-0 flex-1">
@@ -254,24 +274,14 @@ export function EnvironmentPicker({
                 <Switch label="Without a network" value={offline} onChange={(on) => (value.kind === "container" ? container(on) : setOffline(on))} />
               </div>
 
-              <div role="presentation" className="border-t border-[var(--border)] px-2.5 pt-2.5 pb-1 text-[11px] font-medium text-[var(--fg-subtle)]">
-                Another computer over SSH
-              </div>
-              {places?.ssh_hosts.map((one) => {
-                const is = value.kind === "ssh" && value.host === one.name;
-                return (
-                  <button key={one.name} type="button" {...row(is)} data-environment-host={one.name} onClick={() => choose({ kind: "ssh", host: one.name })}>
-                    <Server className="size-4 shrink-0 text-[var(--fg-muted)]" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium text-[var(--fg)]">{one.name}</span>
-                      {one.address && (
-                        <span className="block truncate text-[11px] text-[var(--fg-muted)]">{[one.user, one.address].filter(Boolean).join("@")}</span>
-                      )}
-                    </span>
-                    {is && chosen}
-                  </button>
-                );
-              })}
+              <SshHosts
+                hosts={places?.ssh_hosts ?? []}
+                known={known}
+                current={value.kind === "ssh" ? value.host : null}
+                busy={busy}
+                // The one it works on keeps its port and folder.
+                onChoose={(host) => choose(value.kind === "ssh" && value.host === host ? value : { kind: "ssh", host })}
+              />
               <form
                 className="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5"
                 onSubmit={(e) => {
@@ -285,7 +295,7 @@ export function EnvironmentPicker({
                 </button>
               </form>
               {error && (
-                <p role="alert" className="mx-1.5 mb-1 rounded-lg bg-[var(--danger)]/10 px-2 py-1.5 text-[11px] text-[var(--danger)]">
+                <p ref={whyRef} role="alert" className="mx-1.5 mb-1 rounded-lg bg-[var(--danger)]/10 px-2 py-1.5 text-[11px] text-[var(--danger)]">
                   {error}
                 </p>
               )}
@@ -352,6 +362,7 @@ export function EnvironmentPlace({
         value={place}
         onChoose={onChoose}
         below
+        trouble={status === "error" ? now?.detail : undefined}
         className="inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium touch:h-10"
       >
         <span data-environment-status={status} title={now?.detail || SAID[status]} style={{ color: `var(--${color})` }} className="inline-flex min-w-0 items-center gap-1.5">
@@ -394,6 +405,7 @@ export function EnvironmentSettings({ projects }: { projects: { id: string; titl
   const [kind, setKind] = useState<Environment["kind"]>("local");
   const [detail, setDetail] = useState("");
   const [error, setError] = useState("");
+  const known = useKnownHosts(kind === "ssh");
   const show = (found: Places) => {
     const now = found.default;
     setPlaces(found);
@@ -428,6 +440,10 @@ export function EnvironmentSettings({ projects }: { projects: { id: string; titl
   const offline = places?.default.kind === "container" && Boolean(places.default.offline);
   const container = (image: string, offline: boolean) => save({ kind: "container", ...(image && { image }), ...(offline && { offline }) });
   const notHere = places?.not_here;
+  const typed = detail.trim();
+  const host = kind === "ssh" && typed ? factsOf(places?.ssh_hosts.find((one) => one.name === typed) ?? { name: typed, address: null, user: null }, known) : null;
+  const hostIs = host && [host.os, host.online !== null && (host.online ? "Online" : "Offline")].filter(Boolean).join(" · ");
+  const hostSays = host && [hostIs && hostIs + (host.unmet.length ? "." : ""), ...host.unmet].filter(Boolean).join(" ");
   const kinds = (Object.keys(KINDS) as Environment["kind"][]).filter((it) => (notHere ? it === "local" || it === "worktree" : it !== "boat" || places?.boat));
   return (
     <SettingsGroup title="Where new threads work" hint={error ? <span className="text-[var(--danger)]">{error}</span> : "You can choose another place for each new thread."}>
@@ -446,7 +462,7 @@ export function EnvironmentSettings({ projects }: { projects: { id: string; titl
         </div>
       </SettingsRow>
       {(kind === "ssh" || kind === "container") && (
-        <SettingsRow label={kind === "ssh" ? "Computer" : "Image"} hint={kind === "ssh" ? "A name from ~/.ssh/config, or user@host" : "Empty for what the project's devcontainer.json says"}>
+        <SettingsRow label={kind === "ssh" ? "Computer" : "Image"} hint={kind === "ssh" ? hostSays || "A name from ~/.ssh/config, or user@host" : "Empty for what the project's devcontainer.json says"}>
           <form
             className="flex items-center gap-2"
             onSubmit={(e) => {

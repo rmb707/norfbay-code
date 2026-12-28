@@ -72,10 +72,10 @@ pub(crate) fn emit_arena_updated(state: &AppState, project_id: &str, arena_id: &
         "arena_id": arena_id,
         "project_id": project_id,
     });
-    let _ = state.events_tx.send(json!({
+    let _ = state.events_tx.send(Arc::new(json!({
         "project_id": project_id,
         "event": event,
-    }));
+    })));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1199,7 +1199,9 @@ mod tests {
             for (mode, gets_out) in [(nb_core::SandboxMode::WorkspaceWrite, false), (nb_core::SandboxMode::Off, true)] {
                 state.store.set_project_sandbox_mode(&project.id, mode).unwrap();
                 run_candidate_check(&state, &arena.id, &candidate, &command).await.unwrap();
-                assert!(copy.join("here").exists());
+                // Where there is no sandbox, as on Windows, a check that needs one doesn't run at all.
+                let runs = gets_out || nb_providers::sandbox::sandbox_status().available;
+                assert_eq!(copy.join("here").exists(), runs, "{mode}");
                 assert_eq!(outside.exists(), gets_out, "{mode}");
             }
         })

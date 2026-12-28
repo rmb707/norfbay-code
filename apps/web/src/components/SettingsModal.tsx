@@ -41,6 +41,8 @@ import { ConfirmButton, FIELD, PRIMARY, QUIET, SECONDARY, Segmented, SettingsGro
 import { SandboxSettings } from "./SandboxSettings";
 import { EFFORT_DEFAULTS } from "../modelEfforts";
 import { StorageSettingsSection } from "./StorageSettingsSection";
+import { ShowAndTellSettings } from "./ShowAndTellSettings";
+import { useShowAndTell } from "../show/showAndTell";
 import { EnvironmentSettings } from "./EnvironmentPicker";
 import { Switch } from "./Switch";
 import { THREAD_RULES, ThreadRulesSettings } from "./ThreadRulesSettings";
@@ -110,6 +112,7 @@ export interface HarnessConfig {
   auto_compact?: boolean;
   auto_compact_percent?: number;
   remember_corrections?: "suggest" | "save" | "off";
+  share_programs?: boolean;
   keep_awake?: "off" | "on_power" | "always";
   doom_loop_guard: boolean;
   auto_verify_rollback: boolean;
@@ -117,7 +120,8 @@ export interface HarnessConfig {
   second_look: boolean;
   canonical_workspace_lock: boolean;
   fleet_harness_dir: string;
-  max_concurrent_lanes: number;
+  /** 0 for as many as the memory allows. */
+  most_helpers: number;
   default_effort: string;
   default_sandbox_mode?: SandboxMode;
 }
@@ -266,6 +270,7 @@ const SEARCHABLE: Array<[SettingsSection, string, string]> = [
   ["usage", "Spending limits", "budget money cost stop warn maximum day thread"],
   ["usage", "Prices", "cost per million tokens models.dev"],
   ["health", "Checks", "doctor status broken problem works diagnose report daemon database disk browser tailscale"],
+  ["health", "Crashes and errors", "crash failed bug black window report fixed"],
   ["health", "Log", "logs errors warnings debug"],
   ["updates", "Automatic updates", "version upgrade release"],
   ["updates", "Release channel", "beta stable version"],
@@ -281,10 +286,12 @@ const SEARCHABLE: Array<[SettingsSection, string, string]> = [
   ["providers", "Local models for helpers", "agents subagents"],
   ["local", "Local models", "ollama lm studio llama.cpp vllm mlx server offline"],
   ...BEHAVIOR.flatMap(([, rows]) => rows.map(([, label, hint]): [SettingsSection, string, string] => ["harness", label, hint])),
+  ["integrations", "Programs of agents", "mcp tool servers claude subagents share memory once each"],
   ["harness", "Compact automatically", "context window summarize auto compact threshold percent"],
   ["harness", "Keep this computer awake", "sleep battery power caffeinate mac"],
   ["harness", "When you correct an agent", "memory remember preferences always never"],
   ["harness", "Agents at once", "parallel limit subagents"],
+  ["harness", "Show and tell", "draw circle screen recording shortcut picture dictate"],
   ["harness", "When a subscription is used up", "quota limit reset wait switch failover fallback auto"],
   ...THREAD_RULES.map(([, label, hint]): [SettingsSection, string, string] => ["harness", label, `${hint} title rename archive clean up worktree`]),
   ["harness", "Effort for new projects", "default thinking level"],
@@ -496,6 +503,7 @@ export function SettingsModal({
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<string | null>(initialSetting ?? null);
   const look = useLook();
+  const showAndTell = useShowAndTell().status;
   const dialogRef = useModalDialog({
     onClose: () => {
       // An open popover closes itself.
@@ -779,6 +787,7 @@ export function SettingsModal({
   const pendingUpdates = pendingUpdatesLabel(updates);
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const results = SEARCHABLE.filter(([id, label, other]) => {
+    if (label === "Show and tell" && !showAndTell) return false;
     const text = `${SECTIONS.find((s) => s[0] === id)?.[1]} ${label} ${other}`.toLowerCase();
     return words.every((word) => text.includes(word));
   });
@@ -1535,8 +1544,27 @@ export function SettingsModal({
 
           {section === "sandbox" && <SandboxSettings harness={data.harness} busy={busy} run={run} save={(patch) => saveNow("harness", patch)} />}
           {section === "harness" && <HarnessEditor harness={data.harness} projects={projects} busy={busy} run={run} save={(patch) => saveNow("harness", patch)} />}
+          {section === "harness" && (
+            <div className="mt-6">
+              <ShowAndTellSettings />
+            </div>
+          )}
           {section === "integrations" && (
-            <ConnectorsPanel projects={projects} projectId={projectId} initialFocus={found} onNotify={onNotify} />
+            <>
+              <ConnectorsPanel projects={projects} projectId={projectId} initialFocus={found} onNotify={onNotify} />
+              <div className="mt-6">
+                <SettingsGroup title="Memory">
+                  <SettingsRow label="Programs of agents" hint="Claude subagents with the same project, account and rights work in one program, and tool servers that can work for several agents run once. Applies from the next reply on">
+                    <Segmented
+                      label="Programs of agents"
+                      value={data.harness.share_programs === false ? "separate" : "shared"}
+                      options={[["shared", "Shared"], ["separate", "One for each agent"]]}
+                      onChange={(choice) => void saveNow("harness", { share_programs: choice === "shared" })}
+                    />
+                  </SettingsRow>
+                </SettingsGroup>
+              </div>
+            </>
           )}
           {section === "hooks" && <HooksSettingsSection projects={projects} />}
           {section === "tailscale" && (
@@ -1670,11 +1698,14 @@ function HarnessEditor({
               <SettingsRow label="Agents at once" hint="More of them finish sooner and use your limits faster">
                 <select
                   aria-label="Agents at once"
-                  value={harness.max_concurrent_lanes}
-                  onChange={(e) => save({ max_concurrent_lanes: Number(e.target.value) })}
+                  value={harness.most_helpers}
+                  onChange={(e) => save({ most_helpers: Number(e.target.value) })}
                   className={`${FIELD} tabular-nums`}
                 >
-                  {Array.from({ length: 61 }, (_, i) => i + 4).map((n) => <option key={n} value={n}>{n}</option>)}
+                  <option value={0}>As many as the memory allows</option>
+                  {[...Array.from({ length: 61 }, (_, i) => i + 4), 128, 256, 512, 1024, 2048, 4096].map((n) => (
+                    <option key={n} value={n}>{n}</option>
+                  ))}
                 </select>
               </SettingsRow>
             </>

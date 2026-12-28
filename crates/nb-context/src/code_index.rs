@@ -1790,7 +1790,8 @@ mod tests {
             };
             let (took, longest, kept) = std::thread::Builder::new().stack_size(256 << 10).spawn(read).unwrap().join().unwrap();
             println!("{took:?} {longest} {kept} {shown}");
-            assert!(took < Duration::from_secs(5), "{shown} took {took:?}");
+            // Windows takes about three times as long.
+            assert!(took < Duration::from_secs(if cfg!(windows) { 30 } else { 5 }), "{shown} took {took:?}");
             assert!(longest <= 200 && kept <= LONG, "{shown}: a name of {longest}, {kept} kept");
         }
     }

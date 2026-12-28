@@ -1,6 +1,7 @@
 // A thread can work in a container or on another computer over SSH. What a project's own file wants needs a yes first.
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,6 +26,7 @@ export default async function ({ sandbox, chrome, check }) {
   git("add", "-A");
   git("commit", "-qm", "devcontainer");
 
+  const servers = [];
   const shot = async (page, name) => void (process.env.E2E_SHOTS && (await page.shot(join(process.env.E2E_SHOTS, name))));
   try {
     const places = await api("GET", `/api/projects/${project.id}/environments`);
@@ -60,10 +62,74 @@ export default async function ({ sandbox, chrome, check }) {
     check("it can move back", await page.until(`${WHERE} === 'worktree' && !document.querySelector('[data-environment-status]')`, 15_000));
     check("to the sandbox of this computer", await page.until("document.querySelector('[data-sandbox-control]') && !document.querySelector('[data-held-by]')"));
 
-    await page.click('[data-workspace-mode] [data-environment-picker]');
-    await page.until(`${MENU}?.querySelector('[data-environment-option=container]')`);
-    await page.click("[data-environment-option=container]");
-    check("a thread can work in a container", await page.until(`${WHERE} === 'container'`, 15_000));
+    // The person started something in the thread's copy, outside of NB Code. In a container the agent could change what it runs.
+    const { thread: own } = await api("GET", `/api/threads/${thread.id}/state`);
+    writeFileSync(join(folder, "serve.mjs"), 'console.log("ready"); setInterval(() => {}, 1000);\n');
+    const serve = async () => {
+      const server = spawn(process.execPath, [join(folder, "serve.mjs")], { cwd: own.worktree_path, stdio: ["ignore", "pipe", "inherit"] });
+      servers.push(server);
+      await once(server.stdout, "data");
+      return server;
+    };
+    const served = await serve();
+    const intoContainer = async () => {
+      if (!(await page.ev(`Boolean(${MENU})`))) await page.click("[data-workspace-mode] [data-environment-picker]");
+      await page.until(`${MENU}?.querySelector('[data-environment-option=container]')`);
+      await page.click("[data-environment-option=container]");
+    };
+    const question = "document.querySelector('[data-only-in-container]')?.closest('[role=dialog]')";
+    // An app that was opened from the thread's own terminal would close with that. On Linux an app is known by what it draws with.
+    if (process.platform === "darwin") {
+      const app = join(folder, "Editor.app/Contents/MacOS/Editor");
+      mkdirSync(join(app, ".."), { recursive: true });
+      copyFileSync(process.execPath, app, constants.COPYFILE_FICLONE);
+      // Without one, a new terminal first asks how it should be set up.
+      writeFileSync(join(sandbox.home, ".zshrc"), "");
+      const terminal = `/api/projects/${project.id}/terminal/ws?session=editor&cols=80&rows=24&thread_id=${thread.id}&cwd=${encodeURIComponent(own.worktree_path)}`;
+      const typed = JSON.stringify({ type: "input", data: `'${app}' '${join(folder, "serve.mjs")}'\r` });
+      await page.ev(`(() => { window.__out = ""; const s = window.__shell = new WebSocket(${JSON.stringify(terminal)}, ["nb-code", ${JSON.stringify(`nb-key.${sandbox.key}`)}]); s.binaryType = "arraybuffer";
+        s.onmessage = (e) => { if (typeof e.data !== "string") window.__out += new TextDecoder().decode(e.data); };
+        s.onopen = () => s.send(${JSON.stringify(typed)}); })()`);
+      if (!(await page.until("/^ready/m.test(window.__out)", 15_000))) throw new Error(`the app didn't start: ${await page.ev("window.__out")}`);
+      // Which computers are online is known only after the refusal is there, and makes the menu longer.
+      await page.ev(`(() => { const real = window.fetch, late = new Promise((go) => { window.__online = () => { window.fetch = real; go(); }; });
+        window.fetch = async (...a) => { if (String(a[0]?.url ?? a[0]).includes("/tailscale")) await late; return real(...a); }; })()`);
+      await intoContainer();
+      const refused = `${MENU}?.textContent.match(/This was opened from this chat and would close with it: Editor \\((\\d+)\\)\\. Save your work there/)?.[1]`;
+      check("an app that would close with the thread's terminal keeps the thread here", (await page.until(refused, 15_000)) && (await page.ev(`${WHERE} === 'worktree' && !${question}`)), await page.ev(`${MENU}?.textContent`));
+      const online = `${MENU}?.textContent.includes('show whether they are online')`;
+      const early = await page.ev(online);
+      await page.ev("window.__online()");
+      check("which computers are online comes later", !early && (await page.until(online, 15_000)));
+      const inSight = "(() => { const why = document.querySelector('[data-environment-menu] [role=alert]').getBoundingClientRect(), menu = document.querySelector('[data-environment-menu]').getBoundingClientRect(); return why.top >= menu.top && why.bottom <= menu.bottom; })()";
+      check("where the person sees it, however long the menu is", await page.until(inSight, 2000));
+      await shot(page, "environments-app-open.jpg");
+      const pid = Number(await page.ev(refused));
+      if (!(pid > 1)) throw new Error("the refusal names no app");
+      const { terminals } = await api("GET", `/api/projects/${project.id}/terminals`);
+      check("and nothing was closed", terminals.some((it) => it.id === "editor" && it.running === "Editor") && process.kill(pid, 0), terminals);
+      process.kill(pid);
+      await page.key("Escape");
+      await page.until(`!${MENU}`);
+    }
+    await intoContainer();
+    check("moving names what still runs in its folder", await page.until(`${question}?.textContent.includes('node serve.mjs (${served.pid})')`, 15_000), await page.ev(`${question}?.textContent`));
+    check("and asks about just that", await page.ev(`${question}.textContent.includes('Move it anyway?') && ${question}.querySelector('[data-lose-anyway]').textContent === 'Move anyway'`));
+    await shot(page, "environments-still-runs.jpg");
+    await page.key("Escape");
+    check("Escape is a no, which leaves the thread here", (await page.until(`!${question}`)) && (await page.ev(`${WHERE} === 'worktree'`)), await page.ev(WHERE));
+    check("and the menu says what to end", await page.until(`${MENU}?.textContent.includes('node serve.mjs')`));
+    await page.key("Escape");
+    check("then Escape closes the menu", await page.until(`!${MENU}`));
+    await intoContainer();
+    await page.until(question, 15_000);
+    const later = await serve();
+    await page.click("[data-lose-anyway]");
+    check("a yes doesn't count for what began after the question, so that is asked about too", await page.until(`${question}?.textContent.includes('node serve.mjs (${later.pid})') && ${question}.textContent.includes('(${served.pid})')`, 15_000), await page.ev(`${question}?.textContent`));
+    await page.click("[data-lose-anyway]");
+    check("a thread can work in a container", await page.until("document.querySelector('[data-environment-status]')?.textContent.includes('Container')", 15_000));
+    check("what the person started goes on, and the thread says so", (await page.until(`document.body.textContent.includes("This still runs on this computer and works with the chat's folder: node serve.mjs")`, 10_000)) && served.exitCode === null && served.signalCode === null);
+    servers.forEach((server) => server.kill());
     check("which holds its agent, as the message box says", await page.until("document.querySelector('[data-held-by=container]') && !document.querySelector('[data-sandbox-control]')"));
     // From here on there is a Docker without any containers.
     writeFileSync(docker, '#!/bin/sh\n[ "$1" = version ] && echo 29.0.0 && exit\necho "Error: No such container" >&2\nexit 1\n');
@@ -154,6 +220,7 @@ export default async function ({ sandbox, chrome, check }) {
     await shot(phone, "environments-phone.jpg");
     check("no page errors", page.errors.length + phone.errors.length + windows.errors.length === 0, [...page.errors, ...phone.errors, ...windows.errors].join("; "));
   } finally {
+    servers.forEach((server) => server.kill());
     rmSync(folder, { recursive: true, force: true });
   }
 }

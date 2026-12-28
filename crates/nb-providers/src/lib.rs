@@ -1,3 +1,5 @@
+nb_core::these_are_tests!();
+
 pub mod acp;
 pub mod acp_agents;
 pub mod acp_install;
@@ -16,11 +18,13 @@ mod browser_by_hand;
 mod browser_compare;
 pub mod browser_desk;
 mod browser_guard;
+mod browser_icons;
 pub mod browser_live;
 pub mod browser_look;
 pub mod browser_notes;
 mod browser_passkeys;
 mod browser_pipe;
+pub mod browser_places;
 mod browser_problems;
 mod browser_record;
 mod browser_save;
@@ -34,6 +38,9 @@ mod browser_window;
 mod claude_goal;
 mod claude_kept;
 mod claude_limits;
+mod claude_program;
+pub mod claude_shared;
+pub mod claude_waits;
 pub mod cli_bridges;
 mod cli_process;
 mod cli_status;
@@ -52,11 +59,17 @@ mod http;
 mod local_ports;
 mod machine_proof;
 mod machine_seal;
+#[cfg(all(test, unix))]
+mod many_turns;
 pub mod mcp;
 pub mod mcp_catalog;
 mod mcp_client;
+mod mcp_of_claude;
+mod mcp_of_codex;
+pub mod mcp_shared;
 pub mod multimodal;
 mod muse_limits;
+pub mod nb_browser;
 pub mod nbrouter;
 mod one_question;
 pub mod openai_compat;
@@ -95,7 +108,7 @@ pub use anthropic::{discover_anthropic_models, run_anthropic_turn};
 pub use browser::{
     AGENT_BROWSER_MARK, Actor, AskFirst, BrowserActionReq, BrowserConsoleEntry, BrowserController, BrowserNetworkEntry, BrowserObservation,
     BrowserOpenOptions, BrowserSessionSummary, MAX_ELEMENTS, OWN_WINDOW_HEADER, QUESTION_OPEN, agent_key, discover_real_chrome_binary,
-    is_singleton_lock_alive, own_window_pass,
+    is_singleton_lock_alive, not_open, own_window_pass,
 };
 pub use browser_sign_in::{AuthGate, BrowserSignInReq, SignInCheckpoint};
 pub use claude_kept::{BackgroundNews, BackgroundTask, background_news};
@@ -119,10 +132,10 @@ pub use cli_process::{groups, start_group};
 pub use cli_status::{check_provider, forget_cli_models, list_cli_models, signed_in};
 pub use code_tools::DiagnosticsFn;
 pub use codex_server::codex_takes_messages_while_it_works;
-pub use codex_turn::compact_codex_session;
+pub use codex_turn::{codex_turn_will_share, compact_codex_session};
 pub use computer::{
     AccessibilityElement, AxElement, ClusterTarget, ComputerActionReq, ComputerController, ComputerObservation, DesktopWindow,
-    MacPermissionsStatus,
+    MacPermissionsStatus, Pointed, Way,
 };
 pub use computer_tools::{computer_tools, renamed};
 pub use mcp::{McpConnectorCard, McpManager, McpOAuthStartResult, McpProbeResult, SaveMcpReq};
@@ -131,7 +144,7 @@ pub use paid_by::paid_by;
 pub use switchyard::{RouteRecommendation, candidate_models_for, recommend_route, resolve_frontier_orchestrator};
 pub use tools::{
     AskUserFn, CancelLaneFn, MergeLaneFn, SpawnLaneFn, ToolContext, builtin_tool_defs, builtin_tool_defs_for, check_screen_args,
-    describe_media, execute_tool, file_to_upload, is_page_error, object_arguments,
+    describe_media, execute_tool, file_to_upload, is_page_error, object_arguments, tools_json_len,
 };
 pub use types::*;
 pub use usage::{
@@ -139,8 +152,54 @@ pub use usage::{
     local_router_answers,
 };
 
+use futures::future::BoxFuture;
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig};
+use std::sync::OnceLock;
 use tokio::sync::mpsc;
+
+/// What NB Code does before a helper starts a program of its own, by its lane. A helper that was counted as one in a shared program
+/// waits there for room, and holds it with what this returns.
+pub type OwnProgramHook = Box<dyn Fn(String) -> BoxFuture<'static, Option<Box<dyn Send + Sync>>> + Send + Sync>;
+
+static OWN_PROGRAM_HOOK: OnceLock<OwnProgramHook> = OnceLock::new();
+
+pub fn set_own_program_hook(hook: OwnProgramHook) {
+    let _ = OWN_PROGRAM_HOOK.set(hook);
+}
+
+pub(crate) async fn room_for_own_program(lane: Option<&str>) -> Option<Box<dyn Send + Sync>> {
+    OWN_PROGRAM_HOOK.get().zip(lane).map(|(hook, lane)| hook(lane.into()))?.await
+}
+
+/// Optional daemon-installed hook invoked while an agent turn pauses inside `wait_subagents`,
+/// returning an RAII guard that temporarily yields its standalone-process permit until children finish.
+pub type HelperWaitHook = Box<dyn Fn(Option<&str>, Option<&str>) -> Option<Box<dyn Send + Sync>> + Send + Sync>;
+
+static HELPER_WAIT_HOOK: OnceLock<HelperWaitHook> = OnceLock::new();
+
+pub fn set_helper_wait_hook(hook: HelperWaitHook) {
+    let _ = HELPER_WAIT_HOOK.set(hook);
+}
+
+pub(crate) fn enter_helper_wait(lane_id: Option<&str>, thread_id: Option<&str>) -> Option<Box<dyn Send + Sync>> {
+    HELPER_WAIT_HOOK.get().and_then(|hook| hook(lane_id, thread_id))
+}
+
+/// The turns that one program carries together with this one, and how many it takes. `None` for one with a program of its own.
+pub async fn share_group(provider: &ProviderInstanceConfig, req: &ModelRequest, ctx: Option<&ToolContext>) -> Option<(String, usize)> {
+    match provider.driver {
+        ProviderDriverKind::CodexCli => {
+            Some((codex_turn::codex_share_group(provider, req, ctx).await?, codex_server::CODEX_CHATS_PER_SERVER))
+        }
+        ProviderDriverKind::ClaudeCli => Some((claude_shared::share_group(provider, req, ctx).await?, claude_program::MOST)),
+        _ => acp::pool::share_group(provider, req, ctx),
+    }
+}
+
+/// Whether a helper may get into such a group, as far as that is known before it starts.
+pub fn may_share(provider: &ProviderInstanceConfig, project: &nb_core::Project, thread: Option<&nb_core::Thread>) -> bool {
+    provider.driver == ProviderDriverKind::CodexCli || claude_shared::may_share(provider, project, thread) || acp::pool::may_share(provider)
+}
 
 /// Whether something the agent of this thread started may still run after its reply, such as a dev server.
 pub fn has_background_work(thread_id: &str) -> bool {
@@ -165,6 +224,14 @@ pub async fn end_all_background_work() {
         }
     };
     tokio::join!(codex_server::end_codex_servers(), kept);
+}
+
+/// Reclaims idle kept CLI processes (Claude, Codex, ACP/Muse) with no active background tasks
+/// when the host approaches memory or CPU pressure.
+pub async fn evict_idle_kept_processes(aggressive: bool) -> usize {
+    let (a, b, c) =
+        tokio::join!(claude_kept::evict_idle(aggressive), codex_server::evict_idle(aggressive), acp_kept::evict_idle(aggressive),);
+    a + b + c
 }
 
 /// Whether an agent can be held to asking the owner before every change and command, and to its own copy of the project.
@@ -217,8 +284,9 @@ pub async fn run_provider_turn(
             claude_kept::end(thread).await;
         }
         if provider.driver != ProviderDriverKind::MuseCli {
-            acp_kept::end(thread).await;
+            acp_kept::end_workflows(thread).await;
         }
+        acp::pool::close_chat_sessions_except(thread, &provider.id).await;
     }
     match provider.driver {
         _ if is_without_tools => one_question::ask(provider, &req, &tx).await,

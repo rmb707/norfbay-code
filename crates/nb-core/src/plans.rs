@@ -179,15 +179,24 @@ impl Store {
 
     pub fn get_plan(&self, plan_id: &str) -> Result<Option<ThreadPlan>> {
         let sql = format!("SELECT {PLAN_COLUMNS} FROM thread_plans WHERE id = ?1");
-        Ok(self.connection().query_row(&sql, params![plan_id], map_plan).optional()?)
+        Ok(self.read_conn().prepare_cached(&sql)?.query_row(params![plan_id], map_plan).optional()?)
     }
 
     pub fn latest_plan_for_thread(&self, thread_id: &str) -> Result<Option<ThreadPlan>> {
         let sql = format!("SELECT {PLAN_COLUMNS} FROM thread_plans WHERE thread_id = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 1");
-        Ok(self.connection().query_row(&sql, params![thread_id], map_plan).optional()?)
+        Ok(self.read_conn().prepare_cached(&sql)?.query_row(params![thread_id], map_plan).optional()?)
     }
 
     pub fn update_plan(&self, plan: &ThreadPlan) -> Result<bool> {
+        self.update_plan_if(plan, None)
+    }
+
+    /// Only when nobody changed the plan since it was `seen`. Of two who say yes at the same moment one gets `false`.
+    pub fn update_plan_seen(&self, plan: &ThreadPlan, seen: &ThreadPlan) -> Result<bool> {
+        self.update_plan_if(plan, Some(seen))
+    }
+
+    fn update_plan_if(&self, plan: &ThreadPlan, seen: Option<&ThreadPlan>) -> Result<bool> {
         let changed = self.connection().execute(
             "UPDATE thread_plans
              SET timeline_item_id = ?1,
@@ -199,7 +208,7 @@ impl Store {
                  state = ?7,
                  revision_feedback = ?8,
                  updated_at = ?9
-             WHERE id = ?10",
+             WHERE id = ?10 AND (?11 IS NULL OR (updated_at = ?11 AND state = ?12))",
             params![
                 plan.timeline_item_id,
                 plan.title,
@@ -211,6 +220,8 @@ impl Store {
                 plan.revision_feedback,
                 plan.updated_at.to_rfc3339(),
                 plan.id,
+                seen.map(|seen| seen.updated_at.to_rfc3339()),
+                seen.map(|seen| seen.state.as_str()),
             ],
         )?;
         Ok(changed > 0)
@@ -310,6 +321,13 @@ mod tests {
         updated.steps[1].status = PlanStepStatus::Skipped;
         updated.revision_feedback = Some("Focus on step 1 first".into());
         updated.updated_at = t0 + Duration::seconds(20);
+        assert!(store.update_plan(&updated).unwrap());
+        let seen = store.get_plan(&updated.id).unwrap().unwrap();
+        let mut first = seen.clone();
+        (first.state, first.updated_at) = (PlanState::Executing, seen.updated_at + Duration::seconds(1));
+        assert!(store.update_plan_seen(&first, &seen).unwrap());
+        assert!(!store.update_plan_seen(&seen, &seen).unwrap(), "it changed in between");
+        assert_eq!(store.get_plan(&updated.id).unwrap().unwrap().state, PlanState::Executing);
         assert!(store.update_plan(&updated).unwrap());
 
         let reloaded = store.get_plan(&updated.id).unwrap().unwrap();

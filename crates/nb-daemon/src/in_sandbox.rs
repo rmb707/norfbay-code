@@ -115,6 +115,19 @@ pub fn of_project(store: &Store, project: &Project) -> SandboxPolicy {
 /// Refuses what an agent in the sandbox asks about a chat, a helper or an automation of another project.
 pub async fn stays_in_its_project(State(state): State<Arc<AppState>>, named: RawPathParams, request: Request, next: Next) -> Response {
     let asker = Asker::of(&state, request.headers());
+    if request.uri().path().starts_with("/api/browser/sessions/") {
+        let chat = request.headers().get(ASKER_HEADER);
+        let controlled = request.extensions().get::<crate::access::AgentBrowser>().is_some();
+        if chat.is_some() || controlled || asker.0.is_active() {
+            let id = named.iter().find_map(|(key, value)| (key == "id").then_some(value)).unwrap_or_default();
+            let agent = crate::nb_mcp::page_owner(request.headers()).unwrap_or_default();
+            let closing = request.method() == axum::http::Method::DELETE;
+            let refusal = if controlled { Some(nb_providers::not_open(id)) } else { state.browser.agent_refusal(id, &agent, closing) };
+            if let Some(refusal) = refusal {
+                return crate::api::fail(StatusCode::FORBIDDEN, refusal).into_response();
+            }
+        }
+    }
     if asker.0.is_active() {
         let store = &state.store;
         let project_of = |id: &str| {

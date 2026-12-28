@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Plain HTTP is for computers at home, and Android can't say that about ranges of addresses. `HostAddress` does. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

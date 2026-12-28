@@ -152,12 +152,13 @@ export default async function ({ sandbox, chrome, check }) {
   await small.free();
   check("a new pairing link comes into view", await small.until(inView(link)), await small.ev(`(() => { const b = ${link}.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.bottom), innerHeight, ${main}.scrollTop]; })()`));
   await pair("Tablet");
-  by = await small.leave(-5000);
+  // Where everything still fits, the page is at its top.
+  by = await small.leave((await small.ev(`${main}.scrollTop`)) ? -5000 : 5000);
   await small.free();
   await small.until(link);
   await small.until("document.querySelectorAll('[data-pairing-row]').length === 2");
   jump = await small.jumped();
-  check("and leaves the page alone once someone scrolls on", by < 0 && jump === 0, { by, jump });
+  check("and leaves the page alone once someone scrolls on", by && jump === 0, { by, jump });
 
   await lastRow("phone", small, 560);
   check("nothing is logged as an error", !page.errors.length && !small.errors.length, [...page.errors, ...small.errors].slice(0, 3));

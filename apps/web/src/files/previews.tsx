@@ -43,7 +43,7 @@ export function Picture({ file, onOpen }: { file: OpenedFile; onOpen: () => void
       </Message>
     );
   }
-  return <ZoomPicture src={rawUrl(file.path, file.version)} name={file.name} sharp={/\.svg$/i.test(file.name)} onBroken={() => setBroken(true)} />;
+  return <ZoomPicture src={rawUrl(file.path, file.version)} name={file.name} filePath={file.path} sharp={/\.svg$/i.test(file.name)} onBroken={() => setBroken(true)} />;
 }
 
 /** Sound and video, with the player of the browser. */

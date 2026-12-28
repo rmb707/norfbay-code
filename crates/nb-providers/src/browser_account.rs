@@ -99,7 +99,11 @@ impl Saved {
 /// so it has to forget those. To be called before it starts on this folder.
 pub(crate) fn keep_short_cookies(profile_dir: &Path) {
     let folder = profile_dir.join("Default");
-    let _ = std::fs::remove_dir_all(folder.join("Sessions"));
+    // Depending on the Chrome version a profile can have either or both tab journals.
+    // Restoring those as well as NB Code's bookmarks would open windows twice.
+    for name in ["Sessions", "Sessions_Encrypted"] {
+        let _ = std::fs::remove_dir_all(folder.join(name));
+    }
     if cfg!(target_os = "linux") {
         let file = folder.join("Preferences");
         let settings = std::fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok());
@@ -172,6 +176,24 @@ fn write_private(file: &Path, content: &Value) {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn forgets_both_tab_journals_but_keeps_the_session_store() {
+        let profile = std::env::temp_dir().join(new_id("journals"));
+        let folder = profile.join("Default");
+        for name in ["Sessions", "Sessions_Encrypted", "Session Storage", "Network"] {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+            std::fs::write(folder.join(name).join("kept"), b"sample").unwrap();
+        }
+        keep_short_cookies(&profile);
+        for name in ["Sessions", "Sessions_Encrypted"] {
+            assert!(!folder.join(name).exists());
+        }
+        for name in ["Session Storage", "Network"] {
+            assert_eq!(std::fs::read(folder.join(name).join("kept")).unwrap(), b"sample");
+        }
+        std::fs::remove_dir_all(profile).unwrap();
+    }
 
     #[test]
     fn a_cookie_comes_back_as_it_was() {

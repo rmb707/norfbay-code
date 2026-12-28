@@ -181,8 +181,12 @@ async fn a_refused_reply_goes_on_there_even_when_its_machine_was_stopped_meanwhi
     assert!(said.contains("usage limit is reached"), "{said}");
     assert_eq!(std::fs::read_to_string(boat.here.join("half.txt")).unwrap(), "half\n", "what it did is here");
     let retry = boat.app.state.store.retry(id).unwrap().expect("it waits for the reset");
-    let resets = retry.at.unwrap().format("%H:%M").to_string();
-    assert!(("15:30".."15:35").contains(&resets.as_str()), "in the time of that machine: {resets}");
+    let at = retry.at.unwrap();
+    let resets = at.format("%H:%M").to_string();
+    // Right after half past three, there is room by now, and it tries again within two minutes.
+    let now = chrono::Utc::now();
+    let just_reset = ("15:30".."15:41").contains(&now.format("%H:%M").to_string().as_str()) && at - now < chrono::TimeDelta::minutes(2);
+    assert!(("15:30".."15:35").contains(&resets.as_str()) || just_reset, "in the time of that machine: {resets}");
 
     let first = boat.machine();
     std::fs::remove_dir_all(boat_script().parent().unwrap().join("machines").join(&first)).unwrap();

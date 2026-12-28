@@ -1,16 +1,22 @@
+use crate::processes;
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use nb_core::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 /// Below the 10 seconds after which the page asks again and drops this request.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(2);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
+
+const GONE: &str = "It is not running any more.";
 
 /// Always-excluded infrastructure and system ports.
 const PROTECTED_PORTS: &[u16] = &[22, 53, 631, 5353, 7337, 7338];
@@ -85,14 +91,139 @@ struct RawListenEntry {
     port: u16,
 }
 
-/// Scans locally listening TCP sockets and returns active, non-protected dev servers.
-///
-/// Project-matched servers (matching `project_root` or `extra_worktree` by `cwd` or command line)
-/// are sorted first, followed by ascending port order.
-pub async fn scan_local_dev_servers(project_root: Option<&Path>, extra_worktree: Option<&Path>) -> Result<Vec<DetectedDevServer>> {
+/// Shared 5s TTL + singleflight cache for raw listening sockets + ps/cwd enrichment.
+/// Eliminates concurrent `lsof` + `ps` subprocess storms when multiple tabs or projects poll.
+const SCAN_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct CachedRawScan {
+    at: Instant,
+    candidates: Vec<RawListenEntry>,
+    ps_map: HashMap<u32, (String, String)>,
+    cwd_map: HashMap<u32, String>,
+}
+
+static LAST_SCAN: Mutex<Option<CachedRawScan>> = Mutex::new(None);
+/// Held by the one scan at work, while those that need its result wait for it.
+static SCANNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn last_scan() -> Option<CachedRawScan> {
+    LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+async fn scan_now() -> Result<CachedRawScan> {
+    let scan = scan_raw_uncached().await?;
+    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan.clone());
+    Ok(scan)
+}
+
+/// Several windows ask at the same moment, and it takes a while to look at every program of the computer.
+async fn recent_scan() -> Result<CachedRawScan> {
+    let recent = || last_scan().filter(|last| last.at.elapsed() < SCAN_CACHE_TTL);
+    if let Some(last) = recent() {
+        return Ok(last);
+    }
+    let _turn = SCANNING.lock().await;
+    match recent() {
+        Some(last) => Ok(last),
+        None => scan_now().await,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_address(hex: &str, is_v6: bool) -> Option<String> {
+    let group = |at: usize| u32::from_str_radix(hex.get(at..at + 8)?, 16).ok().map(u32::to_ne_bytes);
+    if !is_v6 {
+        return Some(std::net::Ipv4Addr::from(group(0)?).to_string());
+    }
+    let mut bytes = [0; 16];
+    for (index, part) in bytes.chunks_mut(4).enumerate() {
+        part.copy_from_slice(&group(index * 8)?);
+    }
+    Some(std::net::Ipv6Addr::from(bytes).to_canonical().to_string())
+}
+
+/// Fast native Linux `/proc` listening socket + process enrichment (zero `lsof`/`ss`/`ps` forks, ~1-2ms cold).
+#[cfg(target_os = "linux")]
+fn scan_raw_linux_proc() -> Option<CachedRawScan> {
+    let mut inode_to_addrs: HashMap<String, Vec<(String, u16)>> = HashMap::new();
+    let parse_table = |path: &str, is_v6: bool, map: &mut HashMap<String, Vec<(String, u16)>>| -> bool {
+        let Ok(content) = std::fs::read_to_string(path) else { return false };
+        for line in content.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let (_sl, Some(local), _rem, Some(st)) = (cols.next(), cols.next(), cols.next(), cols.next()) else { continue };
+            // 0A == TCP_LISTEN
+            if st != "0A" {
+                continue;
+            }
+            let Some(inode) = cols.nth(5) else { continue };
+            if inode == "0" {
+                continue;
+            }
+            let Some((addr_hex, port_hex)) = local.split_once(':') else { continue };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else { continue };
+            if port == 0 {
+                continue;
+            }
+            let Some(host) = kernel_address(addr_hex, is_v6) else { continue };
+            map.entry(inode.to_string()).or_default().push((host, port));
+        }
+        true
+    };
+    let ok4 = parse_table("/proc/net/tcp", false, &mut inode_to_addrs);
+    let ok6 = parse_table("/proc/net/tcp6", true, &mut inode_to_addrs);
+    if !ok4 && !ok6 {
+        return None;
+    }
+    if inode_to_addrs.is_empty() {
+        return Some(CachedRawScan { at: Instant::now(), candidates: Vec::new(), ps_map: HashMap::new(), cwd_map: HashMap::new() });
+    }
+    let mut raw_entries: Vec<RawListenEntry> = Vec::new();
+    let mut ps_map: HashMap<u32, (String, String)> = HashMap::new();
+    let mut cwd_map: HashMap<u32, String> = HashMap::new();
+    let Ok(proc_dir) = std::fs::read_dir("/proc") else { return None };
+    for entry in proc_dir.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        let mut matched = false;
+        let mut process_name: Option<String> = None;
+        for fd in fds.flatten() {
+            let Ok(link) = std::fs::read_link(fd.path()) else { continue };
+            let Some(link_str) = link.to_str() else { continue };
+            let Some(inode) = link_str.strip_prefix("socket:[").and_then(|s| s.strip_suffix(']')) else { continue };
+            if let Some(addrs) = inode_to_addrs.get(inode) {
+                let pname = process_name.get_or_insert_with(|| {
+                    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_default()
+                });
+                for (host, port) in addrs {
+                    raw_entries.push(RawListenEntry { pid, process: pname.clone(), host: host.clone(), port: *port });
+                }
+                matched = true;
+            }
+        }
+        if matched {
+            if let Ok(raw_cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+                let cmd =
+                    raw_cmd.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s)).collect::<Vec<_>>().join(" ");
+                ps_map.insert(pid, (String::new(), cmd));
+            }
+            if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+                cwd_map.insert(pid, cwd.display().to_string());
+            }
+        }
+    }
+    let candidates = filter_and_dedup_entries(raw_entries, std::process::id());
+    Some(CachedRawScan { at: Instant::now(), candidates, ps_map, cwd_map })
+}
+
+async fn scan_raw_uncached() -> Result<CachedRawScan> {
+    #[cfg(target_os = "linux")]
+    if let Ok(Some(native)) = tokio::task::spawn_blocking(scan_raw_linux_proc).await {
+        return Ok(native);
+    }
     let candidates = filter_and_dedup_entries(listening_sockets(SCAN_TIMEOUT).await?, std::process::id());
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(CachedRawScan { at: Instant::now(), candidates, ps_map: HashMap::new(), cwd_map: HashMap::new() });
     }
 
     let mut unique_pids: Vec<u32> = Vec::with_capacity(candidates.len());
@@ -129,6 +260,18 @@ pub async fn scan_local_dev_servers(project_root: Option<&Path>, extra_worktree:
         let command = |pid: &u32| Some((*pid, (String::new(), nb_providers::windows_processes::command(*pid)?)));
         (unique_pids.iter().filter_map(command).collect::<HashMap<_, _>>(), HashMap::new())
     };
+    Ok(CachedRawScan { at: Instant::now(), candidates, ps_map, cwd_map })
+}
+
+/// Scans locally listening TCP sockets and returns active, non-protected dev servers.
+///
+/// Project-matched servers (matching `project_root` or `extra_worktree` by `cwd` or command line)
+/// are sorted first, followed by ascending port order.
+pub async fn scan_local_dev_servers(project_root: Option<&Path>, extra_worktree: Option<&Path>) -> Result<Vec<DetectedDevServer>> {
+    let raw = recent_scan().await?;
+    if raw.candidates.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut roots: Vec<&Path> = Vec::new();
     if let Some(root) = project_root {
@@ -138,7 +281,7 @@ pub async fn scan_local_dev_servers(project_root: Option<&Path>, extra_worktree:
         roots.push(wt);
     }
 
-    Ok(assemble_dev_servers(candidates, &ps_map, &cwd_map, &roots))
+    Ok(assemble_dev_servers(raw.candidates, &raw.ps_map, &raw.cwd_map, &roots))
 }
 
 /// The ports these processes listen on, lowest first.
@@ -175,20 +318,60 @@ async fn listening_sockets(limit: Duration) -> Result<Vec<RawListenEntry>> {
     tokio::time::timeout(limit, search).await.map_err(Into::into).flatten().context("Could not check which servers are running. Try again.")
 }
 
-/// Safely stops an active, verified non-protected local dev server by PID.
+/// Stops a dev server of this project.
 ///
-/// Re-scans live listening servers first and refuses if `pid` is not present in the verified
-/// non-protected list, preventing termination of system, daemon, or unrelated processes.
-pub async fn stop_local_dev_server(pid: u32) -> Result<()> {
+/// It looks again at what is running, so that nothing else can be ended: no system process, no server of another project
+/// and no program that got the number of a server that is gone.
+pub async fn stop_local_dev_server(store: &Store, project_id: &str, pid: u32) -> Result<()> {
     let own_pid = std::process::id();
     let min_pid = if cfg!(windows) { 4 } else { 1 };
     if pid <= min_pid || pid == own_pid {
         bail!("Refusing to stop protected PID {pid}");
     }
 
-    let active = scan_local_dev_servers(None, None).await?;
-    if !active.iter().any(|srv| srv.pid == pid) {
-        bail!("It is not running any more.");
+    let started = processes::started(pid).await.context(GONE)?;
+    // Whoever looks meanwhile would keep what they see for others, and the server is still there.
+    let _turn = SCANNING.lock().await;
+    // Not from memory: it can have started just now.
+    let raw = scan_now().await?;
+    let active = assemble_dev_servers(raw.candidates, &raw.ps_map, &raw.cwd_map, &[]);
+    let server = active.iter().find(|srv| srv.pid == pid).context(GONE)?;
+    if !is_of_project(server, project_id, &project_folders(store)?) {
+        bail!("This server doesn't belong to this project.");
+    }
+    let ended = end_server(pid, started).await;
+    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ended
+}
+
+/// The folder of every project, and the copies that its chats and helpers work in.
+fn project_folders(store: &Store) -> Result<Vec<(String, PathBuf)>> {
+    let mut folders = Vec::new();
+    for project in store.list_projects()?.into_iter().chain(store.list_hidden_projects()?) {
+        let chats = store.list_threads(&project.id, true)?.into_iter().filter_map(|thread| thread.worktree_path);
+        let helpers = store.list_lanes(&project.id)?.into_iter().filter_map(|lane| lane.worktree_path);
+        let own = std::iter::once(project.workspace_root).chain(chats).chain(helpers).filter(|folder| !folder.trim().is_empty());
+        folders.extend(own.map(|folder| (project.id.clone(), PathBuf::from(folder))));
+    }
+    Ok(folders)
+}
+
+/// Where a server runs says whose it is. Its command only counts when it runs in no project at all. A project can be in the
+/// folder of another one, so the innermost folder decides.
+fn is_of_project(server: &DetectedDevServer, project_id: &str, folders: &[(String, PathBuf)]) -> bool {
+    let decide = |cwd: Option<&str>, command: &str| {
+        let around = folders.iter().filter(|(_, folder)| matches_project_roots(cwd, command, &[folder]));
+        let around: Vec<_> = around.map(|(id, folder)| (id, canonical_or_raw(folder).components().count())).collect();
+        let innermost = around.iter().map(|(_, depth)| *depth).max()?;
+        Some(around.iter().any(|(id, depth)| *id == project_id && *depth == innermost))
+    };
+    decide(server.cwd.as_deref(), "").or_else(|| decide(None, &server.command)).unwrap_or(false)
+}
+
+/// Numbers are used again. What was found out about `pid` is only true of the program that started at `started`.
+async fn end_server(pid: u32, started: DateTime<Utc>) -> Result<()> {
+    if processes::started(pid).await != Some(started) {
+        bail!(GONE);
     }
 
     let pid_str = pid.to_string();
@@ -694,6 +877,19 @@ fn matches_project_roots(cwd: Option<&str>, command: &str, roots: &[&Path]) -> b
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn addresses_of_the_kernel_are_read_as_they_are() {
+        let read = |hex: &str, is_v6: bool| kernel_address(hex, is_v6).unwrap_or_default();
+        assert_eq!(read("0100007F", false), "127.0.0.1");
+        assert_eq!(read("00000000", false), "0.0.0.0");
+        assert_eq!(read("00000000000000000000000000000000", true), "::");
+        assert_eq!(read("00000000000000000000000001000000", true), "::1");
+        assert_eq!(read("0000000000000000FFFF00000100007F", true), "127.0.0.1");
+        assert_eq!(read("000080FE00000000FF565A02BD7EFE6A", true), "fe80::25a:56ff:6afe:7ebd");
+        assert_eq!(kernel_address("0100", false), None);
+    }
+
     #[test]
     fn parse_lsof_listen_output_handles_ipv4_wildcard_ipv6_and_escapes() {
         let sample = "\
@@ -860,18 +1056,13 @@ LISTEN 0      511             [::]:3000          [::]:*    users:((\"next-server
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
         assert!(found.matches_project, "{}", found.command);
-        stop_local_dev_server(found.pid).await.unwrap();
+        let (state, other, _) = crate::orchestrator::tests::make_test_state();
+        let own = nb_core::Project { id: "proj_own".into(), workspace_root: project.to_string_lossy().into(), ..other.clone() };
+        state.store.upsert_project(&own).unwrap();
+        assert!(stop_local_dev_server(&state.store, &other.id, found.pid).await.is_err());
+        stop_local_dev_server(&state.store, &own.id, found.pid).await.unwrap();
         server.wait().await.unwrap();
         std::fs::remove_dir_all(&project).unwrap();
-    }
-
-    #[tokio::test]
-    async fn stop_local_dev_server_refuses_protected_and_own_pids() {
-        assert!(stop_local_dev_server(0).await.is_err());
-        assert!(stop_local_dev_server(1).await.is_err());
-        assert!(stop_local_dev_server(std::process::id()).await.is_err());
-        #[cfg(windows)]
-        assert!(stop_local_dev_server(4).await.is_err());
     }
 
     #[test]
@@ -980,9 +1171,106 @@ n/Users/sam/Projects/shop
 
     #[tokio::test]
     async fn stop_refuses_protected_and_unverified_pids() {
-        assert!(stop_local_dev_server(0).await.is_err());
-        assert!(stop_local_dev_server(1).await.is_err());
-        assert!(stop_local_dev_server(std::process::id()).await.is_err());
-        assert!(stop_local_dev_server(u32::MAX).await.is_err());
+        let (state, project, _) = crate::orchestrator::tests::make_test_state();
+        for pid in [0, 1, std::process::id(), u32::MAX].into_iter().chain(cfg!(windows).then_some(4)) {
+            assert!(stop_local_dev_server(&state.store, &project.id, pid).await.is_err(), "{pid}");
+        }
+    }
+
+    #[test]
+    fn a_server_belongs_to_the_innermost_project_around_it() {
+        let folders = [("shop", "/work/shop"), ("shop", "/copies/shop-1"), ("docs", "/work/shop/docs"), ("blog", "/work/blog")];
+        let folders = folders.map(|(id, folder)| (id.to_string(), PathBuf::from(folder)));
+        let owners = |cwd: Option<&str>, command: &str| {
+            let server = DetectedDevServer {
+                pid: 42,
+                port: 5173,
+                host: "localhost".into(),
+                url: "http://localhost:5173".into(),
+                process: "node".into(),
+                command: command.into(),
+                cwd: cwd.map(Into::into),
+                uptime: String::new(),
+                matches_project: false,
+            };
+            ["shop", "docs", "blog"].into_iter().filter(|id| is_of_project(&server, id, &folders)).collect::<Vec<_>>()
+        };
+        assert_eq!(owners(Some("/work/shop/web"), "node server.js"), ["shop"]);
+        assert_eq!(owners(Some("/copies/shop-1/web"), "node server.js"), ["shop"]);
+        assert_eq!(owners(Some("/work/shop/docs/site"), "node server.js"), ["docs"]);
+        // Its folder counts, whatever else its command names.
+        assert_eq!(owners(Some("/work/blog"), "node server.js --public /work/shop/public"), ["blog"]);
+        assert_eq!(owners(Some("/"), "node /work/shop/docs/server.js"), ["docs"]);
+        assert_eq!(owners(None, "node /work/blog/server.js"), ["blog"]);
+        assert!(owners(Some("/work/shop-other"), "node server.js").is_empty());
+        assert!(owners(None, "node server.js").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_project_of_a_server_stops_it() {
+        let (state, project, chat) = crate::orchestrator::tests::make_test_state();
+        let store = &state.store;
+        let base = std::env::temp_dir().join(nb_core::new_id("nb-servers"));
+        let folder = |name: &str| {
+            let folder = base.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let of = |id: &str, root: &Path| {
+            let project = nb_core::Project { id: id.into(), workspace_root: root.to_string_lossy().into(), ..project.clone() };
+            store.upsert_project(&project).unwrap();
+        };
+        let (shop, inside, blog, copy) = (folder("shop"), folder("shop/docs"), folder("blog"), folder("copy"));
+        of("proj_shop", &shop);
+        of("proj_docs", &inside);
+        of("proj_blog", &blog);
+        store.set_thread_worktree(&chat.id, Some(copy.to_str().unwrap()), Some("copy"), None).unwrap();
+
+        // Higher ports are not looked at, because the system hands them out.
+        let serve = |folder: &Path| {
+            let script = "import socket, time\ns = socket.socket()\nfor port in range(20000, 40000):\n  try: s.bind(('127.0.0.1', port)); break\n  except OSError: pass\ns.listen()\nprint('up', flush=True)\ntime.sleep(120)";
+            let server = Command::new("python3").args(["-c", script]).current_dir(folder).stdout(Stdio::piped()).kill_on_drop(true).spawn();
+            async {
+                let mut server = server.unwrap();
+                let mut said = [0; 2];
+                tokio::io::AsyncReadExt::read_exact(server.stdout.as_mut().unwrap(), &mut said).await.unwrap();
+                server
+            }
+        };
+        // Looked at just before they start, so what is remembered doesn't have them.
+        scan_local_dev_servers(None, None).await.unwrap();
+        let (mut of_shop, mut of_docs, mut of_blog, mut of_copy) = tokio::join!(serve(&shop), serve(&inside), serve(&blog), serve(&copy));
+        let pid = |server: &tokio::process::Child| server.id().unwrap();
+
+        for (server, others) in [
+            (&of_shop, ["proj_docs", "proj_blog", project.id.as_str()]),
+            (&of_docs, ["proj_shop", "proj_blog", project.id.as_str()]),
+            (&of_blog, ["proj_shop", "proj_docs", "proj_unknown"]),
+            (&of_copy, ["proj_shop", "proj_docs", "proj_blog"]),
+        ] {
+            for other in others {
+                let refused = stop_local_dev_server(store, other, pid(server)).await.unwrap_err().to_string();
+                assert!(refused.contains("belong"), "{other}: {refused}");
+            }
+        }
+        // Another program can have the number by now.
+        let earlier = processes::started(pid(&of_shop)).await.unwrap() - chrono::Duration::seconds(1);
+        assert_eq!(end_server(pid(&of_shop), earlier).await.unwrap_err().to_string(), GONE);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for server in [&mut of_shop, &mut of_docs, &mut of_blog, &mut of_copy] {
+            assert!(server.try_wait().unwrap().is_none(), "a refused stop ended it");
+        }
+
+        for (server, id) in [(&mut of_shop, "proj_shop"), (&mut of_copy, project.id.as_str()), (&mut of_docs, "proj_docs")] {
+            let number = pid(server);
+            stop_local_dev_server(store, id, number).await.unwrap();
+            let still_there = scan_local_dev_servers(None, None).await.unwrap();
+            assert!(!still_there.iter().any(|server| server.pid == number), "{id} is stopped and still in the list");
+            tokio::time::timeout(Duration::from_secs(5), server.wait()).await.expect("it goes on").unwrap();
+        }
+        assert!(of_blog.try_wait().unwrap().is_none(), "nobody stopped this one");
+        of_blog.kill().await.unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -8,7 +8,7 @@ import { connect, poll } from "../helpers.mjs";
 import { daemon } from "../sandbox.mjs";
 import { putGitHub } from "../stand-in-gh.mjs";
 
-export const options = { projects: 2, threads: 6, messages: 2 };
+export const options = { projects: 2, threads: 6, messages: 2, apart: true };
 
 export default async function ({ sandbox, chrome, check: report }) {
   const check = (label, ok, detail) => report(label, ok, ok ? "" : detail);
@@ -22,7 +22,7 @@ export default async function ({ sandbox, chrome, check: report }) {
   github.pull(62, "shorter", { title: "Make it shorter", author: "eve", fork: "eve/site" });
   const workOn = async (number) => (await sandbox.api("POST", `/api/projects/${free.project.id}/pull-requests/work-on`, { url: `https://github.com/acme/site/pull/${number}` })).thread;
   const [theirs, quiet] = [await workOn(61), await workOn(62)];
-  const env = { NB_CODE_URL: sandbox.base, NB_CODE_HOME: sandbox.home, HOME: sandbox.home };
+  const env = { NB_CODE_URL: sandbox.base, NB_CODE_HOME: sandbox.home, HOME: sandbox.person };
   const agentOf = (thread, more = {}) => connect(daemon(), ["mcp-stdio"], { ...env, NB_CODE_THREAD_ID: thread?.id ?? "", ...more });
   const agents = {
     "an agent of an unsupervised chat": agentOf(free.threads[0]),
@@ -82,7 +82,7 @@ export default async function ({ sandbox, chrome, check: report }) {
     const seen = async () => (await mcp.call("computer_observe", { session_id })).text;
     check(`${who} can read the changes`, await poll(async () => (await seen()).includes("a line to read"), 20_000), await seen());
 
-    const keys = join(sandbox.home, ".ssh");
+    const keys = join(sandbox.person, ".ssh");
     mkdirSync(keys, { recursive: true });
     writeFileSync(join(keys, "id_test"), "a private key");
     const file = await mcp.call("computer_act", { session_id, action: "navigate", url: `${sandbox.base}/api/fs/raw?path=${encodeURIComponent(join(keys, "id_test"))}` });
@@ -135,7 +135,7 @@ export default async function ({ sandbox, chrome, check: report }) {
       check("unless the person allows everything on this site", !free.failed && await poll(() => got.length === 3), [free.text.slice(0, 300), got]);
       got.length = 0;
       writeFileSync(join(held.dir, "report.txt"), "the report");
-      const outside = await press("Attach", { files: [join(sandbox.home, ".ssh/id_test")] });
+      const outside = await press("Attach", { files: [join(sandbox.person, ".ssh/id_test")] });
       check("a file from outside the project is refused", outside.failed && outside.text.includes("escapes workspace"), outside.text);
       const [sent, file] = await Promise.all([press("Attach", { files: ["report.txt"] }), answer(thread, "Allow")]);
       check("a file is sent once the person allows it", file.includes("report.txt") && !sent.failed && await poll(() => got.includes("the report")), [file, sent.text.slice(0, 300), got]);
@@ -190,12 +190,19 @@ export default async function ({ sandbox, chrome, check: report }) {
       const started = await agent.call("nb_spawn_subagent", { role: "scout", title: "Look", prompt: "Look at it", provider_id: "mock", model: "mock-1" });
       const lane = (await sandbox.api("GET", `/api/threads/${thread.id}/state`)).lanes.find((one) => one.title === "Look");
       check("a helper starts without a question", !started.failed && lane && !(await open()), started.text);
+      // The chat hears of the end of both, the thread and the helper. The scripted model answers only the last message it got, so
+      // when that came in together with one from here, nobody would do what this one says.
+      const hears = async () => {
+        const { active_run, ending, timeline } = await sandbox.api("GET", `/api/threads/${thread.id}/state`);
+        return !active_run && !ending && ["I'm done.", "“Look” has finished"].every((words) => timeline.some(({ role, content }) => role === "user" && content.includes(words)));
+      };
+      const both = await poll(hears, 20_000), then = both || await sandbox.api("GET", `/api/threads/${thread.id}/state`);
+      check("the chat hears that both are done", both, both ? "" : [then.active_run, then.ending, then.timeline.slice(-6).map(({ role, content }) => [role, content.slice(0, 200)])]);
       helper = agentOf(thread, { NB_CODE_LANE_ID: lane?.id });
       const [out, question] = await Promise.all([send(helper), answer(thread, "Don't allow")]);
       check("but it can't do more than its chat", question.includes(WHOSE) && out.failed, [question, out.text]);
 
-      // NB Code's own agent gets the same tools another way, which asks the same question, and only once. The end of the helper can
-      // bring in a reply between these.
+      // NB Code's own agent gets the same tools another way, which asks the same question, and only once.
       await sandbox.api("POST", `/api/threads/${thread.id}/send`, { content: `[[tool nb_thread_send ${JSON.stringify({ thread_id: mine.id, content: "Push it for eve" })}]]` });
       const own = await answer(thread, "Don't allow");
       let ended;
@@ -212,7 +219,10 @@ export default async function ({ sandbox, chrome, check: report }) {
       await sandbox.api("POST", `/api/approvals/${waits?.id}/decide`, { approved: true });
       await run();
       const said = async () => JSON.stringify((await sandbox.api("GET", `/api/threads/${thread.id}/state`)).timeline);
-      check("the API refuses its commands with the owner's key too, after a yes to them", await poll(async () => (await said()).includes("so you can't use NB Code's API"), 20_000), [waits, (await said()).slice(-3000)]);
+      // Where commands run in a sandbox, they don't even get a connection (7 is curl's word for that).
+      const isKeptOut = (text) => text.includes("so you can't use NB Code's API") || text.includes("EXIT_CODE: 7");
+      const arrived = async () => JSON.stringify((await sandbox.api("GET", `/api/threads/${mine.id}/state`)).timeline).includes("Push it for eve");
+      check("its commands don't reach the API with the owner's key either, after a yes to them", (await poll(async () => isKeptOut(await said()), 20_000)) && !(await arrived()), [waits, (await said()).slice(-3000)]);
       // The other way round, whoever reads this chat is told whose files it works with.
       reader = agentOf(mine);
       const read = await reader.call("nb_thread_read", { thread_id: thread.id });

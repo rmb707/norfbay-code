@@ -65,9 +65,20 @@ async function post(path, body) {
   });
 }
 
+/** Sends it until NB Code answers, for as long as a browser lets this worker run. Under one name it counts once. */
+async function postOnce(path, body) {
+  const named = `${path}?once=${crypto.randomUUID()}`;
+  for (const pause of [1000, 3000, 8000]) {
+    const reply = await post(named, body).catch(() => null);
+    if (reply && ![502, 503, 504].includes(reply.status)) return reply;
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  }
+  return post(named, body);
+}
+
 async function answer(notice, action, text) {
   try {
-    const reply = await post(`/api/alerts/threads/${encodeURIComponent(notice.thread_id)}/answer`, { notice: notice.id, action, text });
+    const reply = await postOnce(`/api/alerts/threads/${encodeURIComponent(notice.thread_id)}/answer`, { notice: notice.id, action, text });
     if (reply.ok) return;
     const { error } = await reply.json();
     throw new Error(typeof error === "string" ? error : "Open NB Code and answer there.");

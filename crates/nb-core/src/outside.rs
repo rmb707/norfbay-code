@@ -10,7 +10,8 @@ use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 /// Instead of whose files they are: an agent made them on another computer. Nobody has looked at them yet, but no stranger wrote
 /// them either.
@@ -298,7 +299,13 @@ pub(crate) fn sandboxed(projects: impl IntoIterator<Item = (Sandbox, Vec<PathBuf
     }
     // What agents wrote there stays when the sandbox is switched off. A copy that was deleted is made from the project again.
     known.retain(|folder, _| made_here(folder).is_none_or(Path::exists));
-    if known == was_on() { Ok(()) } else { files::write(&was_on_file(), &known) }
+    if known == was_on() {
+        Ok(())
+    } else {
+        let res = files::write(&was_on_file(), &known);
+        invalidate_was_on_cache();
+        res
+    }
 }
 
 /// The strictest sandbox of the agents that can change files of the repository at `top`. `original` is the project that it is
@@ -331,13 +338,48 @@ fn part_of<'a>(project: &'a Path, top: &Path) -> Option<&'a Path> {
     if top.starts_with(project) { Some(Path::new("")) } else { project.strip_prefix(top).ok() }
 }
 
+pub(crate) fn has_active_sandboxes() -> bool {
+    !SANDBOXED.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+struct WasOnCache {
+    path: PathBuf,
+    stamp: Option<(Option<SystemTime>, u64, u64)>,
+    map: BTreeMap<PathBuf, String>,
+}
+
+static WAS_ON_CACHE: LazyLock<RwLock<Option<WasOnCache>>> = LazyLock::new(RwLock::default);
+
+fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some((meta.modified().ok(), meta.len(), ino))
+}
+
 fn was_on_file() -> PathBuf {
     crate::nb_home_dir().join("sandbox-was-on.json")
 }
 
 /// The folders that agents in the sandbox ever wrote to, each with a name for the last time that they could.
 fn was_on() -> BTreeMap<PathBuf, String> {
-    files::read(&was_on_file())
+    let path = was_on_file();
+    let stamp = file_stamp(&path);
+    if let Some(cached) = WAS_ON_CACHE.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && cached.path == path
+        && cached.stamp == stamp
+    {
+        return cached.map.clone();
+    }
+    let map: BTreeMap<PathBuf, String> = files::read(&path);
+    *WAS_ON_CACHE.write().unwrap_or_else(PoisonError::into_inner) = Some(WasOnCache { path, stamp, map: map.clone() });
+    map
+}
+
+fn invalidate_was_on_cache() {
+    *WAS_ON_CACHE.write().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// Whether an agent ever worked in the sandbox at `top`, and names for the last times. That never ends: what it wrote can

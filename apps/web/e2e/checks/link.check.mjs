@@ -220,6 +220,11 @@ export default async function ({ sandbox, chrome, check }) {
     await shot(phone, "link-connected-phone");
 
     // 6. Send a real chat message from the phone and receive the streamed reply over the encrypted link.
+    // Both show this thread, as a window hears only a few words about the others.
+    await front(computer);
+    await computer.goto(`/?project=${project.id}&thread=${threads[1].id}`);
+    await computer.until("__lines.some((line) => line.at) && document.querySelector('.nb-composer-input')", 15_000);
+    await front(phone);
     await phone.ev(`(async () => {
       const res = await fetch(${JSON.stringify(`/api/threads/${threads[1].id}/send`)}, {
         method: "POST",
@@ -236,10 +241,13 @@ export default async function ({ sandbox, chrome, check }) {
       }, 20_000),
     );
 
-    const events = async (it) => (await it.ev("__read")).filter((event) => event.includes(threads[1].id));
-    const [there, sent] = [await events(phone), await events(computer)];
+    // All but the word that a window has just begun to show the thread, which only that one hears.
+    const events = async (it) => (await it.ev("__read")).filter((event) => event.includes(threads[1].id) && !event.includes('"thread_shown"'));
+    const there = await events(phone);
+    let sent;
+    await poll(async () => (sent = await events(computer)).length >= sent.indexOf(there[0]) + there.length); // its window is behind the other one, and slower
     check("its events come packed through the relay", there.length > 0 && (await phone.ev("__pieces")) >= there.length, { events: there.length, pieces: await phone.ev("__pieces") });
-    check("and each is the same as on the computer", there.join("\n") === sent.slice(sent.indexOf(there[0]), sent.indexOf(there[0]) + there.length).join("\n"), { there: there.length, sent: sent.length });
+    check("and each is the same as on the computer", there.join("\n") === sent.slice(sent.indexOf(there[0]), sent.indexOf(there[0]) + there.length).join("\n"), [there, sent].map((events) => events.map((event) => JSON.parse(event).event.type)));
 
     const connected = "document.querySelector('[data-link-bar][data-machine-bar=online]') && document.querySelector('.nb-composer-input')";
     const reply = (await api("GET", `/api/threads/${threads[1].id}/state`)).timeline.find((item) => item.role === "assistant" && item.content).content;

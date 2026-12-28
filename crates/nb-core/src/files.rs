@@ -17,6 +17,11 @@ impl Temporary {
         it
     }
 
+    /// The work is done, and it stays.
+    pub fn keep(self) {
+        std::mem::forget(self);
+    }
+
     /// One that is there already, and empty or needed no longer than this.
     pub fn made(path: PathBuf) -> Self {
         Self(path)

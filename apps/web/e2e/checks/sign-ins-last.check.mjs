@@ -88,6 +88,13 @@ const checksOn = (keeper) => ({ sandbox, agent, check, open }) => {
     if (!(await shows(session, "Nobody")) || !(await enter(session))) throw new Error(`no sign-in at ${name}: ${await now(session)}`);
     return session;
   };
+  /** Lets a page get new tokens by itself, for `ms`. It waits for each answer, and the last one is there at the end: a token that is asked for twice, or on its way when NB Code ends, is lost for good. */
+  const renews = async (session, every, ms) => {
+    await run(session, `void (async () => { while (!globalThis.enough) { await again(); await new Promise((next) => setTimeout(next, ${every})); } globalThis.enough = "done"; })()`);
+    await later(ms);
+    await run(session, "void (globalThis.enough = true)");
+    if (!(await poll(async () => (await run(session, "globalThis.enough")) === "done", 8000))) throw new Error("the page still asks for tokens");
+  };
   const inWindow = (name, way) => sandbox.api("POST", "/api/browser/profiles/nb-default/window", { url: keeper.at(name, way) }).then(({ session_id }) => session_id);
   const doneInWindow = (session) => sandbox.api("POST", `/api/browser/sessions/${session}/window-done`);
 
@@ -121,13 +128,11 @@ const checksOn = (keeper) => ({ sandbox, agent, check, open }) => {
     async "without an action"() {
       // The page itself gets a new token, while its agent does something else.
       const session = await start("alone", "renews");
-      await run(session, "void setInterval(again, 1000)");
-      await later(8000);
+      await renews(session, 1000, 8000);
       await sandbox.restart("SIGKILL");
       check("a token that a page renewed by itself is there after a crash of NB Code", await isSignedIn("alone", "renews"), keeper.log("alone"));
       const short = await start("alone-short", "until-it-closes"), long = await start("alone-long", "renews");
-      await run(long, "void setInterval(again, 200)");
-      await later(1500);
+      await renews(long, 200, 1500);
       await sandbox.restart("SIGTERM");
       const known = [await isSignedIn("alone-short", "until-it-closes"), await isSignedIn("alone-long", "renews")];
       check("and after NB Code was closed and opened", known.every(Boolean), [known, short, keeper.log("alone-short"), keeper.log("alone-long")]);

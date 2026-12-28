@@ -1866,11 +1866,12 @@ dependencies = [
 
 [[package]]
 name = "nb-code-desktop"
-version = "0.15.6"
+version = "0.16.4"
 dependencies = [
  "block2",
  "gtk",
  "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
  "objc2-user-notifications",
  "serde",

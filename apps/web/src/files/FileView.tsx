@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, AlertTriangle, ArrowLeft, Code2, Copy, Eye, Hash, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, PanelRight, Search, WrapText, X,
+  AlertCircle, AlertTriangle, ArrowLeft, Code2, Copy, Eye, GripVertical, Hash, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, PanelRight, Search, WrapText, X,
 } from "lucide-react";
 import { api, errorText } from "../api";
 import { copyText } from "../components/CopyButton";
@@ -13,6 +13,7 @@ import { useComments } from "../review/comments";
 import { KEYS, keysHere, MAC } from "../shortcuts";
 import type { LspDiagnostic } from "./codeApi";
 import { choose, currentText, edit, save, saveAsUtf8, useDocument, type FileDocument } from "./documents";
+import { useMediaDragOut } from "./dragOut";
 import type { EditorHandle } from "./CodeEditor";
 import type { OpenedFile, Place } from "./fileApi";
 import { FileItems, type Notify } from "./FileItems";
@@ -86,6 +87,13 @@ export function FileView({ place, path, goTo, draft, from, where, onFullWindow, 
   const name = path.split(/[/\\]/).pop() || path;
   const ext = name.split(".").pop()!.toLowerCase();
   const file = doc?.file;
+  const filePath = file?.path ?? path;
+  const canDragTitle = file?.kind !== "folder" && Boolean(filePath);
+  const titleDrag = useMediaDragOut({
+    path: filePath,
+    enabled: canDragTitle,
+    onError: (err) => onNotify(`Could not drag ${name}: ${errorText(err)}`, { tone: "danger" }),
+  });
   const shownAs = file?.content != null ? SHOWN[ext] : undefined;
   // A link to a line is about the text.
   const [lineAsked, setLineAsked] = useState(Boolean(goTo?.from));
@@ -167,7 +175,16 @@ export function FileView({ place, path, goTo, draft, from, where, onFullWindow, 
             </button>
           </Tooltip>
         )}
-        <div className="flex min-w-0 flex-1 items-baseline gap-1.5 px-1" title={file?.path ?? path}>
+        <div
+          {...(canDragTitle ? titleDrag.dragProps : {})}
+          data-drag-file={canDragTitle ? filePath : undefined}
+          data-dragging={titleDrag.dragging ? "true" : undefined}
+          className={`flex min-w-0 flex-1 items-center gap-1 rounded-md px-1 py-0.5 transition ${
+            canDragTitle ? "cursor-grab hover:bg-[var(--surface-hover)] active:cursor-grabbing" : ""
+          } ${titleDrag.dragging ? "bg-[var(--accent-soft)] text-[var(--accent)]" : ""}`}
+          title={canDragTitle ? `${filePath} — drag into Discord, Mail, a post, or Finder` : filePath}
+        >
+          {canDragTitle && <GripVertical aria-hidden className="size-3.5 shrink-0 text-[var(--fg-subtle)]" />}
           <h2 className="max-w-full shrink-0 truncate font-medium">{name}</h2>
           <span className="min-w-0 truncate font-mono text-[10.5px] text-[var(--fg-subtle)]">{relative.slice(0, -name.length).replace(/[/\\]$/, "")}</span>
         </div>

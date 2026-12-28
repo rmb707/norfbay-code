@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { scrollerOf, watch } from "../changes/Nearby";
 
 const MAX_HEIGHT = 420;
@@ -7,8 +7,9 @@ const MAX_HEIGHT = 420;
  * A video in a conversation, loaded only while it is near what can be seen. The browser keeps in memory what it has read
  * of every video on the page, and a long conversation can have dozens.
  */
-export function InlineVideo({ src, name, onError }: { src: string; name: string; onError: () => void }) {
-  const video = useRef<HTMLVideoElement>(null);
+export function InlineVideo({ src, name, videoRef, onError }: { src: string; name: string; videoRef?: RefObject<HTMLVideoElement | null>; onError: () => void }) {
+  const internalRef = useRef<HTMLVideoElement>(null);
+  const video = videoRef ?? internalRef;
   /** Its shape, so its place stays the same while it isn't loaded. */
   const [shape, setShape] = useState(0);
 

@@ -5,8 +5,9 @@
 //! same as when it was read before, is not read again. Whatever goes wrong here, all of them are read, as without this.
 //!
 //! What tells that a file is the same are its dates, so this counts on the system to give it a new one with every change.
-//! `keeps_dates`, `is_saved` and `system_start` are about where it doesn't. In case there is one more such place, some files
-//! are read again after each send (`check_some`), and nothing here is used for a copy that is made before files are deleted.
+//! `keeps_dates`, `is_saved` and `nb_core::system_start` are about where it doesn't. In case there is one more such place,
+//! some files are read again after each send (`check_some`), and nothing here is used for a copy that is made before files
+//! are deleted.
 //!
 //! The notes are in `untracked` in NB Code's own folder, one file for each folder with checkpoints. They take about 150 bytes
 //! for each untracked file, and go when their folder is gone.
@@ -134,7 +135,8 @@ async fn settings(workspace: &Path) -> Result<String> {
     {
         std::io::copy(&mut file, &mut all)?;
     }
-    all.update(system_start()?);
+    // When the power fails, a file can have its new content and still its old date.
+    all.update(nb_core::system_start().context("the system doesn't say when it was started")?);
     Ok(hex::encode(all.finalize()))
 }
 
@@ -347,23 +349,6 @@ fn is_saved(file: &Path) -> bool {
     done == 0
 }
 
-/// Names the time since the computer was started. When its power fails, a file can have its new content and still its old
-/// date.
-#[cfg(target_os = "linux")]
-fn system_start() -> Result<Vec<u8>> {
-    Ok(std::fs::read("/proc/sys/kernel/random/boot_id")?)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn system_start() -> Result<Vec<u8>> {
-    let mut name = [0u8; 64];
-    let mut len = name.len();
-    // SAFETY: the system writes at most `len` bytes, and says how many it wrote.
-    let done = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), name.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
-    anyhow::ensure!(done == 0, "the system doesn't say when it was started");
-    Ok(name[..len].to_vec())
-}
-
 /// A file that holds something else than the notes say, although nothing tells that it changed.
 pub(crate) struct Mistake {
     pub(crate) name: Name,
@@ -399,7 +384,26 @@ pub(crate) async fn mistakes(workspace: &Path, index: &TempIndexGuard) -> Result
 }
 
 /// Reads some of the files again that count as unchanged, others each time.
+/// Throttled per workspace so 200 concurrent turns do not launch 200 simultaneous background sweeps.
 pub(crate) async fn check_some(workspace: &Path) -> Result<()> {
+    #[cfg(not(test))]
+    {
+        use std::sync::{LazyLock, Mutex};
+        static LAST_CHECKED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Mutex::default);
+        const MIN_GAP: Duration = Duration::from_secs(300);
+        let mut map = LAST_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let key = workspace.to_path_buf();
+        if let Some(prev) = map.get(&key)
+            && prev.elapsed() < MIN_GAP
+        {
+            return Ok(());
+        }
+        if map.len() >= 256 {
+            map.retain(|_, at| at.elapsed() < MIN_GAP);
+        }
+        map.insert(key, Instant::now());
+    }
+    let _permit = crate::governor::acquire_git_op().await;
     let Some(notes) = read(&notes_file(workspace)) else { return Ok(()) };
     let mut names: Vec<Name> = notes.files.into_keys().collect();
     if names.is_empty() {

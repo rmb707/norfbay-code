@@ -611,7 +611,7 @@ const STARTS_IN_A_FOLDER: &[(&str, usize, &str)] = &[
     ("nb-core/git/own_repository.rs", 2, "Git in a repository of NB Code's own, and to read a setting that was committed"),
     ("nb-core/git/signing.rs", 2, "Git in the same one. It signs with the program that the user's own settings name"),
     ("nb-core/repository.rs", 1, "`git rev-parse`, which only says where the repository is and starts nothing"),
-    ("nb-daemon/api.rs", 1, "the same program of the user, in the project itself"),
+    ("nb-daemon/api/lanes_fs.rs", 1, "the same program of the user, in the project itself"),
     ("nb-daemon/arena.rs", 1, "asks: a check runs in the copies of a stranger only after a yes to it"),
     ("nb-daemon/fleet_harness.rs", 1, "a program of the user, in the project itself"),
     ("nb-daemon/helper_work.rs", 1, "asks: a check that needs a yes doesn't run by itself"),
@@ -625,11 +625,18 @@ const STARTS_IN_A_FOLDER: &[(&str, usize, &str)] = &[
     ("nb-providers/acp.rs", 1, "asks before the reply"),
     ("nb-providers/acp_agents.rs", 1, "an empty folder"),
     ("nb-providers/acp_install.rs", 2, "the folder that the agent is installed in"),
+    ("nb-providers/acp_pool.rs", 1, "an empty folder, or asks before the reply. None with a stranger's files: `is_pooled`"),
     ("nb-providers/acp_terminals.rs", 1, "asks before the reply"),
     (
         "nb-providers/away.rs",
         3,
         "only names the folder on the other computer. What starts here is the way there, in no folder of the chat, or NB Code's own program that lists the files",
+    ),
+    ("nb-providers/claude_shared.rs", 1, "the project's folder, and none with a stranger's files: `Sharing::of` and `is_kept_apart`"),
+    (
+        "nb-providers/claude_shared.rs",
+        1,
+        "the project's folder, and none with a stranger's files: those get a program of their own, `is_kept_apart` in `Place::with`",
     ),
     (
         "nb-providers/cli_bridges.rs",
@@ -645,10 +652,12 @@ const STARTS_IN_A_FOLDER: &[(&str, usize, &str)] = &[
     ("nb-providers/copilot_limits.rs", 1, "the folder for temporary files"),
     ("nb-providers/mcp.rs", 1, "an empty folder"),
     ("nb-providers/mcp_client.rs", 1, "as whoever starts a server says here"),
+    ("nb-providers/mcp_shared.rs", 1, "the agent's folder, and none with a stranger's files: `is_kept_apart`, and `is_free` at each call"),
+    ("nb-providers/nb_browser.rs", 1, "an empty folder"),
     ("nb-providers/one_question.rs", 1, "an empty folder"),
     ("nb-providers/sandbox.rs", 2, "the folder of the command that it closes in"),
     ("nb-providers/shell.rs", 1, "asks, as whoever calls it says here"),
-    ("nb-providers/tools.rs", 3, "asks before a command. `rg`, `grep` and NB Code's own program run nothing of the folder"),
+    ("nb-providers/tools.rs", 2, "asks before a command. `rg` and `grep` run nothing of the folder"),
     ("nb-providers/usage.rs", 1, "the user's home folder"),
 ];
 
@@ -680,7 +689,7 @@ fn every_place_that_starts_a_program_in_a_folder_is_known() {
             } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
                 let starts = |line: &str| {
-                    ["current_dir(", ".cwd(", "shell::run(", "StdioServer::start("]
+                    ["current_dir(", ".cwd(", "shell::run(", "StdioServer::start(", "StdioServer::start_for("]
                         .iter()
                         .map(|call| line.matches(call).count())
                         .sum::<usize>()

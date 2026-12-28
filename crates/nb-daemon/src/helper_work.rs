@@ -21,7 +21,6 @@ use nb_core::{AcceptanceGate, AgentRole, Project, ProviderInstanceConfig, Subage
 use nb_providers::outside_commands::outside_copies_run;
 use nb_providers::sandbox::SandboxPolicy;
 use nb_providers::shell_policy::approval_reason;
-use nb_providers::tools::builtin_tool_defs_for;
 use nb_providers::{ChatMessage, ModelRequest, StreamEvent, ToolContext, TurnOutcome};
 use regex::Regex;
 use serde::Serialize;
@@ -165,7 +164,7 @@ impl Work {
     }
 
     fn show(&self, doing: &str) {
-        let _ = self.state.store.update_lane_activity(&self.lane.id, Some(doing));
+        self.state.set_live_lane_activity(&self.lane.id, doing);
         self.state.emit_ws_event(
             self.lane.parent_thread_id.as_deref().unwrap_or_default(),
             &self.project.id,
@@ -522,7 +521,7 @@ impl Work {
         let request = ModelRequest {
             system_prompt: self.state.profile_for(AgentRole::Reviewer).system_preamble,
             messages: vec![said("user", content)],
-            tools: builtin_tool_defs_for(&tools.capabilities, true),
+            tools: tools.tools(),
             // In a copy it can try what it suspects. The files of the person themselves are only there to read.
             mode: if self.lane.worktree_path.is_some() { self.request.mode } else { nb_core::TurnMode::Ask },
             resume_session_id: None,
@@ -703,6 +702,7 @@ pub async fn run_command(command: &str, folder: &Path, sandbox: &SandboxPolicy) 
 
 /// The same, and stops it when it takes longer than `most`.
 pub async fn run_for(most: Duration, command: &str, folder: &Path, sandbox: &SandboxPolicy) -> (bool, String) {
+    let _build_permit = crate::governor::acquire_build_verify().await;
     // Files that come in meanwhile are no part of what the user allowed.
     let _at_work = AtWork::running_files(folder);
     let done = match nb_providers::shell::run(command, folder, most, false, sandbox, None).await {

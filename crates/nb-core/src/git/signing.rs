@@ -25,7 +25,7 @@ pub async fn signed<T>(dir: &Path, work: impl Future<Output = Result<T>>) -> Res
     if place.inside.is_none() {
         return work.await;
     }
-    let all = parse(place.list(dir, USUALLY)?.kill_on_drop(true).output().await?)?;
+    let all = parse(running::output(&mut place.list(dir, USUALLY)?, LIMIT).await?)?;
     // An agent can write the project's own. They could choose a key, or have something signed that nobody asked for.
     let asks = all.iter().rfind(|setting| !setting.own && setting.key == "commit.gpgsign");
     if !asks.is_some_and(|setting| is_on(setting.value.as_deref())) {
@@ -53,13 +53,12 @@ pub async fn signed<T>(dir: &Path, work: impl Future<Output = Result<T>>) -> Res
 /// Git in the project, in the sandbox.
 async fn ask(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String> {
     let mut git = without_hooks(command(dir, args)).await?;
-    git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    said(running::start(&mut git)?.output(Some(input.unwrap_or_default()), LIMIT).await, args[0])
+    said(running::output_of(&mut git, Some(input.unwrap_or_default()), LIMIT).await, args[0])
 }
 
 async fn sign(dir: &Path, all: &[Setting], before: &str, made: &str) -> Result<()> {
     let read = async |kind: &str, id: &str| -> Result<Vec<u8>> {
-        let done = without_hooks(command(dir, &["cat-file", kind, id])).await?.stdin(Stdio::null()).output().await?;
+        let done = running::output(&mut without_hooks(command(dir, &["cat-file", kind, id])).await?, LIMIT).await?;
         ensure!(done.status.success(), "{id} could not be read");
         Ok(done.stdout)
     };

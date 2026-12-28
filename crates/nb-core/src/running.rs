@@ -14,19 +14,45 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 })
 /// How much is kept of what a program prints. One in a container can go on for ever, and would fill the memory.
 const MOST: u64 = if cfg!(test) { 4 << 20 } else { 256 << 20 };
 
-/// Runs `command` and returns what it printed. One that takes longer than `limit` has ended when this returns.
-///
+/// How long to wait before a sandbox is built again, in milliseconds.
+const PAUSES: [u64; 7] = [20, 50, 100, 200, 400, 800, 1200];
+
 /// A sandbox that could not be built is built again: what it shows can go away at that moment, such as the copy of a helper
 /// that has just ended. Nothing ran in it yet.
+#[derive(Default)]
+pub struct Tries(usize);
+
+impl Tries {
+    /// Whether to start `command` again, after this came of it. Waits a moment first.
+    pub async fn again(&mut self, command: &Command, done: &Output) -> bool {
+        let pause = PAUSES.get(self.0).filter(|_| is_unbuilt_sandbox(command, done));
+        if let Some(pause) = pause {
+            self.0 += 1;
+            tokio::time::sleep(Duration::from_millis(*pause)).await;
+        }
+        pause.is_some()
+    }
+}
+
+/// Runs `command` and returns what it printed. One that takes longer than `limit` has ended when this returns.
 pub async fn output(command: &mut Command, limit: Duration) -> Result<Output> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut pauses = [50, 200].into_iter();
+    output_of(command, None, limit).await
+}
+
+/// The same for a program that reads `input`.
+pub async fn output_of(command: &mut Command, input: Option<&[u8]>, limit: Duration) -> Result<Output> {
+    let reads = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    finish(command.stdin(reads).stdout(Stdio::piped()).stderr(Stdio::piped()), input, limit).await
+}
+
+/// The same for one that reads or writes a file. Whoever calls this has said so already.
+pub async fn finish(command: &mut Command, input: Option<&[u8]>, limit: Duration) -> Result<Output> {
+    let mut tries = Tries::default();
     loop {
         // In a place of its own: this is part of nearly everything here, and the stack of a thread is small.
-        let done = Box::pin(start(command)?.output(None, limit)).await?;
-        match pauses.next().filter(|_| is_unbuilt_sandbox(command, &done)) {
-            Some(pause) => tokio::time::sleep(Duration::from_millis(pause)).await,
-            None => return Ok(done),
+        let done = Box::pin(start(command)?.output(input, limit)).await?;
+        if !tries.again(command, &done).await {
+            return Ok(done);
         }
     }
 }
@@ -76,6 +102,14 @@ impl Running {
             }
         }
     }
+}
+
+/// The first `most` bytes of what a program says. The rest is read as well: a program that can't get rid of it waits for ever.
+pub async fn beginning(mut pipe: impl AsyncRead + Unpin, most: u64) -> Result<Vec<u8>> {
+    let mut said = Vec::new();
+    (&mut pipe).take(most).read_to_end(&mut said).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(said)
 }
 
 async fn read(pipe: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>> {
@@ -151,13 +185,18 @@ mod tests {
         let folder = std::env::temp_dir().join(crate::new_id("nb-unbuilt"));
         std::fs::create_dir_all(&folder).unwrap();
         let (program, tries) = (folder.join("bwrap"), folder.join("tries"));
-        let script = "#!/bin/sh\necho >> \"$1\"\n[ $(wc -l < \"$1\") -gt $2 ] && exit 0\necho \"$4\" >&2\nexit $3\n";
+        let script = "#!/bin/sh\necho >> \"$1\"\n[ $(wc -l < \"$1\") -gt $2 ] && exec cat\necho \"$4\" >&2\nexit $3\n";
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut command = Command::new(&program);
         command.arg(&tries).args([times.to_string(), code.to_string(), said.into()]);
-        let done = output(&mut command, Duration::from_secs(60)).await.unwrap();
+        let done = output_of(&mut command, Some(b"for it"), Duration::from_secs(60)).await.unwrap();
+        assert_eq!(done.stdout, if done.status.success() { &b"for it"[..] } else { b"" }, "it reads the same again");
         let tried = std::fs::read_to_string(&tries).unwrap().lines().count();
+        std::fs::remove_file(&tries).unwrap();
+        let again = crate::repository::output_within(command, Duration::from_secs(60)).await.unwrap();
+        let count = std::fs::read_to_string(&tries).unwrap().lines().count();
+        assert_eq!((again.status.success(), count), (done.status.success(), tried), "also what NB Code asks before a command");
         std::fs::remove_dir_all(folder).unwrap();
         (done.status.success(), tried)
     }
@@ -167,7 +206,7 @@ mod tests {
         let gone = "bwrap: Can't bind mount /oldroot/a on /newroot/a: Unable to mount source on destination: No such file or directory";
         assert_eq!(built_after(2, 1, gone).await, (true, 3));
         assert_eq!(built_after(1, 125, &format!("{UNBUILT} Try again.")).await, (true, 2));
-        assert_eq!(built_after(9, 1, gone).await, (false, 3), "it gives up in the end");
+        assert_eq!(built_after(99, 1, gone).await, (false, PAUSES.len() + 1), "it gives up in the end");
         // What the program itself says is its answer. It may have done half of its work.
         assert_eq!(built_after(1, 1, "fatal: not a repository").await, (false, 1));
         assert_eq!(built_after(1, 128, gone).await, (false, 1));

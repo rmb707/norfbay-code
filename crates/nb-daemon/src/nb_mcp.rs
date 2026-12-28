@@ -185,36 +185,78 @@ pub(crate) const FROM_SANDBOX: [&str; 69] = [
 /// do in a page.
 pub const ASKER_HEADER: &str = "x-nb-asker";
 pub const ANOTHER_COMPUTER: &str = "another-computer";
+/// Which other computer that is.
+pub const COMPUTER_HEADER: &str = "x-nb-computer";
 /// And which helper of that chat, if it is one.
 pub const HELPER_HEADER: &str = "x-nb-helper";
 /// The sandbox that the agent was started in.
 pub const SANDBOX_HEADER: &str = "x-nb-sandbox";
 /// Names an agent in the sandbox whose chat nobody knows.
 pub const IN_SANDBOX: &str = "in-sandbox";
+/// Names an agent of a program that works for many chats, when what it ran doesn't know for which.
+pub const UNNAMED: &str = "unnamed-chat";
 
 tokio::task_local! {
     /// Set while a tool runs for a client on another computer.
     static REMOTE: bool;
+    /// Which computer that is.
+    static COMPUTER: String;
     /// Who uses a tool that the daemon runs for an agent, by the variables that say it to the agent's own tools. For one in the
     /// sandbox its ticket says it.
     static HELD: HashMap<String, String>;
 }
 
+/// Whose the pages are that an agent opens: its chat's, or those of the other computer it is on. `None` when it only has
+/// a name that others have too.
+pub(crate) fn page_owner(headers: &axum::http::HeaderMap) -> Option<String> {
+    let named = |header| headers.get(header).and_then(|name| name.to_str().ok()).filter(|name| !name.is_empty());
+    match named(ASKER_HEADER)? {
+        IN_SANDBOX => None,
+        ANOTHER_COMPUTER => named(COMPUTER_HEADER).map(|computer| format!("{ANOTHER_COMPUTER} {computer}")),
+        chat => Some(chat.into()),
+    }
+}
+
 static HTTP_CLIENT: OnceLock<Caller> = OnceLock::new();
+static LOCAL_ROUTER: OnceLock<(String, axum::Router, std::net::SocketAddr)> = OnceLock::new();
+static LOCAL_STATE: OnceLock<(String, std::sync::Arc<crate::orchestrator::AppState>)> = OnceLock::new();
+
+/// Registers the daemon's own `axum::Router` and `AppState` so `/api/mcp` tool calls execute
+/// internal API routes directly in memory instead of opening loopback TCP sockets.
+pub fn set_in_process_router(
+    base_url: String,
+    router: axum::Router,
+    local_addr: std::net::SocketAddr,
+    state: std::sync::Arc<crate::orchestrator::AppState>,
+) {
+    let norm = normalize_base_url(&base_url);
+    let _ = LOCAL_ROUTER.set((norm.clone(), router, local_addr));
+    let _ = LOCAL_STATE.set((norm, state));
+}
+
+pub(crate) fn in_process_state(base_url: &str) -> Option<&'static std::sync::Arc<crate::orchestrator::AppState>> {
+    let norm = normalize_base_url(base_url);
+    LOCAL_STATE.get().filter(|(b, _)| *b == norm).map(|(_, s)| s)
+}
 
 /// A picture returned to the agent as an MCP `image` block.
 pub(crate) struct ToolImage {
     data_base64: String,
+    mime: &'static str,
 }
 
 impl ToolImage {
     pub(crate) fn jpeg(base64: &Value) -> Option<Self> {
         let data = base64.as_str()?.trim();
-        (!data.is_empty()).then(|| Self { data_base64: data.to_string() })
+        (!data.is_empty()).then(|| Self { data_base64: data.to_string(), mime: "image/jpeg" })
+    }
+
+    pub(crate) fn png(data_base64: String) -> Self {
+        Self { data_base64, mime: "image/png" }
     }
 
     fn block(&self) -> Value {
-        json!({ "type": "image", "data": self.data_base64, "mimeType": "image/jpeg" })
+        json!({ "type": "image", "data": self.data_base64, "mimeType": self.mime })
     }
 }
 
@@ -224,7 +266,11 @@ pub(crate) fn wants_image(args: &Value, default: bool) -> bool {
 
 fn http_client() -> &'static Caller {
     HTTP_CLIENT.get_or_init(|| {
-        let settings = Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(60));
+        let settings = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(64)
+            .tcp_nodelay(true);
         Caller::new(settings).expect("failed to build reqwest client")
     })
 }
@@ -262,7 +308,41 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if left_out > 0 { shown + "… [truncated]" } else { shown }
 }
 
-async fn api_request_with_timeout(
+/// Work that stops when nobody waits for it any more, as it does when a connection closes.
+struct EndsWithIt<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for EndsWithIt<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) async fn api_request_with_timeout(
+    base_url: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    timeout: Option<Duration>,
+) -> Result<(StatusCode, Value)> {
+    Box::pin(api_request_with_timeout_inner(base_url, method, path, body, timeout)).await
+}
+
+/// Says to the daemon who uses the tool. It is the same over the network and within `nbd`, so nobody is a stranger, or
+/// somebody else, on one of the two ways.
+fn who_asks() -> Vec<(&'static str, String)> {
+    let is_remote = REMOTE.try_with(|remote| *remote).unwrap_or(false);
+    let asker = if is_remote { Some(ANOTHER_COMPUTER.into()) } else { asking_agent() };
+    let said = [
+        (ASKER_HEADER, asker),
+        (COMPUTER_HEADER, COMPUTER.try_with(String::clone).ok()),
+        (SANDBOX_HEADER, caller(nb_providers::tools_ticket::SANDBOX)),
+        (HELPER_HEADER, calling_lane_id()),
+        (outside_agents::LET_THROUGH, outside_agents::held().map(|_| outside_agents::let_through().into())),
+    ];
+    said.into_iter().filter_map(|(name, value)| Some((name, value?))).collect()
+}
+
+async fn api_request_with_timeout_inner(
     base_url: &str,
     method: Method,
     path: &str,
@@ -270,6 +350,52 @@ async fn api_request_with_timeout(
     timeout: Option<Duration>,
 ) -> Result<(StatusCode, Value)> {
     let base = normalize_base_url(base_url);
+    let who = who_asks();
+
+    // Fast in-process dispatch when running inside `nbd` itself: zero TCP sockets, zero ephemeral ports,
+    // zero loopback framing, and zero `/proc`/socket-owner lookups.
+    if let Some((local_base, router, local_addr)) = LOCAL_ROUTER.get()
+        && *local_base == base
+    {
+        use tower::ServiceExt;
+        let axum_method = axum::http::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(axum::http::Method::GET);
+        let mut builder =
+            axum::http::Request::builder().method(axum_method).uri(path).header(nb_core::access_key::HEADER, crate::access::own_key());
+        for (name, value) in &who {
+            builder = builder.header(*name, value);
+        }
+        let req_body = if let Some(payload) = &body {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+            axum::body::Body::from(serde_json::to_vec(payload)?)
+        } else {
+            axum::body::Body::empty()
+        };
+        let mut axum_req = builder.body(req_body).context("failed to build internal MCP request")?;
+        axum_req.extensions_mut().insert(axum::extract::ConnectInfo(crate::access::Peer::local_in_process(*local_addr)));
+        let router = router.clone();
+        let mut handle = EndsWithIt(tokio::spawn(async move { router.oneshot(axum_req).await }));
+        let resp = match timeout {
+            Some(dur) => tokio::time::timeout(dur, &mut handle.0)
+                .await
+                .map_err(|_| anyhow::anyhow!("NB Code did not answer in time. The work may still be running: check before you try again."))?
+                .map_err(|e| anyhow::anyhow!("internal router task failed: {e}"))?
+                .map_err(|e| anyhow::anyhow!("internal router error: {e}"))?,
+            None => (&mut handle.0)
+                .await
+                .map_err(|e| anyhow::anyhow!("internal router task failed: {e}"))?
+                .map_err(|e| anyhow::anyhow!("internal router error: {e}"))?,
+        };
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024).await.context("failed reading internal response body")?;
+        let text = String::from_utf8_lossy(&bytes);
+        let parsed = if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text.into_owned() }))
+        };
+        return Ok((status, parsed));
+    }
+
     let url = format!("{base}{path}");
     let mut req = http_client().request(method.clone(), &url);
     if let Some(t) = timeout {
@@ -278,21 +404,8 @@ async fn api_request_with_timeout(
     if let Some(payload) = body {
         req = req.json(&payload);
     }
-    let remote = REMOTE.try_with(|remote| *remote).unwrap_or(false);
-    let helper = calling_lane_id();
-    let sandbox = caller(nb_providers::tools_ticket::SANDBOX);
-    let nobody_known = sandbox.as_ref().map(|_| IN_SANDBOX.into());
-    if let Some(asker) = if remote { Some(ANOTHER_COMPUTER.into()) } else { calling_thread_id().or(helper.clone()).or(nobody_known) } {
-        req = req.header(ASKER_HEADER, asker);
-    }
-    if let Some(sandbox) = sandbox {
-        req = req.header(SANDBOX_HEADER, sandbox);
-    }
-    if let Some(helper) = helper {
-        req = req.header(HELPER_HEADER, helper);
-    }
-    if outside_agents::held().is_some() {
-        req = req.header(outside_agents::LET_THROUGH, outside_agents::let_through());
+    for (name, value) in who {
+        req = req.header(name, value);
     }
     let (client, request) = req.build_split();
     let request = request?;
@@ -344,7 +457,7 @@ pub(crate) async fn api_json_ok_with_timeout(
 }
 
 /// What went wrong, in words an agent can use. The number of an HTTP answer says less than the text beside it.
-fn refusal(status: StatusCode, reply: &Value) -> String {
+pub(crate) fn refusal(status: StatusCode, reply: &Value) -> String {
     let said = reply["error"].as_str().or_else(|| reply["raw"].as_str()).map(without_http_prefix).filter(|said| !said.is_empty());
     match said {
         Some("thread not found") => "thread not found. List them with nb_threads_list".into(),
@@ -498,7 +611,7 @@ pub(crate) async fn resolve_project_id(base_url: &str, args: &Value) -> Result<S
         .unwrap_or_default();
     let cwd = real_folder(&cwd_raw);
 
-    let data = api_json_ok(base_url, Method::GET, "/api/projects", None).await?;
+    let data = api_json_ok(base_url, Method::GET, "/api/projects?with_checkouts=1", None).await?;
     let projects = data.get("projects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
     if !cwd.is_empty() {
@@ -508,13 +621,20 @@ pub(crate) async fn resolve_project_id(base_url: &str, args: &Value) -> Result<S
                 continue;
             };
             let root = proj.get("workspace_root").and_then(|v| v.as_str()).map(real_folder).unwrap_or_default();
-            if root.is_empty() {
-                continue;
-            }
-            if cwd == root || cwd.starts_with(&format!("{root}/")) {
+            if !root.is_empty() && (cwd == root || cwd.starts_with(&format!("{root}/"))) {
                 let score = root.len();
                 if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
                     best = Some((score, pid.to_string()));
+                }
+            }
+            for chk_root in
+                proj.get("checkout_roots").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).map(real_folder)
+            {
+                if !chk_root.is_empty() && (cwd == chk_root || cwd.starts_with(&format!("{chk_root}/"))) {
+                    let score = chk_root.len();
+                    if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
+                        best = Some((score, pid.to_string()));
+                    }
                 }
             }
         }
@@ -522,8 +642,12 @@ pub(crate) async fn resolve_project_id(base_url: &str, args: &Value) -> Result<S
             return Ok(pid);
         }
 
-        // Secondary lookup: check linked worktrees/checkouts via workspace tree
-        if let Ok((st, tree)) = api_request(base_url, Method::GET, "/api/workspace/tree", None).await
+        // Only query the full workspace tree when the projects list did not include `checkout_roots`
+        // (older daemon) or when cwd looks like an NB Code managed thread worktree.
+        let has_checkout_roots = data.get("has_checkout_roots").and_then(Value::as_bool).unwrap_or(false);
+        let maybe_worktree = cwd.contains("/worktrees/") || cwd.contains("\\worktrees\\");
+        if (!has_checkout_roots || maybe_worktree)
+            && let Ok((st, tree)) = api_request(base_url, Method::GET, "/api/workspace/tree", None).await
             && st.is_success()
             && let Some(nodes) = tree.get("nodes").and_then(|v| v.as_array())
         {
@@ -559,6 +683,13 @@ pub(crate) async fn resolve_project_id(base_url: &str, args: &Value) -> Result<S
 /// The chat whose agent is using these tools. NB Code sets it on every agent it starts.
 pub(crate) fn calling_thread_id() -> Option<String> {
     caller("NB_CODE_THREAD_ID")
+}
+
+/// Whom the daemon hears an agent's request from. `None` for a person's.
+pub(crate) fn asking_agent() -> Option<String> {
+    let in_sandbox = || caller(nb_providers::tools_ticket::SANDBOX).map(|_| IN_SANDBOX.into());
+    let unnamed = || caller(nb_core::started::AGENT).map(|_| UNNAMED.into());
+    calling_thread_id().or_else(calling_lane_id).or_else(in_sandbox).or_else(unnamed)
 }
 
 /// What an agent that only looks can use besides: a browser, screens, its copy of the project, helpers that only look too, and
@@ -755,7 +886,7 @@ pub(crate) fn calling_lane_id() -> Option<String> {
     caller("NB_CODE_LANE_ID")
 }
 
-fn caller(variable: &str) -> Option<String> {
+pub(crate) fn caller(variable: &str) -> Option<String> {
     let told = HELD.try_with(|held| held.get(variable).cloned()).unwrap_or_else(|_| std::env::var(variable).ok());
     told.map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
 }
@@ -855,24 +986,30 @@ pub(crate) fn listed_tools(remote: bool, choice: &Choice) -> Result<Vec<Value>> 
     Ok(tools)
 }
 
-/// Every tool there is, whatever was chosen.
+/// Every tool there is, whatever was chosen. Cached once so hot `tools/call` paths never rebuild
+/// 76 JSON tool schemas on every invocation.
 pub(crate) fn every_tool() -> Vec<Value> {
-    let mut tools = crate::nb_mcp_computer::definitions();
-    tools.extend(core_tool_definitions());
-    tools.extend(crate::nb_mcp_app::definitions());
-    tools.extend(crate::nb_mcp_pulls::definitions());
-    tools.extend(crate::nb_mcp_jira::definitions());
-    tools.extend(crate::nb_mcp_linear::definitions());
-    tools.extend(crate::nb_mcp_slack::definitions());
-    tools.extend(crate::nb_mcp_actions::definitions());
-    tools.extend(crate::nb_mcp_files::definitions());
-    tools.extend(crate::nb_mcp_control::definitions());
-    tools.extend(swarm_tool_definitions());
-    for tool in &mut tools {
-        let read_only = READ_ONLY_TOOLS.contains(&tool["name"].as_str().unwrap_or(""));
-        tool["annotations"] = json!({ "readOnlyHint": read_only });
-    }
-    tools
+    static ALL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    ALL_TOOLS
+        .get_or_init(|| {
+            let mut tools = crate::nb_mcp_computer::definitions();
+            tools.extend(core_tool_definitions());
+            tools.extend(crate::nb_mcp_app::definitions());
+            tools.extend(crate::nb_mcp_pulls::definitions());
+            tools.extend(crate::nb_mcp_jira::definitions());
+            tools.extend(crate::nb_mcp_linear::definitions());
+            tools.extend(crate::nb_mcp_slack::definitions());
+            tools.extend(crate::nb_mcp_actions::definitions());
+            tools.extend(crate::nb_mcp_files::definitions());
+            tools.extend(crate::nb_mcp_control::definitions());
+            tools.extend(swarm_tool_definitions());
+            for tool in &mut tools {
+                let read_only = READ_ONLY_TOOLS.contains(&tool["name"].as_str().unwrap_or(""));
+                tool["annotations"] = json!({ "readOnlyHint": read_only });
+            }
+            tools
+        })
+        .clone()
 }
 
 /// An agent outside a project has to say which one it means.
@@ -1348,6 +1485,11 @@ pub async fn handle_mcp_message(base_url: &str, remote: bool, choice: &Choice, m
     (!replies.is_empty()).then_some(Value::Array(replies))
 }
 
+/// Answers a client on `computer`, which is empty when nobody can tell it from others.
+pub async fn handle_from_computer(base_url: &str, computer: String, choice: &Choice, message: Value) -> Option<Value> {
+    COMPUTER.scope(computer, handle_mcp_message(base_url, true, choice, message)).await
+}
+
 /// Answers an agent in the sandbox. `held` is what its ticket says.
 pub async fn handle_from_sandbox(base_url: &str, held: HashMap<String, String>, message: Value) -> Option<Value> {
     let choice = Choice::in_sandbox(&held);
@@ -1528,11 +1670,20 @@ fn cut_result(text: String) -> String {
 }
 
 /// The arguments that a tool takes. Some agents know the last of them from an older version.
+/// Pre-indexed once so `unknown_arguments()` is an O(1) hash lookup instead of rebuilding 76 schemas.
 pub fn arguments_of(name: &str) -> Option<Vec<String>> {
-    let tool = every_tool().into_iter().find(|tool| tool["name"].as_str() == Some(name))?;
-    let known = tool["inputSchema"]["properties"].as_object()?;
-    let old = known.contains_key("verify_cmd").then(|| "verify_command".to_string());
-    Some(known.keys().cloned().chain(old).collect())
+    static ARGS_INDEX: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    let index = ARGS_INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        for tool in every_tool() {
+            let Some(tname) = tool["name"].as_str() else { continue };
+            let Some(known) = tool["inputSchema"]["properties"].as_object() else { continue };
+            let old = known.contains_key("verify_cmd").then(|| "verify_command".to_string());
+            map.insert(tname.to_string(), known.keys().cloned().chain(old).collect());
+        }
+        map
+    });
+    index.get(name).cloned()
 }
 
 /// Tells an agent about arguments that had no effect, which it could otherwise not notice.
@@ -1705,6 +1856,40 @@ async fn execute_mcp_tool(base_url: &str, name: &str, args: &Value, images: &mut
             }
 
             let started = Instant::now();
+            // Fast event-driven wait endpoint (zero 1.5s * N-lane 200-row polling).
+            // Falls back gracefully to legacy per-lane polling if talking to an older daemon without `/api/lanes/wait`.
+            let wait_req = json!({
+                "lane_ids": lane_ids,
+                "timeout_secs": timeout_secs,
+                "caller_thread_id": calling_thread_id(),
+                "caller_lane_id": calling_lane_id(),
+            });
+            let fast_wait = api_request_with_timeout(
+                base_url,
+                Method::POST,
+                "/api/lanes/wait",
+                Some(wait_req),
+                Some(Duration::from_secs(timeout_secs + 15)),
+            )
+            .await;
+            if let Ok((st, val)) = fast_wait
+                && st != StatusCode::NOT_FOUND
+                && st != StatusCode::METHOD_NOT_ALLOWED
+            {
+                if !st.is_success() {
+                    bail!(refusal(st, &val));
+                }
+                let latest: Vec<Value> = val["lanes"].as_array().into_iter().flatten().map(compact_lane_summary).collect();
+                let all_settled = val["all_settled"].as_bool().unwrap_or(false);
+                let needs_someone = |lane: &Value| matches!(lane["status"].as_str(), Some("awaiting_approval" | "needs_verification"));
+                return Ok(json!({
+                    "completed_all": all_settled && !latest.iter().any(needs_someone),
+                    "timed_out": !all_settled,
+                    "elapsed_secs": started.elapsed().as_secs(),
+                    "lanes": latest,
+                }));
+            }
+
             let deadline = started + Duration::from_secs(timeout_secs);
             let mut latest: Vec<Value> = Vec::with_capacity(lane_ids.len());
 
@@ -3089,12 +3274,28 @@ fn parse_nb_cli_args(args: &[String]) -> Result<ParsedCliAction> {
     }
 }
 
+/// What the CLI says, for people whose package calls it `nb-code`: `nb` is another program in Homebrew and Scoop.
+pub fn as_nb_code(text: &str) -> String {
+    let mut said = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("nb") {
+        let own_word = !rest[..at].ends_with(|c: char| c.is_alphanumeric() || "-_./~".contains(c))
+            && (at > 0 || said.is_empty())
+            && rest[at + 2..].starts_with([' ', '`']);
+        said.push_str(&rest[..at]);
+        said.push_str(if own_word { "nb-code" } else { "nb" });
+        rest = &rest[at + 2..];
+    }
+    said + rest
+}
+
 /// Entry point of the `nb` command.
 pub async fn run_nb_cli(args: &[String], base_url: String) -> Result<()> {
     let base = normalize_base_url(&base_url);
     let (name, args) = match parse_nb_cli_args(args)? {
         ParsedCliAction::Help => {
-            print!("{}", nb_cli_help_text());
+            let packaged = std::env::args().nth(1).as_deref() == Some("cli");
+            print!("{}", if packaged { as_nb_code(nb_cli_help_text()) } else { nb_cli_help_text().to_string() });
             return Ok(());
         }
         ParsedCliAction::Open => {
@@ -3148,16 +3349,62 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    #[test]
+    fn a_name_that_several_agents_have_owns_no_pages() {
+        let owner = |named: &[(&'static str, &'static str)]| {
+            page_owner(&named.iter().map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap())).collect())
+        };
+        assert_eq!(owner(&[(ASKER_HEADER, "thr_1")]).unwrap(), "thr_1");
+        for nobody in [&[][..], &[(ASKER_HEADER, "")], &[(ASKER_HEADER, IN_SANDBOX)], &[(ASKER_HEADER, ANOTHER_COMPUTER)]] {
+            assert_eq!(owner(nobody), None, "{nobody:?}");
+        }
+        let [one, next] = ["100.64.0.8", "100.64.0.9"].map(|at| owner(&[(ASKER_HEADER, ANOTHER_COMPUTER), (COMPUTER_HEADER, at)]));
+        assert!(one.is_some() && next.is_some() && one != next);
+        assert_eq!(owner(&[(ASKER_HEADER, ANOTHER_COMPUTER), (COMPUTER_HEADER, "")]), None);
+        use crate::access::Caller;
+        let website = |pairing| Caller::Website.computer(pairing);
+        assert!(website(Some("a")).is_some() && website(Some("a")) != website(Some("b")), "each pairing is another website");
+        assert_eq!(website(None), None);
+    }
+
+    #[tokio::test]
+    async fn the_daemon_hears_which_computer_an_agent_is_on() {
+        let owner = async |computer: &str| {
+            let said = COMPUTER.scope(computer.into(), REMOTE.scope(true, async { who_asks() })).await;
+            page_owner(&said.iter().map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap())).collect())
+        };
+        assert_eq!(owner("100.64.0.8").await.unwrap(), format!("{ANOTHER_COMPUTER} 100.64.0.8"));
+        assert_eq!(owner("").await, None);
+    }
+
     #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_that_knows_no_chat_is_not_taken_for_the_person() {
+        let asks = async |known: &[(&str, &str)]| {
+            let held = known.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            HELD.scope(held, async { asking_agent() }).await
+        };
+        let agent = (nb_core::started::AGENT, "1");
+        assert_eq!(asks(&[]).await, None, "a person's own terminal");
+        assert_eq!(asks(&[agent]).await.as_deref(), Some(UNNAMED));
+        assert_eq!(asks(&[agent, ("NB_CODE_THREAD_ID", "thr_1"), ("NB_CODE_LANE_ID", "lane_1")]).await.as_deref(), Some("thr_1"));
+        assert_eq!(asks(&[agent, ("NB_CODE_LANE_ID", "lane_1")]).await.as_deref(), Some("lane_1"));
+        assert_eq!(asks(&[agent, (nb_providers::tools_ticket::SANDBOX, "workspace-write")]).await.as_deref(), Some(IN_SANDBOX));
+    }
+
     #[test]
     fn a_folder_behind_a_link_is_the_same_folder() {
         let dir = std::env::temp_dir().join(nb_core::new_id("nb-link"));
         std::fs::create_dir_all(dir.join("real/shop")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir.join("real"), dir.join("link")).unwrap();
         let folder = |path: &str| real_folder(&dir.join(path).display().to_string());
         assert_eq!(folder("link/shop/"), folder("real/shop"));
         assert_eq!(real_folder(" /gone/shop/ "), "/gone/shop");
-        assert_eq!(real_folder("/"), "/");
+        let top = if cfg!(windows) { r"\\?\C:\" } else { "/" };
+        assert_eq!(real_folder(top), top);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3598,6 +3845,9 @@ mod tests {
         assert_eq!(parse_nb_cli_args(&s(&[])).unwrap(), ParsedCliAction::Help);
         assert_eq!(parse_nb_cli_args(&s(&["help"])).unwrap(), ParsedCliAction::Help);
         assert!(nb_cli_help_text().contains("nb threads"));
+        let packaged = as_nb_code(nb_cli_help_text());
+        assert!(packaged.contains("\nnb-code open ") && packaged.contains("(`nb-code`)") && !packaged.contains("\nnb "));
+        assert_eq!(as_nb_code("`nb run` in ~/.nb-code, nbd, nb-code help"), "`nb-code run` in ~/.nb-code, nbd, nb-code help");
         assert!(nb_cli_help_text().contains("nb browser"));
         assert!(nb_cli_help_text().contains("nb computer"));
 

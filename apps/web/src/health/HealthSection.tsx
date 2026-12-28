@@ -5,6 +5,7 @@ import { copyText } from "../components/CopyButton";
 import { Segmented } from "../components/SettingsRows";
 import type { SettingsSection } from "../components/SettingsModal";
 import { Problem, SECONDARY, useFresh } from "../usage/UsageSection";
+import { Crashes } from "./Crashes";
 
 type State = "ok" | "warn" | "bad" | "off";
 interface Check {
@@ -51,7 +52,14 @@ export function HealthSection({ find, onOpenSection, onNotify }: {
   return (
     <div className="space-y-5">
       <Segmented label="Show" value={tab} onChange={setTab} options={[["checks", "Checks"], ["log", "Log"]]} />
-      {tab === "checks" ? <Checks onOpenSection={onOpenSection} onNotify={onNotify} /> : <Log onNotify={onNotify} />}
+      {tab === "checks" ? (
+        <>
+          <Checks onOpenSection={onOpenSection} onNotify={onNotify} />
+          <Crashes onNotify={onNotify} />
+        </>
+      ) : (
+        <Log onNotify={onNotify} />
+      )}
     </div>
   );
 }

@@ -813,7 +813,8 @@ async fn a_repository_that_an_agent_puts_into_a_project_starts_nothing() {
         git(folder, &["add", "-A"]);
         git(folder, &["commit", "-qm", "first"]);
     }
-    let trap = |name: &str| format!("sh -c 'echo {name} >> {}; cat'", ran.display());
+    // The shell would take the backslashes of Windows away.
+    let trap = |name: &str| format!("sh -c 'echo {name} >> {}; cat'", ran.display().to_string().replace('\\', "/"));
     git(&inner, &["config", "core.fsmonitor", &trap("fsmonitor")]);
     git(&inner, &["config", "filter.odd.clean", &trap("filter")]);
     std::fs::write(inner.join(".git/info/attributes"), "* filter=odd\n").unwrap();
@@ -1061,6 +1062,101 @@ async fn a_website_cannot_pass_as_one_of_the_owners_devices() {
     }
 }
 
+#[tokio::test]
+async fn nobody_but_the_owners_programs_can_use_the_chat_over_other_apps() {
+    let daemon = Daemon::start().await;
+    let upgrade = [
+        ("connection", "Upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ];
+    let socket = "/api/show/ws";
+    // With the key it is only off. Everybody else hears nothing about that.
+    assert_eq!(daemon.get(socket, &upgrade).await.status(), StatusCode::CONFLICT);
+    let shut = |status: StatusCode| matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED);
+    let page = format!("nb-code, nb-key.{}", daemon.key);
+    let port = daemon.url.rsplit(':').next().unwrap();
+    for (name, value) in [("sec-websocket-protocol", page.as_str()), ("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")] {
+        let refused = daemon.get_without_key(socket, &[&upgrade[..], &[(name, value)]].concat()).await.status();
+        assert!(shut(refused), "{name}: {refused}");
+    }
+    for (name, value) in [("x-nb-asker", "thr_1"), (nb_providers::AGENT_BROWSER_MARK, port)] {
+        assert_eq!(daemon.get(socket, &[&upgrade[..], &[(name, value)]].concat()).await.status(), StatusCode::FORBIDDEN, "{name}");
+        for (method, path, body) in [
+            ("POST", "/api/show/send", json!({ "thread_id": "thr_1", "client_id": "message-1", "text": "Yes" })),
+            ("POST", "/api/show/open", json!({})),
+            ("PUT", "/api/show/settings", json!({ "shortcut": "ctrl+x" })),
+        ] {
+            let request = daemon.client.request(method.parse().unwrap(), format!("{}{path}", daemon.url)).header(name, value).json(&body);
+            assert_eq!(request.send().await.unwrap().status(), StatusCode::FORBIDDEN, "{name} {path}");
+        }
+    }
+    let owner = [("tailscale-user-login", "owner@example.com"), ("x-forwarded-for", "100.64.0.9")];
+    assert!(shut(daemon.get_from_device(socket, &[&upgrade[..], &owner[..]].concat()).await.status()), "a phone has no such screen");
+
+    // This copy has no NB Code Screen beside it, so it can't be turned on.
+    let status: Value = daemon.get("/api/show/status", &[]).await.json().await.unwrap();
+    assert_eq!(status, json!({ "available": false, "enabled": false, "running": false, "shortcut": "ctrl+alt+s", "trouble": null }));
+    let refused = daemon.send("PUT", "/api/show/settings", json!({ "enabled": true })).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(refused.json::<Value>().await.unwrap()["error"].as_str().unwrap().ends_with('.'));
+
+    // It takes pictures and no paths, so nothing else on the disk can go out as one. What is refused leaves no file.
+    let project = daemon.project().await;
+    let thread = daemon.send("POST", &format!("/api/projects/{project}/threads"), json!({ "title": "Shown" })).await;
+    let thread: Value = thread.json().await.unwrap();
+    let thread = thread["id"].as_str().or(thread["thread"]["id"].as_str()).unwrap().to_string();
+    let attachments = daemon.root.join("home/attachments");
+    std::fs::create_dir_all(&attachments).unwrap();
+    std::fs::write(daemon.root.join("secret.png"), "secret").unwrap();
+    link(&daemon.root.join("secret.png"), &attachments.join("link.png"));
+    for picture in [daemon.root.join("secret.png"), attachments.join("../../secret.png"), attachments.join("link.png")] {
+        let body = json!({ "thread_id": thread, "client_id": "message-1", "text": "Look", "marks": [{ "picture": picture, "app": "x" }] });
+        assert_eq!(daemon.send("POST", "/api/show/send", body).await.status(), StatusCode::BAD_REQUEST, "{}", picture.display());
+    }
+    assert_eq!(std::fs::read_dir(&attachments).unwrap().count(), 1, "only the link that was there");
+}
+
+/// Not an attack, but what is on the screen must not stay on the disk when nobody sent it.
+#[tokio::test]
+async fn pictures_of_a_message_go_when_nbd_was_killed_while_it_took_it() {
+    use base64::Engine as _;
+    let mut daemon = Daemon::start().await;
+    let folder = daemon.root.join("home/attachments");
+    let files = || -> Vec<String> {
+        let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+        files.filter_map(|file| file.file_name().into_string().ok()).collect()
+    };
+    let picture = base64::engine::general_purpose::STANDARD.encode([&[0xff, 0xd8, 0xff][..], &[7; 4 << 20]].concat());
+    let marks = vec![json!({ "picture": picture, "app": "x" }); 8];
+    let mut tries = 0;
+    // It can be done before it is killed. Then nothing is left, and the next one is cut off.
+    while !files().iter().any(|name| name.ends_with(".jpg")) {
+        tries += 1;
+        assert!(tries < 20, "never cut off in the middle");
+        let message = json!({ "thread_id": "thr_gone", "client_id": format!("message-{tries}"), "text": "Hi", "marks": marks });
+        let sending = daemon.client.post(format!("{}/api/show/send", daemon.url)).json(&message).send();
+        let sending = tokio::spawn(sending);
+        while !sending.is_finished() && !files().iter().any(|name| name.ends_with(".jpg")) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        daemon.process.kill().unwrap();
+        daemon.process.wait().unwrap();
+        let _ = sending.await;
+        if !files().iter().any(|name| name.ends_with(".jpg")) {
+            daemon.restart().await;
+        }
+    }
+    std::fs::write(folder.join("1-0001-notes.jpg"), "attached by the person").unwrap();
+    daemon.restart().await;
+    let began = std::time::Instant::now();
+    while files() != ["1-0001-notes.jpg"] {
+        assert!(began.elapsed() < PATIENCE, "still there: {:?}", files());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Runs `command` through a real `nbd` turn's `run_shell` tool in a stranger's copy whose project has `sandbox_mode = "off"`.
 #[cfg(unix)]
 async fn run_in_strangers_copy(daemon: &mut Daemon, command: &str, allow_first: bool) -> (String, PathBuf) {
@@ -1155,7 +1251,8 @@ async fn run_in_strangers_copy(daemon: &mut Daemon, command: &str, allow_first: 
 
     let sent = daemon.send("POST", &format!("/api/threads/{thread_id}/send"), json!({ "content": "run" })).await;
     assert_eq!(sent.status(), StatusCode::ACCEPTED);
-    for _ in 0..400 {
+    // A minute, because the agent's first step comes late on a busy computer.
+    for _ in 0..1200 {
         if !allow_first {
             let pending: Value = daemon.get("/api/approvals", &[]).await.json().await.unwrap();
             if let Some(id) = pending["approvals"].as_array().and_then(|a| a.first()).and_then(|a| a["id"].as_str()) {

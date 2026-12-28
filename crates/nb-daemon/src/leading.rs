@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -37,12 +38,15 @@ pub struct Leading {
     heard: std::sync::Mutex<Option<UnboundedReceiver<String>>>,
     /// The threads that an update stopped and that haven't gone on yet. Many take their turn, which can last minutes.
     come_back: std::sync::Mutex<HashSet<String>>,
+    /// The app is about to be replaced. What it stopped for that is not done, and a leader that hears of it now would
+    /// start a reply that is cut off as well. The next start tells what is left to tell.
+    closes: AtomicBool,
 }
 
 impl Default for Leading {
     fn default() -> Self {
         let (changed, heard) = unbounded_channel();
-        Self { changed, heard: std::sync::Mutex::new(Some(heard)), come_back: Default::default() }
+        Self { changed, heard: std::sync::Mutex::new(Some(heard)), come_back: Default::default(), closes: AtomicBool::new(false) }
     }
 }
 
@@ -69,8 +73,14 @@ pub fn changed(state: &AppState, thread_id: &str) {
     let _ = state.leading.changed.send(thread_id.into());
 }
 
-/// These threads go on by themselves in a moment, so what an update cut off is not their last word.
+/// Tells nobody anything until the app has started again.
+pub fn app_closes(state: &AppState) {
+    state.leading.closes.store(true, Ordering::Release);
+}
+
+/// The app starts. These threads go on by themselves in a moment, so what an update cut off is not their last word.
 pub fn come_back(state: &AppState, threads: impl IntoIterator<Item = String>) {
+    state.leading.closes.store(false, Ordering::Release);
     state.leading.come_back.lock().expect("come_back lock").extend(threads);
 }
 
@@ -109,7 +119,7 @@ pub fn watch(state: Arc<AppState>) {
 }
 
 /// A thread isn't done while its helpers work, so the end of each of them is looked at like that of a reply.
-async fn hear_of_helpers(state: Arc<AppState>, mut events: Receiver<Value>) {
+async fn hear_of_helpers(state: Arc<AppState>, mut events: Receiver<Arc<Value>>) {
     loop {
         match events.recv().await {
             Ok(it) => {
@@ -134,6 +144,9 @@ async fn hear_of_helpers(state: Arc<AppState>, mut events: Receiver<Value>) {
 
 /// Tells the leaders of these threads what is new of them.
 pub(crate) async fn pass_on(state: &Arc<AppState>, mut ids: Vec<String>) {
+    if state.leading.closes.load(Ordering::Acquire) {
+        return;
+    }
     let mut news: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
     let mut at = 0;
     while let Some(id) = ids.get(at).cloned() {
@@ -304,6 +317,7 @@ fn works(state: &AppState, id: &str, lanes: &[SubagentLane]) -> bool {
         || crate::retries::waits(state, id)
         || !nb_providers::left_running(id).is_empty()
         || crate::goals::active(state, id).is_some()
+        || crate::api::next_message_goes_out(state, id)
         || others_work(state, id, lanes)
 }
 
@@ -408,12 +422,12 @@ pub fn asked_and_told(state: &AppState, thread: &Thread, asked: &str) -> (bool, 
     (by_person, told.join("\n"))
 }
 
-fn is_going_on(item: &TimelineItem) -> bool {
+pub(crate) fn is_going_on(item: &TimelineItem) -> bool {
     let kind = kind(item);
     kind.ends_with("_resume") || [crate::background::KIND, crate::retries::KIND, "goal_check"].contains(&kind.as_str())
 }
 
-fn is_told(item: &TimelineItem) -> bool {
+pub(crate) fn is_told(item: &TimelineItem) -> bool {
     kind(item) == TOLD
 }
 

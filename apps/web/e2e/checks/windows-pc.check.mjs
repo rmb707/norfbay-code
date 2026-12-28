@@ -1,5 +1,5 @@
 // A Windows PC gets NB Code Screen from the Browser panel, is used, and is left alone again. A stand-in for `ssh` plays the PC.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { button, poll } from "../helpers.mjs";
@@ -25,6 +25,8 @@ process.stdin.on("data", (part) => {
     answer({ ok: true });
   }
   appendFileSync(join(__dirname, "asked"), JSON.stringify(asked) + "\\n");
+  // What is done there takes as long as the check wants.
+  while (asked.op === "focus" && existsSync(join(__dirname, "busy"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   if (!existsSync(installed)) answer({ ok: false, error: "NB Code Screen isn't on this PC yet" });
   const { createHash } = require("node:crypto");
   const version = createHash("sha256").update(require("node:fs").readFileSync(installed)).digest("hex");
@@ -44,6 +46,10 @@ export default async function ({ sandbox, chrome, check }) {
   const asked = () => (existsSync(join(pc, "asked")) ? readFileSync(join(pc, "asked"), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
   try {
     writeFileSync(join(sandbox.home, "fleet.json"), JSON.stringify({ computers: [{ id: "studio", label: "Studio PC" }] }));
+    // On a Mac, NB Code looks where the person's own shell looks, which is not first in `pc`.
+    const own = join(sandbox.home, ".local/bin");
+    mkdirSync(own, { recursive: true });
+    symlinkSync(join(pc, "ssh"), join(own, "ssh"));
     await sandbox.restart("SIGTERM");
     const page = await chrome.page(sandbox.base, "desktop");
     await page.goto(`/?project=${sandbox.projects[0].project.id}&panel=browser`);
@@ -63,12 +69,14 @@ export default async function ({ sandbox, chrome, check }) {
 
     await pick(orders);
     check("a window shows its picture", await page.until(`!!document.querySelector('img[alt="Window: Orders"]')`, 10_000));
+    writeFileSync(join(pc, "busy"), "");
     await pick(button("Bring to front"));
     check("it can be brought to the front", await poll(() => asked().some(({ op, args }) => op === "focus" && args.hwnd === 77)), asked().slice(-3));
 
     const remove = button("Remove NB Code Screen from this PC");
     check("it can't be taken off while something is done there", await page.until(`(${remove})?.disabled === true`));
-    await page.until(`(${remove})?.disabled === false`, 15_000);
+    rmSync(join(pc, "busy"));
+    check("and it can be again afterwards", await page.until(`(${remove})?.disabled === false`, 15_000));
     await pick(remove);
     await pick(button("Remove"));
     check("it can be taken off the PC", await poll(() => !existsSync(installed)));

@@ -76,6 +76,30 @@ export default async function ({ sandbox, chrome, check }) {
   check("a double click on Send doesn't stop the agent", await page.until(`!document.querySelector("[data-unread]") && ${below(`${mine("And the links")}[0]`, live)}`, 15_000));
   await idle(page);
 
+  // Words that are in the box as a reply ends, or come right after it, are meant for Send and not for the Stop that was there.
+  for (const [when, words] of [["as the reply ends", "[[quiet]] And a search"], ["right after it", "[[quiet]] And a footer"]]) {
+    await sandbox.api("POST", `/api/threads/${threads[2].id}/send`, { content: `[[slow]] Plan more [[say One moment. ${"Nearly there. ".repeat(4)}]]` });
+    await page.until("document.querySelector('[data-stop-turn-btn]')");
+    await page.ev(`(async () => {
+      const until = async (is) => { while (!is()) await new Promise((next) => setTimeout(next, 4)); };
+      const button = () => document.querySelector("[data-send-button]");
+      const write = () => { ${box}.focus(); document.execCommand("insertText", false, ${JSON.stringify(words)}); };
+      if (${when === "as the reply ends"}) {
+        write();
+        await until(() => button()?.dataset.steerButton);
+        await until(() => !button().dataset.steerButton);
+      } else {
+        await until(button);
+        write();
+      }
+      await until(() => !button().disabled);
+      button().click();
+    })()`);
+    check(`what is written goes out ${when}`, await page.until(`${mine(words.slice(10))}.length === 1 && ${box}.value === ""`, 3000), await page.ev(`${box}.value`));
+    await clear();
+    await idle(page);
+  }
+
   // What an agent of another thread sends doesn't look like the person's own words.
   const other = sandbox.projects[0].threads.at(-1);
   await sandbox.api("POST", `/api/threads/${new URL(await page.ev("location.href")).searchParams.get("thread")}/send`, { content: `[From [@Map Master](nb-thread://${other.id})]: The tests **moved**.\n\nSee qa/` });

@@ -61,6 +61,9 @@ exec '${process.execPath}' '${join(bin, "claude.cjs")}' "$@"
     return at(text);
   };
   const stays = async (what, text, before, happens, until) => {
+    // Whoever is that close to the end has read everything, and is shown what comes next.
+    const below = await page.ev(`${scroller}.scrollHeight - ${scroller}.clientHeight - ${scroller}.scrollTop`);
+    if (below < 80) throw new Error(`"${text}" is only ${below} px from the end, so nobody is reading there`);
     happens();
     const came = await page.until(until, 15_000);
     await page.settled();
@@ -71,13 +74,13 @@ exec '${process.execPath}' '${join(bin, "claude.cjs")}' "$@"
 
   await sandbox.api("POST", `/api/threads/${threads[0].id}/send`, { content: "Go", provider_id: "my-claude", model: "m" });
   await page.until(shows("Text A line 29."), 15_000);
-  let before = await wheelTo("Text A line 15.");
-  await stays("what is read stays when the agent takes a step", "Text A line 15.", before, () => go(1), "document.querySelector('[data-work-rail-active-step]')?.innerText.includes('date')");
-  before = await wheelTo("Text A line 15.");
-  await stays("and when it says something new", "Text A line 15.", before, () => go(2), shows("Text B line 29."));
-  before = await wheelTo("Text B line 15.");
-  await stays("and when that becomes a step too", "Text B line 15.", before, () => go(3), shows("Text C line 29."));
-  before = await wheelTo("Text C line 15.");
-  await stays("and when the reply ends", "Text C line 15.", before, () => go(4), "!document.querySelector('[data-work-rail-live]')");
+  let before = await wheelTo("Text A line 10.");
+  await stays("what is read stays when the agent takes a step", "Text A line 10.", before, () => go(1), "document.querySelector('[data-work-rail-active-step]')?.innerText.includes('date')");
+  before = await wheelTo("Text A line 10.");
+  await stays("and when it says something new", "Text A line 10.", before, () => go(2), shows("Text B line 29."));
+  before = await wheelTo("Text B line 10.");
+  await stays("and when that becomes a step too", "Text B line 10.", before, () => go(3), shows("Text C line 29."));
+  before = await wheelTo("Text C line 10.");
+  await stays("and when the reply ends", "Text C line 10.", before, () => go(4), "!document.querySelector('[data-work-rail-live]')");
   check("no page errors", page.errors.length === 0, page.errors.join("; "));
 }

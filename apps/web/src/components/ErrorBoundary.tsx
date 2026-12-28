@@ -1,20 +1,9 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, RefreshCw, X } from "lucide-react";
+import { isChunkLoadError, reportError } from "../health/reportError";
 
 const CHUNK_RELOAD_KEY = "nb-code-chunk-reload-ts";
 const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
-
-export function isChunkLoadError(err: unknown): boolean {
-  const msg =
-    err instanceof Error
-      ? `${err.name} ${err.message}`
-      : typeof err === "string"
-        ? err
-        : "";
-  return /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|error loading dynamically imported module|Expected a JavaScript/i.test(
-    msg,
-  );
-}
 
 /** Reload only while the daemon answers. Without it the browser would replace the app with its own error page. */
 async function reloadIfReachable(): Promise<boolean> {
@@ -74,6 +63,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error(`${this.props.label} failed to draw`, error, info);
     if (isChunkLoadError(error)) reloadForNewVersion();
+    else reportError(error);
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps) {

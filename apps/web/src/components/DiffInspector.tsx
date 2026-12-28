@@ -122,7 +122,12 @@ function Changes({ scope, projectId, threadId, branchFallback, draft, onGitMutat
   useEffect(() => patches.subscribe(() => setPatchesRead((n) => n + 1)), [patches]);
 
   useEffect(() => {
+    kept.delete(scope);
     kept.set(scope, mine);
+    if (kept.size > 32) {
+      const oldest = kept.keys().next().value;
+      if (oldest !== undefined) kept.delete(oldest);
+    }
   }, [scope, mine]);
 
   const show = useCallback(
@@ -153,18 +158,23 @@ function Changes({ scope, projectId, threadId, branchFallback, draft, onGitMutat
 
   useEffect(() => {
     void load();
+    let timer: number | undefined;
     const onTurn = (e: Event) => {
-      const project = (e as CustomEvent<{ projectId?: string }>).detail?.projectId;
-      if (!project || project === projectId) void load();
+      const detail = (e as CustomEvent<{ projectId?: string; threadId?: string }>).detail;
+      if (detail?.projectId && detail.projectId !== projectId) return;
+      if (thread && detail?.threadId && detail.threadId !== thread) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void load(), 300);
     };
     window.addEventListener("nb-turn-complete", onTurn);
     // Files also change in an editor or a terminal while this window is in the background.
     window.addEventListener("focus", load);
     return () => {
+      window.clearTimeout(timer);
       window.removeEventListener("nb-turn-complete", onTurn);
       window.removeEventListener("focus", load);
     };
-  }, [load, projectId]);
+  }, [load, projectId, thread]);
 
   // Before anything is drawn: a line chosen side by side is let go when there is only room for one column.
   useLayoutEffect(() => setWidth(rootRef.current!.clientWidth), [fullWindow]);

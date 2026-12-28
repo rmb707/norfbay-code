@@ -79,6 +79,7 @@ pub fn of(thread: &Thread) -> Option<Away> {
 /// The same for something that can't wait until it has started.
 pub async fn of_running(thread: &Thread) -> Result<Option<Away>> {
     let away = of(thread);
+    super::has_moved(thread)?;
     if let Some(away) = &away
         && is_running(&program(), &away.name).await? != Some(true)
     {
@@ -500,6 +501,9 @@ pub async fn hand_over(program: &str, name: &str, copy: &Path) {
 
 /// A terminal in the chat's container, or one that says why there is none.
 pub async fn terminal(program: &str, thread: &Thread) -> CommandBuilder {
+    if let Err(why) = super::has_moved(thread) {
+        return super::only_says(&why.to_string());
+    }
     let name = name_of(&thread.id);
     if !matches!(is_running(program, &name).await, Ok(Some(true))) {
         return super::only_says("The container is not running. It starts with your next message.");

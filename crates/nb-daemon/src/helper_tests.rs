@@ -383,6 +383,28 @@ async fn with_auto_it_waits_only_when_all_are_used_up_and_for_the_first_with_roo
 }
 
 #[tokio::test]
+async fn whoever_sees_that_a_helper_waits_finds_what_it_said() {
+    let (mut state, project, _) = make_test_state();
+    let folder = std::env::temp_dir().join(new_id("nb-waits"));
+    std::fs::create_dir(&folder).unwrap();
+    Arc::get_mut(&mut state).unwrap().store = nb_core::Store::open(&folder.join("nb.sqlite")).unwrap();
+    let (_hubs, project, master) = Hubs::new(&state, project, &["out-hub"]);
+    // Notes how many replies are there in the moment the helper begins to wait.
+    let db = rusqlite::Connection::open(folder.join("nb.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE seen (replies INTEGER);
+         CREATE TRIGGER waits AFTER UPDATE OF status ON subagent_lanes WHEN NEW.status = 'queued' AND OLD.status = 'running'
+         BEGIN INSERT INTO seen SELECT COUNT(*) FROM timeline_items WHERE lane_id = NEW.id AND content LIKE '%I looked at half.%'; END",
+    )
+    .unwrap();
+    let lane = helper_on(&state, &project, &master.id, "out-hub").await.unwrap();
+    assert_eq!(ended(&state, &lane).await.status, "queued");
+    let seen: Vec<i64> = db.prepare("SELECT replies FROM seen").unwrap().query_map([], |row| row.get(0)).unwrap().flatten().collect();
+    assert_eq!(seen, [1]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
 async fn what_was_named_is_waited_for_and_never_changed() {
     let _choice = WhenUsedUp::goes_on(true).await;
     let (state, project, _) = make_test_state();
@@ -521,42 +543,67 @@ async fn the_agent_of_a_chat_goes_on_once_when_its_helper_ends() {
     until("it hears of that too", || wakes(&state, &master.id).len() == 2 && !state.is_busy(&master.id)).await;
 }
 
+/// A helper that has ended, as the store has it.
+fn ended_helper(state: &AppState, master: &nb_core::Thread, epoch_id: &str, by_agent: bool) -> SubagentLane {
+    let lane = SubagentLane {
+        id: new_id("lane"),
+        project_id: master.project_id.clone(),
+        parent_epoch_id: epoch_id.into(),
+        parent_thread_id: Some(master.id.clone()),
+        parent_lane_id: None,
+        depth: 0,
+        crew_id: None,
+        by_agent,
+        start_commit: None,
+        start_tree: None,
+        agent_role: AgentRole::Scout,
+        title: "Look".into(),
+        prompt: "Look".into(),
+        provider_id: "one-hub".into(),
+        model: "m".into(),
+        effort: "high".into(),
+        worktree_path: None,
+        branch: None,
+        status: "completed".into(),
+        activity_detail: None,
+        gates: vec![],
+        receipt: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    state.store.create_lane(&lane).unwrap();
+    lane
+}
+
+/// Each end counts, also one that comes while NB Code looks at those before it.
+#[tokio::test]
+async fn no_end_of_many_helpers_is_lost() {
+    let (state, project, _) = make_test_state();
+    let (_hubs, project, master) = Hubs::new(&state, project, &["one-hub"]);
+    let epoch = state.store.get_active_epoch(&project.id).unwrap();
+    // It is at work and can't hear anything before its reply is done, so all of them wait.
+    state.begin_run(&master.id, "one-hub", "m").unwrap();
+    let lanes: Vec<_> = (0..300).map(|_| ended_helper(&state, &master, &epoch.id, true)).collect();
+    let (app, all) = (state.clone(), lanes.len());
+    tokio::task::spawn_blocking(move || {
+        for lane in &lanes {
+            helper_ended(&app, lane, "completed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })
+    .await
+    .unwrap();
+    let waiting = ON_THEIR_WAY.lock().unwrap().get(&master.id).map_or(0, Vec::len);
+    assert_eq!(waiting, all);
+}
+
 #[tokio::test]
 async fn nobody_is_woken_who_waits_was_stopped_or_did_not_ask() {
     let (state, project, _) = make_test_state();
     let (_hubs, project, master) = Hubs::new(&state, project, &["one-hub"]);
     state.store.update_thread(&master.id, None, None, Some("one-hub"), Some("m"), None, None).unwrap();
     let epoch = state.store.get_active_epoch(&project.id).unwrap();
-    let lane = |by_agent: bool| {
-        let lane = SubagentLane {
-            id: new_id("lane"),
-            project_id: project.id.clone(),
-            parent_epoch_id: epoch.id.clone(),
-            parent_thread_id: Some(master.id.clone()),
-            parent_lane_id: None,
-            depth: 0,
-            crew_id: None,
-            by_agent,
-            start_commit: None,
-            start_tree: None,
-            agent_role: AgentRole::Scout,
-            title: "Look".into(),
-            prompt: "Look".into(),
-            provider_id: "one-hub".into(),
-            model: "m".into(),
-            effort: "high".into(),
-            worktree_path: None,
-            branch: None,
-            status: "completed".into(),
-            activity_detail: None,
-            gates: vec![],
-            receipt: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-        state.store.create_lane(&lane).unwrap();
-        lane
-    };
+    let lane = |by_agent: bool| ended_helper(&state, &master, &epoch.id, by_agent);
     // The person's own helper.
     helper_ended(&state, &lane(false), "completed");
     // One that asks for permission isn't done.

@@ -1,13 +1,16 @@
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
 import {
-  ACESFilmicToneMapping, DirectionalLight, HemisphereLight, LoadingManager, Mesh, MeshStandardMaterial,
-  PerspectiveCamera, PMREMGenerator, Scene, Sphere, Texture, TextureLoader, WebGLRenderer,
-  type Object3D, type SkinnedMesh,
+  ACESFilmicToneMapping, DirectionalLight, HemisphereLight, LoadingManager, Matrix3, Matrix4, Mesh, MeshStandardMaterial,
+  PerspectiveCamera, PMREMGenerator, Raycaster, Scene, Sphere, Texture, TextureLoader, Vector2, Vector3, WebGLRenderer,
+  type InstancedMesh, type Object3D, type SkinnedMesh,
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
+import type { Spot, Vec } from "./modelPoints";
 
 class ModelError extends Error {
   name = "ModelError";
@@ -51,6 +54,11 @@ async function readModel(data: ArrayBuffer, format: string): Promise<Object3D> {
   return (await loader.parseAsync(data, "")).scene;
 }
 
+/** Stands for exactly these bytes. Away from HTTPS and localhost a browser has no `subtle`, and the other way takes seconds for a large file. */
+async function revisionOf(data: ArrayBuffer): Promise<string> {
+  return bytesToHex(crypto.subtle ? new Uint8Array(await crypto.subtle.digest("SHA-256", data)) : sha256(new Uint8Array(data)));
+}
+
 function disposeModel(model: Object3D) {
   model.traverse((node) => {
     const mesh = node as SkinnedMesh;
@@ -70,7 +78,9 @@ export async function openModel(canvas: HTMLCanvasElement, url: string, format: 
   const response = await fetch(url, { signal, cache: "no-store" });
   if (response.status === 413) throw new ModelError("This model exceeds the 80 MB preview limit.");
   if (!response.ok) throw new ModelError("Couldn’t open the model file.");
-  const model = await readModel(await response.arrayBuffer(), format);
+  const data = await response.arrayBuffer();
+  const revision = await revisionOf(data);
+  const model = await readModel(data, format);
   // Fit the meshes themselves. The corners of a bounding box leave round objects looking tiny.
   model.updateMatrixWorld(true);
   const bounds = new Sphere();
@@ -129,7 +139,11 @@ export async function openModel(canvas: HTMLCanvasElement, url: string, format: 
     if (!event.ctrlKey) event.stopImmediatePropagation();
   };
   canvas.addEventListener("wheel", scroll, { capture: true, passive: true });
-  const draw = () => renderer.render(scene, camera);
+  let drawn = () => {};
+  const draw = () => {
+    renderer.render(scene, camera);
+    drawn();
+  };
   controls.addEventListener("change", draw);
   const resize = () => {
     const { clientWidth: width, clientHeight: height } = canvas;
@@ -152,8 +166,47 @@ export async function openModel(canvas: HTMLCanvasElement, url: string, format: 
     ArrowUp: () => controls.rotateUp(0.2), ArrowDown: () => controls.rotateUp(-0.2),
     "+": zoomIn, "=": zoomIn, "-": zoomOut, Home: reset,
   };
+
+  const ray = new Raycaster();
+  /** What is seen at a place in the picture, from 0 to 1 across and down. Null beside the model. */
+  const pick = (across: number, down: number): Spot | null => {
+    ray.setFromCamera(new Vector2(across * 2 - 1, 1 - down * 2), camera);
+    // Loose lines and dots in a file have no face, and are hit from far off.
+    const hit = ray.intersectObject(model, true).find(({ face }) => face);
+    if (!hit) return null;
+    const placed = hit.object.matrixWorld.clone();
+    if (hit.instanceId !== undefined) {
+      const instance = new Matrix4();
+      (hit.object as InstancedMesh).getMatrixAt(hit.instanceId, instance);
+      placed.multiply(instance);
+    }
+    const normal = hit.face!.normal.clone().applyNormalMatrix(new Matrix3().getNormalMatrix(placed));
+    // The inside of an open shape can be pointed at as well.
+    if (normal.dot(ray.ray.direction) > 0) normal.negate();
+    return { at: hit.point.toArray(), normal: normal.toArray(), eye: camera.position.toArray(), part: hit.object.name };
+  };
+  /** Where a spot is in the picture, in pixels, and whether its side of the surface is turned away. */
+  const project = ({ at, normal }: Spot) => {
+    const spot = new Vector3(...at);
+    const away = new Vector3(...normal).dot(camera.position.clone().sub(spot)) <= 0;
+    const { x, y, z } = spot.project(camera);
+    return { x: ((x + 1) / 2) * canvas.clientWidth, y: ((1 - y) / 2) * canvas.clientHeight, away, behind: z > 1 };
+  };
+  const lookFrom = (eye: Vec) => {
+    camera.position.set(...eye);
+    controls.target.copy(center);
+    controls.update();
+  };
+  /** Calls this now and after each new picture. */
+  const follow = (tell: () => void) => {
+    drawn = tell;
+    tell();
+    return () => {
+      drawn = () => {};
+    };
+  };
   return {
-    zoomIn, zoomOut, reset, keys,
+    revision, zoomIn, zoomOut, reset, keys, pick, project, lookFrom, follow,
     dispose() {
       observer.disconnect();
       canvas.removeEventListener("wheel", scroll, true);

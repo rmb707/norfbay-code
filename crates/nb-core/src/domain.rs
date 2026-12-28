@@ -178,7 +178,8 @@ pub struct AgentProfile {
 pub const MAX_SUBAGENT_DEPTH: u8 = 3;
 
 /// Maximum concurrent active direct children per parent (Master thread or Lead Subagent).
-pub const MAX_ACTIVE_CHILDREN_PER_PARENT: usize = 8;
+/// Default per-parent fanout cap when the person chose a low number of helpers (it grows with that number).
+pub const MAX_ACTIVE_CHILDREN_PER_PARENT: usize = 16;
 
 /// Returns whether a role is allowed to organize helpers of its own, above the deepest level.
 pub fn role_can_lead_subagents(role: AgentRole) -> bool {

@@ -1,10 +1,11 @@
 // NB Code Screen: self-contained macOS screen & accessibility helper.
-// Runs inside `NB Code Screen.app` (`LSBackgroundOnly = true`, bundle ID `com.norfbay.nbcode.screen`)
+// Runs inside `NB Code Screen.app` (`LSUIElement = true`, bundle ID `com.norfbay.nbcode.screen`)
 // launched via LaunchServices so macOS TCC attributes Screen Recording and Accessibility to a single
 // stable, signed app bundle rather than `nbd` (which restarts on every update).
 //
 // Modes:
 //   nb-screen --serve <unix-socket-path> --token-file <0600-token-path>
+//   nb-screen --show --daemon http://127.0.0.1:<port> --key-file <path>    (show/ShowMain.swift)
 //   nb-screen <check|request|windows|activate|shot|click|move|drag|type|key|scroll|ax|press|setvalue|wait> ...
 
 import AppKit
@@ -20,8 +21,16 @@ private struct CommandResult {
     let stderr: String
 }
 
-private let eventSource = CGEventSource(stateID: .hidSystemState)
+private let eventSource = AgentInput.source
+/// As System Settings calls the list of apps that may control the Mac.
+private var controlList: String {
+    if #available(macOS 27, *) { return "System & App Protection Override" }
+    return "Accessibility"
+}
 private let idleTimeoutSecs: TimeInterval = 600
+private let shots = AgentShots()
+/// After these an app needs a moment before a picture shows what came of it.
+private let inputs: Set = ["activate", "click", "drag", "key", "move", "press", "scroll", "setvalue", "type"]
 
 private func pauseMs(_ ms: Int) {
     usleep(useconds_t(max(0, ms) * 1000))
@@ -192,7 +201,7 @@ private func runCommand(_ rawArgs: [String], windowFilter: String?) -> CommandRe
     let needAX = { () -> CommandResult? in
         AXIsProcessTrusted()
             ? nil
-            : CommandResult(exitCode: 1, stdout: "", stderr: "NB Code Screen can't click, type or read apps until it is turned on in System Settings, Privacy & Security, Accessibility (macOS 27 calls it System & App Protection Override)")
+            : CommandResult(exitCode: 1, stdout: "", stderr: "NB Code Screen can't click, type or read apps until it is turned on in System Settings, Privacy & Security, \(controlList)")
     }
     let num = { (idx: Int) -> Double? in idx < args.count ? Double(args[idx]) : nil }
 
@@ -214,6 +223,8 @@ private func runCommand(_ rawArgs: [String], windowFilter: String?) -> CommandRe
         return CommandResult(exitCode: 0, stdout: "", stderr: "")
 
     case "windows":
+        // A picture comes next.
+        shots.prepare()
         var lines: [String] = []
         for w in listWindows(all: args.contains("--all")) {
             let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
@@ -231,40 +242,18 @@ private func runCommand(_ rawArgs: [String], windowFilter: String?) -> CommandRe
     case "shot":
         guard let out = args.first else { return CommandResult(exitCode: 1, stdout: "", stderr: "shot requires <out.png>") }
         // Without it the picture shows an empty desktop, which an agent would take for the truth.
-        guard CGPreflightScreenCaptureAccess() else {
-            return CommandResult(exitCode: 1, stdout: "", stderr: "NB Code Screen can't see the screen until it is turned on in System Settings, Privacy & Security, Screen Recording")
+        guard CGPreflightScreenCaptureAccess() else { return CommandResult(exitCode: 1, stdout: "", stderr: Capture.noPermission) }
+        func value(_ name: String) -> String? {
+            args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         }
-        var sc = ["-x", "-o"]
-        if let i = args.firstIndex(of: "--window"), i + 1 < args.count {
-            sc += ["-l", args[i + 1]]
+        let window = value("--window")
+        if let window, CGWindowID(window) == nil { return CommandResult(exitCode: 1, stdout: "", stderr: "no window \(window)") }
+        let longest = value("--jpeg").flatMap(Double.init).map { CGFloat($0) }
+        guard let points = shots.take(to: out, window: window.flatMap { CGWindowID($0) }, longest: longest) else {
+            let what = window.map { "window \($0), which may be closed" } ?? "the screen"
+            return CommandResult(exitCode: 1, stdout: "", stderr: "macOS gave no picture of \(what)")
         }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        proc.arguments = sc + [out]
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-        } catch {
-            return CommandResult(exitCode: 1, stdout: "", stderr: "screencapture failed: \(error)")
-        }
-        if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            return CommandResult(exitCode: proc.terminationStatus, stdout: "", stderr: errText)
-        }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
-        if scale > 1, let img = NSImage(contentsOfFile: out), let rep = img.representations.first {
-            let maxDim = max(Int(Double(rep.pixelsWide) / scale), Int(Double(rep.pixelsHigh) / scale))
-            let sips = Process()
-            sips.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-            sips.arguments = ["-Z", "\(maxDim)", out]
-            sips.standardOutput = FileHandle.nullDevice
-            sips.standardError = FileHandle.nullDevice
-            try? sips.run()
-            sips.waitUntilExit()
-        }
-        return CommandResult(exitCode: 0, stdout: out + "\n", stderr: "")
+        return CommandResult(exitCode: 0, stdout: "\(Int(points.width))x\(Int(points.height))\n", stderr: "")
 
     case "click":
         if let err = needAX() { return err }
@@ -535,7 +524,9 @@ private func serve(socketPath: String, tokenFile: String) -> Never {
             if !constantTimeEquals(req.token, token) {
                 response = SocketResponse(ok: false, exit: 1, stdout: "", stderr: "unauthorized")
             } else {
-                let res = runCommand(req.args, windowFilter: req.window)
+                // Pictures are large, and this loop never gives back by itself what they leave behind.
+                let res = autoreleasepool { runCommand(req.args, windowFilter: req.window) }
+                if req.args.first.map(inputs.contains) == true { shots.didInput() }
                 // macOS tells a running program about Screen Recording only once, so the next try needs a new one.
                 isStale = ["check", "shot"].contains(req.args.first) && !CGPreflightScreenCaptureAccess()
                 response = SocketResponse(ok: res.exitCode == 0, exit: res.exitCode, stdout: res.stdout, stderr: res.stderr)
@@ -557,13 +548,14 @@ private func serve(socketPath: String, tokenFile: String) -> Never {
     exit(0)
 }
 
-let cliArgs = Array(CommandLine.arguments.dropFirst())
-if let serveIdx = cliArgs.firstIndex(of: "--serve"), serveIdx + 1 < cliArgs.count,
-   let tokIdx = cliArgs.firstIndex(of: "--token-file"), tokIdx + 1 < cliArgs.count {
-    serve(socketPath: cliArgs[serveIdx + 1], tokenFile: cliArgs[tokIdx + 1])
-} else {
-    let res = runCommand(cliArgs, windowFilter: ProcessInfo.processInfo.environment["MACUSE_WINDOW"])
-    if !res.stdout.isEmpty { FileHandle.standardOutput.write(Data(res.stdout.utf8)) }
-    if !res.stderr.isEmpty { FileHandle.standardError.write(Data(res.stderr.utf8)) }
-    exit(res.exitCode)
+func runScreenHelper(_ cliArgs: [String]) -> Never {
+    if let serveIdx = cliArgs.firstIndex(of: "--serve"), serveIdx + 1 < cliArgs.count,
+       let tokIdx = cliArgs.firstIndex(of: "--token-file"), tokIdx + 1 < cliArgs.count {
+        serve(socketPath: cliArgs[serveIdx + 1], tokenFile: cliArgs[tokIdx + 1])
+    } else {
+        let res = runCommand(cliArgs, windowFilter: ProcessInfo.processInfo.environment["MACUSE_WINDOW"])
+        if !res.stdout.isEmpty { FileHandle.standardOutput.write(Data(res.stdout.utf8)) }
+        if !res.stderr.isEmpty { FileHandle.standardError.write(Data(res.stderr.utf8)) }
+        exit(res.exitCode)
+    }
 }

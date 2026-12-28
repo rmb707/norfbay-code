@@ -59,7 +59,7 @@ export default async function ({ sandbox, chrome, check }) {
     };
     check("an agent's page is listed without a picture", (await page.until(`document.querySelector('[aria-label="Show Shop"]')`, 15_000)) && !(await page.ev(`document.querySelector('canvas[aria-label^="Page:"]')`)));
     await show("Shop");
-    await page.until(`document.querySelector('canvas[aria-label="Page: Shop"]')?.width > 100`, 15_000);
+    await page.until(`document.querySelector('canvas[aria-label="Page: Shop"]:not([aria-busy="true"])')?.width > 100`, 15_000);
 
     const answers = async (action, text, ...choose) => {
       for (const choice of choose) {
@@ -89,6 +89,8 @@ export default async function ({ sandbox, chrome, check }) {
     check("the agent waits meanwhile", !finished);
     await page.ev(`${button("Give back")}.click()`);
     check("and is told to look again afterwards", (await waiting).error?.includes("has given it back"));
+    check("an action without a state also waits for a fresh look", (await act({ action: "scroll" })).error?.includes("given it back"));
+    check("the agent can look again", !!(await agent("GET", `/${id}/state`)).state_id);
     check("then it can go on", !(await act({ action: "scroll" })).error);
 
     await agent("DELETE", `/${id}`);
@@ -96,7 +98,7 @@ export default async function ({ sandbox, chrome, check }) {
     const { session_id: devId } = await agent("POST", "", { url: dev });
     await page.click('[aria-label="Back to all pages and computers"]');
     await show("Prices");
-    const canvas = `document.querySelector('canvas[aria-label^="Page: Prices"]')`;
+    const canvas = `document.querySelector('canvas[aria-label^="Page: Prices"]:not([aria-busy="true"])')`;
     check("a page in development opens", await page.until(`${canvas}?.width > 100`, 15_000));
     /** Moves, presses or lets go at a place of the page, in its own pixels. */
     const mouse = async (type, x, y) => {

@@ -13,7 +13,10 @@ import browserPage from "../../../../crates/nb-providers/src/browser_page.js?raw
 import { CopyButton } from "./CopyButton";
 import { InlineModel, MODEL_EXT_RE } from "./InlineModel";
 import { InlineVideo } from "./InlineVideo";
+import { MediaBar } from "./MediaBar";
+import { useMediaDragOut } from "../files/dragOut";
 
+const InlineBrowser = lazy(() => import("./InlineBrowser"));
 const LargePicture = lazy(() => import("../files/LargeViews").then((m) => ({ default: m.LargePicture })));
 const LargePage = lazy(() => import("../files/LargeViews").then((m) => ({ default: m.LargePage })));
 
@@ -273,9 +276,18 @@ function BlockView({ block, defs, live }: BlockProps): ReactNode {
 function Paragraph({ text, defs, live }: { text: string; defs: Definitions; live?: boolean }) {
   const root = useContext(WorkspaceRoot);
   const nodes = useMemo(() => parseInline(text, defs, live), [text, defs, live]);
+  const draft = useContext(AnswerDraft);
   const only = nodes.length === 1 ? nodes[0] : null;
   if (only?.kind === "image") return <MediaFigure alt={only.alt} src={only.src} />;
   if (only?.kind === "link") {
+    const session = /^nb-browser:\/\/(brw_[a-zA-Z0-9_-]{1,96})$/.exec(only.href)?.[1];
+    if (session && draft && !draft.startsWith("proj:") && root !== null) {
+      return (
+        <Suspense fallback={<Coming what="Opening page…" />}>
+          <InlineBrowser key={draft + session} threadId={draft} sessionId={session} />
+        </Suspense>
+      );
+    }
     const path = parseLocalTarget(only.href, root)?.path ?? "";
     if ([IMAGE_EXT_RE, VIDEO_EXT_RE, HTML_EXT_RE, MODEL_EXT_RE].some((kind) => kind.test(path))) {
       return <MediaFigure alt={inlineText(only.children)} src={only.href} />;
@@ -524,14 +536,26 @@ export function MediaFigure({ alt, src }: { alt: string; src: string }) {
   const root = useContext(WorkspaceRoot);
   const [failed, setFailed] = useState(false);
   const [large, setLarge] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const file = parseLocalTarget(src, root);
   const url = file ? rawUrl(file.path) : /^data:(?:image|video|audio)\//i.test(src) ? src : "";
   const name = alt || (file?.path ?? src).split("/").pop() || "Picture";
   const target = file?.path ?? src.replace(/[?#].*$/, "");
   const caption = alt && <div className="border-t border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">{alt}</div>;
+  const isRemote = /^https?:/i.test(src);
+  const isModel = Boolean(file && MODEL_EXT_RE.test(target));
+  const isHtml = Boolean(file && HTML_EXT_RE.test(target));
+  const isVideo = VIDEO_EXT_RE.test(target);
+  const isAudio = AUDIO_EXT_RE.test(target);
+  const imageDrag = useMediaDragOut({
+    path: file?.path ?? "",
+    enabled: Boolean(file) && !failed && !isRemote && !isModel && !isHtml && !isVideo && !isAudio,
+    getPreviewEl: () => imgRef.current,
+  });
 
   // Loading a picture tells its server whatever is in the address. A page the agent read could have put your data there.
-  if (/^https?:/i.test(src)) {
+  if (isRemote) {
     return (
       <a href={src} target="_blank" rel="noopener noreferrer" data-remote-media="true" title={src} className={MEDIA_BUTTON}>
         <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
@@ -549,35 +573,87 @@ export function MediaFigure({ alt, src }: { alt: string; src: string }) {
       </button>
     );
   }
-  if (file && MODEL_EXT_RE.test(target)) {
+  if (file && isModel) {
     return <InlineModel key={url} name={name} path={target} src={url} onOpen={() => openLocalPreview(file)} />;
   }
-  if (file && HTML_EXT_RE.test(target)) {
+  if (file && isHtml) {
     return (
-      <div data-inline-visual-html="true" className="my-2 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm">
-        <div className="flex select-none items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-1 text-[11px]">
-          <span className="truncate font-medium">{name}</span>
-          <button type="button" onClick={() => openLocalPreview(file)} className={TOOL_BUTTON}>
-            Open
-          </button>
-        </div>
+      <div
+        data-inline-visual-html="true"
+        data-file-link={file.path}
+        className="my-2 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm"
+      >
+        <MediaBar path={file.path} label={name} kind="html" position="top" onOpen={() => openLocalPreview(file)} />
         <iframe src={url} title={name} sandbox="allow-scripts" className="h-[340px] w-full bg-white" />
       </div>
     );
   }
-  if (VIDEO_EXT_RE.test(target)) {
+  if (isVideo) {
     return (
-      <div className="my-2 w-fit max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-        <InlineVideo src={url} name={name} onError={() => setFailed(true)} />
-        {caption}
+      <div
+        data-inline-video="true"
+        data-file-link={file?.path}
+        className="my-2 w-fit max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm"
+      >
+        {file && (
+          <MediaBar
+            path={file.path}
+            label={name}
+            kind="video"
+            position="top"
+            getPreviewEl={() => videoRef.current}
+            onOpen={() => openLocalPreview(file)}
+          />
+        )}
+        <InlineVideo src={url} name={name} videoRef={videoRef} onError={() => setFailed(true)} />
+        {!file && caption}
       </div>
     );
   }
-  if (AUDIO_EXT_RE.test(target)) {
+  if (isAudio) {
     return (
-      <div className="my-2 max-w-xl overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+      <div
+        data-inline-audio="true"
+        data-file-link={file?.path}
+        className="my-2 max-w-xl overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm"
+      >
+        {file && <MediaBar path={file.path} label={name} kind="audio" position="top" onOpen={() => openLocalPreview(file)} />}
         <audio src={url} aria-label={name} controls onError={() => setFailed(true)} className="w-full p-2" />
-        {caption}
+        {!file && caption}
+      </div>
+    );
+  }
+  if (file) {
+    return (
+      <div
+        data-inline-image="true"
+        data-file-link={file.path}
+        className={`my-1 w-fit max-w-full overflow-hidden rounded-2xl border bg-[var(--surface)] text-start shadow-sm transition ${
+          imageDrag.dragging ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/25" : "border-[var(--border)] hover:border-[var(--accent)]/40"
+        }`}
+      >
+        <button
+          type="button"
+          data-drag-file={file.path}
+          data-dragging={imageDrag.dragging ? "true" : undefined}
+          {...imageDrag.dragProps}
+          title="Open large, or drag into another app"
+          onClick={() => {
+            if (!imageDrag.wasDragged()) openLocalPreview(file);
+          }}
+          className="flex w-full cursor-grab justify-center bg-[var(--surface-elevated)]/40 text-start active:cursor-grabbing"
+        >
+          <img
+            ref={imgRef}
+            src={url}
+            alt={alt}
+            loading="lazy"
+            draggable={false}
+            onError={() => setFailed(true)}
+            className="mx-auto block max-h-[420px] max-w-full object-contain"
+          />
+        </button>
+        <MediaBar path={file.path} label={name} kind="image" position="bottom" getPreviewEl={() => imgRef.current} />
       </div>
     );
   }
@@ -586,9 +662,8 @@ export function MediaFigure({ alt, src }: { alt: string; src: string }) {
       <button
         type="button"
         data-inline-image="true"
-        data-file-link={file?.path}
         title="Open large"
-        onClick={() => (file ? openLocalPreview(file) : setLarge(true))}
+        onClick={() => setLarge(true)}
         className="my-1 block w-fit max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] text-start shadow-sm transition hover:border-[var(--accent)]/40"
       >
         <img src={url} alt={alt} loading="lazy" onError={() => setFailed(true)} className="max-h-[420px] max-w-full object-contain" />

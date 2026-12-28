@@ -5,10 +5,12 @@ import "./desktopLinks";
 import "./link/callback";
 import App from "./App";
 import { CompanyGate } from "./company/CompanyGate";
+import { AnswersOnTheirWay } from "./components/AnswersOnTheirWay";
 import { LinkDeviceRequest } from "./link/LinkDeviceRequest";
-import { ErrorBoundary, isChunkLoadError, reloadForNewVersion } from "./components/ErrorBoundary";
+import { ErrorBoundary, reloadForNewVersion } from "./components/ErrorBoundary";
 import { listenForShortcuts } from "./keyboard/listen";
 import { asksForApproval, isHostedWebOrigin } from "./daemonTransport";
+import { isChunkLoadError, reportErrors } from "./health/reportError";
 import { sendKey } from "./key";
 import { KeyGate } from "./KeyGate";
 
@@ -34,6 +36,7 @@ window.addEventListener(
 );
 listenForShortcuts();
 if (!isHostedWebOrigin()) sendKey();
+reportErrors();
 
 // Puts what turns or pulses without end on one beat (see `--animate-spin` in index.css). Each would otherwise tick from
 // the moment it appeared, and the window would be drawn for every one of them. Only ours: an editor starts the blinking of
@@ -54,6 +57,7 @@ createRoot(document.getElementById("root")!).render(
             <CompanyGate>
               <App />
               <LinkDeviceRequest />
+              <AnswersOnTheirWay />
             </CompanyGate>
           </Gate>
         </KeyGate>

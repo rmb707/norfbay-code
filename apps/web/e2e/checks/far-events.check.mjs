@@ -41,12 +41,13 @@ export default async function ({ sandbox, chrome, check }) {
     check("a browser that can't unpack doesn't ask and gets text", !unasked.asked && unasked.text > 0 && unasked.packed === 0, unasked);
     await older.close();
 
-    // Many events while the connection breaks again and again. The page on this computer gets every one, as text.
-    const letters = () => Array.from({ length: 3 + Math.random() * 60 }, () => ["模型", "ü", "🙂", "\\n", '"', "{}", "word", "0.5"][Math.floor(Math.random() * 8)]).join(" ");
-    const quiet = async () => poll(async () => { const runs = await Promise.all(others.map(({ id }) => sandbox.api("GET", `/api/threads/${id}/state`))); return runs.every(({ active_run }) => !active_run); }, 20_000);
+    // Many events while the connection breaks again and again. The page on this computer gets every one, as text. Both show the
+    // same thread and hear all of it. Of the others each hears only what is newest, a few times a second, so that can differ.
+    const letters = () => Array.from({ length: 200 + Math.random() * 200 }, () => ["模型", "ü", "🙂", "\\n", '"', "{}", "word", "0.5"][Math.floor(Math.random() * 8)]).join(" ");
+    const quiet = async () => poll(async () => { const runs = await Promise.all([thread, ...others].map(({ id }) => sandbox.api("GET", `/api/threads/${id}/state`))); return runs.every(({ active_run }) => !active_run); }, 20_000);
     const begun = [await page.ev("__read.length"), await page.ev("__lines.length")];
     for (let round = 0; round < Number(process.env.ROUNDS ?? 3); round++) {
-      await Promise.all(others.map((other, n) => say(n ? `[[say ${letters()}]]` : "[[long]] Tell me more", other)));
+      await Promise.all([say(round % 2 ? `[[say ${letters()}]]` : "[[long]] Tell me more"), ...others.map((other) => say("[[long]] Tell me more", other))]);
       await sleep(Math.random() * 700);
       const count = await page.ev("__lines.length");
       far.cut();
@@ -55,18 +56,24 @@ export default async function ({ sandbox, chrome, check }) {
       await isBack(page, count);
       await quiet();
     }
-    await sleep(500);
-    const all = await here.ev("__read");
-    const parts = await page.ev(`__lines.slice(${begun[1] - 1}).filter((line) => line.from !== undefined).map((line, n, lines) => __read.slice(n ? line.from : ${begun[0]}, lines[n + 1]?.from))`);
+    const isShown = (event) => event.includes(`"thread_id":"${thread.id}"`);
+    let all, parts, wrong, at;
     // Each connection brings a run of what happened, without a gap, and nothing comes twice.
-    let at = 0;
-    const wrong = parts.findIndex((part) => {
-      if (!part.length) return false;
-      for (at = all.indexOf(part[0], at); at >= 0 && !part.every((event, n) => event === all[at + n]); ) at = all.indexOf(part[0], at + 1);
-      if (at < 0) return true;
-      at += part.length;
-      return false;
-    });
+    const compare = async () => {
+      parts = (await page.ev(`__lines.slice(${begun[1] - 1}).filter((line) => line.from !== undefined).map((line, n, lines) => __read.slice(n ? line.from : ${begun[0]}, lines[n + 1]?.from))`)).map((part) => part.filter(isShown));
+      all = (await here.ev("__read")).filter(isShown);
+      at = 0;
+      wrong = parts.findIndex((part) => {
+        if (!part.length) return false;
+        for (at = all.indexOf(part[0], at); at >= 0 && !part.every((event, n) => event === all[at + n]); ) at = all.indexOf(part[0], at + 1);
+        if (at < 0) return true;
+        at += part.length;
+        return false;
+      });
+      return wrong < 0 && at === all.length;
+    };
+    // A slow computer still writes here, and the windows are read one after the other. What was lost or came twice stays wrong.
+    await poll(compare, 60_000);
     const compared = { connections: parts.length, events: parts.flat().length, characters: parts.flat().join("").length, of: all.length };
     check("each event is the same as on this computer, in order and once", wrong < 0 && parts.flat().length > 50, { wrong, ...compared });
     check("the last connection got everything up to the last event", at === all.length, { at, of: all.length });

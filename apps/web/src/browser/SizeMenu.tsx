@@ -34,6 +34,13 @@ export function lookLabel(look: PageLook, fit = false): string {
   return [name, `${look.width} × ${look.height}`, look.zoom !== 1 && `${Math.round(look.zoom * 100)}%`, look.scheme !== "system" && look.scheme, look.network !== "normal" && look.network].filter(Boolean).join(", ");
 }
 
+export const looksLike = (look: PageLook, other: Partial<PageLook>) => Object.entries(other).every(([name, value]) => look[name as keyof PageLook] === value);
+
+export function zoomedBy(zoom: number, step: number): number {
+  const at = ZOOMS.findIndex((one) => one >= zoom - 0.01);
+  return ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, at + step))];
+}
+
 const ROW = "flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)] focus-visible:bg-[var(--surface-hover)] touch:min-h-11";
 
 function Choice<Value extends string>({ name, options, value, onChange }: { name: string; options: Record<Value, string>; value: Value; onChange: (value: Value) => void }) {
@@ -92,12 +99,14 @@ function OwnSize({ look, onChange }: { look: PageLook; onChange: (change: Partia
 }
 
 /** The size of a page and everything else about how it is shown. */
-export function SizeMenu({ look, fit, onChange, onFit, onBeside, trigger, triggerClass, align = "right" }: {
+export function SizeMenu({ look, fit, usuallyFit, onChange, onFit, onBeside, trigger, triggerClass, align = "right" }: {
   look: PageLook;
   /** The page follows the size of the panel. */
   fit?: boolean;
+  /** It does so unless someone chose a size: a person's own page. */
+  usuallyFit?: boolean;
   onChange: (change: Partial<PageLook>) => void;
-  onFit?: () => void;
+  onFit?: (change?: Partial<PageLook>) => void;
   /** Shows the page a second time next to this one, or stops that. */
   onBeside?: { shown: boolean; toggle: () => void };
   trigger: ReactNode;
@@ -105,11 +114,9 @@ export function SizeMenu({ look, fit, onChange, onFit, onBeside, trigger, trigge
   align?: "left" | "right";
 }) {
   const { open, setOpen, wrapRef, triggerRef, menuRef } = useMenu();
-  const usual = !fit && Object.entries(USUAL_LOOK).every(([name, value]) => look[name as keyof PageLook] === value);
-  const zoomBy = (step: number) => {
-    const at = ZOOMS.findIndex((zoom) => zoom >= look.zoom - 0.01);
-    onChange({ zoom: ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, at + step))] });
-  };
+  const { width, height, mobile, ...inPanel } = USUAL_LOOK;
+  const usual = usuallyFit ? Boolean(fit) && looksLike(look, inPanel) : !fit && looksLike(look, USUAL_LOOK);
+  const zoomBy = (step: number) => onChange({ zoom: zoomedBy(look.zoom, step) });
   const size = (label: string, hint: string, chosen: boolean, choose: () => void) => (
     <button key={label} type="button" aria-pressed={chosen} onClick={choose} className={ROW}>
       <span className="flex-1 font-medium">{label}</span>
@@ -127,7 +134,7 @@ export function SizeMenu({ look, fit, onChange, onFit, onBeside, trigger, trigge
       {open && (
         <div ref={menuRef} role="dialog" aria-label="Page size" className={`nb-pop nb-glass-popover absolute top-full z-50 mt-2 w-[284px] rounded-2xl p-1.5 text-[12px] text-[var(--fg)] ${align === "right" ? "right-0" : "left-0"}`}>
           {SIZES.map(({ label, ...to }) => size(label, `${to.width} × ${to.height}`, !fit && isSize(look, to), () => onChange(to)))}
-          {onFit && size("Fit this panel", "Follows its size", Boolean(fit), onFit)}
+          {onFit && size("Fit this panel", "Follows its size", Boolean(fit), () => onFit())}
           <OwnSize look={look} onChange={onChange} />
           <div className="mx-2.5 my-1 h-px bg-[var(--border)]" />
           <div className="flex items-center gap-1 px-2.5 py-1">
@@ -160,7 +167,7 @@ export function SizeMenu({ look, fit, onChange, onFit, onBeside, trigger, trigge
             </button>
           )}
           {!usual && (
-            <button type="button" onClick={() => onChange(USUAL_LOOK)} className={`${ROW} text-[var(--fg-muted)]`}>
+            <button type="button" onClick={() => (usuallyFit && onFit ? onFit(inPanel) : onChange(USUAL_LOOK))} className={`${ROW} text-[var(--fg-muted)]`}>
               Back to usual
             </button>
           )}

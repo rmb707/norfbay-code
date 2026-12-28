@@ -154,8 +154,11 @@ fn in_words(minutes: u32) -> String {
 
 impl Store {
     pub fn goal(&self, thread_id: &str) -> Result<Option<Goal>> {
-        let body: Option<String> =
-            self.connection().query_row("SELECT body FROM goals WHERE thread_id = ?1", params![thread_id], |r| r.get(0)).optional()?;
+        let body: Option<String> = self
+            .read_conn()
+            .prepare_cached("SELECT body FROM goals WHERE thread_id = ?1")?
+            .query_row(params![thread_id], |r| r.get(0))
+            .optional()?;
         Ok(body.map(|body| serde_json::from_str(&body)).transpose()?)
     }
 
@@ -192,7 +195,7 @@ impl Store {
     }
 
     pub fn list_goals(&self) -> Result<Vec<Goal>> {
-        let conn = self.connection();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT body FROM goals")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|body| Ok(serde_json::from_str(&body?)?)).collect()
