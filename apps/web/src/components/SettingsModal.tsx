@@ -29,6 +29,7 @@ import { NotificationSettings } from "../notices/NotificationSettings";
 import { PhoneSetup } from "../notices/PhoneSetup";
 import { SetUpAgent } from "./SetUpAgent";
 import { ProviderLogo } from "./AgentLogo";
+import { OllamaDownload } from "./OllamaDownload";
 import { ModelIcon } from "./ModelIcon";
 import { AgentShelf } from "./AgentShelf";
 import { HooksSettingsSection } from "./HooksSettingsSection";
@@ -50,6 +51,7 @@ import { THREAD_RULES, ThreadRulesSettings } from "./ThreadRulesSettings";
 import { TokenBudgetControl, formatWindowTokens } from "./TokenBudgetControl";
 import { UpdatesPanel } from "./UpdatesPanel";
 import { UsageSection } from "../usage/UsageSection";
+import { memoryNote } from "../localModels";
 import { untouchedSince } from "../untouched";
 import {
   Building2,
@@ -1086,7 +1088,14 @@ export function SettingsModal({
                   })}
                 />
                 <ModelIcon model={m.id} provider={p} className={`size-3.5 ${off ? "opacity-50" : ""}`} />
-                <span title={m.id} className={`min-w-0 flex-1 truncate text-[11.5px] ${off ? "text-[var(--fg-subtle)]" : "text-[var(--fg)]"}`}>{name}</span>
+                <span className="min-w-0 flex-1">
+                  <span title={m.id} className={`block truncate text-[11.5px] ${off ? "text-[var(--fg-subtle)]" : "text-[var(--fg)]"}`}>{name}</span>
+                  {m.memory && (
+                    <span data-model-memory={m.memory.fit} className={`block text-[10.5px] ${m.memory.fit === "too_large" ? "text-[var(--danger)]" : "text-[var(--fg-subtle)]"}`}>
+                      {memoryNote(m.memory)}
+                    </span>
+                  )}
+                </span>
                 {m.context_window ? (
                   <span title="How much it can read at once, in tokens" className="shrink-0 text-[10.5px] tabular-nums text-[var(--fg-subtle)]">
                     {formatWindowTokens(m.context_window)}
@@ -1200,6 +1209,7 @@ export function SettingsModal({
         {open && (
           <div className="flex basis-full flex-col gap-2 border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-muted)]">
             {modelList(p, id)}
+            {id === "local" && <OllamaDownload providerId={p.id} onDone={() => void loadModels(p.id).catch(() => {})} />}
           </div>
         )}
       </li>
@@ -1553,7 +1563,7 @@ export function SettingsModal({
           {section === "local" && (
             <div className="space-y-4">
               <p className="text-[11.5px] leading-relaxed text-[var(--fg-muted)]">
-                Run models on your own computers with Ollama, LM Studio, llama.cpp, vLLM or any server with an
+                Run models on your own computers with Ollama, LM Studio, llama.cpp, vLLM, MLX or any server with an
                 OpenAI-compatible address. Start the server, then add it here.
               </p>
               {editing ? providerEditor("local") : quickFill("local")}

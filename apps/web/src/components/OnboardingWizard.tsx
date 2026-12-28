@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowRight, Check, Folder, KeyRound, Loader2, RefreshCw, X } from "lucide-react";
 import { api, errorText } from "../api";
 import { agentsApi } from "../codingAgents";
+import { firstModel, memoryNote } from "../localModels";
 import { useModalDialog } from "../hooks/useModalDialog";
 import type { ComputerSetup, FsListPayload, ImportPreview, SetupAgent, SetupServer, ThemeId } from "../types";
 import { FolderList } from "./FolderList";
@@ -146,18 +147,19 @@ export function OnboardingWizard({
       }
       return agent ? { default_provider: agent } : {};
     }
+    const model = firstModel(server.models, server.memory);
     const id = `local-${server.name.toLowerCase().replace(/\W+/g, "-")}`;
     await api.saveProvider({
       id,
       display_name: server.name,
       driver: "openai_compat",
       base_url: server.base_url,
-      default_model: server.models[0],
+      default_model: model,
       allowed_models: server.models,
       provider_tier: "local",
       is_open_weight: true,
     });
-    return { default_provider: id, default_model: server.models[0] };
+    return { default_provider: id, default_model: model };
   };
 
   const start = async () => {
@@ -204,8 +206,11 @@ export function OnboardingWizard({
     }
   };
 
-  const serverNote = (server: SetupServer) =>
-    `Running on this computer, ${server.models.length} model${server.models.length === 1 ? "" : "s"}. Free, and works offline.`;
+  const serverNote = (server: SetupServer) => {
+    const model = firstModel(server.models, server.memory);
+    const memory = memoryNote(server.memory[model] ?? { fit: "unknown", size: null, all: null });
+    return `Running on this computer, ${server.models.length} model${server.models.length === 1 ? "" : "s"}. Free, and works offline. Starts with ${model}. ${memory[0].toUpperCase()}${memory.slice(1)}.`;
+  };
   const usable = setup?.agents.filter(ready) ?? [];
   const others = setup?.agents.filter((a) => !ready(a)) ?? [];
   // One that was chosen in an earlier setup is among the agents.
@@ -331,8 +336,8 @@ export function OnboardingWizard({
                   </li>
                   {setup.servers.length === 0 && (
                     <li className="text-[11.5px] text-[var(--fg-muted)]">
-                      Models on this computer: start Ollama or LM Studio with a model, and it shows up here. This also works
-                      without the internet.
+                      Models on this computer: start Ollama, LM Studio, llama.cpp, vLLM or MLX with a model, and it shows up
+                      here. This also works without the internet.
                     </li>
                   )}
                 </ul>

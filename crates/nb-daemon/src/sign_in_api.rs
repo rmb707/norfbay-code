@@ -31,7 +31,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 /// An agent can ask to be signed in. It can't agree for its owner, or change what is saved.
-async fn people_only(ByAgent(by_agent): ByAgent, request: Request, next: Next) -> Response {
+pub(crate) async fn people_only(ByAgent(by_agent): ByAgent, request: Request, next: Next) -> Response {
     if by_agent {
         return fail(StatusCode::FORBIDDEN, "only a person can do this, in their own window");
     }

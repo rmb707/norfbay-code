@@ -1,5 +1,6 @@
 //! The models of each provider. The menus, the checks and agents all get the same list from here.
 
+use crate::local_servers;
 use nb_core::makers::{Service, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig, effort_description, effort_label, model_spec, sanitize_model_id};
 use nb_providers::{ClusterAndSubStatus, DiscoveredModel, PoolQuota, Speed};
@@ -109,6 +110,17 @@ async fn ask(p: &ProviderInstanceConfig, describe: Option<&str>) -> Listed {
         for model in models.iter_mut().filter_map(Value::as_object_mut) {
             model.entry("supports_custom_max_tokens").or_insert(json!(true));
             model.entry("default_max_tokens").or_insert(Value::Null);
+        }
+    }
+    // Whether they fit in memory can only be said of a server on this computer.
+    if p.provider_tier == "local"
+        && p.id != "fleet-local"
+        && let Some(root) = p.base_url.as_deref().and_then(local_servers::root_here)
+    {
+        let memory = local_servers::memory_at(&root).await;
+        for model in &mut models {
+            let known = model["id"].as_str().and_then(|id| memory.get(id).copied());
+            model["memory"] = json!(known.unwrap_or_else(|| local_servers::Memory::of(None, false)));
         }
     }
     Listed { models: as_run_by(&p.driver, settled(models)), live, error }
