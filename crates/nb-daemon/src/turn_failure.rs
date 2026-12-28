@@ -70,11 +70,12 @@ impl TurnFailure {
         Self { cause, reason, detail: error.to_string() }
     }
 
-    /// Whether it solves itself with time. Of a used-up plan that is so, of credit it isn't.
+    /// Whether trying again after a while makes sense without knowing more. Of a used-up plan that is so, of credit it
+    /// isn't. A maker whose limit has a name here can mean a month or nothing but a payment: `retries::opens` asks when.
     pub fn passes(&self) -> bool {
         match self.cause {
             "overloaded" | "rate_limit" | "network" | "no_machine" => true,
-            "usage_limit" => !says_credit(&self.detail),
+            "usage_limit" => !says_credit(&self.detail) && !self.detail.contains(USED_UP),
             _ => false,
         }
     }
@@ -150,7 +151,7 @@ fn first_sentence(text: &str) -> &str {
 }
 
 /// Whether an account pays for what it uses, so that waiting alone may not help.
-fn says_credit(error: &str) -> bool {
+pub fn says_credit(error: &str) -> bool {
     let text = error.to_lowercase();
     ["credit", "billing", "insufficient", "http 402", "spend limit", "extra usage", "plan has expired"]
         .iter()
@@ -344,8 +345,9 @@ mod tests {
     #[test]
     fn a_limit_that_is_named_stays_named() {
         for (error, passes) in [
-            ("Mistral stopped here: the workspace spending limit of 50 EUR is used up and resets Jan 1 at 1:00 AM.", true),
-            ("GLM stopped here: the weekly or monthly limit is used up.", true),
+            ("Mistral stopped here: the workspace spending limit of 50 EUR is used up and resets Jan 1 at 1:00 AM.", false),
+            ("GLM stopped here: the weekly or monthly limit is used up.", false),
+            ("Mistral stopped here: a limit of your account is used up.", false),
             ("Kimi stopped here: the credit on your account is used up.", false),
             ("GLM stopped here: your plan has expired.", false),
         ] {

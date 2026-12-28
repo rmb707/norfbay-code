@@ -3628,8 +3628,8 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
                 let mut waits = Vec::new();
                 for (provider, model, why) in &refused {
                     let of_this = TurnFailure::from_error(&provider.display_name, None, why);
-                    if of_this.passes() {
-                        waits.push((crate::retries::room_at(&state, provider, model, &of_this).await, provider, model, of_this));
+                    if let Some(room_at) = crate::retries::opens(&state, provider, model, &of_this).await {
+                        waits.push((room_at, provider, model, of_this));
                     }
                 }
                 if let Some((_, provider, model, of_this)) = waits.into_iter().min_by_key(|(at, ..)| *at) {
