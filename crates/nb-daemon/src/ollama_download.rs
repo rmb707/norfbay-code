@@ -37,6 +37,8 @@ struct Download {
     error: Option<String>,
     #[serde(skip)]
     root: String,
+    #[serde(skip)]
+    number: u64,
 }
 
 #[derive(Default)]
@@ -116,6 +118,13 @@ async fn stop_api() -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Writes how a download goes, unless it was stopped or another one began: its task can still be running then.
+fn note(number: u64, write: impl FnOnce(&mut Download)) {
+    if let Some(last) = kept().last.as_mut().filter(|last| last.number == number && last.now == Now::Downloading) {
+        write(last);
+    }
+}
+
 /// A name of Ollama's own library, in full, and its bytes.
 async fn size_in(library: &str, typed: &str) -> Result<(String, u64), String> {
     let typed = typed.trim();
@@ -163,24 +172,20 @@ fn start(root: String, model: &str) -> Result<Download, String> {
         return Err(format!("{} is still downloading. Wait for it, or stop it first.", last.model));
     }
     let size = *kept.sizes.get(model).ok_or("Look up its size first.")?;
-    let download = Download { model: model.into(), now: Now::Downloading, done: 0, size, error: None, root: root.clone() };
+    let number = kept.last.as_ref().map_or(0, |last| last.number + 1);
+    let download = Download { model: model.into(), now: Now::Downloading, done: 0, size, error: None, root: root.clone(), number };
     kept.last = Some(download.clone());
     let model = model.to_string();
     // It can't write its end before this function lets go of the lock.
     let task = tokio::spawn(async move {
-        let ended = pull(&root, &model, |done| {
-            if let Some(last) = &mut self::kept().last {
-                last.done = done.min(last.size);
-            }
-        })
-        .await;
+        let ended = pull(&root, &model, |done| note(number, |last| last.done = done.min(last.size))).await;
         if ended.is_ok() {
             crate::provider_models::forget();
         }
-        if let Some(last) = &mut self::kept().last {
+        note(number, |last| {
             last.now = if ended.is_ok() { Now::Done } else { Now::Failed };
             last.error = ended.err();
-        }
+        });
     });
     kept.task = Some(task.abort_handle());
     Ok(download)
@@ -296,12 +301,21 @@ mod tests {
         while kept().last.as_ref().unwrap().done != 40 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(start(root, "m:1b").unwrap_err().starts_with("m:1b is still downloading"));
+        assert!(start(root.clone(), "m:1b").unwrap_err().starts_with("m:1b is still downloading"));
+        let first = kept().last.as_ref().unwrap().number;
         stop();
+        assert_eq!(kept().last.as_ref().unwrap().now, Now::Stopped);
+        // It ended just as it was stopped, and its task still writes that.
+        note(first, |last| last.now = Now::Done);
         assert_eq!(kept().last.as_ref().unwrap().now, Now::Stopped);
         // The connection ends, which is what stops Ollama.
         let mut rest = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), ollama.read_to_end(&mut rest)).await.expect("still connected");
         assert_eq!(kept().last.as_ref().unwrap().now, Now::Stopped);
+        // Nor does it end the next one.
+        let second = start(root, "m:1b").unwrap();
+        note(first, |last| last.now = Now::Failed);
+        assert_eq!((second.now, kept().last.as_ref().unwrap().now), (Now::Downloading, Now::Downloading));
+        stop();
     }
 }
