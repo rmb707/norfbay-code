@@ -1,6 +1,6 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { formatProviderName } from "../modelLabels";
-import { ago, clamp, moment, money, percent } from "./format";
+import { ago, backAt, clamp, moment, money, percent } from "./format";
 import { Meter, TONE, type Tone } from "./Meter";
 import type { Plan, PlanAccount, PlanWindow } from "./usage";
 
@@ -33,12 +33,15 @@ export function stateOf(plan: Plan): { word: string; tone: Tone } {
   return { word: "Active", tone: "good" };
 }
 
-/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. Before it goes one that is used up, the last to come back. */
+/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. Before it goes one that is used up, the last to come back or one that doesn't say when. */
 export function mainWindow(windows: PlanWindow[]): PlanWindow | undefined {
   const long = windows.filter((w) => /^(Weekly|Monthly|Plan|Cycle)$/.test(w.label));
-  const [spent] = long.filter((w) => w.left_percent <= 0).sort((a, b) => (b.resets_at ?? "").localeCompare(a.resets_at ?? ""));
+  const [spent] = long.filter((w) => w.left_percent <= 0).sort((a, b) => (b.resets_at ?? "9999").localeCompare(a.resets_at ?? "9999"));
   return windows.find((w) => w.id === "gemini-weekly") ?? spent ?? long[0] ?? windows[0];
 }
+
+/** When an account can go on. A limit of a single model doesn't hold it up. */
+export const backOf = (windows: PlanWindow[]) => backAt(windows.filter((w) => w.left_percent <= 0 && !w.model).map((w) => w.resets_at));
 
 const whole = (n: number) => Math.round(n).toLocaleString();
 
@@ -106,8 +109,7 @@ function Windows({ windows, missing, dense }: { windows: PlanWindow[]; missing?:
 }
 
 function Account({ one, dense }: { one: PlanAccount; dense?: boolean }) {
-  const spent = one.windows.filter((window) => window.left_percent <= 0);
-  const back = one.resets_at ?? spent.flatMap((window) => window.resets_at ?? []).sort()[0];
+  const back = one.resets_at ?? backOf(one.windows);
   return (
     <li data-subscription={one.name} className="py-2.5 last:pb-0">
       <div className="flex items-center gap-2">

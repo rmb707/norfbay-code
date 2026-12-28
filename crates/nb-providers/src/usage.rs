@@ -157,6 +157,11 @@ impl QuotaWindowSummary {
     pub fn still_counts(&self, now: DateTime<Utc>) -> bool {
         self.resets_at().is_none_or(|at| at > now)
     }
+
+    /// When it is back, for sorting. One that doesn't say comes after all others.
+    fn back(&self) -> DateTime<Utc> {
+        self.resets_at().unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
 }
 
 impl PoolQuota {
@@ -167,7 +172,7 @@ impl PoolQuota {
             let general = windows.iter().enumerate().filter(|(_, window)| window.model.is_none() && window.still_counts(now));
             // Of two that are used up, it waits for the later one.
             let order = |a: &QuotaWindowSummary, b: &QuotaWindowSummary| {
-                a.left_percent.total_cmp(&b.left_percent).then_with(|| b.resets_at().cmp(&a.resets_at()))
+                a.left_percent.total_cmp(&b.left_percent).then_with(|| b.back().cmp(&a.back()))
             };
             general.min_by(|(_, a), (_, b)| order(a, b)).map(|(at, _)| at)
         };
@@ -178,7 +183,7 @@ impl PoolQuota {
             .max_by(|(_, a), (_, b)| {
                 let left = |window: &Option<&QuotaWindowSummary>| window.map_or(-1.0, |window| window.left_percent);
                 // Of two that are used up, the one that is back sooner.
-                let back = |window: &Option<&QuotaWindowSummary>| window.and_then(|window| window.resets_at());
+                let back = |window: &Option<&QuotaWindowSummary>| window.map(|window| window.back());
                 left(a).total_cmp(&left(b)).then_with(|| back(b).cmp(&back(a)))
             })
             .unwrap_or((&[], None))
@@ -462,7 +467,7 @@ fn parse_window(now: DateTime<Utc>, value: &Value) -> Option<QuotaWindowSummary>
 fn pick_primary_weekly_window(windows: &[QuotaWindowSummary]) -> Option<&QuotaWindowSummary> {
     let weekly = || windows.iter().filter(|w| w.duration_minutes >= 1_440);
     // A used-up month stops everything, however much of the week is left. Of several, the last one to come back.
-    let spent = weekly().filter(|w| w.model.is_none() && !is_third_party(w) && is_spent(w)).max_by_key(|w| w.resets_at());
+    let spent = weekly().filter(|w| w.model.is_none() && !is_third_party(w) && is_spent(w)).max_by_key(|w| w.back());
     if spent.is_some() {
         return spent;
     }
@@ -489,8 +494,8 @@ pub(crate) fn pool_from_windows(
     let weekly = pick_primary_weekly_window(&windows).cloned();
     // Work goes on once every used-up limit of the plan is back. Of those for single models, the first says something.
     let general = |w: &&QuotaWindowSummary| w.model.is_none() && !is_third_party(w);
-    let spent = || windows.iter().filter(|w| is_spent(w) && w.resets_at().is_some());
-    let back = spent().filter(general).max_by_key(|w| w.resets_at()).or_else(|| spent().min_by_key(|w| w.resets_at()));
+    let spent = || windows.iter().filter(|w| is_spent(w));
+    let back = spent().filter(general).max_by_key(|w| w.back()).or_else(|| spent().min_by_key(|w| w.back()));
     let back = back.map(|w| (w.resets_at_utc.clone(), w.resets_at_pacific.clone()));
     let mut p = PoolQuota { pool, healthy_accounts, total_accounts, windows, ..Default::default() };
     if let Some(w) = weekly {
@@ -1561,6 +1566,26 @@ mod tests {
                     "hub": "team-hub",
                     "email": "most@example.com",
                     "enabled": true,
+    #[test]
+    fn a_limit_without_a_reset_is_not_back_with_another_one() {
+        let now = "2026-12-28T12:00:00Z".parse().unwrap();
+        let limit = |id: &str, minutes: u64, reset: Option<&str>| {
+            compute_window_pace(now, id, id, None, 100.0, 0.0, minutes, reset.map(String::from), None)
+        };
+        let soon = Some("2026-12-28T14:00:00Z");
+        let pool = |windows| pool_from_windows("plan".into(), windows, None, None, None, false);
+        let unknown = pool(vec![limit("5h", 300, soon), limit("monthly", 43_200, None)]);
+        assert_eq!(
+            (unknown.status.as_str(), unknown.resets_at_utc.as_deref(), unknown.reset_pacific.as_deref()),
+            ("exhausted", None, None)
+        );
+        assert_eq!(unknown.best_account(now).1.unwrap().id, "monthly", "it waits for the one nobody knows");
+        let weeks = pool(vec![limit("weekly", 10_080, Some("2026-12-30T00:00:00Z")), limit("monthly", 43_200, None)]);
+        assert_eq!((weeks.window_label.as_deref(), weeks.resets_at_utc), (Some("monthly"), None));
+        let known = pool(vec![limit("5h", 300, soon), limit("monthly", 43_200, Some("2027-01-17T00:00:00Z"))]);
+        assert_eq!(known.resets_at_utc.as_deref(), Some("2027-01-17T00:00:00Z"));
+    }
+
                     "leftPercent": 17.0,
                     "windows": [
                         { "id": "seven_day", "model": null, "usedPercent": 83, "leftPercent": 17.0, "durationMinutes": 10080, "resetsAt": "2026-12-26T04:00:00Z", "resetsAtPacific": "Dec 25, 8:00 PM PST" },

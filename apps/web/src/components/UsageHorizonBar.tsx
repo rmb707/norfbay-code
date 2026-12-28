@@ -5,7 +5,7 @@ import { runsLocally, windowLabel } from "../contextWindows";
 import { openPlansAndLimits } from "../deepLinks";
 import { formatModelLabel, formatProviderName } from "../modelLabels";
 import { ContextPopover } from "../usage/ContextPopover";
-import { clamp, money, percent, resetTime, tokens } from "../usage/format";
+import { backAt, clamp, money, percent, resetTime, tokens } from "../usage/format";
 import { paceOf, UsagePopover, type Pool, type Source } from "../usage/UsagePopover";
 import { Tooltip } from "./Tooltip";
 import type { ComposerContextStats } from "./ComposerDock";
@@ -130,11 +130,13 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
       windows.find((w) => w.id === (source.main?.id === "3p-weekly" ? "3p-5h" : "gemini-5h")) ??
       windows.find((w) => w.id === "five_hour" || w.id === "muse-5h" || (!w.model && w.duration_minutes === 300 && !/^(gemini|3p)-/.test(w.id)));
     // A used-up 5 hours stops it, however much of the week is left.
-    const spent = [of, short].find((w) => w?.left_percent != null && w.left_percent <= 0);
-    const resets = resetTime((spent ?? of).resets_at_utc, source.main?.resets_at_pacific ?? source.pool.reset_pacific);
+    const spent = [of, short].filter((w) => w?.left_percent != null && w.left_percent <= 0);
+    const resets = spent.length > 0
+      ? resetTime(backAt(spent.map((w) => w?.resets_at_utc)), null)
+      : resetTime(of.resets_at_utc, source.main?.resets_at_pacific ?? source.pool.reset_pacific);
     if (of.left_percent != null) left = percent(of.left_percent);
     // With most of the week still there, a fast start is not worth an alarm. The details show the pace either way.
-    tone = spent ? "bad" : clamp(of.left_percent) < 60 && (pace === "bad" || pace === "warn") ? pace : "";
+    tone = spent.length > 0 ? "bad" : clamp(of.left_percent) < 60 && (pace === "bad" || pace === "warn") ? pace : "";
     more = [short && `${percent(short.left_percent)} left of 5 hours`, resets && `resets ${resets}`].filter(Boolean).join(" · ");
   }
   const says =

@@ -93,6 +93,8 @@ export interface PlanWindow {
   resets_at: string | null;
   /** When nothing is left at this pace. Null when it lasts until the reset, or nobody can tell. */
   runs_out_at: string | null;
+  /** The models it is for, when it is not for all of them. */
+  model?: string | null;
   pace: "today" | "average" | null;
 }
 

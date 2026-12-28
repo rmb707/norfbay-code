@@ -1,5 +1,5 @@
 import type { QuotaWindowSummary, SystemStatusPayload } from "../types";
-import { money, percent, resetTime } from "./format";
+import { backAt, money, percent, resetTime } from "./format";
 
 /** What the model picker says beside a provider or one of its models. */
 export interface ModelQuota {
@@ -15,8 +15,8 @@ const say = (text: string, tone: ModelQuota["tone"] = "quiet", title = text, res
 /** Antigravity counts Google's own models and all others apart. */
 const familyOf = (model: string) => (/claude|opus|sonnet|haiku|gpt/i.test(model) ? "3p" : "gemini");
 
-/** When these windows reset, the earliest first. */
-const resetsOf = (windows: QuotaWindowSummary[]) => windows.flatMap((w) => w.resets_at_utc ?? []).sort();
+/** When none of these windows is used up any more, or nothing when one doesn't say. */
+const backOf = (windows: QuotaWindowSummary[]) => backAt(windows.filter((w) => w.left_percent <= 0).map((w) => w.resets_at_utc));
 
 export function quotaOf(sys: SystemStatusPayload | null, providerId: string, model = ""): ModelQuota | null {
   if (!sys) return null;
@@ -56,7 +56,9 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
   if (accounts.length > 1) {
     const active = pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
     if (active === 0) {
-      const back = resetTime(resetsOf(accounts.flatMap((one) => one.windows.filter((w) => w.left_percent <= 0)))[0], null);
+      // The first account that is back is enough.
+      const [first] = accounts.flatMap((one) => backOf(one.windows.filter((w) => !w.model)) ?? []).sort();
+      const back = resetTime(first, null);
       return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`);
     }
     const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
@@ -64,8 +66,7 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
   }
   const spent = windows.filter((w) => w.left_percent <= 0);
   if (spent.length > 0 || pool.status === "exhausted" && !family) {
-    // It takes all of them to go on.
-    const back = resetTime(resetsOf(spent).at(-1) ?? pool.resets_at_utc, null);
+    const back = resetTime(spent.length > 0 ? backOf(spent) : pool.resets_at_utc, null);
     return say("Used up", "bad", `Used up.${old}`, back && `Back ${back}`);
   }
   const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);

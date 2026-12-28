@@ -7,7 +7,7 @@ import type { SystemStatusPayload } from "../types";
 import { Tooltip } from "./Tooltip";
 import { clamp, money, percent } from "../usage/format";
 import { Meter, TONE, type Tone } from "../usage/Meter";
-import { humanReason, mainWindow, Pill, planName, RefreshButton, stateOf } from "../usage/PlanSummaryRow";
+import { backOf, humanReason, mainWindow, Pill, planName, RefreshButton, stateOf } from "../usage/PlanSummaryRow";
 import type { Plan, PlanAccount, PlanWindow } from "../usage/usage";
 import { asOf, usePlans } from "../usage/usePlans";
 
@@ -102,8 +102,7 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     const active = plan.subscriptions.find((one) => one.on && one.windows.length > 0);
     const best = active ? mainWindow(active.windows) : undefined;
     const soonestBack = plan.subscriptions
-      .flatMap((one) => [one.resets_at, ...one.windows.filter((w) => w.left_percent <= 0).map((w) => w.resets_at)])
-      .filter((t): t is string => Boolean(t))
+      .flatMap((one) => one.resets_at ?? backOf(one.windows) ?? [])
       .sort()[0];
     const parts: string[] = [];
     if (best?.runs_out_at && best.left_percent > 0) {
@@ -131,7 +130,8 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     .map((w) => `${shortWindowTag(w)} ${Math.round(w.left_percent)}%`);
   extras.push(...(plan.missing ?? []).map((name) => `${name} unknown`));
   if (main.left_percent <= 0) {
-    const parts = [main.resets_at ? `Back ${shortWhen(main.resets_at)}` : "Used up", ...extras];
+    const back = backOf(plan.windows);
+    const parts = [back ? `Back ${shortWhen(back)}` : "Used up", ...extras];
     return { text: parts.join(" · ") };
   }
   if (main.runs_out_at) {
@@ -145,12 +145,7 @@ function AccountRow({ one }: { one: PlanAccount }) {
   const main = mainWindow(one.windows);
   const secondary = one.windows.filter((w) => w !== main);
   const left = main ? Math.round(main.left_percent) : null;
-  const spentBack =
-    one.resets_at ??
-    one.windows
-      .filter((w) => w.left_percent <= 0 && w.resets_at)
-      .map((w) => w.resets_at!)
-      .sort()[0];
+  const spentBack = one.resets_at ?? backOf(one.windows);
   const tone: Tone = !one.on
     ? "quiet"
     : one.error && left == null
