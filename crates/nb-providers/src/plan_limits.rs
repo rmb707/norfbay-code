@@ -23,7 +23,7 @@ const WEEK: u64 = 10_080;
 const MONTH: u64 = 43_200;
 
 /// By provider, address and key: another key is another plan.
-static KEPT: LazyLock<Mutex<HashMap<String, (Instant, PoolQuota)>>> = LazyLock::new(Mutex::default);
+static KEPT: LazyLock<Mutex<HashMap<String, (Instant, Duration, PoolQuota)>>> = LazyLock::new(Mutex::default);
 
 /// The plans among these providers. An answer is kept for a while, and so is none, unless it has to be `fresh`.
 pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fresh: bool) -> Vec<PoolQuota> {
@@ -31,18 +31,27 @@ pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fres
     futures::future::join_all(plans.map(|(provider, service, url, key)| async move {
         let account = format!("{} {url} {}", provider.id, key.as_deref().unwrap_or_default());
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).get(&account).cloned();
-        if let Some((_, pool)) = kept.filter(|(at, _)| !fresh && at.elapsed() < FRESH) {
+        if let Some((.., pool)) = kept.filter(|(at, good_for, _)| !fresh && at.elapsed() < *good_for) {
             return pool;
         }
         let said = match key {
             Some(key) => ask(&url, &key).await,
             None => Err(Refusal::Key),
         };
-        let pool = pool_of(&provider.id, service, said, Utc::now());
-        KEPT.lock().unwrap_or_else(PoisonError::into_inner).insert(account, (Instant::now(), pool.clone()));
+        let now = Utc::now();
+        let pool = pool_of(&provider.id, service, said, now);
+        KEPT.lock().unwrap_or_else(PoisonError::into_inner).insert(account, (Instant::now(), good_for(&pool, now), pool.clone()));
         pool
     }))
     .await
+}
+
+/// How long an answer counts: until the first of its limits starts over, and not long when it says nothing.
+fn good_for(pool: &PoolQuota, now: DateTime<Utc>) -> Duration {
+    let resets = pool.windows.iter().filter_map(|w| DateTime::parse_from_rfc3339(w.resets_at_utc.as_deref()?).ok());
+    let first = resets.filter_map(|at| (at.to_utc() - now).to_std().ok()).filter(|until| !until.is_zero()).min();
+    let usual = if pool.error.is_some() { Duration::from_secs(60) } else { FRESH };
+    first.map_or(usual, |until| until.min(usual))
 }
 
 /// Where to ask about a provider's plan, with the key that goes there.
@@ -319,6 +328,20 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_counts_only_until_the_first_limit_is_back() {
+        let of = |hours: &str| {
+            let week = json!({ "used_ratio": 0.2, "reset_time": "2026-12-31T00:00:00Z" });
+            read(Service::KimiCode, json!({ "usages": { "limit_5h": { "used_ratio": 1, "reset_time": hours }, "limit_7d": week } }))
+        };
+        let now = NOW.parse().unwrap();
+        assert_eq!(good_for(&of("2026-12-28T12:01:30Z"), now), Duration::from_secs(90));
+        assert_eq!(good_for(&of("2026-12-28T14:00:00Z"), now), FRESH);
+        assert_eq!(good_for(&of("2026-12-28T11:59:00Z"), now), FRESH, "that one is over");
+        let silent = pool_of("plan", Service::KimiCode, Err(Refusal::Other("It could not be reached".into())), now);
+        assert!(good_for(&silent, now) < FRESH);
+    }
+
+    #[test]
     fn a_refused_key_and_a_silent_maker_are_not_the_same() {
         let of = |why| pool_of("plan", Service::KimiCode, Err(why), NOW.parse().unwrap());
         assert_eq!(of(Refusal::Key).status, "signed_out");
@@ -353,8 +376,6 @@ mod tests {
         ] {
             assert_eq!(asked(driver, address), None, "{address}");
         }
-    }
-}
         // Nor to the plan of the form when Claude Code is sent somewhere else.
         let mut sent_away: ProviderInstanceConfig = serde_json::from_value(json!({
             "id": "mine", "display_name": "Mine", "driver": "claude_cli", "enabled": true, "is_open_weight": false,
@@ -364,3 +385,5 @@ mod tests {
         assert!(plan_of(&sent_away).is_some());
         sent_away.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://mine.example", "ANTHROPIC_AUTH_TOKEN": "x" } }));
         assert!(plan_of(&sent_away).is_none());
+    }
+}
