@@ -756,6 +756,10 @@ pub(crate) async fn claude_command(
             model = if window >= 900_000 { format!("{base}[1m]") } else { base.to_string() };
         }
         cmd.args(["--model", &model]);
+        // For a model that isn't Claude's it doesn't go by the ending alone.
+        if model.ends_with("[1m]") && crate::makers::glm_plan_host(provider).is_some() {
+            cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000");
+        }
     }
     let limits_of = format!("{} {} {program:?} {model} {:?}", provider.id, away.map_or("", |away| &away.name), req.context_window_override);
     let asked = req.effort.trim().to_lowercase();

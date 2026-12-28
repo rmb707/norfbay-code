@@ -1,5 +1,6 @@
 //! The models of each provider. The menus, the checks and agents all get the same list from here.
 
+use nb_core::makers::{Service, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig, effort_description, effort_label, model_spec, sanitize_model_id};
 use nb_providers::{ClusterAndSubStatus, DiscoveredModel, PoolQuota, Speed};
 use serde_json::{Value, json};
@@ -262,6 +263,10 @@ fn said_by_cli(mut known: Vec<Value>, listed: Vec<DiscoveredModel>, p: &Provider
     models
 }
 
+fn has_glm_plan(p: &ProviderInstanceConfig) -> bool {
+    p.base_url.as_deref().and_then(service_at).is_some_and(|(service, _)| service == Service::GlmPlan)
+}
+
 /// What a provider has as far as NB Code knows, before or instead of asking it.
 fn usual(p: &ProviderInstanceConfig) -> Vec<Value> {
     let all = |ids: &[&str]| ids.iter().map(|id| entry(id, None)).collect::<Vec<_>>();
@@ -288,6 +293,8 @@ fn usual(p: &ProviderInstanceConfig) -> Vec<Value> {
             models.extend(fewer(&[("claude-opus-5-5", LOW_TO_HIGH), ("claude-sonnet-5-5", LOW_TO_HIGH)]));
             models
         }
+        // "All plans support GLM-5.4, GLM-5.3 and GLM-5.3-Flash": docs.z.ai/devpack/faq, December 28, 2026.
+        ProviderDriverKind::ClaudeCli if has_glm_plan(p) => all(&["glm-5.4", "glm-5.3", "glm-5.3-flash"]),
         ProviderDriverKind::ClaudeCli | ProviderDriverKind::AnthropicApi => {
             let mut models = all(&[
                 "claude-fable-5-2",
@@ -579,6 +586,19 @@ mod tests {
         assert_eq!((count, known(&hub).len()), (listed.models.len(), listed.models.len()));
         assert_eq!(said, format!("Connected to your server · {count} models"));
         assert_eq!(nb_providers::signed_in(&hub).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_glm_plan_has_its_own_models_in_claude_code_and_none_of_claudes() {
+        let mut plan = provider(&nb_core::new_id("glm"), "claude_cli");
+        plan.base_url = Some("https://api.z.ai/api/anthropic".into());
+        let listed = list(&plan, None).await;
+        assert!(listed.error.is_none(), "{:?}", listed.error);
+        let ids: Vec<&str> = listed.models.iter().filter_map(|model| model["id"].as_str()).collect();
+        assert_eq!(ids, ["glm-5.4", "glm-5.3", "glm-5.3-flash"]);
+        let model = of(&listed.models, "glm-5.4");
+        assert_eq!((&model["context_window"], &model["context_window_options"]), (&json!(200_000), &json!([200_000, 1_000_000])));
+        assert_eq!(model["reasoning_efforts"], json!(["low", "high", "max", "persistent"]));
     }
 
     #[test]

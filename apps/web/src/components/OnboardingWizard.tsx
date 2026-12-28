@@ -5,13 +5,16 @@ import { agentsApi } from "../codingAgents";
 import { useModalDialog } from "../hooks/useModalDialog";
 import type { ComputerSetup, FsListPayload, ImportPreview, SetupAgent, SetupServer, ThemeId } from "../types";
 import { FolderList } from "./FolderList";
+import { MakerMark, makerOf } from "./MakerMark";
 import { NorfBayMonogram } from "./NBCodeLogo";
+import { FIRST_KEYS } from "./providerPresets";
 import { SandboxOffer, useSandboxOffer } from "./SandboxOffer";
 import { SetUpAgent } from "./SetUpAgent";
 
 const THEMES: [ThemeId, string][] = [
   ["system", "System"], ["obsidian", "Obsidian"], ["graphite", "Graphite"], ["t3-rose", "Rose Quartz"], ["midnight", "Midnight"], ["light", "Light"],
 ];
+const ADD = "flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--surface-hover)]";
 const NEW_FOLDER = "~/Projects/my-first-project";
 
 const ready = (agent: SetupAgent) => agent.installed && agent.signed_in !== false;
@@ -58,7 +61,8 @@ export function OnboardingWizard({
   theme: ThemeId;
   onSelectTheme: (theme: ThemeId) => void;
   onImported: () => Promise<void>;
-  onOpenProviders: () => void;
+  /** With the name of a provider, its form is open. */
+  onOpenProviders: (preset?: string) => void;
   /** Opens the project with `firstMessage` waiting in the message box. */
   onStart: (projectId: string, firstMessage: string) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -310,14 +314,20 @@ export function OnboardingWizard({
                   ))}
                   <li>
                     <span className="text-[12.5px] font-medium">An API key</span>
-                    <span className="text-[11.5px] text-[var(--fg-muted)]"> from Anthropic, OpenAI, OpenRouter and others, a second account, or a server of your own works too.</span>
-                    <button
-                      type="button"
-                      onClick={onOpenProviders}
-                      className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--surface-hover)]"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" /> Add a key or account
-                    </button>
+                    <span className="text-[11.5px] text-[var(--fg-muted)]"> from Kimi, GLM, DeepSeek, Mistral, Anthropic, OpenAI and others, a second account, or a server of your own works too.</span>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {FIRST_KEYS.map((name) => {
+                        const maker = makerOf(name);
+                        return (
+                          <button key={name} type="button" onClick={() => onOpenProviders(name)} className={ADD}>
+                            {maker && <MakerMark maker={maker} className="h-3.5 w-3.5" />} {name}
+                          </button>
+                        );
+                      })}
+                      <button type="button" onClick={() => onOpenProviders()} className={ADD}>
+                        <KeyRound className="h-3.5 w-3.5" /> Another key or account
+                      </button>
+                    </div>
                   </li>
                   {setup.servers.length === 0 && (
                     <li className="text-[11.5px] text-[var(--fg-muted)]">

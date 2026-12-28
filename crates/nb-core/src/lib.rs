@@ -33,6 +33,7 @@ pub mod keychain;
 pub mod leaving_t3;
 pub mod lessons;
 mod machine;
+pub mod makers;
 pub mod memory;
 pub mod model_catalog;
 #[cfg(test)]

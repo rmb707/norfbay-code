@@ -61,6 +61,7 @@ mod http;
 mod local_ports;
 mod machine_proof;
 mod machine_seal;
+mod makers;
 #[cfg(all(test, unix))]
 mod many_turns;
 pub mod mcp;

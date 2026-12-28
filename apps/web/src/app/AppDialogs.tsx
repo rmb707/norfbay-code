@@ -234,10 +234,10 @@ export function AppDialogs({
           theme={theme}
           onSelectTheme={setTheme}
           onImported={refreshNow}
-          onOpenProviders={() => {
+          onOpenProviders={(preset) => {
             setShowOnboarding(false);
             setSetupAfterSettings(true);
-            openSettingsTab("providers");
+            openSettingsTab("providers", undefined, preset);
           }}
           onStart={async (projectId, firstMessage) => {
             await refreshAll();

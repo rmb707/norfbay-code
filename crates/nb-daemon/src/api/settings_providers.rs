@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
+use nb_core::makers::{Service, service_at};
 
 // ---------------------------------------------------------------------------
 // FULL-CONTROL SETTINGS (PROVIDERS · LOCAL LLMS · HARNESS · PRIVACY · TAILSCALE)
@@ -245,6 +246,11 @@ pub(super) async fn settings_save_provider_api(State(state): State<Arc<AppState>
         Some("Enter the base URL in full, for example https://api.example.com/v1 or http://localhost:11434/v1.")
     } else if req.id.is_none() && base_url.is_none() && driver == nb_core::ProviderDriverKind::OpenAiCompat {
         Some("Enter the base URL of the server, for example https://api.example.com/v1.")
+    } else if driver != nb_core::ProviderDriverKind::ClaudeCli
+        && base_url.and_then(service_at).is_some_and(|(service, _)| service == Service::GlmPlan)
+    {
+        // Its maker can stop a plan that is used in other programs.
+        Some("The GLM Coding Plan only works through Claude Code here. Choose Claude Code under Connects through, or use a key for the GLM API.")
     } else if driver == nb_core::ProviderDriverKind::AcpAgent {
         // Older versions can't read settings with such a provider in them.
         Some("Add or change this one under Settings, Providers, Browse.")
