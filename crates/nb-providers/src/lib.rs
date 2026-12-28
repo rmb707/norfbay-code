@@ -76,6 +76,7 @@ pub mod nb_browser;
 pub mod nbrouter;
 mod one_question;
 pub mod openai_compat;
+mod plan_limits;
 pub mod outside_commands;
 mod outside_pages;
 pub mod outside_tools;

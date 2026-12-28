@@ -33,9 +33,12 @@ export function stateOf(plan: Plan): { word: string; tone: Tone } {
   return { word: "Active", tone: "good" };
 }
 
-/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. */
-export const mainWindow = (windows: PlanWindow[]) =>
-  windows.find((w) => w.id === "gemini-weekly") ?? windows.find((w) => /^(Weekly|Monthly|Plan|Cycle)$/.test(w.label)) ?? windows[0];
+/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. Before it goes one that is used up, the last to come back. */
+export function mainWindow(windows: PlanWindow[]): PlanWindow | undefined {
+  const long = windows.filter((w) => /^(Weekly|Monthly|Plan|Cycle)$/.test(w.label));
+  const [spent] = long.filter((w) => w.left_percent <= 0).sort((a, b) => (b.resets_at ?? "").localeCompare(a.resets_at ?? ""));
+  return windows.find((w) => w.id === "gemini-weekly") ?? spent ?? long[0] ?? windows[0];
+}
 
 const whole = (n: number) => Math.round(n).toLocaleString();
 
@@ -55,7 +58,7 @@ export function RefreshButton({ busy, onClick, className }: { busy: boolean; onC
   );
 }
 
-function Windows({ windows, dense }: { windows: PlanWindow[]; dense?: boolean }) {
+function Windows({ windows, missing, dense }: { windows: PlanWindow[]; missing?: string[]; dense?: boolean }) {
   return (
     <div className={`mt-2 grid gap-x-6 gap-y-3 ${dense ? "grid-cols-1" : "grid-cols-2 max-sm:grid-cols-1"}`}>
       {windows.map((window) => {
@@ -88,6 +91,16 @@ function Windows({ windows, dense }: { windows: PlanWindow[]; dense?: boolean })
           </div>
         );
       })}
+      {missing?.map((name) => (
+        <div key={name} data-missing-window={name} className="min-w-0 text-[11px] text-[var(--fg-muted)]">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="truncate">{name}</span>
+            <span className="shrink-0">Unknown</span>
+          </div>
+          <div aria-hidden className="my-1.5 h-1.5 rounded-full border border-dashed border-[var(--border-strong)]" />
+          <span>Its maker did not say how much is left.</span>
+        </div>
+      ))}
     </div>
   );
 }
@@ -173,7 +186,7 @@ function Body({ plan, dense }: { plan: Plan; dense?: boolean }) {
       </ul>
     );
   }
-  if (plan.windows.length > 0) return <Windows windows={plan.windows} dense={dense} />;
+  if (plan.windows.length > 0 || plan.missing) return <Windows windows={plan.windows} missing={plan.missing} dense={dense} />;
   if (plan.note) return quiet(plan.note);
   return quiet(plan.kind === "balance" ? "Doesn't report a balance." : "Doesn't report quota.");
 }

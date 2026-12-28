@@ -322,6 +322,9 @@ struct PlanRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     windows: Vec<PlanWindow>,
+    /// The names of limits nobody could read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
     /// Every account behind a server of your own.
     subscriptions: Vec<PlanAccount>,
     /// How many of them aren't used up.
@@ -521,6 +524,7 @@ impl Forecast {
             error: pool.error.clone(),
             note: pool.note.clone(),
             windows: self.windows(pool, first, &pool.windows),
+            missing: pool.missing.clone(),
             subscriptions: subscriptions.collect(),
             with_some_left: pool.healthy_accounts,
             hours,

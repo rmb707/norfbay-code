@@ -61,11 +61,14 @@ function Quota({ pool, main }: { pool: Pool; main: QuotaWindowSummary | null }) 
       {shared.length > 1 ? (
         <Subscriptions all={shared} />
       ) : (
-        (pool.windows ?? [])
-          .filter((window) => window !== main)
-          .map((window) => (
-            <Limit key={`${window.id}-${window.model ?? ""}`} name={window.label} value={percent(window.left_percent)} left={window.left_percent} {...paceOf(window)} title={resetTime(window.resets_at_utc, window.resets_at_pacific)} />
-          ))
+        <>
+          {(pool.windows ?? [])
+            .filter((window) => window !== main)
+            .map((window) => (
+              <Limit key={`${window.id}-${window.model ?? ""}`} name={window.label} value={percent(window.left_percent)} left={window.left_percent} {...paceOf(window)} title={resetTime(window.resets_at_utc, window.resets_at_pacific)} />
+            ))}
+          {pool.missing?.map((name) => <Limit key={name} name={name} value="—" left={null} tone="quiet" word="Unknown" />)}
+        </>
       )}
     </>
   );

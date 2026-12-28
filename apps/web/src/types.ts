@@ -910,6 +910,8 @@ export interface SystemStatusPayload {
       duration_minutes?: number | null;
       weekly_window?: QuotaWindowSummary | null;
       windows?: QuotaWindowSummary[];
+      /** The names of limits it has, but that could not be read. */
+      missing?: string[];
       /** Every subscription of a hub, the one with the most left first. What is above is about that one. */
       subscriptions?: Subscription[];
     }>;

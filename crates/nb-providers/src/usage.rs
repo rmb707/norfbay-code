@@ -1,11 +1,14 @@
 use crate::claude_limits::probe_claude_limits;
 use crate::codex_limits::probe_codex_limits;
 use crate::copilot_limits::probe_copilot_limits;
+use crate::makers;
 use crate::muse_limits::probe_muse_limits;
 use crate::nbrouter::NBRouterClient;
+use crate::plan_limits::probe_plan_limits;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::future::join_all;
 use nb_core::ProviderInstanceConfig;
+use nb_core::makers::{Service, service_at};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,6 +115,9 @@ pub struct PoolQuota {
     pub weekly_window: Option<QuotaWindowSummary>,
     #[serde(default)]
     pub windows: Vec<QuotaWindowSummary>,
+    /// The names of limits the plan has, but that nobody could read. Nothing else here says anything about them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// Every account behind a server of your own, the one with the most left first. The fields above are about that one.
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
@@ -222,6 +228,7 @@ impl Default for PoolQuota {
             duration_minutes: None,
             weekly_window: None,
             windows: Vec::new(),
+            missing: Vec::new(),
             subscriptions: Vec::new(),
             observed_at: None,
             error: None,
@@ -451,6 +458,11 @@ fn parse_window(now: DateTime<Utc>, value: &Value) -> Option<QuotaWindowSummary>
 
 fn pick_primary_weekly_window(windows: &[QuotaWindowSummary]) -> Option<&QuotaWindowSummary> {
     let weekly = || windows.iter().filter(|w| w.duration_minutes >= 1_440);
+    // A used-up month stops everything, however much of the week is left. Of several, the last one to come back.
+    let spent = weekly().filter(|w| w.model.is_none() && !is_third_party(w) && is_spent(w)).max_by_key(|w| w.resets_at());
+    if spent.is_some() {
+        return spent;
+    }
     let most_left = |a: &&QuotaWindowSummary, b: &&QuotaWindowSummary| a.left_percent.total_cmp(&b.left_percent);
     weekly()
         .filter(|w| w.model.is_none() && !is_third_party(w))
@@ -472,13 +484,11 @@ pub(crate) fn pool_from_windows(
         windows.into_iter().map(|w| QuotaWindowSummary { id: stable_id(&pool, &w.id, w.model.as_deref()), ..w }).collect();
     let explicit_exhausted = explicit_exhausted || is_blocked(&windows);
     let weekly = pick_primary_weekly_window(&windows).cloned();
-    // Of the used-up limits, the one that is back first.
-    let back = windows
-        .iter()
-        .filter(|w| is_spent(w))
-        .filter_map(|w| Some((DateTime::parse_from_rfc3339(w.resets_at_utc.as_deref()?).ok()?, w)))
-        .min_by_key(|(at, _)| *at)
-        .map(|(_, w)| (w.resets_at_utc.clone(), w.resets_at_pacific.clone()));
+    // Work goes on once every used-up limit of the plan is back. Of those for single models, the first says something.
+    let general = |w: &&QuotaWindowSummary| w.model.is_none() && !is_third_party(w);
+    let spent = || windows.iter().filter(|w| is_spent(w) && w.resets_at().is_some());
+    let back = spent().filter(general).max_by_key(|w| w.resets_at()).or_else(|| spent().min_by_key(|w| w.resets_at()));
+    let back = back.map(|w| (w.resets_at_utc.clone(), w.resets_at_pacific.clone()));
     let mut p = PoolQuota { pool, healthy_accounts, total_accounts, windows, ..Default::default() };
     if let Some(w) = weekly {
         p.left_percent = Some(w.left_percent);
@@ -810,7 +820,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
     let configured_nodes = enabled_nodes();
     let primary_router_url = primary_router_url(&configured_nodes);
 
-    let (sub_answer, router_res, native_agy, native_claude, native_codex, native_muse, native_copilot) = tokio::join!(
+    let (sub_answer, router_res, native_agy, native_claude, native_codex, native_muse, native_copilot, plans) = tokio::join!(
         run_account_program(program, Duration::from_secs(25)),
         probe_router(&primary_router_url),
         probe_antigravity_usage(Utc::now()),
@@ -818,6 +828,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
         probe_codex_limits(providers),
         probe_muse_limits(providers),
         probe_copilot_limits(providers),
+        probe_plan_limits(providers, fresh),
     );
     let now = Utc::now();
     let (sub_json, failure) = match sub_answer {
@@ -847,7 +858,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
         }
         pool
     });
-    for native in [native_claude, native_codex, native_muse, native_copilot].into_iter().flatten() {
+    for native in [native_claude, native_codex, native_muse, native_copilot].into_iter().flatten().chain(plans) {
         add_native(&mut pools, native);
     }
 
@@ -1140,7 +1151,7 @@ async fn probe_http(url: &str) -> bool {
     matches!(client.get(url).send().await, Ok(r) if r.status().is_success())
 }
 
-fn num(v: Option<&Value>) -> Option<f64> {
+pub(crate) fn num(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
 }
 
@@ -1163,7 +1174,8 @@ pub fn apply_credits_json(out: &mut ProviderBalance, v: &Value) {
     if let Some(tu) = num(d.get("total_usage")) {
         out.total_usage = Some(tu);
     }
-    let avail = num(d.get("available")).or_else(|| out.total_credits.zip(out.total_usage).map(|(t, u)| (t - u).max(0.0))).or_else(|| {
+    // Kimi calls it `available_balance`. What someone owes there is below zero.
+    let avail = num(d.get("available")).or_else(|| num(d.get("available_balance"))).or_else(|| out.total_credits.zip(out.total_usage).map(|(t, u)| (t - u).max(0.0))).or_else(|| {
         // DeepSeek keeps one balance per currency.
         let all = v.get("balance_infos").and_then(Value::as_array)?;
         let one = all.iter().find(|x| x["currency"] == "USD").or_else(|| all.first())?;
@@ -1215,13 +1227,20 @@ async fn fetch_json_if_ok(client: &Client, url: &str, key: &str) -> Option<Value
     resp.json::<Value>().await.ok()
 }
 
+fn kimi_host(provider: &ProviderInstanceConfig) -> Option<&'static str> {
+    let (service, host) = service_at(provider.base_url.as_deref()?)?;
+    (service == Service::Kimi).then_some(host)
+}
+
 /// Which service a provider's balance comes from. Decided by its address and not its name, because
 /// the provider's key is sent there.
 fn balance_source(provider: &ProviderInstanceConfig) -> &'static str {
     let host = provider.base_url.as_deref().and_then(|url| reqwest::Url::parse(url).ok());
     let host = host.as_ref().and_then(|url| url.host_str()).unwrap_or_default();
     let at = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-    if provider.id == crate::nbrouter::NBROUTER_PROVIDER_ID {
+    if kimi_host(provider).is_some() {
+        "kimi"
+    } else if provider.id == crate::nbrouter::NBROUTER_PROVIDER_ID {
         "nbrouter"
     } else if provider.id == "fleet-trustedrouter" || at("trustedrouter.com") || at("trustedrouter.ai") {
         "trustedrouter"
@@ -1278,13 +1297,25 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
             vec!["https://openrouter.ai/api/v1/key".into(), "https://openrouter.ai/api/v1/auth/key".into()],
         ),
         "deepseek" => (Some("https://api.deepseek.com/user/balance".into()), vec![]),
+        "kimi" => {
+            let host = kimi_host(&provider).unwrap_or_default();
+            // The amount comes without its currency, which goes by the side the account is on.
+            out.currency = if host.ends_with(".cn") { "CNY" } else { "USD" }.into();
+            (Some(format!("https://{host}/v1/users/me/balance")), vec![])
+        }
         _ => (
             if base.is_empty() { None } else { Some(format!("{base}/credits")) },
             if base.is_empty() { vec![] } else { vec![format!("{base}/key"), format!("{base}/auth/key")] },
         ),
     };
 
-    let credits_fut = async { if let Some(url) = credits_url.as_deref() { fetch_json_if_ok(&client, url, &key).await } else { None } };
+    let credits_fut = async {
+        match (&credits_url, source) {
+            (Some(url), "kimi") => makers::ask(url, &key).await.ok(),
+            (Some(url), _) => fetch_json_if_ok(&client, url, &key).await,
+            _ => None,
+        }
+    };
     let key_fut = async {
         for url in &key_urls {
             if let Some(v) = fetch_json_if_ok(&client, url, &key).await {
@@ -1659,6 +1690,16 @@ mod tests {
         assert_eq!(balance_source(&provider), "openrouter");
         provider.base_url = Some("https://api.deepseek.com".into());
         assert_eq!(balance_source(&provider), "deepseek");
+        for (address, host) in [
+            ("https://api.moonshot.ai/v1", Some("api.moonshot.ai")),
+            ("https://api.moonshot.cn/v1", Some("api.moonshot.cn")),
+            ("http://api.moonshot.ai/v1", None),
+            ("https://api.moonshot.ai.example.com/v1", None),
+            ("https://api.kimi.ai/coding/v1", None),
+        ] {
+            provider.base_url = Some(address.into());
+            assert_eq!((kimi_host(&provider), balance_source(&provider) == "kimi"), (host, host.is_some()), "{address}");
+        }
     }
 
     #[test]
@@ -1682,6 +1723,17 @@ mod tests {
         };
         apply_credits_json(&mut balance, &json!({ "balance_infos": [{ "currency": "CNY", "total_balance": "110.00" }] }));
         assert_eq!((balance.currency.as_str(), balance.available), ("CNY", Some(110.0)));
+
+        // Kimi's answer names no currency, and can be below zero.
+        balance.available = None;
+        let kimi = json!({ "code": 0, "data": { "available_balance": -0.5, "voucher_balance": 0, "cash_balance": -0.5 }, "scode": "0x0", "status": true });
+        apply_credits_json(&mut balance, &kimi);
+        finalize_balance(&mut balance);
+        assert_eq!((balance.currency.as_str(), balance.available, balance.status.as_str()), ("CNY", Some(-0.5), "exhausted"));
+        balance.available = None;
+        apply_credits_json(&mut balance, &json!({ "code": 0, "data": { "balance": "plenty" }, "status": true }));
+        finalize_balance(&mut balance);
+        assert_eq!((balance.available, balance.status.as_str()), (None, "unknown"));
     }
 
     #[test]

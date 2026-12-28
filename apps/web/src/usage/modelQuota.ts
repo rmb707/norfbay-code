@@ -15,8 +15,8 @@ const say = (text: string, tone: ModelQuota["tone"] = "quiet", title = text, res
 /** Antigravity counts Google's own models and all others apart. */
 const familyOf = (model: string) => (/claude|opus|sonnet|haiku|gpt/i.test(model) ? "3p" : "gemini");
 
-/** The earliest of the times these windows reset at. */
-const firstReset = (windows: QuotaWindowSummary[]) => windows.flatMap((w) => w.resets_at_utc ?? []).sort()[0];
+/** When these windows reset, the earliest first. */
+const resetsOf = (windows: QuotaWindowSummary[]) => windows.flatMap((w) => w.resets_at_utc ?? []).sort();
 
 export function quotaOf(sys: SystemStatusPayload | null, providerId: string, model = ""): ModelQuota | null {
   if (!sys) return null;
@@ -56,7 +56,7 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
   if (accounts.length > 1) {
     const active = pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
     if (active === 0) {
-      const back = resetTime(firstReset(accounts.flatMap((one) => one.windows.filter((w) => w.left_percent <= 0))), null);
+      const back = resetTime(resetsOf(accounts.flatMap((one) => one.windows.filter((w) => w.left_percent <= 0)))[0], null);
       return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`);
     }
     const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
@@ -64,7 +64,8 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
   }
   const spent = windows.filter((w) => w.left_percent <= 0);
   if (spent.length > 0 || pool.status === "exhausted" && !family) {
-    const back = resetTime(firstReset(spent) ?? pool.resets_at_utc, null);
+    // It takes all of them to go on.
+    const back = resetTime(resetsOf(spent).at(-1) ?? pool.resets_at_utc, null);
     return say("Used up", "bad", `Used up.${old}`, back && `Back ${back}`);
   }
   const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);

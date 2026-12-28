@@ -63,6 +63,8 @@ export interface Plan {
   /** Calm note when active without percentages yet (e.g., a fresh window with no use yet). */
   note?: string | null;
   windows: PlanWindow[];
+  /** The names of limits it has, but that could not be read. */
+  missing?: string[];
   /** Every subscription of a hub, the one with the most left first. */
   subscriptions: PlanAccount[];
   /** How many of them aren't used up. */
