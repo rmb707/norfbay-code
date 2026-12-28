@@ -197,7 +197,14 @@ impl PoolQuota {
     }
 
     pub fn is_used_up(&self, now: DateTime<Utc>) -> bool {
-        self.status == "exhausted" || self.left_now(now).is_some_and(|left| left <= USED_UP_PERCENT)
+        self.left_now(now).is_some_and(|left| left <= USED_UP_PERCENT) || (self.status == "exhausted" && !self.began_anew(now))
+    }
+
+    /// Whether a used-up limit has started over since the figures were read. Then the status is from before that.
+    fn began_anew(&self, now: DateTime<Utc>) -> bool {
+        let shared = self.subscriptions.iter().filter(|one| one.on).flat_map(|one| &one.windows);
+        let mut general = self.windows.iter().chain(shared).filter(|window| window.model.is_none());
+        general.any(|window| window.left_percent <= USED_UP_PERCENT && !window.still_counts(now))
     }
 
     /// Whether the limit for this very model is used up, whatever the account has left for others.
@@ -1701,6 +1708,29 @@ mod tests {
         let silent = of(vec![account(true, vec![])]);
         assert_eq!((silent.left_now(now), silent.is_used_up(now)), (None, false));
         assert!(!PoolQuota::default().is_used_up(now));
+    }
+
+    #[test]
+    fn a_plan_that_was_used_up_is_open_again_after_its_reset() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap();
+        let window = |id: &str, left: f64, reset: Option<&str>| {
+            compute_window_pace(now, id, id, None, 100.0 - left, left, 300, reset.map(String::from), None)
+        };
+        let of = |windows: Vec<QuotaWindowSummary>, says_so: bool| pool_from_windows("plan".into(), windows, None, None, None, says_so);
+        let (hours, week) = ("2026-12-24T03:00:00Z", "2026-12-30T00:00:00Z");
+        let after = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
+
+        let plan = of(vec![window("5h", 0.0, Some(hours)), window("week", 40.0, Some(week))], false);
+        assert_eq!((plan.status.as_str(), plan.is_used_up(now), plan.is_used_up(after)), ("exhausted", true, false));
+        let only = of(vec![window("5h", 0.0, Some(hours))], false);
+        assert_eq!((only.is_used_up(now), only.is_used_up(after), only.left_now(after)), (true, false, None));
+
+        let both = of(vec![window("5h", 0.0, Some(hours)), window("week", 0.0, Some(week))], false);
+        assert!(both.is_used_up(after), "the week is still used up");
+        let silent = of(vec![window("5h", 0.0, None)], false);
+        assert!(silent.is_used_up(after), "nobody knows when it is back");
+        let told = of(vec![window("5h", 60.0, Some(hours)), window("week", 60.0, Some(week))], true);
+        assert!(told.is_used_up(after), "the program says so for another reason");
     }
 
     #[test]
