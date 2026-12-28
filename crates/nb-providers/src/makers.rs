@@ -33,6 +33,8 @@ pub(crate) async fn ask(url: &str, key: &str) -> Result<Value, Refusal> {
         client.build().expect("a client without a proxy or certificate of its own")
     });
     let other = |what: String| Refusal::Other(what);
+    #[cfg(debug_assertions)]
+    let url = &stand_in(url, std::env::var("NB_TEST_MAKERS").ok());
     // Mistral's guides name the second header, and its description of the API the first.
     let response =
         CLIENT.get(url).bearer_auth(key).header("x-api-key", key).send().await.map_err(|_| other("It could not be reached".into()))?;
@@ -49,6 +51,16 @@ pub(crate) async fn ask(url: &str, key: &str) -> Result<Value, Refusal> {
         Some(1000..=1004) => Err(Refusal::Key),
         _ if said["success"] == false || said["status"] == false => Err(other("It gave no answer about this key".into())),
         _ => Ok(said),
+    }
+}
+
+/// Where a browser check has a stand-in for all makers: on this computer, with the maker's host as the first folder. The
+/// app that people install is built without this, so nothing there can send their keys to another place.
+#[cfg(debug_assertions)]
+fn stand_in(url: &str, at: Option<String>) -> String {
+    match at.filter(|at| at.starts_with("http://127.0.0.1:")).zip(url.strip_prefix("https://")) {
+        Some((at, rest)) => format!("{at}/{rest}"),
+        None => url.into(),
     }
 }
 
@@ -152,6 +164,15 @@ mod tests {
             let (url, _asked) = server(vec![answer(status, headers, body)]).await;
             assert_eq!(ask(&url, key).await, expected, "{status} {body}");
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_stand_in_is_on_this_computer() {
+        let at = |at: &str| stand_in("https://api.z.ai/api/x", Some(at.into()));
+        assert_eq!(at("http://127.0.0.1:7411"), "http://127.0.0.1:7411/api.z.ai/api/x");
+        assert_eq!(at("https://example.com"), "https://api.z.ai/api/x");
+        assert_eq!(stand_in("https://api.z.ai/api/x", None), "https://api.z.ai/api/x");
     }
 
     #[test]
