@@ -488,7 +488,12 @@ fn own_server_env_from(
     {
         env.push((key.into(), saved));
     }
-    let goes_to = if claude { env.iter().find(|(name, _)| name == address).map(|(_, url)| url.clone()) } else { codex_address(provider) };
+    let goes_to = if claude {
+        env.iter().find(|(name, _)| name == address).map(|(_, url)| url.clone())
+    } else {
+        let named = || Some(nb_core::leaving_t3::codex_server(provider.home_path.as_deref())?.base_url);
+        codex_address(provider).or_else(named)
+    };
     if let Some(problem) = goes_to.and_then(|url| glm_plan_problem(&provider.driver, &url)) {
         bail!(problem);
     }
@@ -3022,6 +3027,15 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Still her
         let mut codex = Fake::new(CodexCli, "").provider.clone();
         codex.base_url = Some("https://api.z.ai/api/coding/paas/v4".into());
         assert!(refused(&codex));
+        // An account that was brought over names its server in its own settings.
+        let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("codex-glm")));
+        std::fs::create_dir_all(&*home).unwrap();
+        (codex.base_url, codex.home_path) = (None, Some(home.display().to_string()));
+        for (address, is_plan) in [("https://api.z.ai/api/coding/paas/v4", true), ("https://api.z.ai/api/paas/v4", false)] {
+            let named = format!("model_provider = \"glm\"\n[model_providers.glm]\nbase_url = \"{address}\"\n");
+            std::fs::write(home.join("config.toml"), named).unwrap();
+            assert_eq!(refused(&codex), is_plan, "{address}");
+        }
     }
 
     #[test]
