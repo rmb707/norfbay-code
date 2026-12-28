@@ -46,6 +46,12 @@ pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fres
     .await
 }
 
+/// What a plan has left at this moment, for one that just refused. `None` for a provider without such a plan, and when
+/// its maker doesn't say.
+pub async fn plan_now(provider: &ProviderInstanceConfig) -> Option<PoolQuota> {
+    probe_plan_limits(std::slice::from_ref(provider), true).await.pop().filter(|pool| !pool.windows.is_empty())
+}
+
 /// How long an answer counts: until the first of its limits starts over, and not long when it says nothing.
 fn good_for(pool: &PoolQuota, now: DateTime<Utc>) -> Duration {
     let resets = pool.windows.iter().filter_map(|w| DateTime::parse_from_rfc3339(w.resets_at_utc.as_deref()?).ok());

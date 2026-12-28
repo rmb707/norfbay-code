@@ -92,6 +92,7 @@ pub use cli_bridges::{KeptWentOn, compact_claude_session, is_session_name};
 pub use http::says_too_long;
 pub use one_question::OPEN_QUESTIONS;
 pub use permission::is_permission_choice;
+pub use plan_limits::plan_now;
 #[cfg(test)]
 #[path = "../../test-tools/git_settings.rs"]
 mod git_settings;

@@ -107,7 +107,7 @@ pub async fn opens(
     let told = told_reset(&failure.detail, Local::now());
     // What credit is left says nothing about a plan, so a plan's reset doesn't bring it back.
     let of_plan = told.is_none() && failure.cause == "usage_limit" && !says_credit(&failure.detail);
-    let planned = if of_plan { plan_reset(state, &provider.id, model).await } else { None };
+    let planned = if of_plan { plan_reset(state, provider, model).await } else { None };
     room_at(failure, told.or(planned), Utc::now())
 }
 
@@ -140,9 +140,15 @@ fn next_try(in_a_row: u32, room_at: Option<DateTime<Utc>>, now: DateTime<Utc>, l
 
 /// When the plan of this provider has room again, as far as its usage says. That is once all its used-up limits are
 /// back, so it is unknown when one of them doesn't say.
-async fn plan_reset(state: &AppState, provider_id: &str, model: &str) -> Option<DateTime<Utc>> {
-    let status = tokio::time::timeout(Duration::from_secs(5), fetch_live_status_cached(state)).await.ok()?;
-    let pool = status.pools.iter().find(|pool| pool.pool == provider_id)?;
+async fn plan_reset(state: &AppState, provider: &ProviderInstanceConfig, model: &str) -> Option<DateTime<Utc>> {
+    // What the page shows can be from before the limit ran out, so a maker that can be asked is asked again.
+    let pool = match nb_providers::plan_now(provider).await {
+        Some(pool) => pool,
+        None => {
+            let status = tokio::time::timeout(Duration::from_secs(5), fetch_live_status_cached(state)).await.ok()?;
+            status.pools.into_iter().find(|pool| pool.pool == provider.id)?
+        }
+    };
     let model = model.to_lowercase();
     all_back(&pool.windows, &model, Utc::now())
 }
@@ -457,6 +463,48 @@ mod tests {
         assert_eq!(all_back(&[soon.clone(), later], "", now), "2026-12-31T00:00:00Z".parse().ok());
         assert_eq!(all_back(&[soon, limit(None)], "", now), None);
         assert_eq!(all_back(&[], "", now), None);
+    }
+
+    /// Only a build for tests can ask a stand-in.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_plan_that_just_refused_is_asked_when_it_is_back() {
+        use std::sync::Mutex;
+        let reset = Utc::now().timestamp() + 3 * 3600;
+        // Each question gets the next answer.
+        let used = Arc::new(Mutex::new(vec![100, 96]));
+        let asked = used.clone();
+        let quota = move || {
+            let used = asked.lock().unwrap().pop();
+            let limit = json!({ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": used, "nextResetTime": reset * 1000 });
+            async move { Json(json!({ "code": 200, "success": true, "data": { "limits": [limit] } })) }
+        };
+        let maker = Router::new().fallback(axum::routing::get(quota));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        // The address of the stand-in comes from the environment, which other tests share. So this runs in a program of its own.
+        if std::env::var_os("NB_TEST_ALONE").is_none() {
+            tokio::spawn(async move { axum::serve(listener, maker).await });
+            let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+            alone.args(["--exact", "retries::tests::a_plan_that_just_refused_is_asked_when_it_is_back", "--nocapture"]);
+            let done = alone.env("NB_TEST_ALONE", reset.to_string()).env("NB_TEST_MAKERS", address).output().await.unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            return;
+        }
+        let reset = std::env::var("NB_TEST_ALONE").unwrap().parse().unwrap();
+        let provider: ProviderInstanceConfig = serde_json::from_value(json!({
+            "id": "glm-plan", "display_name": "GLM", "driver": "claude_cli", "enabled": true, "is_open_weight": true,
+            "provider_tier": "frontier", "base_url": "https://api.z.ai/api/anthropic", "default_model": "glm-5.4", "allowed_models": [],
+            "extra_body": { "env": { "ANTHROPIC_AUTH_TOKEN": "of-the-stand-in" } }
+        }))
+        .unwrap();
+        let (state, ..) = crate::orchestrator::tests::make_test_state();
+        *state.providers.write().unwrap() = vec![provider.clone()];
+        let refused = TurnFailure::from_error("GLM", Some("claude_cli_failed"), "GLM stopped here: the 5-hour limit is used up.");
+        assert_eq!(opens(&state, &provider, "glm-5.4", &refused).await, None, "its figures say that it has room");
+        let back = opens(&state, &provider, "glm-5.4", &refused).await;
+        assert_eq!(back, Some(DateTime::from_timestamp(reset, 0)), "a figure from a moment ago would leave the work lying there");
     }
 
     #[test]
