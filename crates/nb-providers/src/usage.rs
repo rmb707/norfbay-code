@@ -1553,6 +1553,7 @@ mod tests {
                 }
             },
             "accounts": [
+        .filter(|p| p.base_url.as_deref().and_then(|url| nb_core::makers::glm_plan_problem(&p.driver, url)).is_none())
                 { "provider": "claude", "hub": "team-hub", "email": "off@example.com", "enabled": false, "leftPercent": null, "windows": [] },
                 { "provider": "claude", "hub": "team-hub", "enabled": true, "leftPercent": null, "windows": [] },
                 {

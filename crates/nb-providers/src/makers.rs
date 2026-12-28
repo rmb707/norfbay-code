@@ -1,5 +1,6 @@
 //! Questions about a key to the maker it belongs to.
 
+use crate::cli_bridges::claude_address;
 use chrono::{DateTime, Local};
 use nb_core::ProviderInstanceConfig;
 use nb_core::makers::{Service, service_at};
@@ -53,9 +54,9 @@ pub(crate) async fn ask(url: &str, key: &str) -> Result<Value, Refusal> {
 
 pub(crate) const UNREADABLE: &str = "It answered in a way NB Code doesn't know";
 
-/// The host of the plan, for a provider that is a GLM Coding Plan.
+/// The host of the plan, for a Claude Code that is sent to a GLM Coding Plan.
 pub(crate) fn glm_plan_host(provider: &ProviderInstanceConfig) -> Option<&'static str> {
-    match service_at(provider.base_url.as_deref()?)? {
+    match service_at(&claude_address(provider)?)? {
         (Service::GlmPlan, host) => Some(host),
         _ => None,
     }

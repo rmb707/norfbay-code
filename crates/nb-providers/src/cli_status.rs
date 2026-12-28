@@ -7,6 +7,7 @@ use crate::makers::{self, Refusal, glm_plan_host, glm_quota_url};
 use crate::openai_compat::list_models;
 use crate::types::{DiscoveredModel, Speed};
 use anyhow::{Context, Result, anyhow, bail};
+use nb_core::makers::{Service, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig, sanitize_model_id};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -148,10 +149,11 @@ pub async fn check_provider(provider: &ProviderInstanceConfig) -> Result<Checked
         return Ok(found);
     };
     provider.find_program().map_err(anyhow::Error::msg)?;
-    if let Some(host) = glm_plan_host(provider) {
-        return check_glm_plan(provider, &glm_quota_url(host)).await;
-    }
     if has_own_server(provider) {
+        let (address, key) = own_server(provider)?;
+        if let Some((Service::GlmPlan, host)) = service_at(&address) {
+            return check_glm_plan(provider, &glm_quota_url(host), key).await;
+        }
         own_server_models(provider).await?;
         return Ok(Checked::new("Connected to your server"));
     }
@@ -328,8 +330,7 @@ fn codex_models(catalog: &Value) -> Vec<DiscoveredModel> {
 }
 
 /// Asks how much of the plan is left, which costs nothing and only works with its key.
-async fn check_glm_plan(provider: &ProviderInstanceConfig, url: &str) -> Result<Checked> {
-    let (_, key) = own_server(provider)?;
+async fn check_glm_plan(provider: &ProviderInstanceConfig, url: &str, key: Option<String>) -> Result<Checked> {
     let key = key.with_context(|| format!("{} needs the key of your plan. Add it with Edit.", provider.display_name))?;
     match makers::ask(url, &key).await {
         Ok(_) => Ok(Checked::new("Connected")),
@@ -496,6 +497,20 @@ cat >/dev/null"#;
         assert!(message.contains("“old-1”, is not on the list"), "{message}");
     }
 
+    #[test]
+    fn a_plan_is_where_claude_code_is_sent_and_not_what_the_form_says() {
+        let mut fake = fake(ClaudeCli, "exit 1");
+        let plan = &mut fake.provider;
+        plan.base_url = Some("https://api.z.ai/api/anthropic".into());
+        assert_eq!(glm_plan_host(plan), Some("api.z.ai"));
+        // Its token is for that server, and would otherwise go to Z.ai.
+        plan.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://mine.example/v1", "ANTHROPIC_AUTH_TOKEN": "other" } }));
+        assert_eq!(glm_plan_host(plan), None);
+        plan.base_url = Some("https://mine.example/v1".into());
+        plan.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic" } }));
+        assert_eq!(glm_plan_host(plan), Some("open.bigmodel.cn"));
+    }
+
     #[tokio::test]
     async fn the_key_of_a_glm_plan_is_checked() {
         let mut fake = fake(ClaudeCli, "exit 1");
@@ -505,15 +520,13 @@ cat >/dev/null"#;
         let error = check_provider(plan).await.unwrap_err().to_string();
         assert!(error.contains("needs the key of your plan"), "{error}");
 
-        // The key stands in the environment, so that no keychain is needed.
-        plan.api_key_ref = Some("env:PATH".into());
         for (status, body, expected) in [
             (200, r#"{"code":200,"success":true,"data":{"limits":[]}}"#, Ok("Connected")),
             (200, r#"{"code":1001,"msg":"no","success":false}"#, Err("did not accept the key")),
             (503, "", Ok("Claude Code is ready. The key was not checked: It answered with error 503. Send a message to try it")),
         ] {
             let (url, _asked) = server(vec![answer(status, "", body)]).await;
-            match (check_glm_plan(plan, &url).await, expected) {
+            match (check_glm_plan(plan, &url, Some("made up".into())).await, expected) {
                 (Ok(found), Ok(text)) => assert_eq!(found.with_models(0), text),
                 (Err(error), Err(text)) => assert!(error.to_string().contains(text), "{error}"),
                 (found, _) => panic!("{body}: {found:?}"),

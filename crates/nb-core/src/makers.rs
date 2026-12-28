@@ -1,5 +1,7 @@
 //! The services of a few makers that NB Code knows more about than how to send them a message.
 
+use crate::ProviderDriverKind;
+
 /// A service with keys of its own. A key for one is refused by the others, also at the same maker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
@@ -45,6 +47,27 @@ pub fn service_at(address: &str) -> Option<(Service, &'static str)> {
     Some((service, host))
 }
 
+/// Why a provider can't use the GLM Coding Plan at this address. Its maker can stop a plan that is used in other
+/// programs, so this looks at more than `service_at`: also at an address that is written in an unusual way.
+pub fn glm_plan_problem(driver: &ProviderDriverKind, address: &str) -> Option<&'static str> {
+    let url = reqwest::Url::parse(address.trim()).ok()?;
+    if !["api.z.ai", "open.bigmodel.cn"].contains(&url.host_str()?.trim_end_matches('.')) {
+        return None;
+    }
+    let path = url.path().to_lowercase();
+    let mut folders = path.split('/').filter(|folder| !folder.is_empty());
+    let at = (folders.next(), folders.next());
+    if *driver == ProviderDriverKind::ClaudeCli {
+        let is_its_own = at == (Some("api"), Some("anthropic")) && service_at(address).is_some();
+        return (!is_its_own).then_some(
+            "Claude Code works with the GLM Coding Plan only at https://api.z.ai/api/anthropic or https://open.bigmodel.cn/api/anthropic.",
+        );
+    }
+    matches!(at, (Some("api"), Some("anthropic" | "coding"))).then_some(
+        "The GLM Coding Plan only works through Claude Code here. Choose Claude Code under Connects through, or use a key for the GLM API.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +96,29 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(service_at(address).map(|(service, _)| service), expected, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_glm_plan_is_for_claude_code_at_its_own_address_only() {
+        use ProviderDriverKind::{AnthropicApi, ClaudeCli, CodexCli, OpenAiCompat};
+        for (address, in_claude, elsewhere) in [
+            ("https://api.z.ai/api/anthropic", true, false),
+            ("https://open.bigmodel.cn/api/anthropic/v1/", true, false),
+            ("http://api.z.ai/api/anthropic", false, false),
+            ("https://api.z.ai/api/coding/paas/v4", false, false),
+            ("http://api.z.ai/api/coding/paas/v4", false, false),
+            ("https://API.z.ai:8443//api/Coding/paas/v4", false, false),
+            ("https://api.z.ai./api/coding/paas/v4", false, false),
+            ("https://open.bigmodel.cn/api/x/../coding/paas/v4", false, false),
+            ("https://api.z.ai/api/paas/v4", false, true),
+            ("https://example.com/api/coding/paas/v4", true, true),
+            ("", true, true),
+        ] {
+            assert_eq!(glm_plan_problem(&ClaudeCli, address).is_none(), in_claude, "{address}");
+            for driver in [OpenAiCompat, AnthropicApi, CodexCli] {
+                assert_eq!(glm_plan_problem(&driver, address).is_none(), elsewhere, "{driver:?} {address}");
+            }
         }
     }
 }

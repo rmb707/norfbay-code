@@ -276,7 +276,7 @@ fn said_by_cli(mut known: Vec<Value>, listed: Vec<DiscoveredModel>, p: &Provider
 }
 
 fn has_glm_plan(p: &ProviderInstanceConfig) -> bool {
-    p.base_url.as_deref().and_then(service_at).is_some_and(|(service, _)| service == Service::GlmPlan)
+    nb_providers::cli_bridges::claude_address(p).and_then(|url| service_at(&url)).is_some_and(|(service, _)| service == Service::GlmPlan)
 }
 
 /// What a provider has as far as NB Code knows, before or instead of asking it.

@@ -16,6 +16,7 @@ use crate::shell_policy::{approval_reason, more_than_reads};
 use crate::tools::{only_sent, resolve_path_to_change};
 use crate::types::*;
 use anyhow::{Context, Result, bail};
+use nb_core::makers::glm_plan_problem;
 use nb_core::prices::Tokens;
 use nb_core::usage_log::{InputTokens, normalize_token_usage};
 use nb_core::{AgentCli, ProviderDriverKind, ProviderInstanceConfig, TurnMode};
@@ -33,11 +34,14 @@ use tokio::sync::{mpsc, oneshot};
 /// `None` for a secret that can't be read, such as while the keychain is locked.
 fn listed_env(provider: &ProviderInstanceConfig) -> Vec<(String, Option<String>)> {
     let listed = provider.extra_body.as_ref().and_then(|extra| extra["env"].as_object());
-    let value = |value: &Value| match value["secret"].as_str() {
+    listed.into_iter().flatten().map(|(name, set)| (name.clone(), value_of(set))).collect()
+}
+
+fn value_of(set: &Value) -> Option<String> {
+    match set["secret"].as_str() {
         Some(place) => nb_core::keychain::read(place.strip_prefix("keychain:")?, None).ok()?,
-        None => value.as_str().map(String::from),
-    };
-    listed.into_iter().flatten().map(|(name, set)| (name.clone(), value(set))).collect()
+        None => set.as_str().map(String::from),
+    }
 }
 
 pub(crate) fn escape_toml_string(s: &str) -> String {
@@ -331,7 +335,19 @@ pub(crate) fn count_of(value: &Value, key: &str) -> i64 {
 
 /// Claude Code repeats what a server refused, and the limit of a GLM plan isn't one of Claude's.
 fn of_its_server(provider: &ProviderInstanceConfig, detail: String) -> String {
-    makers::used_up(provider.base_url.as_deref().unwrap_or_default(), &provider.display_name, None, &detail).unwrap_or(detail)
+    makers::used_up(&claude_address(provider).unwrap_or_default(), &provider.display_name, None, &detail).unwrap_or(detail)
+}
+
+/// The server Claude Code is sent to: a variable of its own goes before the address in the form.
+pub fn claude_address(provider: &ProviderInstanceConfig) -> Option<String> {
+    if provider.driver != ProviderDriverKind::ClaudeCli || !has_own_server(provider) {
+        return None;
+    }
+    match provider.extra_body.as_ref().map(|extra| &extra["env"][CLAUDE_SERVER[0]]).filter(|set| !set.is_null()) {
+        // One that can't be read is unknown, and not what the form says.
+        Some(set) => value_of(set).map(|url| if url.trim().is_empty() { own_address(provider) } else { Some(url) })?,
+        None => own_address(provider),
+    }
 }
 
 /// Whether this provider sends an official CLI through the user's own server.
@@ -471,6 +487,10 @@ fn own_server_env_from(
         && !env.iter().any(|(name, _)| name == key)
     {
         env.push((key.into(), saved));
+    }
+    let goes_to = if claude { env.iter().find(|(name, _)| name == address).map(|(_, url)| url.clone()) } else { codex_address(provider) };
+    if let Some(problem) = goes_to.and_then(|url| glm_plan_problem(&provider.driver, &url)) {
+        bail!(problem);
     }
     Ok(env)
 }
@@ -2983,6 +3003,25 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Still her
         assert_eq!(entered, "ANTHROPIC_BASE_URL=http://mine ANTHROPIC_AUTH_TOKEN=saved");
         let set = env(&claude, &[(URL, Some("http://set")), (KEY, Some("theirs"))], Some("saved"), None).unwrap();
         assert_eq!(set, "ANTHROPIC_BASE_URL=http://set ANTHROPIC_AUTH_TOKEN=theirs");
+    }
+
+    #[test]
+    fn a_glm_plan_runs_only_at_its_address_for_claude_code_whatever_the_settings_say() {
+        let mut claude = Fake::new(ClaudeCli, "").provider.clone();
+        let refused =
+            |provider: &ProviderInstanceConfig| own_server_env(provider).is_err_and(|e| e.to_string().contains("GLM Coding Plan"));
+        claude.base_url = Some("https://api.z.ai/api/anthropic".into());
+        assert!(!refused(&claude));
+        claude.extra_body = Some(serde_json::json!({ "env": { "ANTHROPIC_BASE_URL": "https://api.z.ai/api/coding/paas/v4" } }));
+        assert!(refused(&claude), "its own variable goes before the form");
+        claude.extra_body = None;
+        for address in ["http://api.z.ai/api/anthropic", "https://open.bigmodel.cn/api/coding/paas/v4"] {
+            claude.base_url = Some(address.into());
+            assert!(refused(&claude), "{address}");
+        }
+        let mut codex = Fake::new(CodexCli, "").provider.clone();
+        codex.base_url = Some("https://api.z.ai/api/coding/paas/v4".into());
+        assert!(refused(&codex));
     }
 
     #[test]

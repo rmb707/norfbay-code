@@ -3,7 +3,7 @@
 //! Neither describes its answer anywhere, and both changed it before. So only what is understood counts, and a limit that
 //! isn't in the answer is named as missing: an open week next to a month nobody mentions is not an open plan.
 
-use crate::cli_bridges::own_server;
+use crate::cli_bridges::{claude_address, own_server};
 use crate::makers::{Refusal, UNREADABLE, ask, glm_quota_url};
 use crate::openai_compat::resolve_runtime_api_key;
 use crate::usage::{PoolQuota, QuotaWindowSummary, compute_window_pace, format_pacific_reset, num, pool_from_windows};
@@ -47,19 +47,20 @@ pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fres
 
 /// Where to ask about a provider's plan, with the key that goes there.
 fn plan_of(provider: &ProviderInstanceConfig) -> Option<(&ProviderInstanceConfig, Service, String, Option<String>)> {
-    let (named, _) = service_at(provider.base_url.as_deref()?)?;
-    let (address, key) = match (named, &provider.driver) {
-        // Its own settings can send Claude Code somewhere else, and the key is for there.
-        (Service::GlmPlan, ProviderDriverKind::ClaudeCli) => own_server(provider).ok()?,
-        (Service::KimiCode, _) => (provider.base_url.clone()?, resolve_runtime_api_key(provider)),
+    let is_claude = provider.driver == ProviderDriverKind::ClaudeCli;
+    let address = if is_claude { claude_address(provider)? } else { provider.base_url.clone()? };
+    if !matches!(service_at(&address)?.0, Service::KimiCode | Service::GlmPlan) {
+        return None;
+    }
+    // Its own settings can send Claude Code somewhere else, and the key is for there.
+    let (address, key) = if is_claude { own_server(provider).ok()? } else { (address, resolve_runtime_api_key(provider)) };
+    let (service, host) = service_at(&address)?;
+    let url = match service {
+        Service::KimiCode => format!("https://{host}/coding/v1/usages"),
+        Service::GlmPlan if is_claude => glm_quota_url(host),
         _ => return None,
     };
-    let url = match service_at(&address)? {
-        (Service::KimiCode, host) => format!("https://{host}/coding/v1/usages"),
-        (Service::GlmPlan, host) => glm_quota_url(host),
-        _ => return None,
-    };
-    Some((provider, named, url, key))
+    Some((provider, service, url, key))
 }
 
 fn pool_of(id: &str, service: Service, said: Result<Value, Refusal>, now: DateTime<Utc>) -> PoolQuota {
@@ -354,3 +355,12 @@ mod tests {
         }
     }
 }
+        // Nor to the plan of the form when Claude Code is sent somewhere else.
+        let mut sent_away: ProviderInstanceConfig = serde_json::from_value(json!({
+            "id": "mine", "display_name": "Mine", "driver": "claude_cli", "enabled": true, "is_open_weight": false,
+            "base_url": "https://api.z.ai/api/anthropic", "default_model": "", "allowed_models": [],
+        }))
+        .unwrap();
+        assert!(plan_of(&sent_away).is_some());
+        sent_away.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://mine.example", "ANTHROPIC_AUTH_TOKEN": "x" } }));
+        assert!(plan_of(&sent_away).is_none());

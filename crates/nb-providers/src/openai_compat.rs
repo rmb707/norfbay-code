@@ -6,7 +6,7 @@ use crate::tool_rounds::{ToolRounds, take_steering};
 use crate::tools::ToolContext;
 use crate::types::*;
 use anyhow::{Context, Result, anyhow, bail};
-use nb_core::makers::{Service, service_at};
+use nb_core::makers::{Service, glm_plan_problem, service_at};
 use nb_core::prices::Tokens;
 use nb_core::usage_log::{InputTokens, normalize_token_usage};
 use nb_core::{ProviderInstanceConfig, fleet};
@@ -103,7 +103,12 @@ pub fn resolve_runtime_api_key(provider: &ProviderInstanceConfig) -> Option<Stri
 
 fn base_url(provider: &ProviderInstanceConfig) -> Result<&str> {
     let base = provider.base_url.as_deref().map(|url| url.trim().trim_end_matches('/')).filter(|url| !url.is_empty());
-    base.with_context(|| format!("Add the base URL for {} in Settings → Providers.", provider.display_name))
+    let base = base.with_context(|| format!("Add the base URL for {} in Settings → Providers.", provider.display_name))?;
+    // Settings can be older than this rule.
+    if let Some(problem) = glm_plan_problem(&provider.driver, base) {
+        bail!(problem);
+    }
+    Ok(base)
 }
 
 /// The owner's own router and cluster, which take extra headers and every effort level.
@@ -1430,6 +1435,30 @@ mod tests {
         epoch_msgs[0]["content"] = json!("z".repeat(17_000));
         assert!(compact_observations_by_epoch(&mut epoch_msgs, 4, 1200, 16_000, 48_000));
         assert!(epoch_msgs[0]["content"].as_str().unwrap().starts_with("[NB Observation Masked"));
+    }
+
+    #[tokio::test]
+    async fn a_glm_plan_from_older_settings_is_refused_before_anything_is_sent() {
+        for (driver, address) in [
+            ("open_ai_compat", "https://api.z.ai/api/coding/paas/v4"),
+            ("open_ai_compat", "http://open.bigmodel.cn/api/coding/paas/v4"),
+            ("anthropic_api", "https://api.z.ai/api/anthropic"),
+        ] {
+            let provider: ProviderInstanceConfig = serde_json::from_value(json!({
+                "id": "mine", "display_name": "Mine", "driver": driver, "enabled": true, "is_open_weight": false,
+                "base_url": address, "default_model": "glm-5.4", "allowed_models": [],
+            }))
+            .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let turn = crate::run_provider_turn(&provider, crate::http::fake::request("glm-5.4", "hello"), None, tx).await.map(|_| ());
+            let listed = match driver {
+                "anthropic_api" => crate::discover_anthropic_models(&provider).await.map(|_| ()),
+                _ => discover_openai_models(&provider).await.map(|_| ()),
+            };
+            for refused in [turn, listed] {
+                assert!(refused.unwrap_err().to_string().contains("only works through Claude Code"), "{driver} {address}");
+            }
+        }
     }
 
     fn stub_provider(id: &str, base_url: &str, tier: &str, is_open_weight: bool) -> ProviderInstanceConfig {
