@@ -22,7 +22,7 @@ export const PRESETS: Record<"frontier" | "open_router" | "local", Preset[]> = {
     { display_name: "GLM API", base_url: "https://api.z.ai/api/paas/v4", default_model: "glm-5.4" },
     { display_name: "DeepSeek API", base_url: "https://api.deepseek.com/v1", default_model: "deepseek-flash" },
     { display_name: "Mistral", base_url: "https://api.mistral.ai/v1", default_model: "mistral-large-latest" },
-    { display_name: "Groq", base_url: "https://api.groq.com/openai/v1", default_model: "llama-3.3-70b-versatile" },
+    { display_name: "Groq", base_url: "https://api.groq.com/openai/v1", default_model: "openai/gpt-oss-120b" },
   ],
   local: [
     { display_name: "Ollama", base_url: "http://127.0.0.1:11434/v1", default_model: "" },
