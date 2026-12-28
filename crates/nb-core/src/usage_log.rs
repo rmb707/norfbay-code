@@ -399,6 +399,15 @@ impl Store {
         })
     }
 
+    /// Only the total of a report.
+    pub fn usage_sum(&self, which: &Which) -> Result<Sum> {
+        let _ = self.flush_usage();
+        let (condition, values) = which.condition();
+        self.read_aside(|conn| {
+            conn.query_row(&format!("SELECT {SUMS} FROM usage_log u WHERE {condition}"), params_from_iter(&values), |r| sum(r, 0))
+        })
+    }
+
     pub fn usage_lines(&self, which: &Which) -> Result<Vec<UsageLine>> {
         let (condition, values) = which.condition();
         self.read_aside(|conn| {

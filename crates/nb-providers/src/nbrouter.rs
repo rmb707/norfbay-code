@@ -518,6 +518,7 @@ impl NBRouterClient {
             status: "unknown".into(),
             source: "nbrouter".into(),
             observed_at: Utc::now().to_rfc3339(),
+            error: None,
         };
         crate::usage::finalize_balance(&mut out);
         out

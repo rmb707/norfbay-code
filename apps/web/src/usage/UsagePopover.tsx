@@ -156,7 +156,8 @@ export function UsagePopover({
             <Facts
               facts={(
                 [
-                  ["Added", source.balance.total_credits ?? source.balance.limit],
+                  ["Added", source.balance.total_credits],
+                  ["Limit", source.balance.total_credits == null ? source.balance.limit : null],
                   ["Today", source.balance.usage_daily],
                   ["This week", source.balance.usage_weekly],
                 ] as const

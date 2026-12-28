@@ -82,6 +82,10 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     ].filter(Boolean);
     return parts.length ? { text: parts.join(" · ") } : null;
   }
+  if (plan.spent) {
+    const { limit, currency, counted_here } = plan.spent;
+    return { text: counted_here ? "This month, NB Code's own count" : limit != null ? `This month, of ${money(limit, currency)}` : "This month, no limit set", warn: plan.balance?.low };
+  }
   if (plan.balance) {
     return plan.balance.remaining_usd == null
       ? { text: "Balance not reported" }
@@ -292,7 +296,9 @@ function CompactPlanRow({
   const caption = planCaption(plan);
   const expandable = plan.subscriptions.length > 0 || plan.windows.length + (plan.missing?.length ?? 0) > 1 || Boolean(plan.local);
 
-  const metric = plan.balance
+  const metric = plan.spent
+    ? money(plan.spent.amount, plan.spent.currency)
+    : plan.balance
     ? plan.balance.remaining_usd == null
       ? "—"
       : money(plan.balance.remaining_usd, plan.balance.currency)

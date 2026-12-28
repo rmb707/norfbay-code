@@ -70,6 +70,8 @@ export interface Plan {
   /** How many of them aren't used up. */
   with_some_left: number | null;
   balance: { remaining_usd: number | null; currency: string; low: boolean } | null;
+  /** This month's cost where there is no balance. `counted_here` is NB Code's own count, `partial` one that misses replies. */
+  spent?: { amount: number; currency: string; limit: number | null; counted_here: boolean; partial: boolean };
   hours: { left: number | null; total: number | null; used_percent: number | null; active_count: number | null; resets_at: string | null } | null;
   local: { online: number; total: number; nodes: Array<{ name: string; ok: boolean; slots: number; context_window: string }> } | null;
 }

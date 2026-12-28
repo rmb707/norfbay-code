@@ -11,6 +11,8 @@ pub enum Service {
     Glm,
     /// The GLM Coding Plan, which its maker allows only in a few coding tools.
     GlmPlan,
+    DeepSeek,
+    Mistral,
 }
 
 /// The service at an address, and its host. Only for the maker's own host, over https: whoever asks sends a key there.
@@ -20,13 +22,24 @@ pub fn service_at(address: &str) -> Option<(Service, &'static str)> {
         return None;
     }
     let under = |folder: &str| url.path().strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    let host = ["api.moonshot.ai", "api.moonshot.cn", "api.kimi.ai", "api.kimi.com", "api.z.ai", "open.bigmodel.cn"];
+    let host = [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.ai",
+        "api.kimi.com",
+        "api.z.ai",
+        "open.bigmodel.cn",
+        "api.deepseek.com",
+        "api.mistral.ai",
+    ];
     let host = host.into_iter().find(|host| url.host_str() == Some(host))?;
     let service = match host {
         "api.moonshot.ai" | "api.moonshot.cn" => Service::Kimi,
         "api.kimi.ai" | "api.kimi.com" if under("/coding") => Service::KimiCode,
         "api.z.ai" | "open.bigmodel.cn" if under("/api/anthropic") || under("/api/coding") => Service::GlmPlan,
         "api.z.ai" | "open.bigmodel.cn" if under("/api/paas") => Service::Glm,
+        "api.deepseek.com" => Service::DeepSeek,
+        "api.mistral.ai" => Service::Mistral,
         _ => return None,
     };
     Some((service, host))
@@ -46,6 +59,9 @@ mod tests {
             ("https://api.z.ai/api/paas/v4", Some(Service::Glm)),
             ("https://api.z.ai/api/anthropic", Some(Service::GlmPlan)),
             ("https://open.bigmodel.cn/api/coding/paas/v4", Some(Service::GlmPlan)),
+            ("https://api.deepseek.com/v1", Some(Service::DeepSeek)),
+            ("https://api.mistral.ai/v1", Some(Service::Mistral)),
+            ("https://admin.mistral.ai/v1", None),
             ("http://api.moonshot.ai/v1", None),
             ("https://api.moonshot.ai:8443/v1", None),
             ("https://api.moonshot.ai.example.com/v1", None),

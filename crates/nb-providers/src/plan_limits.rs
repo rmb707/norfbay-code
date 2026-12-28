@@ -72,8 +72,7 @@ fn pool_of(id: &str, service: Service, said: Result<Value, Refusal>, now: DateTi
     };
     let said = match said {
         Ok(said) => said,
-        Err(Refusal::Key) => return nothing("signed_out", "It did not accept the key. Enter it again in Settings → Providers.".into()),
-        Err(Refusal::Other(why)) => return nothing("error", format!("{why}.")),
+        Err(refusal) => return nothing(if refusal == Refusal::Key { "signed_out" } else { "error" }, refusal.to_string()),
     };
     let (found, others, expected) = match service {
         Service::KimiCode => kimi(&said, now),
@@ -296,7 +295,10 @@ mod tests {
             (Service::KimiCode, json!([1, 2])),
             (Service::KimiCode, json!({ "usage": { "limit": 0, "used": 0 }, "limits": "none" })),
             (Service::KimiCode, json!({ "usage": { "limit": 100 } })),
-            (Service::KimiCode, json!({ "usages": { "limit_5h": { "used_ratio": 35 }, "limit_7d": { "used_ratio": -1 }, "limit_month_total": null } })),
+            (
+                Service::KimiCode,
+                json!({ "usages": { "limit_5h": { "used_ratio": 35 }, "limit_7d": { "used_ratio": -1 }, "limit_month_total": null } }),
+            ),
             (Service::GlmPlan, json!({ "data": { "limits": [] } })),
             (Service::GlmPlan, json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 3, "number": 5 }] } })),
             (Service::GlmPlan, json!({ "data": { "limits": [{ "type": "CREDITS", "unit": 9, "number": 1, "percentage": 100 }] } })),
@@ -336,7 +338,10 @@ mod tests {
         let at = |url: &str| Some((url.to_string(), true));
         assert_eq!(asked("open_ai_compat", "https://api.kimi.com/coding/v1"), at("https://api.kimi.com/coding/v1/usages"));
         assert_eq!(asked("open_ai_compat", "https://api.kimi.ai/coding/v1/"), at("https://api.kimi.ai/coding/v1/usages"));
-        assert_eq!(asked("claude_cli", "https://open.bigmodel.cn/api/anthropic"), at("https://open.bigmodel.cn/api/monitor/usage/quota/limit"));
+        assert_eq!(
+            asked("claude_cli", "https://open.bigmodel.cn/api/anthropic"),
+            at("https://open.bigmodel.cn/api/monitor/usage/quota/limit")
+        );
         for (driver, address) in [
             ("open_ai_compat", "http://api.kimi.ai/coding/v1"),
             ("open_ai_compat", "https://api.kimi.ai.example.com/coding/v1"),

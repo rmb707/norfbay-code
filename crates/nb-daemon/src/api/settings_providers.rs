@@ -23,6 +23,7 @@ pub(super) async fn settings_get_api(State(state): State<Arc<AppState>>) -> impl
         profiles: cfg.profiles,
         active_profile_id: cfg.active_profile_id,
         default_thread_host: cfg.default_thread_host,
+        admin_keys: cfg.admin_key_refs.into_keys().collect(),
     };
     Json(payload)
 }
@@ -235,6 +236,10 @@ pub(super) async fn settings_provider_enabled_api(
     Json(json!({ "ok": true })).into_response()
 }
 
+async fn forget_admin_key(id: &str) -> anyhow::Result<bool> {
+    crate::keychain_vault::delete_keychain_secret(&format!("dev.nbcode.provider.{id}.admin"), &format!("{id}.admin")).await
+}
+
 pub(super) async fn settings_save_provider_api(State(state): State<Arc<AppState>>, Json(req): Json<SaveProviderReq>) -> impl IntoResponse {
     let saved = load_user_settings().custom_providers;
     let driver = parse_driver_kind(&req.driver);
@@ -250,7 +255,9 @@ pub(super) async fn settings_save_provider_api(State(state): State<Arc<AppState>
         && base_url.and_then(service_at).is_some_and(|(service, _)| service == Service::GlmPlan)
     {
         // Its maker can stop a plan that is used in other programs.
-        Some("The GLM Coding Plan only works through Claude Code here. Choose Claude Code under Connects through, or use a key for the GLM API.")
+        Some(
+            "The GLM Coding Plan only works through Claude Code here. Choose Claude Code under Connects through, or use a key for the GLM API.",
+        )
     } else if driver == nb_core::ProviderDriverKind::AcpAgent {
         // Older versions can't read settings with such a provider in them.
         Some("Add or change this one under Settings, Providers, Browse.")
@@ -277,6 +284,15 @@ pub(super) async fn settings_save_provider_api(State(state): State<Arc<AppState>
                 .into_response();
         }
         api_key_ref = Some(format!("keychain:dev.nbcode.provider.{id}"));
+    }
+
+    let admin_id = format!("{id}.admin");
+    let admin_key = req.admin_key.as_deref().map(str::trim);
+    if let Some(key) = admin_key.filter(|key| !key.is_empty())
+        && let Err(e) = save_provider_keychain_secret(&admin_id, key)
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("The admin key could not be saved: {e}") })))
+            .into_response();
     }
 
     let tier = req
@@ -337,9 +353,23 @@ pub(super) async fn settings_save_provider_api(State(state): State<Arc<AppState>
         }
         cfg.custom_providers.retain(|p| p.id != id);
         cfg.custom_providers.push(provider.clone());
+        match admin_key {
+            Some("") => drop(cfg.admin_key_refs.remove(&id)),
+            Some(_) => drop(cfg.admin_key_refs.insert(id.clone(), format!("keychain:dev.nbcode.provider.{admin_id}"))),
+            None => {}
+        }
         if let Err(e) = save_user_settings(&cfg) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
         }
+    }
+    if admin_key == Some("")
+        && let Err(e) = forget_admin_key(&id).await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("The admin key is not used any more, but still saved: {e}") })),
+        )
+            .into_response();
     }
 
     let refreshed = crate::orchestrator::discover_all_providers();
@@ -353,8 +383,9 @@ pub(super) async fn settings_delete_provider_api(State(state): State<Arc<AppStat
     if nb_core::agents::added_agent(&id).is_some() {
         return crate::coding_agents::remove(State(state), Path(id)).await;
     }
-    let saved = {
+    let (saved, had_admin_key) = {
         let mut cfg = nb_core::edit_user_settings();
+        let had_admin_key = cfg.admin_key_refs.remove(&id).is_some();
         let at = cfg.custom_providers.iter().position(|p| p.id == id);
         let saved = at.map(|at| cfg.custom_providers.remove(at));
         if saved.is_none() && !cfg.disabled_provider_ids.contains(&id) {
@@ -363,7 +394,7 @@ pub(super) async fn settings_delete_provider_api(State(state): State<Arc<AppStat
         if let Err(e) = save_user_settings(&cfg) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
         }
-        saved
+        (saved, had_admin_key)
     };
     *state.providers.write().expect("providers lock") = crate::orchestrator::discover_all_providers();
     state.bump_ui_version();
@@ -373,6 +404,10 @@ pub(super) async fn settings_delete_provider_api(State(state): State<Arc<AppStat
     let had_key = saved.is_some_and(|p| p.api_key_ref == Some(format!("keychain:{service}")));
     let key_error =
         if had_key { crate::keychain_vault::delete_keychain_secret(&service, &id).await.err().map(|e| e.to_string()) } else { None };
+    let key_error = match key_error {
+        None if had_admin_key => forget_admin_key(&id).await.err().map(|e| e.to_string()),
+        other => other,
+    };
     // One that is found automatically can only be turned off: it would come back at the next start.
     let removed = state.find_provider(&id).is_none();
     Json(json!({ "ok": true, "removed": removed, "key_error": key_error })).into_response()

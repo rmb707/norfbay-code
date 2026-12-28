@@ -198,7 +198,7 @@ fn described_model(provider: &ProviderInstanceConfig, fleet: bool, item: &Value)
 
 /// Whether the models at an address have the names NB Code knows from their maker.
 fn names_its_own(base: &str) -> bool {
-    service_at(base).is_some() || http::is_at(base, "api.deepseek.com")
+    service_at(base).is_some()
 }
 
 /// The faster service that OpenAI's own API sells for a model. Its list of models doesn't mention it.

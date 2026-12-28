@@ -40,7 +40,7 @@ import { threadMachines } from "../machines";
 import { ConfirmButton, FIELD, PRIMARY, QUIET, SECONDARY, Segmented, SettingsGroup, SettingsRow, pendingUpdatesLabel } from "./SettingsRows";
 import { SandboxSettings } from "./SandboxSettings";
 import { EFFORT_DEFAULTS } from "../modelEfforts";
-import { homeOf, needsKey, PRESETS, presetNamed, type Preset } from "./providerPresets";
+import { homeOf, isMistral, needsKey, PRESETS, presetNamed, type Preset } from "./providerPresets";
 import { StorageSettingsSection } from "./StorageSettingsSection";
 import { ShowAndTellSettings } from "./ShowAndTellSettings";
 import { useShowAndTell } from "../show/showAndTell";
@@ -101,6 +101,8 @@ export interface ProviderEntry {
   allowed_models: string[];
   api_key_ref?: string | null;
   api_key?: string;
+  /** One to save, or null to forget the one that is saved. */
+  admin_key?: string | null;
 }
 
 export interface HarnessConfig {
@@ -175,6 +177,8 @@ export interface TeamConfig {
 export interface UserSettingsPayload {
   onboarding_completed?: boolean;
   providers: ProviderEntry[];
+  /** The providers with an admin key, by their ids. */
+  admin_keys?: string[];
   model_governance?: ModelGovernanceConfig;
   harness: HarnessConfig;
   tailscale: TailscaleStatus;
@@ -816,6 +820,7 @@ export function SettingsModal({
         provider_tier: tierOf(p),
         is_open_weight: tierOf(p) !== "frontier",
         api_key: p.api_key?.trim() || undefined,
+        admin_key: p.admin_key === null ? "" : p.admin_key?.trim() || undefined,
       }),
     });
 
@@ -884,6 +889,7 @@ export function SettingsModal({
     const api_ = usesApi(provider.driver) || canHaveServer(provider);
     const known = modelsByProv[provider.id] ?? [];
     const home = api_ ? homeOf(provider.base_url) : null;
+    const hasAdminKey = provider.admin_key !== null && !!data?.admin_keys?.includes(provider.id);
     return (
       <form
         ref={editor}
@@ -972,6 +978,25 @@ export function SettingsModal({
                 hint="Stored securely on this computer. It is never shown again."
                 onChange={(e) => setProvider((p) => ({ ...p, api_key: e.target.value }))}
               />
+            </div>
+          )}
+          {isMistral(provider.base_url) && (
+            <div className="col-span-full">
+              <Field
+                label="Admin key, if you have one"
+                type="password"
+                autoComplete="off"
+                value={provider.admin_key ?? ""}
+                placeholder={hasAdminKey ? "Leave empty to keep the saved key" : "Only on Mistral's Enterprise plan"}
+                hint="Shows what this month cost against your limit. Without it you see NB Code's own count."
+                onChange={(e) => setProvider((p) => ({ ...p, admin_key: e.target.value }))}
+              />
+              {hasAdminKey && (
+                <button type="button" onClick={() => setProvider((p) => ({ ...p, admin_key: null }))} className={`${QUIET} mt-1`}>
+                  Remove the admin key when I save
+                </button>
+              )}
+              {provider.admin_key === null && <p role="status" className="mt-1 text-[10.5px] text-[var(--fg-subtle)]">It is removed when you save.</p>}
             </div>
           )}
         </div>

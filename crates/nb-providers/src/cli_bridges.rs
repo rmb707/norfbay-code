@@ -5,6 +5,7 @@ use crate::claude_waits;
 use crate::cli_process::{CliProcess, command_for, explain_failure, guard, guard_git, hold};
 use crate::codex_server::TooOld;
 use crate::cursor_models::wire_id;
+use crate::makers;
 use crate::mcp_shared::{self, Sharing};
 use crate::one_question::WANTED_A_TOOL;
 use crate::outside_commands::{StepsAtWork, outside_copies_run};
@@ -311,7 +312,7 @@ pub(crate) async fn failure(
     opened: bool,
     tx: &mpsc::Sender<StreamEvent>,
 ) -> anyhow::Error {
-    let (signed_out, message) = explain_failure(cli, detail);
+    let (signed_out, message) = if makers::is_explained(detail) { (false, detail.into()) } else { explain_failure(cli, detail) };
     if resuming && !opened && !signed_out {
         return SessionGone.into();
     }
@@ -326,6 +327,11 @@ pub(crate) fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
 
 pub(crate) fn count_of(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// Claude Code repeats what a server refused, and the limit of a GLM plan isn't one of Claude's.
+fn of_its_server(provider: &ProviderInstanceConfig, detail: String) -> String {
+    makers::used_up(provider.base_url.as_deref().unwrap_or_default(), &provider.display_name, None, &detail).unwrap_or(detail)
 }
 
 /// Whether this provider sends an official CLI through the user's own server.
@@ -757,7 +763,7 @@ pub(crate) async fn claude_command(
         }
         cmd.args(["--model", &model]);
         // For a model that isn't Claude's it doesn't go by the ending alone.
-        if model.ends_with("[1m]") && crate::makers::glm_plan_host(provider).is_some() {
+        if model.ends_with("[1m]") && makers::glm_plan_host(provider).is_some() {
             cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000");
         }
     }
@@ -1162,6 +1168,7 @@ async fn run_claude_cli_once(
             let setup = format!("{setup} {session}");
             claude_kept::keep(Kept { cli, tasks: claude.tasks, began: None, ended: Vec::new(), coming }, chat.clone(), setup);
             if let Some(detail) = claude.failure {
+                let detail = of_its_server(provider, detail);
                 let cli = provider.driver.cli().context("Claude Code has a command")?;
                 return Err(failure(&cli, "claude_cli_failed", &detail, resume_id.is_some(), claude.opened, tx).await);
             }
@@ -1179,6 +1186,7 @@ async fn run_claude_cli_once(
         claude.failure = Some(if ok && notes.trim().is_empty() { "it ended before its answer was done".into() } else { notes });
     }
     if let Some(detail) = claude.failure {
+        let detail = of_its_server(provider, detail);
         let opened = claude.opened;
         let cli = provider.driver.cli().context("Claude Code has a command")?;
         return Err(failure(&cli, "claude_cli_failed", &detail, resume_id.is_some(), opened, tx).await);

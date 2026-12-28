@@ -154,7 +154,28 @@ function Body({ plan, dense }: { plan: Plan; dense?: boolean }) {
       </>
     );
   }
-  const { balance, hours } = plan;
+  const { balance, hours, spent } = plan;
+  if (spent) {
+    return (
+      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+        <p>
+          {spent.partial && "At least "}
+          <span className="text-[15px] font-semibold tabular-nums text-[var(--fg)]">{money(spent.amount, spent.currency)}</span>
+          {spent.limit != null && ` of ${money(spent.limit, spent.currency)}`} this month
+        </p>
+        {spent.limit != null && spent.limit > 0 && (
+          <span className="my-1.5 block">
+            <Meter parts={[{ width: clamp((spent.amount / spent.limit) * 100), color: TONE[spent.amount >= spent.limit ? "bad" : plan.balance?.low ? "warn" : "good"] }]} />
+          </span>
+        )}
+        <p>
+          {spent.counted_here
+            ? "NB Code's own count, without what you used elsewhere."
+            : `Billed beyond what your plan includes.${spent.limit == null ? " No limit is set." : ""}`}
+        </p>
+      </div>
+    );
+  }
   if (balance && balance.remaining_usd != null) {
     return (
       <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
@@ -221,7 +242,9 @@ export function PlanLine({ plan }: { plan: Plan }) {
   const main = mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows);
   const left = plan.hours?.used_percent != null ? 100 - plan.hours.used_percent : plan.status === "not_reported" ? null : (main?.left_percent ?? null);
   const accounts = plan.subscriptions.filter((one) => one.on).length;
-  const value = plan.balance
+  const value = plan.spent
+    ? `${money(plan.spent.amount, plan.spent.currency)} spent`
+    : plan.balance
     ? plan.balance.remaining_usd == null ? "—" : money(plan.balance.remaining_usd, plan.balance.currency)
     : plan.hours?.left != null
       ? `${whole(plan.hours.left)} h`

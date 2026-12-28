@@ -91,3 +91,6 @@ export function needsKey(address?: string | null) {
   const typed = address?.trim();
   return !!homeOf(typed) || [...PRESETS.frontier, ...PRESETS.open_router].some((preset) => preset.base_url && preset.base_url === typed);
 }
+
+/** Mistral tells what a month cost, but only with a key of its own for that. */
+export const isMistral = (address?: string | null) => /^https:\/\/api\.mistral\.ai(\/|$)/.test(address?.trim() ?? "");

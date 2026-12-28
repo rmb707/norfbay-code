@@ -337,9 +337,10 @@ async fn check_glm_plan(provider: &ProviderInstanceConfig, url: &str) -> Result<
             "{} did not accept the key. Enter it again with Edit, and check that the address is the one the key is for.",
             provider.display_name
         ),
-        Err(Refusal::Other(why)) => {
-            Ok(Checked { state: "Claude Code is ready".into(), note: format!(". The key was not checked: {why}. Send a message to try it") })
-        }
+        Err(Refusal::Other(why)) => Ok(Checked {
+            state: "Claude Code is ready".into(),
+            note: format!(". The key was not checked: {why}. Send a message to try it"),
+        }),
     }
 }
 

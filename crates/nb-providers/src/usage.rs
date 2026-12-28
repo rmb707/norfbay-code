@@ -256,6 +256,9 @@ pub struct ProviderBalance {
     pub status: String, // "healthy" | "low" | "critical" | "exhausted" | "unknown"
     pub source: String, // "trustedrouter" | "openrouter" | "deepseek" | "compat"
     pub observed_at: String,
+    /// Why its maker didn't say. Without the key or the maker's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1175,15 +1178,19 @@ pub fn apply_credits_json(out: &mut ProviderBalance, v: &Value) {
         out.total_usage = Some(tu);
     }
     // Kimi calls it `available_balance`. What someone owes there is below zero.
-    let avail = num(d.get("available")).or_else(|| num(d.get("available_balance"))).or_else(|| out.total_credits.zip(out.total_usage).map(|(t, u)| (t - u).max(0.0))).or_else(|| {
-        // DeepSeek keeps one balance per currency.
-        let all = v.get("balance_infos").and_then(Value::as_array)?;
-        let one = all.iter().find(|x| x["currency"] == "USD").or_else(|| all.first())?;
-        if let Some(currency) = one["currency"].as_str().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())) {
-            out.currency = currency.into();
-        }
-        num(one.get("total_balance"))
-    });
+    let avail = num(d.get("available"))
+        .or_else(|| num(d.get("available_balance")))
+        .or_else(|| out.total_credits.zip(out.total_usage).map(|(t, u)| (t - u).max(0.0)))
+        .or_else(|| {
+            // DeepSeek keeps one balance per currency.
+            let all = v.get("balance_infos").and_then(Value::as_array)?;
+            let one = all.iter().find(|x| x["currency"] == "USD").or_else(|| all.first())?;
+            if let Some(currency) = one["currency"].as_str().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()))
+            {
+                out.currency = currency.into();
+            }
+            num(one.get("total_balance"))
+        });
     if avail.is_some() {
         out.available = avail;
     }
@@ -1240,6 +1247,8 @@ fn balance_source(provider: &ProviderInstanceConfig) -> &'static str {
     let at = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
     if kimi_host(provider).is_some() {
         "kimi"
+    } else if provider.base_url.as_deref().and_then(service_at).is_some_and(|(service, _)| service == Service::Mistral) {
+        "mistral"
     } else if provider.id == crate::nbrouter::NBROUTER_PROVIDER_ID {
         "nbrouter"
     } else if provider.id == "fleet-trustedrouter" || at("trustedrouter.com") || at("trustedrouter.ai") {
@@ -1251,6 +1260,37 @@ fn balance_source(provider: &ProviderInstanceConfig) -> &'static str {
     } else {
         "compat"
     }
+}
+
+/// What this month cost at Mistral and the most it may, for someone with an admin key. An ordinary key can't ask that.
+async fn with_spending(mut out: ProviderBalance, provider: &ProviderInstanceConfig) -> ProviderBalance {
+    let Some(key_ref) = nb_core::load_user_settings().admin_key_refs.get(&provider.id).cloned() else { return out };
+    let admin = ProviderInstanceConfig { api_key_ref: Some(key_ref), ..provider.clone() };
+    let said = match crate::openai_compat::resolve_runtime_api_key(&admin) {
+        // `/v1/admin/spend-limit` says the same until March 2027.
+        Some(key) => makers::ask("https://api.mistral.ai/v1/admin/spending-cap", &key).await,
+        None => Err(makers::Refusal::Key),
+    };
+    match said {
+        Ok(said) if apply_spending(&mut out, &said) => finalize_balance(&mut out),
+        Ok(_) => out.error = Some(format!("{}.", makers::UNREADABLE)),
+        Err(makers::Refusal::Key) => out.error = Some("It did not accept the admin key. Enter it again in Settings → Providers.".into()),
+        Err(refusal) => out.error = Some(refusal.to_string()),
+    }
+    out
+}
+
+/// Whether the answer said how much it was. It counts only what is billed beyond what a plan includes.
+fn apply_spending(out: &mut ProviderBalance, said: &Value) -> bool {
+    let of = &said["limits"]["completion"];
+    let currency = said["limits"]["currency"].as_str().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()));
+    let (Some(used), Some(currency)) = (num(of.get("usage")).filter(|used| *used >= 0.0), currency) else { return false };
+    out.currency = currency.into();
+    out.total_usage = Some(used);
+    out.limit = num(of.get("usage_limit")).filter(|limit| *limit >= 0.0);
+    let reached = of["monthly_limit_reached"] == true;
+    out.limit_remaining = out.limit.map(|limit| if reached { 0.0 } else { (limit - used).max(0.0) });
+    true
 }
 
 async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> ProviderBalance {
@@ -1272,7 +1312,12 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
         status: "unknown".into(),
         source: source.into(),
         observed_at: now,
+        error: None,
     };
+
+    if source == "mistral" {
+        return with_spending(out, &provider).await;
+    }
 
     let Some(key) = crate::openai_compat::resolve_runtime_api_key(&provider) else {
         return out;
@@ -1309,9 +1354,16 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
         ),
     };
 
+    let mut refused = None;
     let credits_fut = async {
         match (&credits_url, source) {
-            (Some(url), "kimi") => makers::ask(url, &key).await.ok(),
+            (Some(url), "kimi") => match makers::ask(url, &key).await {
+                Ok(said) => Some(said),
+                Err(refusal) => {
+                    refused = Some(refusal.to_string());
+                    None
+                }
+            },
             (Some(url), _) => fetch_json_if_ok(&client, url, &key).await,
             _ => None,
         }
@@ -1333,6 +1385,7 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
         apply_key_json(&mut out, &v);
     }
     finalize_balance(&mut out);
+    out.error = refused;
 
     static LAST_BALANCES: Mutex<LastGood<ProviderBalance>> = Mutex::new(BTreeMap::new());
     // Another key or address is another account, with a balance of its own.
@@ -1574,6 +1627,7 @@ mod tests {
             status: "unknown".into(),
             source: "trustedrouter".into(),
             observed_at: String::new(),
+            error: None,
         };
         apply_credits_json(&mut tr, &json!({"data":{"total_credits":25.3,"total_usage":12.90805,"available":12.39195}}));
         apply_key_json(&mut tr, &json!({"data":{"usage_daily":1.264316,"usage_weekly":12.90805,"limit":null,"limit_remaining":null}}));
@@ -1700,6 +1754,10 @@ mod tests {
             provider.base_url = Some(address.into());
             assert_eq!((kimi_host(&provider), balance_source(&provider) == "kimi"), (host, host.is_some()), "{address}");
         }
+        for (address, source) in [("https://api.mistral.ai/v1", "mistral"), ("https://api.mistral.ai.example.com/v1", "compat")] {
+            provider.base_url = Some(address.into());
+            assert_eq!(balance_source(&provider), source, "{address}");
+        }
     }
 
     #[test]
@@ -1720,6 +1778,7 @@ mod tests {
             status: String::new(),
             source: "deepseek".into(),
             observed_at: String::new(),
+            error: None,
         };
         apply_credits_json(&mut balance, &json!({ "balance_infos": [{ "currency": "CNY", "total_balance": "110.00" }] }));
         assert_eq!((balance.currency.as_str(), balance.available), ("CNY", Some(110.0)));
@@ -1734,6 +1793,24 @@ mod tests {
         apply_credits_json(&mut balance, &json!({ "code": 0, "data": { "balance": "plenty" }, "status": true }));
         finalize_balance(&mut balance);
         assert_eq!((balance.available, balance.status.as_str()), (None, "unknown"));
+
+        let spent = |usage: Value, limit: Value, reached: bool| json!({ "limits": { "currency": "EUR", "completion": { "usage": usage, "usage_limit": limit, "monthly_limit_reached": reached } } });
+        let mut read = |said: Value| {
+            (balance.available, balance.limit, balance.limit_remaining, balance.total_usage) = (None, None, None, None);
+            let understood = apply_spending(&mut balance, &said);
+            finalize_balance(&mut balance);
+            (understood, balance.total_usage, balance.limit, balance.available, balance.status.clone())
+        };
+        assert_eq!(read(spent(json!(12.5), json!(50), false)), (true, Some(12.5), Some(50.0), Some(37.5), "healthy".into()));
+        assert_eq!(read(spent(json!(49.0), json!(50), true)), (true, Some(49.0), Some(50.0), Some(0.0), "exhausted".into()));
+        assert_eq!(
+            read(spent(json!(12.5), json!(null), false)),
+            (true, Some(12.5), None, None, "unknown".into()),
+            "no limit is not a full one"
+        );
+        assert_eq!(read(spent(json!("much"), json!(50), false)), (false, None, None, None, "unknown".into()));
+        assert_eq!(read(json!({ "completion": 5 })), (false, None, None, None, "unknown".into()));
+        assert_eq!(balance.currency, "EUR");
     }
 
     #[test]
