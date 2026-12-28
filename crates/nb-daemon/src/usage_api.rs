@@ -11,7 +11,7 @@ use nb_core::makers::{Service, service_at};
 use nb_core::prices::{self, Price, PriceFrom, price_book};
 use nb_core::usage_log::{SpendingLimits, UsageLine, Which, today};
 use nb_core::{ProviderInstanceConfig, Store, edit_user_settings, load_user_settings, save_user_settings};
-use nb_providers::usage::{ACCOUNT_PROGRAM, LocalNodeHealth, fetch_status};
+use nb_providers::usage::{ACCOUNT_PROGRAM, LocalNodeHealth, Spending, fetch_status};
 use nb_providers::{ClusterAndSubStatus, PoolQuota, ProviderBalance, QuotaWindowSummary, fetch_provider_balances};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -356,13 +356,11 @@ struct PlanBalance {
     low: bool,
 }
 
-/// What this month cost, for a provider that has no balance to report.
+/// What it cost, for a provider that has no balance to report.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct PlanSpent {
-    amount: f64,
-    currency: String,
-    /// The most it may be. Only the provider knows that.
-    limit: Option<f64>,
+    #[serde(flatten)]
+    spending: Spending,
     /// NB Code added it up from its own replies, and what was used elsewhere is not in it.
     counted_here: bool,
     /// Some replies have no known price and are missing in it.
@@ -577,29 +575,24 @@ impl Forecast {
                 row.balance = Some(shown);
                 continue;
             }
-            // A balance that did not come again is the one from before.
-            let taken = balance.observed_at.parse::<DateTime<Utc>>().ok();
-            let status = match balance.available {
-                None => "not_reported",
-                Some(_) if balance.status == "exhausted" => "exhausted",
-                Some(_) if taken.is_some_and(|at| self.now - at > chrono::TimeDelta::minutes(2)) => "stale",
-                Some(_) => "ok",
-            };
-            let told = balance.total_usage.filter(|_| balance.source == "mistral").map(|amount| PlanSpent {
-                amount,
-                currency: balance.currency.clone(),
-                limit: balance.limit,
-                counted_here: false,
-                partial: false,
-            });
+            let told = balance.spending.clone().map(|spending| PlanSpent { spending, counted_here: false, partial: false });
+            let is_known = balance.available.is_some() || told.is_some();
             let spent = told.or_else(|| self.counted.get(&balance.provider_id).cloned());
-            let status = if spent.is_some() && status == "not_reported" { "ok" } else { status };
+            // A figure that did not come again is the one from before.
+            let taken = balance.observed_at.parse::<DateTime<Utc>>().ok();
+            let is_old = balance.error.is_some() || taken.is_some_and(|at| self.now - at > chrono::TimeDelta::minutes(2));
+            let status = match is_known {
+                true if balance.status == "exhausted" => "exhausted",
+                true if is_old => "stale",
+                false if spent.is_none() => "not_reported",
+                _ => "ok",
+            };
             rows.push(PlanRow {
                 id: balance.provider_id.clone(),
                 name: Some(balance.display_name.clone()),
                 kind: "balance",
                 status: status.into(),
-                observed_at: balance.available.map(|_| balance.observed_at.clone()),
+                observed_at: is_known.then(|| balance.observed_at.clone()),
                 balance: Some(shown),
                 error: balance.error.clone(),
                 spent,
@@ -688,16 +681,15 @@ async fn live(state: &AppState, refresh: bool) -> (ClusterAndSubStatus, Vec<Prov
     tokio::join!(status, balances)
 }
 
-/// Mistral tells what someone spent only with an admin key, which few people have.
+/// Mistral tells what someone spent only with an admin key or a limit, which few people have.
 fn counted_this_month(store: &Store, providers: &[ProviderInstanceConfig]) -> Result<BTreeMap<String, PlanSpent>> {
     let of_mistral = |p: &&ProviderInstanceConfig| p.base_url.as_deref().and_then(service_at).is_some_and(|(at, _)| at == Service::Mistral);
     let to = today();
     let count = |p: &ProviderInstanceConfig| {
         let which = Which { from: to.with_day(1).unwrap_or(to), to, provider_id: Some(p.id.clone()), ..Default::default() };
         let sum = store.usage_sum(&which)?;
-        let spent =
-            PlanSpent { amount: sum.price_usd, currency: "USD".into(), limit: None, counted_here: true, partial: sum.unpriced_tokens > 0 };
-        Ok((p.id.clone(), spent))
+        let spending = Spending { amount: sum.price_usd, currency: "USD".into(), when: "this month".into(), ..Default::default() };
+        Ok((p.id.clone(), PlanSpent { spending, counted_here: true, partial: sum.unpriced_tokens > 0 }))
     };
     providers.iter().filter(|p| p.enabled).filter(of_mistral).map(count).collect()
 }
@@ -942,6 +934,7 @@ mod tests {
             source: "compat".into(),
             observed_at: now.to_rfc3339(),
             error: None,
+            spending: None,
         };
         let providers = [
             provider("near", "NEAR", "open_router"),
@@ -976,39 +969,42 @@ mod tests {
         let now = Utc::now();
         let mut of_mistral = provider("m", "Mistral", "open_router");
         of_mistral.base_url = Some("https://api.mistral.ai/v1".into());
-        let balance = |usage: Option<f64>, limit: Option<f64>| ProviderBalance {
+        let balance = |usage: Option<f64>, minutes: i64| ProviderBalance {
             provider_id: "m".into(),
             display_name: "Mistral".into(),
             currency: "EUR".into(),
-            available: limit.zip(usage).map(|(limit, used)| limit - used),
+            available: None,
             total_credits: None,
             total_usage: usage,
             usage_daily: None,
             usage_weekly: None,
-            limit,
+            limit: None,
             limit_remaining: None,
             is_free_tier: None,
             remaining_percent: None,
-            status: "healthy".into(),
+            status: "unknown".into(),
             source: "mistral".into(),
-            observed_at: now.to_rfc3339(),
-            error: usage.is_none().then(|| "It did not accept the admin key.".into()),
+            observed_at: (now - chrono::TimeDelta::minutes(minutes)).to_rfc3339(),
+            error: (usage.is_none() || minutes > 0).then(|| "It could not be reached.".into()),
+            spending: usage.map(|amount| Spending { amount, currency: "EUR".into(), ..Default::default() }),
         };
         let mut forecast = forecast(Readings::new(), now);
-        let ours = PlanSpent { amount: 3.2, currency: "USD".into(), limit: None, counted_here: true, partial: true };
+        let of_ours = Spending { amount: 3.2, currency: "USD".into(), ..Default::default() };
+        let ours = PlanSpent { spending: of_ours, counted_here: true, partial: true };
         forecast.counted.insert("m".into(), ours.clone());
         let row = |balance| {
             let status = ClusterAndSubStatus::default();
             forecast.rows(&status, &[balance], std::slice::from_ref(&of_mistral), &BTreeMap::new()).remove(0)
         };
-        let told = row(balance(Some(12.5), Some(50.0)));
-        assert_eq!(
-            told.spent,
-            Some(PlanSpent { amount: 12.5, currency: "EUR".into(), limit: Some(50.0), counted_here: false, partial: false })
-        );
-        let refused = row(balance(None, None));
-        assert_eq!((refused.spent, refused.status.as_str()), (Some(ours), "ok"));
+        let told = row(balance(Some(12.5), 0));
+        let spent = told.spent.unwrap();
+        assert_eq!((spent.spending.amount, spent.spending.currency.as_str(), spent.counted_here), (12.5, "EUR", false));
+        assert_eq!((told.status.as_str(), told.observed_at.is_some()), ("ok", true));
+        let refused = row(balance(None, 0));
+        assert_eq!((refused.spent, refused.status.as_str(), refused.observed_at), (Some(ours), "ok", None));
         assert!(refused.error.is_some(), "and why it is not Mistral's");
+        let old = row(balance(Some(12.5), 90));
+        assert_eq!((old.status.as_str(), old.observed_at.is_some(), old.spent.unwrap().counted_here), ("stale", true, false));
     }
 
     #[test]
@@ -1037,7 +1033,7 @@ mod tests {
         }
         let counted = counted_this_month(&store, &[of_mistral, provider("other", "Other", "open_router")]).unwrap();
         assert_eq!(counted.len(), 1);
-        assert_eq!((counted["m"].amount, counted["m"].partial, counted["m"].counted_here), (1.5, true, true));
+        assert_eq!((counted["m"].spending.amount, counted["m"].partial, counted["m"].counted_here), (1.5, true, true));
     }
 
     #[test]

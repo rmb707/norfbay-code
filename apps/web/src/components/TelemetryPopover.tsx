@@ -7,7 +7,7 @@ import type { SystemStatusPayload } from "../types";
 import { Tooltip } from "./Tooltip";
 import { clamp, money, percent } from "../usage/format";
 import { Meter, TONE, type Tone } from "../usage/Meter";
-import { backOf, humanReason, mainWindow, Pill, planName, RefreshButton, stateOf } from "../usage/PlanSummaryRow";
+import { backOf, humanReason, mainWindow, Pill, planName, RefreshButton, spentText, stateOf } from "../usage/PlanSummaryRow";
 import type { Plan, PlanAccount, PlanWindow } from "../usage/usage";
 import { asOf, usePlans } from "../usage/usePlans";
 
@@ -83,8 +83,9 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     return parts.length ? { text: parts.join(" · ") } : null;
   }
   if (plan.spent) {
-    const { limit, currency, counted_here } = plan.spent;
-    return { text: counted_here ? "This month, NB Code's own count" : limit != null ? `This month, of ${money(limit, currency)}` : "This month, no limit set", warn: plan.balance?.low };
+    const { limit, currency, counted_here, no_limit, when } = plan.spent;
+    const more = counted_here ? ", NB Code's own count" : limit != null ? `, of ${money(limit, currency)}` : no_limit ? ", no limit set" : "";
+    return { text: when[0].toUpperCase() + when.slice(1) + more, warn: plan.balance?.low };
   }
   if (plan.balance) {
     return plan.balance.remaining_usd == null
@@ -292,7 +293,7 @@ function CompactPlanRow({
   const expandable = plan.subscriptions.length > 0 || plan.windows.length + (plan.missing?.length ?? 0) > 1 || Boolean(plan.local);
 
   const metric = plan.spent
-    ? money(plan.spent.amount, plan.spent.currency)
+    ? spentText(plan.spent)
     : plan.balance
     ? plan.balance.remaining_usd == null
       ? "—"

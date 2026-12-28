@@ -43,6 +43,9 @@ export function mainWindow(windows: PlanWindow[]): PlanWindow | undefined {
 /** When an account can go on. A limit of a single model doesn't hold it up. */
 export const backOf = (windows: PlanWindow[]) => backAt(windows.filter((w) => w.left_percent <= 0 && !w.model).map((w) => w.resets_at));
 
+/** "At least $3.07": replies without a known price are missing in it. */
+export const spentText = ({ amount, currency, partial }: NonNullable<Plan["spent"]>) => `${partial ? "At least " : ""}${money(amount, currency)}`;
+
 const whole = (n: number) => Math.round(n).toLocaleString();
 
 export function Pill({ word, tone }: { word: string; tone: Tone }) {
@@ -163,7 +166,7 @@ function Body({ plan, dense }: { plan: Plan; dense?: boolean }) {
         <p>
           {spent.partial && "At least "}
           <span className="text-[15px] font-semibold tabular-nums text-[var(--fg)]">{money(spent.amount, spent.currency)}</span>
-          {spent.limit != null && ` of ${money(spent.limit, spent.currency)}`} this month
+          {spent.limit != null && ` of ${money(spent.limit, spent.currency)}`} {spent.when}
         </p>
         {spent.limit != null && spent.limit > 0 && (
           <span className="my-1.5 block">
@@ -173,7 +176,9 @@ function Body({ plan, dense }: { plan: Plan; dense?: boolean }) {
         <p>
           {spent.counted_here
             ? "NB Code's own count, without what you used elsewhere."
-            : `Billed beyond what your plan includes.${spent.limit == null ? " No limit is set." : ""}`}
+            : spent.held
+              ? `The limit for ${spent.held}.${spent.resets_at ? ` Resets ${moment(spent.resets_at)}.` : ""}`
+              : `Billed beyond what your plan includes.${spent.no_limit ? " No limit is set." : ""}`}
         </p>
       </div>
     );
@@ -245,7 +250,7 @@ export function PlanLine({ plan }: { plan: Plan }) {
   const left = plan.hours?.used_percent != null ? 100 - plan.hours.used_percent : plan.status === "not_reported" ? null : (main?.left_percent ?? null);
   const accounts = plan.subscriptions.filter((one) => one.on).length;
   const value = plan.spent
-    ? `${money(plan.spent.amount, plan.spent.currency)} spent`
+    ? `${spentText(plan.spent)} spent`
     : plan.balance
     ? plan.balance.remaining_usd == null ? "—" : money(plan.balance.remaining_usd, plan.balance.currency)
     : plan.hours?.left != null

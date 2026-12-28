@@ -990,7 +990,7 @@ export function SettingsModal({
                 autoComplete="off"
                 value={provider.admin_key ?? ""}
                 placeholder={hasAdminKey ? "Leave empty to keep the saved key" : "Only on Mistral's Enterprise plan"}
-                hint="Shows what this month cost against your limit. Without it you see NB Code's own count."
+                hint="Shows what this month cost against your limit. Without it you see the limits of your key, or NB Code's own count."
                 onChange={(e) => setProvider((p) => ({ ...p, admin_key: e.target.value }))}
               />
               {hasAdminKey && (

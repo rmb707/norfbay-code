@@ -70,8 +70,12 @@ export interface Plan {
   /** How many of them aren't used up. */
   with_some_left: number | null;
   balance: { remaining_usd: number | null; currency: string; low: boolean } | null;
-  /** This month's cost where there is no balance. `counted_here` is NB Code's own count, `partial` one that misses replies. */
-  spent?: { amount: number; currency: string; limit: number | null; counted_here: boolean; partial: boolean };
+  /**
+   * The cost where there is no balance, in the time `when` names, such as "this month". `no_limit` is true when its maker
+   * says so, `held` is what the limit is for when it isn't the whole account, `counted_here` is NB Code's own count, and
+   * `partial` one that misses replies.
+   */
+  spent?: { amount: number; currency: string; limit: number | null; no_limit: boolean; when: string; held: string | null; resets_at: string | null; counted_here: boolean; partial: boolean };
   hours: { left: number | null; total: number | null; used_percent: number | null; active_count: number | null; resets_at: string | null } | null;
   local: { online: number; total: number; nodes: Array<{ name: string; ok: boolean; slots: number; context_window: string }> } | null;
 }
@@ -89,12 +93,12 @@ export interface PlanAccount {
 export interface PlanWindow {
   id: string;
   label: string;
+  /** The models it is for, when it is not for all of them. */
+  model?: string | null;
   left_percent: number;
   resets_at: string | null;
   /** When nothing is left at this pace. Null when it lasts until the reset, or nobody can tell. */
   runs_out_at: string | null;
-  /** The models it is for, when it is not for all of them. */
-  model?: string | null;
   pace: "today" | "average" | null;
 }
 

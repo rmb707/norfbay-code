@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import type { QuotaWindowSummary, SystemStatusPayload } from "../types";
 import { quotaOf } from "../usage/modelQuota";
-import { backOf, mainWindow } from "../usage/PlanSummaryRow";
+import { backOf, mainWindow, spentText } from "../usage/PlanSummaryRow";
 import type { PlanWindow } from "../usage/usage";
 
 const window = (label: string, left_percent: number, resets_at: string | null = null): PlanWindow => ({ id: label, label, left_percent, resets_at, runs_out_at: null, pace: null });
@@ -39,4 +39,10 @@ test("an account is back with the last of its limits, and not with that of a sin
   expect(backOf([soon, window("Weekly", 0)])).toBeUndefined();
   expect(backOf([soon, { ...window("Weekly", 0), model: "Fable" }])).toBe(soon.resets_at!);
   expect(backOf([window("Weekly", 5, "2026-12-31T00:00:00Z")])).toBeUndefined();
+});
+
+test("a count that misses replies says so", () => {
+  const spent = { amount: 3.07, currency: "USD", limit: null, no_limit: false, when: "this month", held: null, resets_at: null, counted_here: true, partial: true };
+  expect(spentText(spent)).toBe("At least $3.07");
+  expect(spentText({ ...spent, partial: false })).toBe("$3.07");
 });
