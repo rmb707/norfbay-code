@@ -175,6 +175,8 @@ struct PriceRow {
     model: String,
     price: Option<Price>,
     own: bool,
+    /// This is the published price outside of busy hours, when it doubles.
+    off_peak: bool,
 }
 
 async fn price_table(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
@@ -182,12 +184,14 @@ async fn price_table(State(state): State<Arc<AppState>>) -> Result<Json<Value>, 
     let mut rows = Vec::new();
     let store = state.store.clone();
     for (provider_id, model) in aside(move || store.models_that_cost()).await? {
-        let found = state.find_provider(&provider_id).and_then(|provider| book.price(&provider, &model, 0));
+        let provider = state.find_provider(&provider_id);
+        let found = provider.as_ref().and_then(|provider| book.price(provider, &model, 0, None));
         rows.push(PriceRow {
             provider_id,
             model,
             price: found.map(|(price, _)| price),
             own: found.is_some_and(|(_, from)| from == PriceFrom::Own),
+            off_peak: found.is_some_and(|(_, from)| from == PriceFrom::List) && provider.as_ref().is_some_and(prices::has_busy_hours),
         });
     }
     Ok(Json(json!({ "rows": rows, "as_of": book.as_of(), "agent_names": names(&state) })))
@@ -220,7 +224,11 @@ async fn fill_in_prices(state: &Arc<AppState>) -> Result<()> {
         let book = price_book();
         for (provider_id, model) in state.store.unpriced_models()? {
             let Some(provider) = state.find_provider(&provider_id) else { continue };
-            if let Some((price, from)) = book.price(&provider, &model, 0) {
+            if let Some((price, from)) = book.price(&provider, &model, 0, None) {
+                // One price goes to all of these replies, and it isn't the same at every hour.
+                if from == PriceFrom::List && prices::has_busy_hours(&provider) {
+                    continue;
+                }
                 state.store.price_usage(&provider_id, &model, price, from == PriceFrom::Own)?;
             }
         }
@@ -1034,6 +1042,34 @@ mod tests {
         let counted = counted_this_month(&store, &[of_mistral, provider("other", "Other", "open_router")]).unwrap();
         assert_eq!(counted.len(), 1);
         assert_eq!((counted["m"].spending.amount, counted["m"].partial, counted["m"].counted_here), (1.5, true, true));
+    }
+
+    #[tokio::test]
+    async fn replies_of_deepseek_without_a_price_stay_without_one_until_the_person_sets_it() {
+        use nb_core::usage_log::Used;
+        let (state, ..) = crate::orchestrator::tests::make_test_state();
+        let (mut direct, mut reseller) = (provider("deepseek", "DeepSeek", "open_router"), provider("router", "Router", "open_router"));
+        direct.base_url = Some("https://api.deepseek.com/v1".into());
+        reseller.base_url = Some("https://openrouter.ai/api/v1".into());
+        *state.providers.write().unwrap() = vec![direct, reseller];
+        for id in ["deepseek", "router"] {
+            let used = Used {
+                turn_id: nb_core::new_id("turn"),
+                provider_id: id.into(),
+                model: "deepseek-v4-pro".into(),
+                paid_by: "key",
+                tokens: prices::Tokens { read: 1000, written: 10, ..Default::default() },
+                ..Default::default()
+            };
+            state.store.add_usage(&used, Utc::now()).unwrap();
+        }
+        fill_in_prices(&state).await.unwrap();
+        assert_eq!(state.store.unpriced_models().unwrap(), [("deepseek".to_string(), "deepseek-v4-pro".to_string())]);
+        let table = price_table(State(state)).await.unwrap_or_else(|_| panic!("a table")).0;
+        let rows = table["rows"].as_array().unwrap().iter();
+        let rows: Vec<_> =
+            rows.map(|row| (row["provider_id"].as_str().unwrap(), row["off_peak"] == true, row["price"].is_object())).collect();
+        assert_eq!(rows, [("deepseek", true, true), ("router", false, true)]);
     }
 
     #[test]

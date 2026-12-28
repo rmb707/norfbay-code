@@ -285,7 +285,7 @@ fn estimate_candidate_cost(
     }
     let book = price_book();
     let tokens = Tokens { read: tokens_in, cached: cached_tokens, cache_writes: 0, written: tokens_out };
-    book.price(&provider, model, tokens_in).map(|(price, _)| price.of(tokens))
+    book.price(&provider, model, tokens_in, Some(Utc::now())).map(|(price, _)| price.of(tokens))
 }
 
 /// What changed in a candidate's worktree since the start, committed or not.

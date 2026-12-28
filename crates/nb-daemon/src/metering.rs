@@ -247,7 +247,7 @@ impl Meter {
         (used.price_usd, used.price_from) = match charged {
             _ if used.paid_by == "local" || used.tokens == Tokens::default() && charged.is_none() => (Some(0.0), None),
             Some(cost) => (Some(cost), Some("provider")),
-            None => match price_book().price(&self.provider, &used.model, self.context) {
+            None => match price_book().price(&self.provider, &used.model, self.context, Some(Utc::now())) {
                 Some((price, from)) => (Some(price.of(used.tokens)), Some(if from == PriceFrom::Own { "own" } else { "list" })),
                 None => (None, None),
             },

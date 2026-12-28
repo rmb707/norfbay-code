@@ -117,7 +117,7 @@ export interface Price {
 }
 
 export interface PriceTable {
-  rows: Array<{ provider_id: string; model: string; price: Price | null; own: boolean }>;
+  rows: Array<{ provider_id: string; model: string; price: Price | null; own: boolean; off_peak: boolean }>;
   as_of: string;
   agent_names: Record<string, string>;
 }

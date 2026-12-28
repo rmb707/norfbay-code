@@ -40,6 +40,7 @@ const PROVIDERS = [
   provider("kimi-cn", "Kimi API China", "https://api.moonshot.cn/v1", "kimi_cn"),
   provider("kimi-code", "Kimi Code plan", "https://api.kimi.com/coding/v1", "kimi_code", { provider_tier: "frontier" }),
   provider("glm", "GLM Coding Plan", "https://api.z.ai/api/anthropic", "glm", { driver: "claude_cli", provider_tier: "frontier" }),
+  provider("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek", { enabled: false }),
   provider("mistral", "Mistral", "https://api.mistral.ai/v1", "mistral"),
   provider("mistral-limit", "Mistral with a limit", "https://api.mistral.ai/v1", "mistral_limit"),
   provider("mistral-own", "Mistral without a limit", "https://api.mistral.ai/v1", "mistral_own"),
@@ -74,6 +75,7 @@ export default async function ({ sandbox, chrome, check }) {
   const reply = db.prepare("INSERT INTO usage_log (turn_id, hour, provider_id, model, paid_by, tokens_in, price_usd) VALUES (?, ?, 'mistral-own', 'some-model', 'key', 1000, ?)");
   reply.run("priced", hour, 3.07);
   reply.run("unpriced", hour, null);
+  db.prepare("INSERT INTO usage_log (turn_id, hour, provider_id, model, paid_by, tokens_in) VALUES ('busy', ?, 'deepseek', 'deepseek-v4-pro', 'key', 1000)").run(hour);
   db.close();
   await sandbox.restart("SIGTERM");
 
@@ -108,6 +110,12 @@ export default async function ({ sandbox, chrome, check }) {
     await shot("maker-limits");
     await page.ev(`document.querySelector('${all} [data-plan=mistral]').scrollIntoView({ block: 'center' })`);
     await shot("maker-limits-more");
+
+    await page.ev("[...document.querySelectorAll('button, [role=tab], [role=radio]')].find((b) => b.innerText.trim() === 'Prices').click()");
+    const price = "document.querySelector('[data-price=\"deepseek/deepseek-v4-pro\"]')";
+    check(`${size}: DeepSeek's price says that it doubles at busy hours`, await page.until(`${price}?.innerText.includes('Double at busy hours')`), await page.ev(`${price}?.innerText`));
+    check(`${size}: and the prices fit`, await page.ev("document.documentElement.scrollWidth <= innerWidth"));
+    await shot("prices");
 
     await page.goto(`/?project=${project.id}&thread=${threads[0].id}`);
     await page.until("document.querySelector('[data-usage-horizon]')", 10_000);

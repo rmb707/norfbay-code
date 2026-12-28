@@ -69,6 +69,7 @@ export function Prices({ onNotify }: { onNotify: (text: string) => void }) {
                 <>
                   <div className="tabular-nums text-[var(--fg)]">{dollars(row.price.in)} read, {dollars(row.price.out)} written</div>
                   <div className="tabular-nums">{row.own ? "Your price" : row.price.read === undefined ? "" : `${dollars(row.price.read)} from cache`}</div>
+                  {row.off_peak && <div>Double at busy hours</div>}
                 </>
               ) : (
                 "No price"
