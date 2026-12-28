@@ -18,4 +18,6 @@ test("the first model is one that isn't too large", () => {
   expect(firstModel(["big", "small"], memory)).toBe("small");
   expect(firstModel(["big", "other"], memory)).toBe("other");
   expect(firstModel(["big"], memory)).toBe("big");
+  // A graphics card may have the room for it.
+  expect(firstModel(["big", "small"], { ...memory, big: model("unknown", 42e9) })).toBe("big");
 });

@@ -45,14 +45,22 @@ pub(crate) struct Memory {
 impl Memory {
     pub(crate) fn of(size: Option<u64>, is_loaded: bool) -> Self {
         let all = nb_core::all_memory();
-        Self { fit: fit(size, is_loaded, all, crate::memory_guard::free_memory()), size, all }
+        let free = crate::memory_guard::free_memory();
+        Self { fit: fit(size, is_loaded, all, free, nb_core::may_have_graphics_card()), size, all }
     }
 }
 
-fn fit(size: Option<u64>, is_loaded: bool, all: Option<u64>, free: Option<u64>) -> Fit {
+fn fit(size: Option<u64>, is_loaded: bool, all: Option<u64>, free: Option<u64>, may_have_card: bool) -> Fit {
     match (size, all, free) {
         _ if is_loaded => Fit::Loaded,
-        (Some(size), Some(all), _) if size > all => Fit::TooLarge,
+        // Nobody asked how much memory the card has.
+        (Some(size), Some(all), _) if size > all => {
+            if may_have_card {
+                Fit::Unknown
+            } else {
+                Fit::TooLarge
+            }
+        }
         // A fifth more is our own margin for the conversation, which grows with its length.
         (Some(size), Some(_), Some(free)) if size + size / 5 <= free => Fit::Fits,
         (Some(_), Some(_), Some(_)) => Fit::Tight,
@@ -202,13 +210,15 @@ mod tests {
 
     #[test]
     fn a_model_fits_only_when_everything_is_known() {
-        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), Some(6 * GB)), Fit::Fits);
-        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), Some(5 * GB)), Fit::Tight);
-        assert_eq!(fit(Some(17 * GB), false, Some(16 * GB), Some(15 * GB)), Fit::TooLarge);
-        assert_eq!(fit(Some(5 * GB), true, Some(16 * GB), Some(GB)), Fit::Loaded);
-        assert_eq!(fit(None, false, Some(16 * GB), Some(15 * GB)), Fit::Unknown);
-        assert_eq!(fit(Some(5 * GB), false, None, None), Fit::Unknown);
-        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), None), Fit::Unknown);
+        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), Some(6 * GB), false), Fit::Fits);
+        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), Some(5 * GB), false), Fit::Tight);
+        assert_eq!(fit(Some(17 * GB), false, Some(16 * GB), Some(15 * GB), false), Fit::TooLarge);
+        assert_eq!(fit(Some(5 * GB), true, Some(16 * GB), Some(GB), false), Fit::Loaded);
+        assert_eq!(fit(None, false, Some(16 * GB), Some(15 * GB), false), Fit::Unknown);
+        assert_eq!(fit(Some(5 * GB), false, None, None, false), Fit::Unknown);
+        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), None, false), Fit::Unknown);
+        assert_eq!(fit(Some(17 * GB), false, Some(16 * GB), Some(15 * GB), true), Fit::Unknown, "a card has memory of its own");
+        assert_eq!(fit(Some(5 * GB), false, Some(16 * GB), Some(6 * GB), true), Fit::Fits);
     }
 
     #[test]
