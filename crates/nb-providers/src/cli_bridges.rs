@@ -334,7 +334,7 @@ pub(crate) fn count_of(value: &Value, key: &str) -> i64 {
 }
 
 /// Claude Code repeats what a server refused, and the limit of a GLM plan isn't one of Claude's.
-fn of_its_server(provider: &ProviderInstanceConfig, detail: String) -> String {
+pub(crate) fn of_its_server(provider: &ProviderInstanceConfig, detail: String) -> String {
     makers::used_up(&claude_address(provider).unwrap_or_default(), &provider.display_name, None, &detail).unwrap_or(detail)
 }
 

@@ -521,8 +521,8 @@ pub(crate) async fn run(
         moves += 1;
         if !failed.is_empty() || moves > 5 {
             let cli = provider.driver.cli().context("Claude Code has a command")?;
-            let why = if failed.is_empty() { "it could not be started" } else { &failed };
-            return Err(failure(&cli, "claude_cli_failed", why, false, true, tx).await);
+            let why = if failed.is_empty() { "it could not be started".into() } else { of_its_server(provider, failed) };
+            return Err(failure(&cli, "claude_cli_failed", &why, false, true, tx).await);
         }
         place = Place::of(provider, req, Some(ctx)).await?.context("its settings changed while it worked")?;
     }
@@ -617,6 +617,43 @@ mod tests {
         let mut other_account = Home { fake: Fake::new(ProviderDriverKind::ClaudeCli, ""), ..Home::new() };
         other_account.fake.provider.home_path = Some(home.folder.join("copy").display().to_string());
         assert_ne!(a.setup, other_account.place("lane_a", |_, _| ()).await.unwrap().setup);
+    }
+
+    /// Starts one helper, which the plan refuses.
+    #[cfg(unix)]
+    const REFUSED: &str = r#"while read -r line; do case "$line" in *'"content":"start '*)
+        key=${line##*start }; key=${key%%[!0-9a-z]*}
+        echo '{"type":"control_request","request_id":"q1","request":{"subtype":"hook_callback","input":{"hook_event_name":"PreToolUse","tool_use_id":"c1","tool_name":"Agent","tool_input":{"prompt":"'$key'"}}}}'
+        read -r _
+        echo '{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"a1","tool_use_id":"c1"}'
+        echo '{"type":"system","subtype":"task_notification","task_id":"a1","status":"failed","summary":"API Error: Request rejected (429) [1308][Usage limit reached for 5 hour. Your limit will reset at 2026-12-29 10:00:00]"}'
+    esac; done"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_in_a_shared_program_hears_which_limit_of_its_server_is_used_up() {
+        // They only share where NB Code's own program is, which other tests don't expect. So this one runs by itself.
+        if std::env::var_os("NB_TEST_ALONE").is_none() {
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            let name = "claude_shared::tests::a_helper_in_a_shared_program_hears_which_limit_of_its_server_is_used_up";
+            let done = alone.args(["--exact", name, "--nocapture"]).env("NB_TEST_ALONE", "1").output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            return;
+        }
+        let installed = nb_core::nb_home_dir().join("releases/current");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("nbd"), "").unwrap();
+        let mut home = Home { fake: Fake::new(ProviderDriverKind::ClaudeCli, REFUSED), ..Home::new() };
+        home.fake.provider.home_path = Some(home.folder.join("account").display().to_string());
+        home.fake.provider.base_url = Some("https://api.z.ai/api/anthropic".into());
+        home.ctx.lane_id = Some("lane".into());
+        let (tx, _rx) = mpsc::channel(99);
+        let error = match run(&home.fake.provider, &home.req("lane", "root"), Some(&home.ctx), &tx).await {
+            Err(error) => error.to_string(),
+            Ok(outcome) => panic!("it was not refused, and shared: {}", outcome.is_some()),
+        };
+        assert!(error.contains("Fake stopped here: the 5-hour limit is used up"), "{error}");
     }
 
     #[test]
