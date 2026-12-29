@@ -226,7 +226,7 @@ function TerminalInstance({
       cursorBlink: true,
       fontSize: 12,
       lineHeight: 1.35,
-      scrollback: 5000,
+      scrollback: 2000,
       fontFamily: codeFonts(),
       theme: xtermTheme(),
       // Programs pick colours for a black background; this keeps them readable on every theme.

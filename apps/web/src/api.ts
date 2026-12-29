@@ -133,7 +133,7 @@ export function errorText(err: unknown): string {
 
 /** The newest answer from an address, kept so the daemon can say "unchanged" instead of sending it again. */
 const lastAnswer = new Map<string, { tag: string; body: unknown }>();
-const ANSWERS_KEPT = 12;
+const ANSWERS_KEPT = 6;
 
 /** On another device the browser keeps the answers too, to show at the next start. On this computer that would only wear out the disk. */
 const browserKeeps = () =>

@@ -10,6 +10,22 @@ export function cameAfter(entries: readonly { id: string }[], id: string | undef
 }
 
 /**
+ * Next count of entries to render. Switching conversations resets to `SHOWN_AT_FIRST` so old scrolled-up
+ * timelines don't keep every subsequent thread mounted with hundreds of DOM nodes and media buffers.
+ */
+export function nextShownCount(
+  count: number,
+  lastThreadKey: string | null,
+  threadKey: string | null,
+  lastNewest: string | undefined,
+  entries: readonly { id: string }[],
+  following: boolean,
+): number {
+  if (lastThreadKey !== threadKey) return SHOWN_AT_FIRST;
+  return following ? count : count + cameAfter(entries, lastNewest);
+}
+
+/**
  * How much of a conversation is on the page, counted back from its newest entry. While the reader is further up, new
  * entries add to it: otherwise each one would take the oldest entry shown off the page, and in the end the one being read.
  */
@@ -19,7 +35,8 @@ export function useShownPart(threadKey: string | null, entries: readonly { id: s
   const [last, setLast] = useState({ threadKey, newest });
   if (last.threadKey !== threadKey || last.newest !== newest) {
     setLast({ threadKey, newest });
-    if (last.threadKey === threadKey && !following()) setCount(count + cameAfter(entries, last.newest));
+    const next = nextShownCount(count, last.threadKey, threadKey, last.newest, entries, following());
+    if (next !== count) setCount(next);
   }
   return [count, setCount] as const;
 }
