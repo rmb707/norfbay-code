@@ -219,7 +219,7 @@ struct WindowReq {
 }
 
 async fn window_api(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(req): Json<WindowReq>) -> Response {
-    reply(state.browser.open_window(Some(id), req.url).await.map(|page| json!({ "session_id": page.session_id })))
+    reply(state.browser.open_window(Some(id), req.url).await.map(|page| json!({ "session_id": page.session_id, "mode": page.mode })))
 }
 
 async fn window_done_api(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {

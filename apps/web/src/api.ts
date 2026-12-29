@@ -1059,9 +1059,9 @@ export const api = {
       `/api/browser/profiles/${encodeURIComponent(id)}/cookies`,
       { method: "DELETE" },
     ),
-  /** Opens a Chrome window with this profile's sign-ins on the computer of NB Code. */
+  /** Opens a separate page with this profile's sign-ins. */
   browserWindow: (profileId: string, url: string) =>
-    jsonFetch<{ session_id: string }>(`/api/browser/profiles/${encodeURIComponent(profileId)}/window`, { method: "POST", body: JSON.stringify({ url }) }),
+    jsonFetch<{ session_id: string; mode: string }>(`/api/browser/profiles/${encodeURIComponent(profileId)}/window`, { method: "POST", body: JSON.stringify({ url }) }),
   /** Closes that window. The pages without one are then signed in too. */
   browserWindowDone: (sessionId: string) =>
     jsonFetch<{ ok: boolean }>(`/api/browser/sessions/${encodeURIComponent(sessionId)}/window-done`, { method: "POST" }),

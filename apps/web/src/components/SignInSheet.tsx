@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Check, Chrome, Eye, Fingerprint, KeyRound } from "lucide-react";
+import { AppWindow, Check, Eye, Fingerprint, KeyRound } from "lucide-react";
 import { api, errorText } from "../api";
+import { openBrowserWindow } from "../browser/BrowserWindow";
 import type { SignInCheckpoint } from "../types";
 import { Modal } from "./Modal";
 
@@ -88,8 +89,7 @@ export function SignInSheet({
 
   const openWindow = () =>
     run(async () => {
-      const { session_id } = await api.browserWindow(checkpoint.profile_id, checkpoint.url);
-      setWindowId(session_id);
+      setWindowId(await openBrowserWindow(checkpoint.profile_id, checkpoint.url));
     });
 
   const windowDone = () =>
@@ -159,7 +159,7 @@ export function SignInSheet({
           </>
         ) : windowId ? (
           <>
-            <p className={text}>Sign in in the Chrome window on the computer NB Code runs on, then come back here.</p>
+            <p className={text}>Sign in using the separate window, then come back here.</p>
             <div className="flex justify-end">
               <button type="button" disabled={busy} onClick={() => void windowDone()} className={mainButton}>
                 <Check className="h-3.5 w-3.5" />
@@ -244,9 +244,9 @@ export function SignInSheet({
               </form>
             )}
             <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3.5">
-              <button type="button" disabled={busy} title="For Google, or a passkey you already have. Chrome opens on the computer NB Code runs on" onClick={() => void openWindow()} className={quietButton}>
-                <Chrome className="h-3.5 w-3.5" />
-                Use a Chrome window
+              <button type="button" disabled={busy} onClick={() => void openWindow()} className={quietButton}>
+                <AppWindow className="h-3.5 w-3.5" />
+                Use a separate window
               </button>
               <button
                 type="button"

@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEven
 import { AppWindow, ArrowLeft, ArrowUp, Columns2, Bot, Check, Fingerprint, Globe, KeyRound, LockKeyhole, Monitor, RefreshCw, X } from "lucide-react";
 import { api, errorText } from "../api";
 import { sameSite, shortAddress, shown, toUrl } from "../browser/address";
+import { openBrowserWindow } from "../browser/BrowserWindow";
 import { keepOnly } from "../browser/pageMemory";
 import { PageTabs, type PageTab } from "../browser/PageTabs";
 import { inOrder, moveTab, opensBehind } from "../browser/tabOrder";
@@ -222,7 +223,7 @@ export function ControlPane({
     await loadSessions().catch(() => {});
   };
 
-  const openWindow = (profile: string, url: string) => api.browserWindow(profile, url).then(loadSessions);
+  const openWindow = (profile: string | Promise<string>, url: string) => openBrowserWindow(profile, url).then(loadSessions);
 
   const windowDone = (id: string) =>
     work(id, "The sign-in could not be taken over", async () => {
@@ -421,9 +422,11 @@ export function ControlPane({
               onChanged={loadProfiles}
               onAddChromeAccount={async (account, color) => {
                 const name = account.email && !account.name.includes(account.email) ? `${account.name} (${account.email})` : account.name;
-                const { profile } = await api.browserCreateProfile({ name: name.slice(0, 78), color });
-                await api.browserSetProfile(profile.id);
-                await openWindow(profile.id, "https://accounts.google.com");
+                const id = api.browserCreateProfile({ name: name.slice(0, 78), color }).then(async ({ profile }) => {
+                  await api.browserSetProfile(profile.id);
+                  return profile.id;
+                });
+                await openWindow(id, "https://accounts.google.com");
               }}
               onCloseTabsOf={async (id) => {
                 await Promise.all((sessions ?? []).filter((s) => s.profile_id === id).map((s) => api.browserClose(s.session_id)));
@@ -455,11 +458,11 @@ export function ControlPane({
                 placeholder="Open a page"
                 className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[var(--fg)] placeholder:text-[var(--fg-subtle)] focus:border-[var(--border-strong)] focus:outline-none pointer-coarse:h-10"
               />
-              <Tooltip label="Sign in in a Chrome window" hint="It opens on the computer NB Code runs on. Your agents can then use the site signed in">
+              <Tooltip label="Sign in separately" hint="A separate window opens. Your agents can then use the site signed in">
                 <button
                   type="button"
                   disabled={Boolean(busy)}
-                  onClick={() => void work("window", "Chrome didn't open", () => openWindow(profileId, toUrl(address) || "https://accounts.google.com"))}
+                  onClick={() => void work("window", "The window didn't open", () => openWindow(profileId, toUrl(address) || "https://accounts.google.com"))}
                   className="nb-tool-btn h-8"
                 >
                   <KeyRound className="h-3.5 w-3.5" />
@@ -470,12 +473,12 @@ export function ControlPane({
             <ul>
               {pages.map((page) => {
                 const name = shown(page.url) ? page.title || shortAddress(page.url) : "New tab";
-                const window = page.mode === "real_chrome";
+                const window = page.mode === "window" || page.mode === "real_chrome";
                 return row(
                   page.session_id,
                   <span className="mx-1 h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: profileColor(profiles, page.profile_id) }} />,
                   name,
-                  window ? "In a Chrome window on your computer" : shortAddress(shown(page.url)),
+                  window ? "In a separate window" : shortAddress(shown(page.url)),
                   <>
                     {window && (
                       <button type="button" disabled={Boolean(busy)} title="Closes the window. Your agents stay signed in" onClick={() => void windowDone(page.session_id)} className="nb-tool-btn">
