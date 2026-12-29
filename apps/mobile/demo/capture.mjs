@@ -31,6 +31,21 @@ const chrome = await launch();
 const data = {};
 try {
   const asked = new Set();
+  // Opening the Changes panel also requests patch bodies with POST. Capture
+  // these explicitly instead of relying on which panels happen to be open.
+  for (const project of sandbox.world) {
+    const path = `/api/projects/${project.id}/changes`;
+    const diff = await sandbox.api("GET", path + "?from=uncommitted&ignore_whitespace=false");
+    const paths = diff.files.map(file => file.path);
+    data[path] = diff;
+    const reviews = `/api/projects/${project.id}/reviews`;
+    data[reviews] = await sandbox.api("GET", reviews + "?target=uncommitted");
+    const settings = await sandbox.api("GET", reviews + "/settings?target=uncommitted");
+    data[reviews + "/settings"] = { ...settings, choices: settings.choices.filter(item => item.provider_id === "mock") };
+    asked.add(`/api/projects/${project.id}/git/undone-hunks`);
+    data[path + "/choices"] = await sandbox.api("GET", path + "/choices");
+    data[path + "/patches"] = await sandbox.api("POST", path + "/patches", { from: "uncommitted", ignore_whitespace: false, paths });
+  }
   for (const size of ["phone", "desktop"]) {
     const page = await chrome.page(sandbox.base, size);
     for (const project of sandbox.world) {
@@ -74,11 +89,7 @@ text = text.replaceAll("/demo/home", "/demo/settings");
 const own = [homedir(), "/var/folders/", "/Users/", hostname().split(".")[0], userInfo().username, ".ts.net", "tailscale.com/"];
 const found = own.filter((word) => word.length > 2 && text.toLowerCase().includes(word.toLowerCase()));
 if (found.length) {
-  for (const word of found) {
-    const at = text.toLowerCase().indexOf(word.toLowerCase());
-    console.log(`found "${word}" in: …${text.slice(Math.max(0, at - 160), at + 80)}…`);
-  }
-  console.log("Not written.");
+  console.error("Private computer details detected. Demo was not written.");
   process.exit(1);
 }
 writeFileSync(new URL("./data.json", import.meta.url), `${text}\n`);

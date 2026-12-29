@@ -32,6 +32,9 @@ final class Tour: XCTestCase {
         allowNotices()
         XCTAssert(says("nothing was really run").waitForExistence(timeout: 20))
         shot("demo-approved")
+        says("See what changed").tap()
+        XCTAssert(says("map.ts").waitForExistence(timeout: 20), "the offline demo includes the sample change")
+        shot("demo-changes")
     }
 
     // MARK: A computer

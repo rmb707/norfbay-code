@@ -79,6 +79,9 @@
     const url = new URL(input instanceof Request ? input.url : input, location.href);
     if (!url.pathname.startsWith("/api/")) return plain(input, init);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (method === "POST" && url.pathname.endsWith("/changes/patches") && answers[url.pathname]) {
+      return reply(answers[url.pathname]);
+    }
     if (method !== "GET") return act(url.pathname, typeof init?.body === "string" ? JSON.parse(init.body) : {});
     const found = answers[url.pathname + url.search] ?? answers[byPath.get(url.pathname)];
     return found ? reply(found) : reply({ error: "Not part of the demo." }, 404);
