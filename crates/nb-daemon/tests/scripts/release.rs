@@ -104,6 +104,21 @@ impl Repo {
         Self { root }
     }
 
+    /// Exercise stable installers and signing even when the checkout is a beta.
+    fn stable() -> Self {
+        let repo = Self::new();
+        let path = repo.path().join("releases/manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let current = manifest["releases"].as_array_mut().unwrap().iter_mut().find(|r| r["version"] == VERSION).unwrap();
+        if current["channel"] == "beta" {
+            current["channel"] = "stable".into();
+            manifest["latest"]["stable"] = VERSION.into();
+            std::fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+            git(&repo.path(), &["commit", "-qam", "Prepare stable release"]);
+        }
+        repo
+    }
+
     fn path(&self) -> PathBuf {
         self.root.join("repo")
     }
@@ -161,8 +176,20 @@ impl Repo {
 }
 
 #[test]
-fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
+fn the_checked_in_manifest_builds_only_on_its_own_channel() {
     let repo = Repo::new();
+    let channel = nb_core::current_release_entry().unwrap().channel;
+    let other = if channel == "beta" { "stable" } else { "beta" };
+    let refused = repo.refusal(&[VERSION, "--channel", other], &[]);
+    assert!(refused.contains("releases/manifest.json"), "{refused}");
+    assert!(!repo.log().contains("cargo build"));
+    let (ok, text) = repo.release(&[VERSION, "--channel", &channel], &[]);
+    assert!(ok && text.contains("Dry run finished"), "{text}");
+}
+
+#[test]
+fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
+    let repo = Repo::stable();
     let ready = [("NB_SIGN_IDENTITY", IDENTITY), ("NB_NOTARY_PROFILE", "nb")];
     let tag = format!("v{VERSION}");
 
@@ -248,7 +275,7 @@ fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
 /// NB Code opens no other NB Browser, and people would get Chrome without knowing why.
 #[test]
 fn nb_browser_in_the_app_is_the_one_that_nb_code_was_built_with() {
-    let repo = Repo::new();
+    let repo = Repo::stable();
     let program = repo.root.join("blood-browser");
     write(&program, "engine\n");
     let given = ("NB_BROWSER_PROGRAM", program.to_str().unwrap());
@@ -280,7 +307,7 @@ fn nb_browser_in_the_app_is_the_one_that_nb_code_was_built_with() {
 
 #[test]
 fn a_dry_run_needs_no_credentials_and_only_committed_files() {
-    let repo = Repo::new();
+    let repo = Repo::stable();
     for system in ["Darwin arm64", "Linux x86_64"] {
         let (ok, text) = repo.release(&[VERSION], &[("TEST_SYSTEM", system)]);
         assert!(ok && text.contains("Dry run finished"), "{text}");
