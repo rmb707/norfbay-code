@@ -65,9 +65,11 @@ pub async fn run_metered_with_permit(
             bail!(reached);
         }
     }
+    let asked = provider.clone();
     let mut meter = Meter {
         state: state.clone(),
         provider: provider.clone(),
+        address: tokio::task::spawn_blocking(move || nb_providers::cli_bridges::server_address(&asked)).await?,
         used: Used {
             turn_id: new_id("use"),
             project_id: whose.project_id.into(),
@@ -171,6 +173,8 @@ pub async fn run_metered_with_permit(
 struct Meter {
     state: Arc<AppState>,
     provider: ProviderInstanceConfig,
+    /// Where its requests really go.
+    address: String,
     /// What is not in the store yet.
     used: Used,
     counted: Tokens,
@@ -247,7 +251,7 @@ impl Meter {
         (used.price_usd, used.price_from) = match charged {
             _ if used.paid_by == "local" || used.tokens == Tokens::default() && charged.is_none() => (Some(0.0), None),
             Some(cost) => (Some(cost), Some("provider")),
-            None => match price_book().price(&self.provider, &used.model, self.context, Some(Utc::now())) {
+            None => match price_book().price(&self.provider, &self.address, &used.model, self.context, Some(Utc::now())) {
                 Some((price, from)) => (Some(price.of(used.tokens)), Some(if from == PriceFrom::Own { "own" } else { "list" })),
                 None => (None, None),
             },

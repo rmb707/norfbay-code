@@ -271,7 +271,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
     (text[..cut].to_string(), true)
 }
 
-fn estimate_candidate_cost(
+async fn estimate_candidate_cost(
     state: &AppState,
     provider_id: &str,
     model: &str,
@@ -283,9 +283,10 @@ fn estimate_candidate_cost(
     if provider.provider_tier == "local" {
         return Some(0.0);
     }
-    let book = price_book();
     let tokens = Tokens { read: tokens_in, cached: cached_tokens, cache_writes: 0, written: tokens_out };
-    book.price(&provider, model, tokens_in, Some(Utc::now())).map(|(price, _)| price.of(tokens))
+    let asked = provider.clone();
+    let address = tokio::task::spawn_blocking(move || nb_providers::cli_bridges::server_address(&asked)).await.ok()?;
+    price_book().price(&provider, &address, model, tokens_in, Some(Utc::now())).map(|(price, _)| price.of(tokens))
 }
 
 /// What changed in a candidate's worktree since the start, committed or not.
@@ -348,7 +349,8 @@ async fn build_candidate_matrix(
     let elapsed_ms = (ended.unwrap_or_else(Utc::now) - candidate.started_at).num_milliseconds().max(0);
     let (_turns, tokens_in, tokens_out, cached_tokens) =
         state.store.thread_usage_since(&candidate.thread_id, candidate.started_at).unwrap_or((0, 0, 0, 0));
-    let estimated_cost_usd = estimate_candidate_cost(state, &candidate.provider_id, &candidate.model, tokens_in, tokens_out, cached_tokens);
+    let estimated_cost_usd =
+        estimate_candidate_cost(state, &candidate.provider_id, &candidate.model, tokens_in, tokens_out, cached_tokens).await;
 
     let assistant_summary = timeline
         .iter()

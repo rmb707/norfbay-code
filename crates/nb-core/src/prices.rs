@@ -177,15 +177,15 @@ fn after_maker(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
 
-fn host_of(provider: &ProviderInstanceConfig) -> String {
-    let address = provider.base_url.as_deref().unwrap_or_default().split("://").last().unwrap_or_default();
+fn host_of(address: &str) -> String {
+    let address = address.split("://").last().unwrap_or_default();
     address.split(['/', ':']).next().unwrap_or_default().to_lowercase()
 }
 
 /// Kimi and GLM have other prices in China, in yuan. The list has only those for the rest of the world.
 /// platform.kimi.com/docs/pricing/chat and docs.bigmodel.cn/cn/guide/start/pricing, December 28, 2026.
-fn has_prices_of_china(provider: &ProviderInstanceConfig) -> bool {
-    ["moonshot.cn", "kimi.com", "bigmodel.cn"].iter().any(|domain| is_at(&host_of(provider), domain))
+fn has_prices_of_china(host: &str) -> bool {
+    ["moonshot.cn", "kimi.com", "bigmodel.cn"].iter().any(|domain| is_at(host, domain))
 }
 
 fn is_at(host: &str, domain: &str) -> bool {
@@ -199,7 +199,7 @@ fn is_busy(at: DateTime<Utc>) -> bool {
 }
 
 /// The list a provider's own models are on, when it has one.
-fn service_of(provider: &ProviderInstanceConfig) -> Option<&'static str> {
+fn service_of(provider: &ProviderInstanceConfig, host: &str) -> Option<&'static str> {
     match provider.driver {
         ProviderDriverKind::ClaudeCli | ProviderDriverKind::AnthropicApi => return Some("anthropic"),
         ProviderDriverKind::CodexCli => return Some("openai"),
@@ -208,7 +208,6 @@ fn service_of(provider: &ProviderInstanceConfig) -> Option<&'static str> {
         ProviderDriverKind::AntigravityAcp | ProviderDriverKind::CursorCli | ProviderDriverKind::AcpAgent => return None,
         ProviderDriverKind::OpenAiCompat => {}
     }
-    let host = host_of(provider);
     let at = [
         ("openai.com", "openai"),
         ("googleapis.com", "google"),
@@ -235,7 +234,7 @@ fn service_of(provider: &ProviderInstanceConfig) -> Option<&'static str> {
         ("novita.ai", "novita-ai"),
         ("huggingface.co", "huggingface"),
     ];
-    at.iter().find(|(domain, _)| is_at(&host, domain)).map(|(_, service)| *service)
+    at.iter().find(|(domain, _)| is_at(host, domain)).map(|(_, service)| *service)
 }
 
 /// Prices the user set, by "provider::model".
@@ -264,13 +263,14 @@ impl PriceBook {
     }
 
     /// What a provider's model costs on the lists, and on whose.
-    fn listed(&self, provider: &ProviderInstanceConfig, model: &str) -> Option<(&'static str, Listed)> {
-        if has_prices_of_china(provider) {
+    fn listed(&self, provider: &ProviderInstanceConfig, address: &str, model: &str) -> Option<(&'static str, Listed)> {
+        let host = host_of(address);
+        if has_prices_of_china(&host) {
             return None;
         }
         let name = canonical(model);
         let on = |service: &'static str, name: &str| Some((service, *self.list.services.get(service)?.get(name)?));
-        service_of(provider).and_then(|service| on(service, &name)).or_else(|| {
+        service_of(provider, &host).and_then(|service| on(service, &name)).or_else(|| {
             // Routers write "maker/model", and some agents only the model.
             let bare = after_maker(&name);
             SERVICES.iter().find_map(|service| on(service, &name).or_else(|| on(service, bare)))
@@ -279,16 +279,18 @@ impl PriceBook {
 
     /// Whether the price is twice as high at busy hours. DeepSeek itself does that, whichever agent asks. Those who resell its
     /// models don't, and so a price of theirs isn't one to double.
-    pub fn has_busy_hours(&self, provider: &ProviderInstanceConfig, model: &str) -> bool {
-        is_at(&host_of(provider), "deepseek.com")
+    pub fn has_busy_hours(&self, provider: &ProviderInstanceConfig, address: &str, model: &str) -> bool {
+        is_at(&host_of(address), "deepseek.com")
             && !self.own.contains_key(&own_price_key(&provider.id, model))
-            && self.listed(provider, model).is_some_and(|(service, _)| service == "deepseek")
+            && self.listed(provider, address, model).is_some_and(|(service, _)| service == "deepseek")
     }
 
     /// The price for requests of about `size` tokens `at` a time, or else outside of busy hours. `None` when nobody published one.
+    /// They go to `address`, which isn't always the one in the form: an agent's own settings can name another.
     pub fn price(
         &self,
         provider: &ProviderInstanceConfig,
+        address: &str,
         model: &str,
         size: i64,
         at: Option<DateTime<Utc>>,
@@ -296,9 +298,9 @@ impl PriceBook {
         if let Some(own) = self.own.get(&own_price_key(&provider.id, model)) {
             return Some((*own, PriceFrom::Own));
         }
-        let (_, listed) = self.listed(provider, model)?;
+        let (_, listed) = self.listed(provider, address, model)?;
         let price = listed.long.filter(|(above, _)| size > *above).map_or(listed.price, |(_, price)| price);
-        let is_double = at.is_some_and(is_busy) && self.has_busy_hours(provider, model);
+        let is_double = at.is_some_and(is_busy) && self.has_busy_hours(provider, address, model);
         Some((if is_double { price.doubled() } else { price }, PriceFrom::List))
     }
 }
@@ -387,8 +389,9 @@ mod tests {
     #[test]
     fn models_are_found_however_a_provider_spells_them() {
         let book = book();
-        let cost =
-            |driver, url: &str, model: &str| book.price(&provider(driver, url), model, 0, None).map(|(price, _)| (price.input, price.out));
+        let cost = |driver, url: &str, model: &str| {
+            book.price(&provider(driver, url), url, model, 0, None).map(|(price, _)| (price.input, price.out))
+        };
         use ProviderDriverKind::*;
         let opus = Some((4.0, 20.0));
         assert_eq!(cost(ClaudeCli, "", "claude-opus-5-6"), opus);
@@ -399,7 +402,7 @@ mod tests {
         assert!(cost(CodexCli, "", "gpt-6.3-astra").is_some());
         assert_eq!(cost(OpenAiCompat, "https://example.com/v1", "something-of-my-own"), None);
         // The same model can cost more or less elsewhere.
-        let service = |url: &str| service_of(&provider(OpenAiCompat, url));
+        let service = |url: &str| service_of(&provider(OpenAiCompat, url), &host_of(url));
         assert_eq!(service("https://api.groq.com/openai/v1"), Some("groq"));
         assert_eq!(service("https://api.x.ai/v1"), Some("xai"));
         assert_eq!(service("https://notx.ai.example.com/v1"), None);
@@ -419,12 +422,12 @@ mod tests {
     fn long_requests_have_their_own_price_and_own_prices_win() {
         let mut book = book();
         let codex = provider(ProviderDriverKind::CodexCli, "");
-        let (usual, from) = book.price(&codex, "gpt-6.3-astra", 200_000, None).unwrap();
-        let (long, _) = book.price(&codex, "gpt-6.3-astra", 300_000, None).unwrap();
+        let (usual, from) = book.price(&codex, "", "gpt-6.3-astra", 200_000, None).unwrap();
+        let (long, _) = book.price(&codex, "", "gpt-6.3-astra", 300_000, None).unwrap();
         assert_eq!((usual.input, long.input, from), (8.0, 16.0, PriceFrom::List));
         let own = Price { input: 1.0, out: 2.0, read: None, write: None };
         book.own.insert(own_price_key("mine", "GPT-6.3-astra"), own);
-        assert_eq!(book.price(&codex, "gpt-6.3-astra", 300_000, None), Some((own, PriceFrom::Own)));
+        assert_eq!(book.price(&codex, "", "gpt-6.3-astra", 300_000, None), Some((own, PriceFrom::Own)));
     }
 
     #[test]
@@ -433,7 +436,7 @@ mod tests {
         let mut book = book();
         let (direct, code) = ("https://api.deepseek.com/v1", "https://api.deepseek.com/anthropic");
         let cost = |book: &PriceBook, driver, url: &str, at: Option<&str>| {
-            book.price(&provider(driver, url), "deepseek-v4-pro", 1000, at.map(|at| at.parse().unwrap())).unwrap().0
+            book.price(&provider(driver, url), url, "deepseek-v4-pro", 1000, at.map(|at| at.parse().unwrap())).unwrap().0
         };
         let usual = cost(&book, OpenAiCompat, direct, None);
         assert!(usual.read.is_some());
@@ -465,14 +468,16 @@ mod tests {
     #[test]
     fn a_price_of_a_reseller_is_not_doubled() {
         let mut book = book();
-        let direct = provider(ProviderDriverKind::OpenAiCompat, "https://api.deepseek.com/v1");
-        assert!(book.has_busy_hours(&direct, "deepseek-v4-pro"));
+        let address = "https://api.deepseek.com/v1";
+        let direct = provider(ProviderDriverKind::OpenAiCompat, address);
+        assert!(book.has_busy_hours(&direct, address, "deepseek-v4-pro"));
         // A model that is new at DeepSeek and only on the list of someone else yet.
         let known = book.list.services["deepseek"]["deepseek-v4-pro"];
         book.list.services.get_mut("openrouter").unwrap().insert("deepseek/deepseek-new".into(), known);
-        let new = |at: Option<&str>| book.price(&direct, "deepseek/deepseek-new", 1000, at.map(|at| at.parse().unwrap())).unwrap().0;
+        let new =
+            |at: Option<&str>| book.price(&direct, address, "deepseek/deepseek-new", 1000, at.map(|at| at.parse().unwrap())).unwrap().0;
         assert_eq!(new(Some("2026-12-28T02:00:00Z")), new(None));
-        assert!(!book.has_busy_hours(&direct, "deepseek/deepseek-new"), "so the table doesn't say it either");
+        assert!(!book.has_busy_hours(&direct, address, "deepseek/deepseek-new"), "so the table doesn't say it either");
     }
 
     #[test]
@@ -485,7 +490,7 @@ mod tests {
     #[test]
     fn an_account_in_china_has_other_prices_than_the_list() {
         let book = PriceBook { list: serde_json::from_str(SHIPPED).unwrap(), own: OwnPrices::new() };
-        let price = |url: &str, model: &str| book.price(&provider(ProviderDriverKind::OpenAiCompat, url), model, 1000, None);
+        let price = |url: &str, model: &str| book.price(&provider(ProviderDriverKind::OpenAiCompat, url), url, model, 1000, None);
         for (overseas, china, model) in [
             ("https://api.moonshot.ai/v1", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"),
             ("https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4", "glm-5.4"),
@@ -494,7 +499,7 @@ mod tests {
             assert_eq!(price(china, model), None, "{china}");
             let mut own = PriceBook { list: PriceList::default(), own: OwnPrices::new() };
             own.own.insert(own_price_key("mine", model), Price { input: 2.0, out: 9.0, read: None, write: None });
-            let own = own.price(&provider(ProviderDriverKind::OpenAiCompat, china), model, 1000, None);
+            let own = own.price(&provider(ProviderDriverKind::OpenAiCompat, china), china, model, 1000, None);
             assert_eq!(own.unwrap().1, PriceFrom::Own, "the person's own price still counts");
         }
     }

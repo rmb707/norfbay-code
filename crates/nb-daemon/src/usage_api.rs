@@ -11,6 +11,7 @@ use nb_core::makers::{Service, service_at};
 use nb_core::prices::{self, Price, PriceFrom, price_book};
 use nb_core::usage_log::{SpendingLimits, UsageLine, Which, today};
 use nb_core::{ProviderInstanceConfig, Store, edit_user_settings, load_user_settings, save_user_settings};
+use nb_providers::cli_bridges::server_address;
 use nb_providers::usage::{ACCOUNT_PROGRAM, LocalNodeHealth, Spending, fetch_status};
 use nb_providers::{ClusterAndSubStatus, PoolQuota, ProviderBalance, QuotaWindowSummary, fetch_provider_balances};
 use serde::{Deserialize, Serialize};
@@ -180,21 +181,39 @@ struct PriceRow {
 }
 
 async fn price_table(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let book = price_book();
-    let mut rows = Vec::new();
-    let store = state.store.clone();
-    for (provider_id, model) in aside(move || store.models_that_cost()).await? {
-        let provider = state.find_provider(&provider_id);
-        let found = provider.as_ref().and_then(|provider| book.price(provider, &model, 0, None));
-        rows.push(PriceRow {
-            price: found.map(|(price, _)| price),
-            own: found.is_some_and(|(_, from)| from == PriceFrom::Own),
-            off_peak: provider.is_some_and(|provider| book.has_busy_hours(&provider, &model)),
-            provider_id,
-            model,
+    let table = aside(move || {
+        let book = price_book();
+        let mut rows = Vec::new();
+        let mut asked = Asked::default();
+        for (provider_id, model) in state.store.models_that_cost()? {
+            let provider = asked.provider(&state, &provider_id);
+            let found = provider.as_ref().and_then(|(provider, address)| book.price(provider, address, &model, 0, None));
+            rows.push(PriceRow {
+                price: found.map(|(price, _)| price),
+                own: found.is_some_and(|(_, from)| from == PriceFrom::Own),
+                off_peak: provider.is_some_and(|(provider, address)| book.has_busy_hours(&provider, &address, &model)),
+                provider_id,
+                model,
+            });
+        }
+        Ok(json!({ "rows": rows, "as_of": book.as_of(), "agent_names": names(&state) }))
+    });
+    Ok(Json(table.await?))
+}
+
+/// Providers with the address they really send to, each looked up once: a long list has many models of the same ones.
+#[derive(Default)]
+struct Asked(BTreeMap<String, Option<(ProviderInstanceConfig, String)>>);
+
+impl Asked {
+    fn provider(&mut self, state: &AppState, id: &str) -> Option<(ProviderInstanceConfig, String)> {
+        let found = self.0.entry(id.into()).or_insert_with(|| {
+            let provider = state.find_provider(id)?;
+            let address = server_address(&provider);
+            Some((provider, address))
         });
+        found.clone()
     }
-    Ok(Json(json!({ "rows": rows, "as_of": book.as_of(), "agent_names": names(&state) })))
 }
 
 #[derive(Deserialize)]
@@ -222,11 +241,12 @@ async fn fill_in_prices(state: &Arc<AppState>) -> Result<()> {
     let state = state.clone();
     aside(move || {
         let book = price_book();
+        let mut asked = Asked::default();
         for (provider_id, model) in state.store.unpriced_models()? {
-            let Some(provider) = state.find_provider(&provider_id) else { continue };
-            if let Some((price, from)) = book.price(&provider, &model, 0, None) {
+            let Some((provider, address)) = asked.provider(&state, &provider_id) else { continue };
+            if let Some((price, from)) = book.price(&provider, &address, &model, 0, None) {
                 // One price goes to all of these replies, and it isn't the same at every hour.
-                if book.has_busy_hours(&provider, &model) {
+                if book.has_busy_hours(&provider, &address, &model) {
                     continue;
                 }
                 state.store.price_usage(&provider_id, &model, price, from == PriceFrom::Own)?;

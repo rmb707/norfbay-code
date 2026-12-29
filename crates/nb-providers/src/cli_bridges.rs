@@ -1,4 +1,4 @@
-use crate::away::Away;
+use crate::away::{Away, claude_home};
 use crate::claude_goal::{ClaudeGoal, Step};
 use crate::claude_kept::{self, BackgroundTask, CompactTake, Kept, LONGEST_QUIET, Taken};
 use crate::claude_waits;
@@ -350,6 +350,17 @@ pub fn claude_address(provider: &ProviderInstanceConfig) -> Option<String> {
     }
 }
 
+/// Where a provider's requests really go, as far as NB Code or the agent's own settings say. Those settings are also there
+/// without a home of its own. Empty when nobody names a server. It can ask the keychain, which takes a moment.
+pub fn server_address(provider: &ProviderInstanceConfig) -> String {
+    let address = match provider.driver {
+        ProviderDriverKind::ClaudeCli => claude_address(provider).or_else(|| claude_settings_address(&claude_home(provider)?)),
+        ProviderDriverKind::CodexCli => codex_address(provider).or_else(|| codex_settings_address(provider)),
+        _ => own_address(provider),
+    };
+    address.unwrap_or_default()
+}
+
 /// Whether this provider sends an official CLI through the user's own server.
 pub fn has_own_server(provider: &ProviderInstanceConfig) -> bool {
     provider.id.contains("-hub") || own_address(provider).is_some() || home_names_server(provider)
@@ -361,8 +372,12 @@ fn home_names_server(provider: &ProviderInstanceConfig) -> bool {
     if provider.driver == ProviderDriverKind::CodexCli {
         return nb_core::leaving_t3::codex_server(Some(home)).is_some();
     }
-    let settings = std::fs::read(std::path::Path::new(home).join("settings.json")).unwrap_or_default();
-    serde_json::from_slice::<Value>(&settings).is_ok_and(|settings| settings["env"][CLAUDE_SERVER[0]].is_string())
+    claude_settings_address(Path::new(home)).is_some()
+}
+
+fn claude_settings_address(home: &Path) -> Option<String> {
+    let settings: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).ok()?).ok()?;
+    settings["env"][CLAUDE_SERVER[0]].as_str().map(String::from)
 }
 
 fn own_address(provider: &ProviderInstanceConfig) -> Option<String> {
@@ -3095,6 +3110,41 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Still her
         std::fs::write(&settings, format!("model_provider = \"glm\"\n{PLAN}")).unwrap();
         codex.base_url = Some("https://mine.example/v1".into());
         assert!(!refused(&codex), "it is sent somewhere else");
+    }
+
+    #[test]
+    fn a_price_is_for_the_server_that_is_really_asked() {
+        let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("priced-home")));
+        std::fs::create_dir_all(&*home).unwrap();
+        let (deepseek, other) = ("https://api.deepseek.com/anthropic", "https://mine.example");
+        let book = nb_core::prices::price_book();
+        let is_dear = |provider: &ProviderInstanceConfig| {
+            let price = |at: &str| {
+                let at = at.parse().unwrap();
+                book.price(provider, &server_address(provider), "deepseek-v4-pro", 1000, Some(at)).unwrap().0.out
+            };
+            // Early on a Monday, and later on the same day.
+            price("2026-12-28T02:00:00Z") > price("2026-12-28T12:00:00Z")
+        };
+        let mut claude = Fake::new(ClaudeCli, "").provider.clone();
+        claude.home_path = Some(home.display().to_string());
+        assert!(!is_dear(&claude));
+        for (form, variable, expected) in [(other, deepseek, true), (deepseek, other, false), (deepseek, " ", true), (other, " ", false)] {
+            claude.base_url = Some(form.into());
+            claude.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": variable } }));
+            assert_eq!(is_dear(&claude), expected, "{variable} before {form}");
+        }
+        (claude.base_url, claude.extra_body) = (None, None);
+        std::fs::write(home.join("settings.json"), json!({ "env": { "ANTHROPIC_BASE_URL": deepseek } }).to_string()).unwrap();
+        assert!(is_dear(&claude), "its own settings name the server");
+
+        let mut codex = Fake::new(CodexCli, "").provider.clone();
+        (codex.base_url, codex.home_path) = (None, Some(home.display().to_string()));
+        let named = "model_provider = \"d\"\n[model_providers.d]\nbase_url = \"https://api.deepseek.com/v1\"\n";
+        std::fs::write(home.join("config.toml"), named).unwrap();
+        assert!(is_dear(&codex));
+        codex.base_url = Some(other.into());
+        assert!(!is_dear(&codex), "it is sent somewhere else");
     }
 
     #[test]
