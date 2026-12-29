@@ -73,8 +73,10 @@ pub(crate) fn refusal(error: &Value) -> anyhow::Error {
 const PASSED: &[(&str, &str)] = &[
     // Linux x64 engine 3effeaa88ebb
     ("linux", "e9c94274aa62d7bc1a2b99ba3781de586db4ef95f7dae180af59fb040c85374d"),
-    // Mac engine a25bb256bca2b0528786f705e14fee73047c61aa
-    ("macos", "9191324e1875642ef8e5fef8ab9075316cc93fac920d185cfbfd6664f91df8ea"),
+    // Mac arm64 engine 3effeaa88ebb
+    ("macos", "b502bc9a60e4838b03ec14e4f121733862e73b6bb07557adf61030586e70c2bb"),
+    // Windows x64 engine 3effeaa88ebb
+    ("windows", "bb3001611b8b6554fb4473b551d09a7a7e95e896e32743ad088dc8b1b4a144f7"),
 ];
 
 /// The one that comes with this app on macOS. It was signed after the checks, so `scripts/release.sh` tells its checksum.
