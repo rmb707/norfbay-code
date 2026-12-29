@@ -3121,7 +3121,7 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Still her
         let is_dear = |provider: &ProviderInstanceConfig| {
             let price = |at: &str| {
                 let at = at.parse().unwrap();
-                book.price(provider, &server_address(provider), "deepseek-v4-pro", 1000, Some(at)).unwrap().0.out
+                book.price(provider, &server_address(provider), "deepseek-v4-pro", 1000, &[at]).unwrap().0.out
             };
             // Early on a Monday, and later on the same day.
             price("2026-12-28T02:00:00Z") > price("2026-12-28T12:00:00Z")

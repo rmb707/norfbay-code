@@ -187,7 +187,7 @@ async fn price_table(State(state): State<Arc<AppState>>) -> Result<Json<Value>, 
         let mut asked = Asked::default();
         for (provider_id, model) in state.store.models_that_cost()? {
             let provider = asked.provider(&state, &provider_id);
-            let found = provider.as_ref().and_then(|(provider, address)| book.price(provider, address, &model, 0, None));
+            let found = provider.as_ref().and_then(|(provider, address)| book.price(provider, address, &model, 0, &[]));
             rows.push(PriceRow {
                 price: found.map(|(price, _)| price),
                 own: found.is_some_and(|(_, from)| from == PriceFrom::Own),
@@ -244,7 +244,7 @@ async fn fill_in_prices(state: &Arc<AppState>) -> Result<()> {
         let mut asked = Asked::default();
         for (provider_id, model) in state.store.unpriced_models()? {
             let Some((provider, address)) = asked.provider(&state, &provider_id) else { continue };
-            if let Some((price, from)) = book.price(&provider, &address, &model, 0, None) {
+            if let Some((price, from)) = book.price(&provider, &address, &model, 0, &[]) {
                 // One price goes to all of these replies, and it isn't the same at every hour.
                 if book.has_busy_hours(&provider, &address, &model) {
                     continue;

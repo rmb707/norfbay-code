@@ -286,7 +286,7 @@ async fn estimate_candidate_cost(
     let tokens = Tokens { read: tokens_in, cached: cached_tokens, cache_writes: 0, written: tokens_out };
     let asked = provider.clone();
     let address = tokio::task::spawn_blocking(move || nb_providers::cli_bridges::server_address(&asked)).await.ok()?;
-    price_book().price(&provider, &address, model, tokens_in, Some(Utc::now())).map(|(price, _)| price.of(tokens))
+    price_book().price(&provider, &address, model, tokens_in, &[Utc::now()]).map(|(price, _)| price.of(tokens))
 }
 
 /// What changed in a candidate's worktree since the start, committed or not.

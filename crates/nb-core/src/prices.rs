@@ -285,7 +285,9 @@ impl PriceBook {
             && self.listed(provider, address, model).is_some_and(|(service, _)| service == "deepseek")
     }
 
-    /// The price for requests of about `size` tokens `at` a time, or else outside of busy hours. `None` when nobody published one.
+    /// The price for requests of about `size` tokens. It is the busy one if any of the times in `at` is, such as the begin or
+    /// the end of a call: nobody says which of them counts, and too much is the safe side for a spending limit. `None` when
+    /// nobody published one.
     /// They go to `address`, which isn't always the one in the form: an agent's own settings can name another.
     pub fn price(
         &self,
@@ -293,14 +295,14 @@ impl PriceBook {
         address: &str,
         model: &str,
         size: i64,
-        at: Option<DateTime<Utc>>,
+        at: &[DateTime<Utc>],
     ) -> Option<(Price, PriceFrom)> {
         if let Some(own) = self.own.get(&own_price_key(&provider.id, model)) {
             return Some((*own, PriceFrom::Own));
         }
         let (_, listed) = self.listed(provider, address, model)?;
         let price = listed.long.filter(|(above, _)| size > *above).map_or(listed.price, |(_, price)| price);
-        let is_double = at.is_some_and(is_busy) && self.has_busy_hours(provider, address, model);
+        let is_double = at.iter().copied().any(is_busy) && self.has_busy_hours(provider, address, model);
         Some((if is_double { price.doubled() } else { price }, PriceFrom::List))
     }
 }
@@ -382,6 +384,10 @@ mod tests {
         }
     }
 
+    fn times(at: Option<&str>) -> Vec<DateTime<Utc>> {
+        at.iter().map(|at| at.parse().unwrap()).collect()
+    }
+
     fn book() -> PriceBook {
         PriceBook { list: serde_json::from_str(SHIPPED).unwrap(), own: OwnPrices::new() }
     }
@@ -390,7 +396,7 @@ mod tests {
     fn models_are_found_however_a_provider_spells_them() {
         let book = book();
         let cost = |driver, url: &str, model: &str| {
-            book.price(&provider(driver, url), url, model, 0, None).map(|(price, _)| (price.input, price.out))
+            book.price(&provider(driver, url), url, model, 0, &[]).map(|(price, _)| (price.input, price.out))
         };
         use ProviderDriverKind::*;
         let opus = Some((4.0, 20.0));
@@ -422,12 +428,12 @@ mod tests {
     fn long_requests_have_their_own_price_and_own_prices_win() {
         let mut book = book();
         let codex = provider(ProviderDriverKind::CodexCli, "");
-        let (usual, from) = book.price(&codex, "", "gpt-6.3-astra", 200_000, None).unwrap();
-        let (long, _) = book.price(&codex, "", "gpt-6.3-astra", 300_000, None).unwrap();
+        let (usual, from) = book.price(&codex, "", "gpt-6.3-astra", 200_000, &[]).unwrap();
+        let (long, _) = book.price(&codex, "", "gpt-6.3-astra", 300_000, &[]).unwrap();
         assert_eq!((usual.input, long.input, from), (8.0, 16.0, PriceFrom::List));
         let own = Price { input: 1.0, out: 2.0, read: None, write: None };
         book.own.insert(own_price_key("mine", "GPT-6.3-astra"), own);
-        assert_eq!(book.price(&codex, "", "gpt-6.3-astra", 300_000, None), Some((own, PriceFrom::Own)));
+        assert_eq!(book.price(&codex, "", "gpt-6.3-astra", 300_000, &[]), Some((own, PriceFrom::Own)));
     }
 
     #[test]
@@ -436,7 +442,7 @@ mod tests {
         let mut book = book();
         let (direct, code) = ("https://api.deepseek.com/v1", "https://api.deepseek.com/anthropic");
         let cost = |book: &PriceBook, driver, url: &str, at: Option<&str>| {
-            book.price(&provider(driver, url), url, "deepseek-v4-pro", 1000, at.map(|at| at.parse().unwrap())).unwrap().0
+            book.price(&provider(driver, url), url, "deepseek-v4-pro", 1000, &times(at)).unwrap().0
         };
         let usual = cost(&book, OpenAiCompat, direct, None);
         assert!(usual.read.is_some());
@@ -474,8 +480,7 @@ mod tests {
         // A model that is new at DeepSeek and only on the list of someone else yet.
         let known = book.list.services["deepseek"]["deepseek-v4-pro"];
         book.list.services.get_mut("openrouter").unwrap().insert("deepseek/deepseek-new".into(), known);
-        let new =
-            |at: Option<&str>| book.price(&direct, address, "deepseek/deepseek-new", 1000, at.map(|at| at.parse().unwrap())).unwrap().0;
+        let new = |at: Option<&str>| book.price(&direct, address, "deepseek/deepseek-new", 1000, &times(at)).unwrap().0;
         assert_eq!(new(Some("2026-12-28T02:00:00Z")), new(None));
         assert!(!book.has_busy_hours(&direct, address, "deepseek/deepseek-new"), "so the table doesn't say it either");
     }
@@ -490,7 +495,7 @@ mod tests {
     #[test]
     fn an_account_in_china_has_other_prices_than_the_list() {
         let book = PriceBook { list: serde_json::from_str(SHIPPED).unwrap(), own: OwnPrices::new() };
-        let price = |url: &str, model: &str| book.price(&provider(ProviderDriverKind::OpenAiCompat, url), url, model, 1000, None);
+        let price = |url: &str, model: &str| book.price(&provider(ProviderDriverKind::OpenAiCompat, url), url, model, 1000, &[]);
         for (overseas, china, model) in [
             ("https://api.moonshot.ai/v1", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"),
             ("https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4", "glm-5.4"),
@@ -499,7 +504,7 @@ mod tests {
             assert_eq!(price(china, model), None, "{china}");
             let mut own = PriceBook { list: PriceList::default(), own: OwnPrices::new() };
             own.own.insert(own_price_key("mine", model), Price { input: 2.0, out: 9.0, read: None, write: None });
-            let own = own.price(&provider(ProviderDriverKind::OpenAiCompat, china), china, model, 1000, None);
+            let own = own.price(&provider(ProviderDriverKind::OpenAiCompat, china), china, model, 1000, &[]);
             assert_eq!(own.unwrap().1, PriceFrom::Own, "the person's own price still counts");
         }
     }
