@@ -39,6 +39,11 @@ One area at a time: `cargo test -p nb-core settings`, and in `apps/web` `npm run
 
 `scripts/audit-gate.sh` runs these on your own computer, with the most telling of the browser checks, and takes care not to fill its memory.
 
+## Branches
+
+- **`main`** is the production branch. Every release ships from `main`.
+- **`beta`** is where new features and fixes land and get tested before merging into `main`. Open feature pull requests against `beta` (and urgent production fixes against `main`).
+
 ## Change something
 
 - A bug fix comes with a test that fails without it.
