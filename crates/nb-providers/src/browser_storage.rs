@@ -280,7 +280,7 @@ pub(crate) async fn databases_in(bin: &Path, profile_dir: &Path, stored: &Stored
 }
 
 async fn read_databases(bin: &Path, profile_dir: &Path, sites: &[String], databases: &mut Databases) -> Result<()> {
-    let engine = Engine::of(bin);
+    let engine = Engine::checked(bin).await?;
     let copy = Brief::new()?;
     let (from, to) = (profile_dir.to_path_buf(), copy.0.clone());
     let makes_copy = move || match engine {
@@ -598,6 +598,9 @@ pub(crate) mod tests {
         let program = profile.join("blood-browser");
         std::fs::write(&program, "no program").unwrap();
         let why = databases_in(&program, &profile, &stored).await.are_all_read().unwrap_err().to_string();
+        assert!(why.contains("NB Code's checks have not passed"), "{why}");
+        std::fs::create_dir_all(profile.join(CHROMES_DATABASES)).unwrap();
+        let why = databases_in(&profile.join("chrome"), &profile, &stored).await.are_all_read().unwrap_err().to_string();
         assert!(why.starts_with("https://b.example stored data that can't be read (failed spawning browser"), "{why}");
         let only_key: Stored = stored.into_iter().filter(|site| site.stays).collect();
         let why = databases_in(&program, &profile, &only_key).await.are_all_read().unwrap_err().to_string();

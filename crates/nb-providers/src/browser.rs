@@ -3,7 +3,7 @@ use crate::browser_asks::{Asker, Asks, SignInAsk};
 use crate::browser_by_hand::{self, ByHand, FOCUSED_JS, hides_typing, not_by_hand, remembers_hiding};
 use crate::browser_compare::Kept;
 use crate::browser_desk::{Agent, Control, Desk, GIVEN, OpenPage, TYPES_PASSWORD};
-use crate::browser_engine::{self, Engine, NotYet, SHOWS_VIDEO, is_pdf, keeps_held_requests, not_shown, refusal, was_checked, why_chrome};
+use crate::browser_engine::{self, Engine, NotYet, SHOWS_VIDEO, is_pdf, keeps_held_requests, not_shown, refusal, why_chrome};
 use crate::browser_guard::{Action, By, Gate, can_be_written, sounds_final, undoes_something};
 use crate::browser_look::{LookChange, NetworkSpeed, PageLook};
 use crate::browser_notes::describe;
@@ -2589,11 +2589,7 @@ impl BrowserController {
         size: (u32, u32),
         in_window: bool,
     ) -> Result<NewPage> {
-        let engine = Engine::of(bin);
-        if engine == Engine::NbBrowser {
-            let bin = bin.to_path_buf();
-            off_thread(move || was_checked(&bin, std::env::var("NB_BROWSER_TRIES").ok().as_deref())).await?;
-        }
+        let engine = Engine::checked(bin).await?;
         let folder = engine.folder(profile_dir);
         std::fs::create_dir_all(&folder)?;
         let account = profile_dir.to_path_buf();
@@ -5621,8 +5617,7 @@ fn chosen_browser() -> Option<PathBuf> {
 /// The NB Browser that shows pages: the one that comes with the app is beside `own`, NB Code itself. Who named a browser gets
 /// that one, and nothing of ours beside it.
 fn nb_browser_for(own: &Path, chosen: Option<PathBuf>) -> Option<PathBuf> {
-    // On Windows no version has passed the checks.
-    let ours = || Some(own.with_file_name("blood-browser")).filter(|bin| !cfg!(windows) && bin.is_file());
+    let ours = || crate::nb_browser::installed_browser(Some(own));
     chosen.map_or_else(ours, |bin| (Engine::of(&bin) == Engine::NbBrowser).then_some(bin))
 }
 
@@ -5671,10 +5666,15 @@ mod tests {
     fn what_comes_with_the_app_shows_pages_unless_the_person_named_a_browser() {
         let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(new_id("beside")));
         std::fs::create_dir_all(&*folder).unwrap();
-        let (own, ours) = (folder.join("nbd"), folder.join("blood-browser"));
-        assert_eq!(nb_browser_for(&own, None), None, "none came with it");
+        let own = folder.join("nbd");
+        let ours = folder.join(if cfg!(windows) { "blood-browser.exe" } else { "blood-browser" });
         std::fs::write(&ours, "").unwrap();
-        assert_eq!(nb_browser_for(&own, None), (!cfg!(windows)).then_some(ours));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(nb_browser_for(&own, None), Some(ours));
         assert_eq!(nb_browser_for(&own, Some("/opt/chrome".into())), None);
         let other = PathBuf::from("/opt/blood-browser");
         assert_eq!(nb_browser_for(&own, Some(other.clone())), Some(other));

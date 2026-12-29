@@ -25,6 +25,16 @@ impl Engine {
         }
     }
 
+    /// A discovered program must also pass the checks when it only reads an offline copy of an account.
+    pub(crate) async fn checked(bin: &Path) -> Result<Self> {
+        let engine = Self::of(bin);
+        if engine == Self::NbBrowser {
+            let bin = bin.to_path_buf();
+            nb_core::sign_ins::off_thread(move || was_checked(&bin, std::env::var("NB_BROWSER_TRIES").ok().as_deref())).await?;
+        }
+        Ok(engine)
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::NbBrowser => "NB Browser",
@@ -60,18 +70,18 @@ pub(crate) fn refusal(error: &Value) -> anyhow::Error {
 
 /// The programs of NB Browser with which NB Code's own checks passed, by the SHA-256 of their file, one for each system.
 /// What a program calls itself doesn't count: two different ones have had the same version. Signing changes the file.
-const PASSED: &[&str] = &[
+const PASSED: &[(&str, &str)] = &[
     // Mac engine a25bb256bca2b0528786f705e14fee73047c61aa
-    "9191324e1875642ef8e5fef8ab9075316cc93fac920d185cfbfd6664f91df8ea",
+    ("macos", "9191324e1875642ef8e5fef8ab9075316cc93fac920d185cfbfd6664f91df8ea"),
 ];
 
 /// The one that comes with this app on macOS. It was signed after the checks, so `scripts/release.sh` tells its checksum.
 const SIGNED: Option<&str> = option_env!("NB_BROWSER_SIGNED");
 
 /// Refuses a program that was not checked. `tries` is the one that is being checked.
-pub(crate) fn was_checked(bin: &Path, tries: Option<&str>) -> Result<()> {
+fn was_checked(bin: &Path, tries: Option<&str>) -> Result<()> {
     let sum = checksum(bin)?;
-    if !PASSED.contains(&sum.as_str()) && ![SIGNED, tries].contains(&Some(&sum)) {
+    if !PASSED.contains(&(std::env::consts::OS, sum.as_str())) && ![SIGNED, tries].contains(&Some(&sum)) {
         bail!("NB Code's checks have not passed with this version yet: {}", &sum[..12]);
     }
     Ok(())
@@ -182,6 +192,8 @@ fn run(bin: &Path, mut command: Command) -> Result<(Arc<Chrome>, Child)> {
 /// It ends when it is given anything else that Chrome takes.
 fn nb_browser_command(bin: &Path, folder: &Path, (width, height): (u32, u32)) -> Command {
     let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     // Without `--shared` each page is an account of its own. The other one makes a frame of another site a target of its
     // own, as in Chrome: only so can it be seen what is sent from there.
     cmd.args(["serve", "--cdp", "--shared", "--site-per-process"])
@@ -255,12 +267,21 @@ mod tests {
 
     #[test]
     fn nb_browser_gets_only_what_it_takes() {
-        let command = nb_browser_command(Path::new("blood-browser"), Path::new("/account/nb-browser"), (1280, 800));
-        let given: Vec<_> = command.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
-        assert_eq!(given[..4], ["serve", "--cdp", "--shared", "--site-per-process"]);
-        assert_eq!(given[4..6], ["--user-data-dir=/account/nb-browser", "--window-size=1280,800"]);
-        assert!(given[6].starts_with("--host-resolver-rules=MAP ") && given[6].contains("metadata.google.internal"), "{}", given[6]);
-        assert_eq!(given[7..], ["--disable-features=BackForwardCache"]);
+        for (program, handles) in [("blood-browser", None), ("blood-browser.exe", Some([101, 202]))] {
+            let mut command = nb_browser_command(Path::new(program), Path::new("/account/nb-browser"), (1280, 800));
+            crate::browser_pipe::debugging_pipe(&mut command, handles);
+            assert_eq!(command.as_std().get_program(), program);
+            let given: Vec<_> = command.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
+            assert_eq!(given[..4], ["serve", "--cdp", "--shared", "--site-per-process"]);
+            assert_eq!(given[4..6], ["--user-data-dir=/account/nb-browser", "--window-size=1280,800"]);
+            assert!(given[6].starts_with("--host-resolver-rules=MAP ") && given[6].contains("metadata.google.internal"), "{}", given[6]);
+            assert_eq!(given[7..9], ["--disable-features=BackForwardCache", "--remote-debugging-pipe"]);
+            if handles.is_some() {
+                assert_eq!(given[9..], ["--remote-debugging-io-pipes=101,202"]);
+            } else {
+                assert_eq!(given.len(), 9);
+            }
+        }
     }
 
     #[test]
