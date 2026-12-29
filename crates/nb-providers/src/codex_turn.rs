@@ -976,7 +976,13 @@ own() { echo "{\"id\":$1,\"result\":{\"config\":{\"mcp_servers\":{\"$2\":{\"comm
 while read -r line; do
   echo "$line" >> heard; id=${line#*'"id":'}; id=${id%%,*}
   case "$line" in
-    *'"method":"config/read"'*) if [ "$n" = 3 ]; then own "$id" paper; elif [ -n "$first" ]; then own "$id" repowise; own "$first" paper; first=; else first=$id; fi ;;
+    *'"method":"config/read"'*)
+      # Opening the initial session can ask about tools before the two concurrent requests.
+      if [ "$n" = 0 ]; then reply '{"config":{"mcp_servers":{}}}'
+      elif [ "$n" = 3 ]; then own "$id" paper
+      elif [ -n "$first" ]; then own "$id" repowise; own "$first" paper; first=
+      else first=$id
+      fi ;;
     *'"method":"initialize"'*) reply '{"userAgent":"nb_code/0.179.0 (Linux)"}' ;;
     *'"method":"thread/start"'*) n=$((n+1)); echo "$n" > sessions; reply "{\"thread\":{\"id\":\"s$n\"}}" ;;
     *'"method":"thread/resume"'*) reply '{"thread":{"id":"s1"}}' ;;
