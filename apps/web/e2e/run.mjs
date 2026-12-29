@@ -3,8 +3,10 @@
 // `export const options = {...}` in a check is passed to startSandbox. What can't be tried on this computer is said with
 // `check.leftOut(why)`, and the last line counts it, so that it doesn't look like a pass.
 import { readdirSync } from "node:fs";
+import { createServer } from "node:net";
 import { launch } from "./browser.mjs";
 import { startSandbox } from "./sandbox.mjs";
+import { watchBrowsers } from "./which-browser.mjs";
 
 // Started by an agent in NB Code, the checks would otherwise speak as that agent.
 for (const name of Object.keys(process.env)) if (name.startsWith("NB_CODE_")) delete process.env[name];
@@ -37,6 +39,19 @@ process.on("unhandledRejection", (error) => {
   console.log(`FAIL left behind by a check: ${String(error?.stack ?? error).slice(0, 700)}`);
 });
 
+const isFree = (port, host) => new Promise((resolve) => {
+  const tries = createServer().once("error", () => resolve(false)).listen(port, host, () => tries.close(() => resolve(true)));
+});
+/** The next ports for this slot that no other program has. Otherwise a check that needs one of them would be left out. */
+async function portFor(slot) {
+  for (let port = firstPort + slot * PORTS; port + PORTS <= 65_536; port += jobs * PORTS) {
+    // macOS gives out a port of all addresses that another program has on just one, and the other way around.
+    const free = Array.from({ length: PORTS }, async (_, i) => await isFree(port + i, "127.0.0.1") && await isFree(port + i));
+    if ((await Promise.all(free)).every(Boolean)) return port;
+  }
+  throw new Error(`no ${PORTS} free ports in a row from ${firstPort}`);
+}
+
 async function run(name, slot) {
   const lines = [];
   const check = (label, ok, detail = "") => {
@@ -47,16 +62,23 @@ async function run(name, slot) {
     leftOut.push(name);
     lines.push(`  LEFT OUT ${why}`);
   };
-  let sandbox, chrome;
+  let sandbox, chrome, watched;
   try {
     const { default: body, options } = await import(`./checks/${name}.check.mjs`);
-    open.add((sandbox = await startSandbox({ ...options, port: firstPort + slot * PORTS })));
+    open.add((sandbox = await startSandbox({ ...options, port: await portFor(slot) })));
+    watched = watchBrowsers(name, sandbox, options?.env?.NB_BROWSER_BIN ?? process.env.NB_BROWSER_BIN, options?.opensPages ?? true, check);
+    // A check may end the sandbox itself, and its log goes with it.
+    const { close } = sandbox, unwatch = watched;
+    let told = false;
+    watched = () => told || ((told = true), unwatch());
+    sandbox.close = () => (watched(), close());
     open.add((chrome = await launch()));
     await body({ sandbox, chrome, check });
   } catch (error) {
     // "fetch failed" alone says nothing; what went wrong is in its cause.
     check("ran to the end", false, `${String(error.stack ?? error).slice(0, 700)}${error.cause ? `\n    because: ${error.cause.stack ?? error.cause}`.slice(0, 700) : ""}`);
   } finally {
+    watched?.();
     await chrome?.close();
     await sandbox?.close();
     open.delete(chrome);
@@ -65,8 +87,8 @@ async function run(name, slot) {
   console.log(`${name}\n${lines.join("\n")}`);
 }
 
-const queue = [...names];
-await Promise.all(Array.from({ length: Math.min(Number(process.env.E2E_JOBS ?? 3), names.length) }, async (_, slot) => {
+const queue = [...names], jobs = Math.min(Number(process.env.E2E_JOBS ?? 3), names.length);
+await Promise.all(Array.from({ length: jobs }, async (_, slot) => {
   for (let name; (name = queue.shift()); ) await run(name, slot);
 }));
 const partly = leftOut.length ? `, but parts of these were LEFT OUT: ${[...new Set(leftOut)].join(", ")}` : "";

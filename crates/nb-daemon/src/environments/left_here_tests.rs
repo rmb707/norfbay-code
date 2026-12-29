@@ -67,7 +67,9 @@ impl Chat {
 
     fn end_away(&self, by: &str) {
         for pid in self.at_work(by) {
-            assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
+            // One that a shell only started for a moment can be gone by now.
+            let is_killed = Command::new("kill").args(["-9", &pid]).status().unwrap().success();
+            assert!(is_killed || !self.at_work(by).contains(&pid), "{pid} goes on");
         }
     }
 

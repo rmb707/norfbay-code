@@ -191,6 +191,7 @@ export function SignInSheet({
                   <Icon className="h-4 w-4 shrink-0" />
                   <span className="truncate">
                     {one.account ? `Sign in as ${one.account}` : "Sign in with your passkey"}
+                    {one.untested && " (not tested yet)"}
                     {bare(one.site) !== bare(gate.domain) && ` with what you saved for ${one.site}`}
                   </span>
                 </button>

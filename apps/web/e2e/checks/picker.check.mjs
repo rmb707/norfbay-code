@@ -29,7 +29,8 @@ export default async function ({ sandbox, chrome, check }) {
   check("a model behind an API is not said to run in a harness of its own", await page.until(`${dialog}.querySelector('footer').innerText.includes('Second provider answers, and NB Code does the work')`));
   await page.key("Escape");
   check("Escape closes it and returns to the button", await page.until(`!${dialog} && document.activeElement === ${trigger}`));
-  sandbox.model.models.push("brand-new-1");
+  const LONG = ["lab-one/deepseek-v4.1-flash-instruct-preview-2026-12-14", "lab-one/deepseek-v4.1-flash-instruct-preview-2026-12-14-thinking"];
+  sandbox.model.models.push("brand-new-1", ...LONG);
   const local = (id, extra) => ({ id, object: "model", context_length: 131_072, supports_vision: true, reasoning_effort_levels: ["low", "medium", "high", "xhigh", "persistent"], ...extra });
   sandbox.model.models.push(local("Acme-30b-Tuned"), local("acme-30b-tuned"), local("local-coder"), local("local-fast"), local("local-audio", { context_length: 16_384 }), local("pc-7-glimmer"));
   // The daemon gives the same list to everyone who asks within ten seconds.
@@ -39,6 +40,15 @@ export default async function ({ sandbox, chrome, check }) {
   await page.until(dialog);
   await page.type("second brand");
   check("a model that came out since is there without a reload", await page.until("document.querySelector('[data-model-option=\"brand-new-1\"]')"));
+  // Two models can differ only in the last word.
+  const cut = (on) => on.ev(`[...document.querySelectorAll('[data-model-option]')].flatMap((row) => [...row.querySelectorAll('.font-medium')]).filter((name) => name.scrollWidth > name.clientWidth + 1 || getComputedStyle(name).textOverflow === "ellipsis").map((name) => name.textContent)`);
+  const search = async (on, words) => {
+    await on.ev(`${dialog}.querySelector('input').select()`);
+    await on.type(words);
+    return on.until("document.querySelectorAll('[data-model-option]').length === 2");
+  };
+  check("a long name is there to its end", (await search(page, "second 2026-12-14")) && (await cut(page)).length === 0, await cut(page));
+  if (process.env.E2E_SHOTS) await page.shot(`${process.env.E2E_SHOTS}/picker-long.jpg`);
   await page.key("Escape");
   await page.until(`!${dialog}`);
   check("nothing is logged as an error", page.errors.length === 0, page.errors.slice(0, 3));
@@ -142,6 +152,8 @@ export default async function ({ sandbox, chrome, check }) {
   await phone.until(dialog);
   await phone.settled();
   const slid = await phone.ev(`(()=>{const d=${dialog},b=d.getBoundingClientRect();let by=0;for(let e=d.parentElement;e;e=e.parentElement)by+=Math.abs(e.scrollLeft);return [by,b.left,innerWidth-b.right]})()`);
+  check("phone: a long name is there to its end", (await search(phone, "second 2026-12-14")) && (await cut(phone)).length === 0, await cut(phone));
+  if (process.env.E2E_SHOTS) await phone.shot(`${process.env.E2E_SHOTS}/picker-long-phone.jpg`);
   check("phone: in a new thread it opens without moving the page sideways", slid[0] === 0 && slid[1] >= 0 && slid[2] >= 0, slid);
   check("phone: nothing is logged as an error", phone.errors.length === 0, phone.errors.slice(0, 3));
   await phone.close();

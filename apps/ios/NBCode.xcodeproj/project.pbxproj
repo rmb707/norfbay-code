@@ -483,7 +483,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1604</string>
+				<string>1606</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -495,7 +495,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.4</string>
+				<string>0.16.6</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios.share</string>
 				<key>PRODUCT_NAME</key>
@@ -687,7 +687,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1604</string>
+				<string>1606</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>ENABLE_PREVIEWS</key>
@@ -703,7 +703,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.4</string>
+				<string>0.16.6</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios</string>
 				<key>PRODUCT_NAME</key>
@@ -929,7 +929,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1604</string>
+				<string>1606</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>ENABLE_PREVIEWS</key>
@@ -945,7 +945,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.4</string>
+				<string>0.16.6</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios</string>
 				<key>PRODUCT_NAME</key>
@@ -994,7 +994,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1604</string>
+				<string>1606</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1006,7 +1006,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.4</string>
+				<string>0.16.6</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios.share</string>
 				<key>PRODUCT_NAME</key>

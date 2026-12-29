@@ -18,7 +18,7 @@ NB Code is a desktop workspace for people who work with coding agents. It runs t
 - Automations that start on a schedule or when something happens, and the same prompt sent to several models to compare.
 - Works from your phone and other computers through your own Tailscale network.
 
-NB Code has no account and sends no usage data. The agents and models you connect have their own accounts and prices.
+NB Code requires no account and sends no usage data. The agents and models you connect have their own accounts and prices.
 
 ## Install
 
@@ -44,7 +44,7 @@ Or with a package manager:
 Or download it yourself: the [Mac disk image](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg), the [Windows installer](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-windows-x64-setup.exe), or for Linux the [AppImage](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.AppImage) or [.deb](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.deb). [SHA256SUMS](https://github.com/rmb707/norfbay-code/releases/latest/download/SHA256SUMS) has their checksums.
 
 - The Mac app is signed and checked by Apple. The Windows installer is not signed, so Windows warns when you open one that you downloaded yourself.
-- NB Code needs [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win): agents run their commands in its Git Bash. The built-in browser needs Chrome or Chromium.
+- NB Code needs [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win): agents run their commands in its Git Bash. On a Mac with an Apple chip, agents' pages open in the bundled NB Browser (Chrome or Chromium is still used for supervised chats, pop-out windows and video). On Windows and Linux, the built-in browser needs Chrome or Chromium.
 - Linux has to be Ubuntu 24.04 or as new. For an older one, an Intel Mac or Linux on Arm, [build it yourself](#build-it-yourself).
 - The one-line installers check what they download against the checksum of the release, and ask for no administrator rights.
 
@@ -71,6 +71,27 @@ Or download it yourself: the [Mac disk image](https://github.com/rmb707/norfbay-
 | Updates from inside the app | desktop app only | no | no |
 
 A Windows or Linux PC can also [use another machine's NB Code from its browser](#use-it-from-your-other-devices).
+
+## What is live, what we are fixing, and what is in beta
+
+`main` is the production branch (tested, signed releases). New features land on `beta` first and merge into `main` once they pass checks.
+
+**Live in production (`0.16.6`)**
+- Desktop and web workspace on macOS (Apple silicon, signed and notarized with in-app auto-updates), Linux (Ubuntu 24.04+ x86_64 `.deb`/`.AppImage`) and Windows 10/11 (x64 `.exe`, Scoop).
+- Multi-agent orchestration across Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP-installable agents, Ollama/LM Studio and API keys — with parallel threads, git worktrees, master threads, 7 verified helper agents, `/goal`, `/compare` and automatic rate-limit resume.
+- Code review, PRs, `nb.json` actions, automations, webhooks, `nb run` CLI, VS Code extension, and GitHub, GitLab, Linear, Jira and Slack integrations.
+- Bundled NB Browser on Apple silicon Macs (with Chrome fallback for supervised chats, pop-out windows and video), kept-password support when a site refuses sign-in, live sessions, page annotations, test recording and Tailscale phone/tablet access.
+
+**Currently open and being fixed**
+- **Windows installer signing:** the Windows `.exe` installer is unsigned and triggers a SmartScreen warning while code signing is set up.
+- **NB Browser on Windows and Linux (and pop-out windows):** moving all platforms and pop-out windows onto NB Browser so Chrome is no longer required.
+- **Mobile apps on the stores:** native iOS and Android apps (`apps/ios`, `apps/android`) are built and signed for store submission, not yet live on the App Store or Google Play. Background notifications when closed currently work only through the browser app over Tailscale.
+- **Platform parity:** the OS sandbox, dev containers, SSH threads and runaway-memory guard are macOS and Linux only; local screen control and saved browser sign-ins are macOS only; read-aloud is macOS and Linux only.
+
+**Working on in `beta`**
+- First-class **Kimi, GLM, Mistral and DeepSeek** providers with live usage and billing tracking (usable today via OpenRouter or local servers).
+- Full **NB Browser** cross-platform parity without Chrome, including lightweight pop-out windows.
+- Long-session webview memory bounds.
 
 ## Build it yourself
 
@@ -154,7 +175,7 @@ New projects start **supervised**: the agent edits files and runs ordinary comma
 - [**Live sessions**](docs/live-sessions.md) let you take over a page in a reply, compare two signed-in users, open private SSH previews and run an approved Linux program on its own display.
 - **The browser** is shared by you and your agents. Click something on a page, or draw on it, and write a note about it, try phone and tablet sizes, compare before and after, or record what you do and get a video, the steps and a Playwright test. Agents use it, and the screens of your computers, without opening a window or taking yours; press *Show* to watch. All pages of an account share one Chrome, so whoever signs in, you or an agent, does it for all of them, and it lasts for as long as the site allows. When you open a window for an account, the pages that agents have there load again in it.
 - **Models and accounts**: setup finds the agents on your computer, and installs and signs in to others with one click. **Settings → Providers** adds API keys, a second Claude or Codex account, or a server of your own.
-- **Sign-ins**: when an agent gets to a login, your Mac asks for your fingerprint, or for the Mac's password if it has no reader. NB Code then types the password for the agent and takes it out of the page before the agent looks again. A password goes only to the site you saved it for; for another site of the same owner, the question names both. For a site you use all day, turn on **Without asking** in the list, and agents sign in there by themselves. Save sign-ins in the browser panel or import them from another password app. Codes from an authenticator app and passkeys work too. This has [limits you should know](SECURITY.md#passwords-in-the-built-in-browser). On Linux nothing is saved, and you sign in yourself.
+- **Sign-ins**: when an agent gets to a login, your Mac asks for your fingerprint, or for the Mac's password if it has no reader. NB Code then types the password for the agent and takes it out of the page before the agent looks again. A password goes only to the site you saved it for; for another site of the same owner, the question names both. For a site you use all day, turn on **Without asking** in the list, and agents sign in there by themselves. Save sign-ins in the browser panel or import them from another password app. Codes from an authenticator app and passkeys work too. This has [limits you should know](SECURITY.md#passwords-in-the-built-in-browser). On Linux and Windows nothing is saved, and you sign in yourself.
 - **In a container, or on another computer**: *Container or SSH* above the message box chooses where a thread works. A container uses Docker and the project's `devcontainer.json`, and asks before it does what that file wants. SSH takes a name from `~/.ssh/config`, or `user@host`. The files stay the same here and there.
 - **Several models at once**: `/compare`, or *Compare models* in the `+` menu, gives one job to up to four models. They work side by side, each in its own copy of the project. Merge the one you like best.
 - **Many threads** stay in order: they name themselves, and you can pin, snooze, settle and search them.

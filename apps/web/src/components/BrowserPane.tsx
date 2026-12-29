@@ -59,7 +59,16 @@ const BAR = "nb-bookmarks-bar";
 /** The room that the panel has for a page. */
 let room = { width: 0, height: 0 };
 /** The size for a new page, so that it needn't change right away. */
-export const sizeOfNew = () => (fitsPanel !== false && room.width > 0 ? { ...room, mobile: false } : {});
+export const sizeOfNew = (fallback?: { width: number; height: number } | null) => {
+  if (fitsPanel === false) return {};
+  const at =
+    room.width > 0
+      ? room
+      : fallback && fallback.width > 0
+        ? { width: Math.max(320, Math.round(fallback.width)), height: Math.max(320, Math.round(fallback.height)) }
+        : null;
+  return at ? { ...at, mobile: false } : {};
+};
 
 export type BrowserTask = "point" | "record";
 
@@ -334,10 +343,12 @@ export function BrowserPane({
 
   const onRoom = (width: number, height: number) => {
     if (width === 0 || height === 0) return; // It is about to go.
+    const first = room.width === 0;
     room = { width: Math.max(320, width), height: Math.max(320, height) }; // No page gets smaller.
     if (!fit) return;
     window.clearTimeout(fitRef.current);
-    fitRef.current = window.setTimeout(() => fitPanel(), 300);
+    if (first) fitPanel();
+    else fitRef.current = window.setTimeout(() => fitPanel(), 300);
   };
   useEffect(() => () => window.clearTimeout(fitRef.current), []);
 

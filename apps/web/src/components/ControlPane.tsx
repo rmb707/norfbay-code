@@ -181,11 +181,16 @@ export function ControlPane({
     }
   };
 
+  const panelRoom = () => {
+    const box = rootRef.current?.getBoundingClientRect();
+    return box && box.width > 0 && box.height > 0 ? { width: box.width, height: Math.max(320, box.height - 76) } : null;
+  };
+
   /** The tab is there at once, and its page loads in it. `from` is the page whose link it is. */
   const openPage = (url = "", profile = profileId, from: string | null = null) =>
     work("open", "The page didn't open", async () => {
       opensBehind(from);
-      const { observation: page } = await api.browserCreate({ label: "Tab", profile_id: profile, ...sizeOfNew() }, parentThreadId);
+      const { observation: page } = await api.browserCreate({ label: "Tab", profile_id: profile, ...sizeOfNew(panelRoom()) }, parentThreadId);
       const { session_id, label, title, state_id, viewport_w, viewport_h, profile_id, mode } = page;
       const at = new Date().toISOString();
       const opened = { session_id, label, title, state_id, viewport_w, viewport_h, profile_id, mode, url: page.url, element_count: 0, console_errors: 0, by_person: true, created_at: at, updated_at: at };
@@ -199,7 +204,7 @@ export function ControlPane({
   /** Opens a tab behind the one that is shown. */
   const openBehind = async (url: string, profile: string | undefined, from: string) => {
     opensBehind(from);
-    const opens = api.browserCreate({ label: "Tab", url, profile_id: profile, ...sizeOfNew() }, parentThreadId);
+    const opens = api.browserCreate({ label: "Tab", url, profile_id: profile, ...sizeOfNew(panelRoom()) }, parentThreadId);
     window.setTimeout(() => void loadSessions().catch(() => {}), 250);
     await opens.catch((err) => onNotify(`The page didn't open: ${errorText(err)}`, { tone: "danger" }));
     await loadSessions().catch(() => {});

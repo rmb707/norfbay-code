@@ -1,8 +1,10 @@
 // A new person installs an agent and signs in to it without leaving NB Code, and adds a second account that stays apart.
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
-export const options = { projects: 1, threads: 1, messages: 0, onboarded: false };
+// One that isn't here, whatever its developer has.
+const PATH = process.env.PATH.split(delimiter).filter((folder) => !existsSync(join(folder, "grok"))).join(delimiter);
+export const options = { projects: 1, threads: 1, messages: 0, onboarded: false, env: { PATH } };
 
 // Signed in once `claude auth login` ran with the same folder for its settings.
 const CLAUDE = `#!/bin/bash

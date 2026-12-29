@@ -3,10 +3,58 @@
   "product": "NB Code",
   "repo": "rmb707/norfbay-code",
   "latest": {
-    "stable": "0.16.4",
-    "beta": "0.16.4"
+    "stable": "0.16.6",
+    "beta": "0.16.6"
   },
   "releases": [
+    {
+      "version": "0.16.6",
+      "released_at": "2026-12-28",
+      "channel": "stable",
+      "headline": "A password you typed is kept",
+      "summary": "When a website refuses a sign-in, NB Code now keeps the password you typed instead of dropping it.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "No typing a password twice",
+          "summary": "A site can refuse a sign-in although the password is right. NB Code keeps it, marked as not tested yet, and never lets it replace one that worked."
+        }
+      ]
+    },
+    {
+      "version": "0.16.5",
+      "released_at": "2026-12-28",
+      "channel": "stable",
+      "headline": "NB Browser on the Mac, and uploads that arrive",
+      "summary": "On a Mac with Apple silicon, agents' pages now open in NB Browser, which comes with NB Code. Chrome takes over for what it can't do yet. Videos and pictures can be uploaded again, and a slow disk no longer holds everything up.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "NB Browser shows agents' pages",
+          "summary": "On a Mac with Apple silicon, agents work in the NB Browser that comes with NB Code. Sign-ins go along when a page needs Chrome, and the agent hears why. Supervised chats, windows and videos stay in Chrome."
+        },
+        {
+          "badge": "FIX",
+          "title": "Videos and pictures upload",
+          "summary": "Uploads of most videos and many pictures stood still at 0 % in NB Code's browser. They arrive now, byte for byte."
+        },
+        {
+          "badge": "FIX",
+          "title": "A slow disk no longer stops NB Code",
+          "summary": "One folder that took long to look up could leave the whole app without answers for half a minute."
+        },
+        {
+          "badge": "FIX",
+          "title": "New copies of a project don't fail",
+          "summary": "A chat that needs its own copy of a project gets one, also while another copy is being made."
+        },
+        {
+          "badge": "FIX",
+          "title": "Long model names show in full",
+          "summary": "In the model picker, a long name goes on in the next line instead of being cut off."
+        }
+      ]
+    },
     {
       "version": "0.16.4",
       "released_at": "2026-12-27",

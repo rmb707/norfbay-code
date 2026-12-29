@@ -904,23 +904,39 @@ pub(crate) async fn rename_branch(folder: &Path, old: &str, new: &str) -> Result
 /// Makes the folder `top` with what is on `branch`, which starts at `from` when it is a new one.
 async fn add_copy(repo_root: &Path, top: &Path, branch: &str, from: Option<&str>) -> Result<()> {
     let folder = top.to_string_lossy();
-    let args = match from {
+    let mut args = match from {
         Some(from) => vec!["worktree", "add", "-b", branch, &folder, from],
         None => vec!["worktree", "add", &folder, branch],
     };
-    // From the sandbox, Git only gets to a folder that is there.
-    std::fs::create_dir_all(top).with_context(|| format!("failed to create {}", top.display()))?;
-    let git = nb_core::git::command_writing_to(top, repo_root, &args).await?;
-    let added = finish("git", git, &args, GIT_MUTATE_TIMEOUT_SECS).await?;
-    if !added.success {
+    let is_own_branch = from.is_some() && !has_branch(repo_root, branch).await?;
+    for pause in [50, 200, 800, 0] {
+        // From the sandbox, Git only gets to a folder that is there.
+        std::fs::create_dir_all(top).with_context(|| format!("failed to create {}", top.display()))?;
+        let git = nb_core::git::command_writing_to(top, repo_root, &args).await?;
+        let added = finish("git", git, &args, GIT_MUTATE_TIMEOUT_SECS).await?;
+        if added.success {
+            return Ok(());
+        }
+        // Git reads the file `commondir` of every other copy, and gives up on one that another Git has just made and not
+        // written yet. While it is empty, nobody can delete the branch either that this try has made, so the next one takes it.
+        let is_early = pause > 0 && added.stderr.contains("/commondir");
+        if is_early {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
         let _ = std::fs::remove_dir_all(top);
         forget_copy(repo_root, top).await;
-        if from.is_some() {
-            delete_branch(repo_root, branch).await?;
+        if is_early {
+            if is_own_branch {
+                args[2] = "-B";
+            }
+        } else {
+            if is_own_branch && let Err(e) = delete_branch(repo_root, branch).await {
+                tracing::warn!("The branch of a copy that could not be made stays: {e:#}");
+            }
+            bail!("git worktree add failed: {}", format!("{} {}", added.stderr.trim(), added.stdout.trim()).trim());
         }
-        bail!("git worktree add failed: {}", format!("{} {}", added.stderr.trim(), added.stdout.trim()).trim());
     }
-    Ok(())
+    unreachable!("the last try returns")
 }
 
 /// `git worktree remove`: without `force` only when all the work in it is committed. From the sandbox of an agent, Git can't
@@ -1751,6 +1767,34 @@ mod tests {
             assert!(tidy().await.unwrap() && !folder.exists());
             restore_worktree(&project, &folder, &wt.branch).await.unwrap();
             assert!(folder.join(".gitignore").is_file(), "the next message brings it back");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_another_git_is_just_making_stops_no_other() {
+        let sandbox = TempDirGuard::new("early");
+        with_test_worktrees_root(sandbox.path.join("worktrees"), async {
+            let (project, wt) = repo_with_worktree(&sandbox, "").await;
+            let name = Path::new(&wt.worktree_path).file_name().unwrap();
+            let file = project.join(".git/worktrees").join(name).join("commondir");
+            let whole = std::fs::read(&file).unwrap();
+            let making = || create_thread_worktree(&project, "thr_8899aabbccddeeff", "Next", None);
+
+            std::fs::write(&file, "").unwrap();
+            assert!(making().await.is_err_and(|e| e.to_string().contains("commondir")), "one that stays like that is told");
+            let branches = || std::fs::read_dir(project.join(".git/refs/heads/nb")).unwrap().count();
+            let before = branches();
+            let written = async {
+                // The first try makes the branch and then fails. Until the file is written, nothing can delete it.
+                while branches() == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                std::fs::write(&file, &whole).unwrap();
+            };
+            let (made, ()) = tokio::join!(making(), written);
+            assert!(Path::new(&made.unwrap().worktree_path).join("README.md").is_file());
         })
         .await;
     }

@@ -1,7 +1,8 @@
 //! A hidden browser page that makes videos and compares pictures (`browser_studio.html`), so that NB Code needs no
 //! other program for that.
 
-use crate::browser::{CdpClient, delete_left_folder, first_page, spawn_chrome_process};
+use crate::browser::{CdpClient, delete_left_folder, first_page};
+use crate::browser_engine;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ impl Studio {
         std::fs::write(&html, include_str!("browser_studio.html"))?;
         // Chrome encodes videos only for pages it trusts, which a file of this computer is.
         let address = reqwest::Url::from_file_path(&html).ok().context("the page for videos has no address")?;
-        let (pipe, mut chrome) = spawn_chrome_process(bin, &folder, (800, 600), false, address.as_str())?;
+        let (pipe, mut chrome) = browser_engine::start(bin, &folder, (800, 600), false, address.as_str())?;
         let page = pipe.page(&first_page(&pipe, &mut chrome).await?);
         let studio = Self { page: CdpClient::open(&page).await?, chrome, folder };
         for _ in 0..200 {

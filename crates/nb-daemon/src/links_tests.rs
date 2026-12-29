@@ -124,7 +124,7 @@ async fn a_copy_goes_without_what_the_links_in_it_lead_to(planted: Planted) {
 /// To the person's folder, to a repository of theirs, to the project and to the copy of another chat.
 async fn a_link_in_the_place_of_a_copy_goes_alone(planted: Planted) {
     use crate::thread_worktrees::{discard_thread_worktree, remove_idle_worktree, remove_merged_worktree};
-    let (project, copies) = (&planted.app.workspace, planted.copy.parent().unwrap());
+    let (project, copies) = (&whole(&planted.app.workspace), planted.copy.parent().unwrap());
     let theirs = planted.home.with_file_name("theirs");
     planted.app.git(&["clone", "-q", &project.to_string_lossy(), &theirs.to_string_lossy()]).await;
     // The copies are in the project, and Git's notes about them too.

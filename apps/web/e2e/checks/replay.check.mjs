@@ -12,7 +12,7 @@ process.env.NB_BROWSER_HEADLESS = "1";
 
 const SHOP = `<!doctype html><title>Lamps</title><meta name="viewport" content="width=device-width"><body style="margin:0;font:20px sans-serif;background:#fff">
 <button style="position:absolute;left:100px;top:100px;width:200px;height:60px" onclick="document.body.style.background='#1a7f37';fetch('/orders',{method:'POST'})">Order</button>
-<button style="position:absolute;left:100px;top:200px;width:200px;height:60px" onclick="document.body.style.background='#8250df';fetch('/orders',{method:'POST'})">Cancel</button>`;
+<button aria-label="Cancel ${"it ".repeat(17)}\u00e9\u{1f600}" style="position:absolute;left:100px;top:200px;width:200px;height:60px" onclick="document.body.style.background='#8250df';fetch('/orders',{method:'POST'})">Cancel</button>`;
 
 const VIDEO = `document.querySelector('video[aria-label="Video of the recording"]')`;
 const SLIDER = `document.querySelector('input[aria-label="Moment of the recording"]')`;

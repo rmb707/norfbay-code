@@ -250,7 +250,7 @@ impl Desk {
     }
 
     /// How much longer to leave the page to someone who just used it.
-    fn person_is_busy(&self) -> Option<Duration> {
+    pub(crate) fn person_is_busy(&self) -> Option<Duration> {
         self.times().person.and_then(|last| IN_THE_MIDDLE.checked_sub(last.elapsed()))
     }
 

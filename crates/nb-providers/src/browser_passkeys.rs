@@ -4,6 +4,8 @@
 
 use crate::browser::{CdpClient, note};
 use crate::browser_asks::Asker;
+use crate::browser_engine::Engine;
+use crate::browser_pipe::read_said;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -136,7 +138,7 @@ pub(crate) fn watch(cdp: &Arc<CdpClient>, asker: Arc<Asker>) {
 
 fn request_in(params: &Value) -> Option<Request> {
     let payload = params["payload"].as_str().filter(|_| params["name"] == BINDING)?;
-    serde_json::from_str(payload).ok()
+    read_said(payload).ok()
 }
 
 /// `waits` for the passkey that is being saved: the page can sign in with it at once.
@@ -281,6 +283,19 @@ async fn create(cdp: &Arc<CdpClient>, asker: &Asker, asked: &Asked, site: &str) 
         note(&cdp.console, "warning", "NB Code can't keep a passkey here: this computer can't ask for a fingerprint.").await;
         return no;
     }
+    // Its owner is asked only for what can be done.
+    if cdp.place.chrome.engine == Engine::NbBrowser
+        && let Err(problem) = cdp.call("WebAuthn.enable", json!({ "enableUI": false })).await
+    {
+        cdp.place.chrome.lacks(&problem);
+        note(
+            &cdp.console,
+            "warning",
+            "NB Browser can't make a passkey yet. This page goes on in Chrome with the next action, where it can ask again.",
+        )
+        .await;
+        return no;
+    }
     if asked.request.conditional || !may_ask(cdp, asker, asked).await || !asker.may_save_passkey(site, &account, &asked.url).await {
         return no;
     }
@@ -421,11 +436,14 @@ mod tests {
             account: "ada".into(),
             has_code: false,
             hands_free: false,
+            untested: false,
             credential_id: Some(STANDARD.encode([251, 255])),
             created_at: Utc::now(),
             last_used_at: None,
         };
-        let request = request_in(&json!({ "name": BINDING, "payload": r#"{"id":"1","kind":"get","wanted":{"challenge":"-_8"}}"# }));
+        // Nothing may wait forever because a site cut a name in the middle of a letter.
+        let payload = r#"{"id":"1","kind":"get","wanted":{"challenge":"-_8"},"name":"A\ud83d"}"#;
+        let request = request_in(&json!({ "name": BINDING, "payload": payload }));
         let mut asked =
             Asked { context: Value::Null, place: Value::Null, url: "https://pay.shop.com".into(), inside: None, request: request.unwrap() };
         let mut answer = |inside: Option<&str>| {

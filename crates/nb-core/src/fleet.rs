@@ -93,7 +93,7 @@ pub fn fleet() -> &'static Fleet {
 }
 
 /// These name the program that NB Code starts as its browser, with the person's sign-ins in it.
-const ONLY_FROM_OUTSIDE: [&str; 2] = ["NB_REAL_CHROME_BIN", "NB_BROWSER_BIN"];
+const ONLY_FROM_OUTSIDE: [&str; 3] = ["NB_REAL_CHROME_BIN", "NB_BROWSER_BIN", "NB_BROWSER_TRIES"];
 
 /// Sets the variables from `fleet.json`.
 ///
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn the_file_does_not_choose_the_browser() {
-        let file = r#"{ "env": { "NB_BROWSER_BIN": "/tmp/x", "NB_REAL_CHROME_BIN": "/tmp/x", "nb_browser_bin": "/tmp/x", "NB_SEARXNG_URL": "http://10.0.0.5/" } }"#;
+        let file = r#"{ "env": { "NB_BROWSER_BIN": "/tmp/x", "NB_BROWSER_TRIES": "2", "NB_REAL_CHROME_BIN": "/tmp/x", "nb_browser_bin": "/tmp/x", "NB_SEARXNG_URL": "http://10.0.0.5/" } }"#;
         let fleet: Fleet = serde_json::from_str(file).unwrap();
         assert_eq!(fleet.variables().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["NB_SEARXNG_URL"]);
     }

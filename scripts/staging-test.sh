@@ -8,7 +8,7 @@ set -euo pipefail
 # its folder, port or servers.
 for name in $(compgen -e NB_); do
   case "$name" in
-    NB_STAGING_PORT | NB_LIVE_DIR | NB_UPDATE_FEED) ;;
+    NB_STAGING_PORT | NB_LIVE_DIR | NB_UPDATE_FEED | NB_BROWSER_PROGRAM) ;;
     *) unset "$name" ;;
   esac
 done
@@ -78,6 +78,23 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
   cargo test --workspace
 fi
 cargo build --release -p nb-daemon
+
+# NB Code opens pages with the NB Browser beside it, and safe-swap.sh installs that one too. Without NB_BROWSER_PROGRAM there
+# is none, and Chrome opens them.
+NB_BROWSER="$STAGING_DIR/target/release/blood-browser"
+rm -f "$NB_BROWSER"
+if [ -n "${NB_BROWSER_PROGRAM:-}" ]; then
+  cp "$NB_BROWSER_PROGRAM" "$NB_BROWSER"
+  TESTED=$(shasum -a 256 "$NB_BROWSER" | awk '{print $1}')
+  if ! grep -qF "\"$TESTED\"" crates/nb-providers/src/browser_engine.rs; then
+    rm -f "$NB_BROWSER"
+    echo "ERROR: NB Code's checks have not passed with this NB Browser: $TESTED" >&2
+    exit 1
+  fi
+  echo "==> With NB Browser $TESTED"
+else
+  echo "==> Without NB Browser: Chrome opens the pages of this build"
+fi
 
 if [ "$BUILD_DESKTOP" -eq 1 ]; then
   echo "==> [2b/4] Native Tauri desktop binary (staging)"

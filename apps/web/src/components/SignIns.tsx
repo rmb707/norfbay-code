@@ -201,6 +201,7 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
                   <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--fg-subtle)]">
                     {one.account}
                     {one.has_code && " · with code"}
+                    {one.untested && " · not tested yet"}
                   </span>
                   <button
                     type="button"

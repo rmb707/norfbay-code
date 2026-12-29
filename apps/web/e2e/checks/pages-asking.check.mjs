@@ -176,6 +176,12 @@ export default async function ({ sandbox, check, window = false }) {
       done = await asks(run(`${script};new Promise(r=>setTimeout(r,300))`));
       check(`a script asks when it sends something with ${door} that was there before`, done.questions[0]?.includes(asked) && !got.length, [done, got.splice(0)]);
     }
+    await open(`${site}/worker`);
+    await later();
+    done = await asks(run("worker.postMessage(1);new Promise(r=>setTimeout(r,300))"), "Allow");
+    const sent = await poll(() => got.length);
+    await later();
+    check("what a worker sends is asked about once, and goes out once after a yes", done.questions.length === 1 && sent && got.splice(0).join() === "/order/worker", [done, got]);
     await open(`${site}/watching`);
     await poll(() => watched > 0, 10_000);
     const before = watched;
@@ -205,6 +211,11 @@ export default async function ({ sandbox, check, window = false }) {
       "a page that a blank one opens": opens("from-blank"),
       "an async function": "(async()=>{await 1;fetch('/order/async',{method:'POST'})})();1",
     };
+    await home();
+    await click(500);
+    done = await asks(run("const w=window.open('');w.fetch(location.origin+'/order/once',{method:'POST'});new Promise(r=>setTimeout(r,600))"), "Allow");
+    await later();
+    check("so does what a script sends from a page it opens", done.questions.length === 1 && got.splice(0).join() === "/order/once", [done, got]);
     for (const [door, script] of Object.entries(doors)) {
       // The first click shows the agent what the script before had opened. That was loaded again after the no, and a blank page belongs to no site then.
       for (const _ of [1, 2]) { await home(); await click(500); }

@@ -2,6 +2,7 @@
 //! a Mac, a certificate or an account. Each of them writes what it was asked to a log.
 
 use crate::{NBD, git, without_settings, write, write_program};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -32,11 +33,17 @@ const STAND_INS: [(&str, &str); 7] = [
     ),
     (
         "cargo",
-        "log cargo \"$1\"
+        "log cargo \"$1\" \"$NB_BROWSER_SIGNED\"
         [ -z \"$NB_RECORD_DATABASE\" ] || { mkdir -p crates/nb-core/src/testdata; echo \"$TEST_DATABASE;\" > crates/nb-core/src/testdata/99.0.0.sql; }
         [ \"$1\" != build ] || { mkdir -p \"$CARGO_TARGET_DIR/release\"; cp \"$TEST_NBD\" \"$CARGO_TARGET_DIR/release/nbd\"; }",
     ),
 ];
+
+/// A signature is in the file itself. `TEST_SIGNS_AGAIN` is for an app whose signing also signs what is inside.
+const SIGNS: &str = "case \"${@: -1}\" in
+    */blood-browser) echo signed >> \"${@: -1}\" ;;
+    *'/NB Code.app') [ -z \"$TEST_SIGNS_AGAIN\" ] || echo signed >> \"${@: -1}/Contents/MacOS/blood-browser\" ;;
+esac; ";
 
 struct Repo {
     root: PathBuf,
@@ -61,6 +68,7 @@ impl Repo {
             "apps/web/src-tauri/Cargo.lock",
             "apps/web/src-tauri/tauri.conf.json",
             "releases/manifest.json",
+            "crates/nb-providers/src/browser_engine.rs",
             "LICENSE",
             "scripts/install.sh",
             "scripts/install.ps1",
@@ -88,7 +96,7 @@ impl Repo {
         git(&repo, &["commit", "-qm", "Start"]);
 
         write_program(&root.join("nbd"), NBD);
-        let logged = LOGGED.map(|name| (name, format!("log {name} \"$@\"; [ \"$2\" != view ]")));
+        let logged = LOGGED.map(|name| (name, format!("log {name} \"$@\"; {SIGNS}[ \"$2\" != view ]")));
         for (name, text) in STAND_INS.map(|(name, text)| (name, text.to_string())).into_iter().chain(logged) {
             let log = "log() { echo \"$*\" >> \"$TEST_LOG\"; }";
             write_program(&root.join("bin").join(name), &format!("#!/bin/bash\n{log}\n{text}\n"));
@@ -235,6 +243,39 @@ fn a_release_is_signed_and_notarized_before_anyone_can_get_it() {
     assert!(installer.contains(checksum.trim()) && installer.contains(&format!("version=\"{VERSION}\"")));
     assert!(out.join("packages/homebrew-tap/Casks/nb-code.rb").is_file() && out.join("packages/npm/package.json").is_file());
     assert_eq!(git(&repo.path(), &["worktree", "list"]).lines().count(), 1, "the checkout is removed again");
+}
+
+/// NB Code opens no other NB Browser, and people would get Chrome without knowing why.
+#[test]
+fn nb_browser_in_the_app_is_the_one_that_nb_code_was_built_with() {
+    let repo = Repo::new();
+    let program = repo.root.join("blood-browser");
+    write(&program, "engine\n");
+    let given = ("NB_BROWSER_PROGRAM", program.to_str().unwrap());
+    let sum = |text: &str| hex::encode(Sha256::digest(text));
+    let refused = repo.refusal(&[VERSION], &[given]);
+    assert!(refused.contains(&format!("have not passed with this NB Browser: {}", sum("engine\n"))), "{refused}");
+    assert!(repo.refusal(&[VERSION], &[given, ("TEST_SYSTEM", "Linux x86_64")]).contains("only for the app"));
+    assert!(!repo.log().contains("cargo"), "all of that is known before the long build");
+
+    let list = repo.path().join("crates/nb-providers/src/browser_engine.rs");
+    let text = std::fs::read_to_string(&list).unwrap();
+    write(&list, &format!("{text}// \"{}\"\n", sum("engine\n")));
+    git(&repo.path(), &["commit", "-qam", "The checks passed"]);
+    let refused = repo.refusal(&[VERSION], &[given, ("TEST_SIGNS_AGAIN", "1")]);
+    assert!(refused.contains("is not the one that NB Code was built with"), "{refused}");
+
+    std::fs::remove_file(repo.root.join("log")).unwrap();
+    let (ok, text) = repo.release(&[VERSION], &[given]);
+    assert!(ok, "{text}");
+    let log = repo.log();
+    let signed = log.lines().find(|line| line.ends_with("/blood-browser")).unwrap();
+    assert!(signed.contains("NbBrowser.plist"), "it may do less than the app: {signed}");
+    assert!(log.contains(&format!("cargo build {}", sum("engine\nsigned\n"))), "{log}");
+    assert_eq!(std::fs::read_to_string(&program).unwrap(), "engine\n", "the file that was given stays as it is");
+    let out = repo.path().join(format!("dist-releases/v{VERSION}-unsigned"));
+    let inside = std::fs::read_to_string(out.join("NB Code.app/Contents/MacOS/blood-browser")).unwrap();
+    assert_eq!(inside, "engine\nsigned\n");
 }
 
 #[test]

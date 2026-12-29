@@ -34,6 +34,9 @@ pub struct SignIn {
     /// The owner granted a standing yes: agents can sign in on this exact site without a prompt each time.
     #[serde(default)]
     pub hands_free: bool,
+    /// The site did not take this password when it was typed: it can be wrong, or the site let nobody in just then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untested: bool,
     /// How the site calls a passkey.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
@@ -176,7 +179,7 @@ pub fn for_site(site: &str) -> Result<Vec<SignIn>> {
     let fits = |saved: &SignIn| same_owner(&saved.site, if saved.kind == Kind::Passkey { host } else { site });
     let mut found: Vec<SignIn> = list()?.into_iter().filter(fits).collect();
     found.sort_by_key(|saved| {
-        (other_site(saved, site).is_some(), std::cmp::Reverse(saved.last_used_at), std::cmp::Reverse(saved.created_at))
+        (saved.untested, other_site(saved, site).is_some(), std::cmp::Reverse(saved.last_used_at), std::cmp::Reverse(saved.created_at))
     });
     Ok(found)
 }
@@ -223,7 +226,17 @@ pub fn save(site: &str, account: &str, secret: &Secret, credential_id: Option<St
 
 /// Saves a sign-in, optionally marked `hands_free` so agents can use it on this exact site without asking each time.
 pub fn save_with_hands_free(site: &str, account: &str, secret: &Secret, credential_id: Option<String>, hands_free: bool) -> Result<SignIn> {
-    change(|saved| add(saved, site, account, secret, credential_id, hands_free))
+    change(|saved| add(saved, site, account, secret, credential_id, hands_free, false))
+}
+
+/// Keeps a password that the site did not take, so that its owner never has to type it again. One that worked stays beside it.
+pub fn save_untested(site: &str, account: &str, secret: &Secret) -> Result<SignIn> {
+    change(|saved| add(saved, site, account, secret, None, false, true))
+}
+
+/// Whether both are passwords of the same account on the same site.
+fn same_password_of(a: &SignIn, b: &SignIn) -> bool {
+    a.kind == Kind::Password && b.kind == Kind::Password && a.site == b.site && a.account == b.account
 }
 
 fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
@@ -237,7 +250,15 @@ fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
     }
 }
 
-fn add(saved: &mut Saved, site: &str, account: &str, secret: &Secret, credential_id: Option<String>, hands_free: bool) -> Result<SignIn> {
+fn add(
+    saved: &mut Saved,
+    site: &str,
+    account: &str,
+    secret: &Secret,
+    credential_id: Option<String>,
+    hands_free: bool,
+    untested: bool,
+) -> Result<SignIn> {
     let kind = match secret {
         Secret::Password { .. } => Kind::Password,
         Secret::Passkey { .. } => Kind::Passkey,
@@ -255,6 +276,7 @@ fn add(saved: &mut Saved, site: &str, account: &str, secret: &Secret, credential
         account: account.into(),
         has_code: matches!(secret, Secret::Password { code_key: Some(_), .. }),
         hands_free,
+        untested,
         credential_id,
         created_at: Utc::now(),
         last_used_at: None,
@@ -268,7 +290,7 @@ fn add(saved: &mut Saved, site: &str, account: &str, secret: &Secret, credential
         None
     };
     // Several passkeys of one account are several keys, as with any other place that keeps them.
-    let replaced = |old: &SignIn| old.kind == kind && kind == Kind::Password && old.site == new.site && old.account == new.account;
+    let replaced = |old: &SignIn| same_password_of(old, &new) && (old.untested || !untested);
     for old in saved.sign_ins.extract_if(.., |old| replaced(&old.about)) {
         forget_secret(&old)?;
     }
@@ -435,7 +457,7 @@ pub fn move_older(site: &str, account: &str) -> Result<SignIn> {
         if saved.sign_ins.iter().any(|kept| is_same(&kept.about)) {
             bail!("a newer one is saved for {account} on {site}, which stays. Delete the old one when you no longer need it");
         }
-        add(saved, site, account, &Secret::Password { password, code_key: None }, None, false)
+        add(saved, site, account, &Secret::Password { password, code_key: None }, None, false, false)
     })?;
     delete_older(site, account)?;
     Ok(moved)
@@ -457,8 +479,16 @@ fn may_open_unsealed(is_trial: bool, clicked: bool) -> Result<(), NotOpened> {
 
 pub fn mark_used(id: &str) -> Result<()> {
     change(|saved| {
-        if let Some(one) = saved.sign_ins.iter_mut().find(|kept| kept.about.id == id) {
-            one.about.last_used_at = Some(Utc::now());
+        let Some(one) = saved.sign_ins.iter_mut().find(|kept| kept.about.id == id) else { return Ok(()) };
+        one.about.last_used_at = Some(Utc::now());
+        if std::mem::take(&mut one.about.untested) {
+            // Now it is the one that works. An older one stays when it can do more: make codes, or sign in without asking.
+            let works = one.about.clone();
+            let can_more = |old: &SignIn| (old.has_code && !works.has_code) || (old.hands_free && !works.hands_free);
+            let is_replaced = |old: &SignIn| old.id != works.id && same_password_of(old, &works) && !can_more(old);
+            for old in saved.sign_ins.extract_if(.., |old| is_replaced(&old.about)) {
+                forget_secret(&old)?;
+            }
         }
         Ok(())
     })
@@ -504,7 +534,7 @@ pub fn import(table: &str) -> Result<Imported> {
                 continue;
             };
             let code_key = code.map(cell).filter(|key| code_at(key, 0).is_some()).map(String::from);
-            add(saved, &site, cell(account), &Secret::Password { password: password.into(), code_key }, None, false)?;
+            add(saved, &site, cell(account), &Secret::Password { password: password.into(), code_key }, None, false, false)?;
             done.saved += 1;
         }
         Ok(done)
@@ -609,6 +639,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_password_the_site_did_not_take_is_kept_beside_one_that_worked() {
+        let _alone = start().await;
+        let is = async |id: &str, text: &str| matches!(open(id, "shop.example", true).await, Ok(Secret::Password { password, .. }) if password == text);
+        let works = save("shop.example", "ada", &password("works"), None).unwrap();
+        save_untested("shop.example", "ada", &password("typo")).unwrap();
+        let newer = save_untested("shop.example", "ada", &password("changed")).unwrap();
+        assert!(newer.untested && !newer.hands_free);
+        assert_eq!(for_site("shop.example").unwrap(), [works.clone(), newer.clone()], "the one that worked comes first");
+        assert!(is(&works.id, "works").await && is(&newer.id, "changed").await);
+
+        mark_used(&works.id).unwrap();
+        assert_eq!(list().unwrap().len(), 2, "a password that works says nothing about the other one");
+        mark_used(&newer.id).unwrap();
+        let left = list().unwrap();
+        assert!(left.len() == 1 && left[0].id == newer.id && !left[0].untested, "once the site takes it, it replaces the old one");
+
+        save_untested("shop.example", "ada", &password("typo")).unwrap();
+        let typed = save("shop.example", "ada", &password("typed"), None).unwrap();
+        assert_eq!(list().unwrap(), [typed], "one that the site took replaces both");
+    }
+
+    #[tokio::test]
+    async fn a_password_the_site_did_not_take_never_costs_what_a_working_one_can_do() {
+        let _alone = start().await;
+        let with_code = Secret::Password { password: "works".into(), code_key: Some("JBSWY3DPEHPK3PXP".into()) };
+        let works = save("shop.example", "ada", &with_code, None).unwrap();
+        let typo = save_untested("shop.example", "ada", &password("typo")).unwrap();
+        mark_used(&typo.id).unwrap();
+        assert!(list().unwrap().iter().any(|one| one.id == works.id), "its authenticator key would be gone for good");
+
+        let free = save_with_hands_free("agents.example", "ada", &password("works"), None, true).unwrap();
+        let typo = save_untested("agents.example", "ada", &password("typo")).unwrap();
+        mark_used(&typo.id).unwrap();
+        assert!(list().unwrap().iter().any(|one| one.id == free.id), "its owner let agents use it without asking");
+
+        let works = save("books.example", "ada", &password("works"), None).unwrap();
+        let typo = save_untested("login.books.example", "ada", &password("typo")).unwrap();
+        let ids: Vec<String> = for_site("login.books.example").unwrap().into_iter().map(|one| one.id).collect();
+        assert_eq!(ids, [works.id, typo.id], "one that worked on a sister site comes first");
+    }
+
+    #[tokio::test]
     async fn a_sign_in_is_used_only_after_a_yes() {
         let _alone = start().await;
         let saved = save("shop.example", "ada", &password("first"), None).unwrap();
@@ -663,6 +735,7 @@ mod tests {
             account: account.into(),
             has_code: false,
             hands_free: false,
+            untested: false,
             credential_id: None,
             created_at: Utc::now(),
             last_used_at: None,

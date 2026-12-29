@@ -1,6 +1,6 @@
 // Right after a start the agent programs haven't said yet what is left of their subscriptions. That takes them seconds,
 // and nothing on the first screen waits for it or says something wrong meanwhile.
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { poll, trainOwnModels } from "../helpers.mjs";
 
@@ -65,10 +65,12 @@ export default async function ({ sandbox, chrome, check }) {
   check("the limits come by themselves", await page.until(`${telemetry}.innerText.includes("Updated") && !${telemetry}.innerText.includes("Asking")`), await page.ev(`${telemetry}?.innerText`));
   check("nothing went wrong on the page", page.errors.length === 0, page.errors);
 
-  // A program that doesn't answer.
+  // A usage program of the person that takes its time.
   mkdirSync(join(home, ".local/bin"), { recursive: true });
-  writeFileSync(join(home, ".local/bin/sub-usage"), "#!/bin/sh\nexec sleep 30\n");
+  writeFileSync(join(home, ".local/bin/sub-usage"), `#!/bin/sh\ntouch "${join(home, "asked")}"\nexec sleep 10\n`);
   chmodSync(join(home, ".local/bin/sub-usage"), 0o755);
+  const file = join(home, "settings.json");
+  writeFileSync(file, JSON.stringify({ ...(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}), usage_command: "~/.local/bin/sub-usage --json" }));
   await sandbox.restart("SIGTERM");
   const answered = [];
   const whole = api("GET", "/api/status").then((status) => (answered.push("whole"), status));
@@ -77,6 +79,6 @@ export default async function ({ sandbox, chrome, check }) {
   mkdirSync(join(dir, "inside"));
   await api("POST", "/api/projects", { title: "Meanwhile", workspace_root: join(dir, "inside") });
   check("a project can be added meanwhile", answered.length === 0);
-  check("and the whole status waits for the program", Boolean((await whole).cluster));
+  check("and the whole status waits for the program", Boolean((await whole).cluster) && existsSync(join(home, "asked")));
   check("then both are the same", await poll(async () => (await api("GET", "/api/status?at_once=true")).cluster, 20_000));
 }

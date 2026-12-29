@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { poll } from "../helpers.mjs";
 
-export const options = { projects: 1, threads: 2, messages: 2 };
+export const options = { projects: 1, threads: 2, messages: 2, opensPages: false };
 
 const ATTACK = (site) => `
   const report = (what) => (self === top ? document.documentElement.setAttribute("data-got", what) : parent.postMessage({ from: NAME, what }, "*"));

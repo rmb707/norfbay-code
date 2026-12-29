@@ -210,6 +210,22 @@ impl LiveInput {
         })
     }
 
+    /// False when pointer input was aimed at a frame whose size no longer matches the page's current viewport.
+    /// Releases are always delivered so a resize between press and release never leaves a button stuck down.
+    fn matches_viewport(&self, shown: Option<(f64, f64)>, actual: Option<(u32, u32)>) -> bool {
+        let stale_sensitive = matches!(
+            self,
+            Self::Mouse { kind: MouseKind::Pressed, .. } | Self::Mouse { kind: MouseKind::Moved, buttons: 0, .. } | Self::Wheel { .. }
+        );
+        if !stale_sensitive {
+            return true;
+        }
+        match (shown, actual) {
+            (Some((sw, sh)), Some((aw, ah))) => (sw - aw as f64).abs() <= 1.0 && (sh - ah as f64).abs() <= 1.0,
+            _ => true,
+        }
+    }
+
     /// The DevTools command for this input, or `None` when it is not for the page or takes more than one.
     fn command(self) -> Option<(&'static str, Value)> {
         Some(match self {
@@ -621,7 +637,9 @@ async fn watch_one(
                         }
                     }
                     action => {
-                        if let Some((method, params)) = action.command() {
+                        if action.matches_viewport(pictures.size, page.cdp.size())
+                            && let Some((method, params)) = action.command()
+                        {
                             to_page.send(message(None, method, params)).context(STOPPED)?;
                         }
                     }
@@ -847,5 +865,27 @@ mod tests {
         let ask = pictures.sharp_picture(true).unwrap();
         assert!(ask["clip"]["scale"] == 0.78125 && ask["clip"]["y"] == 640.0 && pictures.sharp && pictures.still_at.is_none());
         assert!(pictures.is_new("b") && !pictures.sharp, "the page changed before it arrived");
+    }
+
+    #[test]
+    fn pointer_input_for_stale_viewport_size_is_ignored() {
+        let stale = (Some((1280.0, 800.0)), Some((470, 656)));
+        let press: LiveInput = serde_json::from_str(
+            r#"{"type":"mouse","kind":"pressed","x":640,"y":400,"button":"left","buttons":1,"clicks":1,"modifiers":0}"#,
+        )
+        .unwrap();
+        let hover: LiveInput =
+            serde_json::from_str(r#"{"type":"mouse","kind":"moved","x":640,"y":400,"button":"none","buttons":0,"clicks":0,"modifiers":0}"#)
+                .unwrap();
+        let wheel: LiveInput = serde_json::from_str(r#"{"type":"wheel","x":640,"y":400,"dx":0,"dy":120,"modifiers":0}"#).unwrap();
+        let release: LiveInput = serde_json::from_str(
+            r#"{"type":"mouse","kind":"released","x":640,"y":400,"button":"left","buttons":0,"clicks":1,"modifiers":0}"#,
+        )
+        .unwrap();
+        assert!(!press.matches_viewport(stale.0, stale.1));
+        assert!(!hover.matches_viewport(stale.0, stale.1));
+        assert!(!wheel.matches_viewport(stale.0, stale.1));
+        assert!(release.matches_viewport(stale.0, stale.1), "release must still be delivered after a resize");
+        assert!(press.matches_viewport(Some((470.0, 656.0)), Some((470, 656))));
     }
 }

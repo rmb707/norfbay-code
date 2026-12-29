@@ -10,23 +10,10 @@
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { drawing } from "./helpers.mjs";
+import { drawing, messages, pass } from "./helpers.mjs";
 
 const chrome = spawn(fileURLToPath(new URL("hidden-chrome.sh", import.meta.url)), process.argv.slice(2), { stdio: ["inherit", "inherit", "inherit", "pipe", "pipe"] });
 const says = createWriteStream(null, { fd: 4 });
-
-/** Calls `each` with every message of a stream, in which a zero byte ends one. */
-function messages(from, each) {
-  let begun = [];
-  from.on("data", (piece) => {
-    for (let end; (end = piece.indexOf(0)) >= 0; piece = piece.subarray(end + 1)) {
-      each(Buffer.concat([...begun, piece.subarray(0, end)]));
-      begun = [];
-    }
-    begun.push(piece);
-  });
-}
-const pass = (to) => (message) => to.write(Buffer.concat([message, Buffer.from([0])]));
 
 const stops = new Set(), empties = new Set(); // connections to pages
 let slow = Number(process.env.NB_BROWSER_EMPTIES_AFTER ?? 0), waits; // what a page that is slow to become empty hears meanwhile

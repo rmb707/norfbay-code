@@ -350,7 +350,8 @@ mod unix {
         let mut tunnel = Tunnel::open(ssh, service).await?;
         let (door, _serving) = Door::open(service, tunnel.socket()).await?;
         door.knock(service).await?;
-        let chrome = chrome.insert(Chrome::start(state.browser.executable_path().context(NO_CHROME)?, &door)?);
+        // Not NB Browser: it doesn't say when a page opens another, so a link to a new tab would do nothing here.
+        let chrome = chrome.insert(Chrome::start(state.browser.chrome_path().context(NO_CHROME)?, &door)?);
         let page = chrome.page.clone();
         page.open(&door).await.with_context(|| format!("{} did not load", service.label))?;
         let open = Preview { status: Status::Open, ..preview.clone() };
@@ -980,7 +981,7 @@ done
             let mut said = Vec::new();
             while from.read_until(0, &mut said).await.is_ok_and(|read| read > 0) {
                 said.pop_if(|last| *last == 0);
-                if let Ok(message) = serde_json::from_slice::<Value>(&said) {
+                if let Ok(message) = nb_providers::read_said(&String::from_utf8_lossy(&said)) {
                     self.hear(message);
                 }
                 said.clear();

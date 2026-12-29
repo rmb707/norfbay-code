@@ -164,6 +164,9 @@ pub fn browser_profiles_registry_path() -> PathBuf {
     nb_home_dir().join("browser-profiles.json")
 }
 
+/// Where NB Browser keeps what sites store, in the folder of a profile.
+pub const NB_BROWSER_FOLDER: &str = "nb-browser";
+
 /// Returns the directory holding `cookies.json` and `storage.json` for a Chromium `profile_dir`.
 /// For NB Code and custom profiles (`.../chromium`), this is the parent directory (`<profile_root>`).
 /// For external profiles (e.g. T3 `.../profiles/<id>`), this is `profile_dir` itself so sibling
@@ -1262,6 +1265,12 @@ pub fn clear_profile_cookies(profile_id: &str) -> Result<usize> {
         }
     }
 
+    let nb_browser = profile_dir.join(NB_BROWSER_FOLDER);
+    if nb_browser.is_dir() {
+        std::fs::remove_dir_all(nb_browser)?;
+        removed_files += 1;
+    }
+
     for cookie_dir in [profile_dir.join("Default"), profile_dir.join("Default").join("Network")] {
         if let Ok(entries) = std::fs::read_dir(&cookie_dir) {
             for entry in entries.flatten() {
@@ -1754,6 +1763,8 @@ env_http_headers = { "X-Home" = "PATH", "X-None" = "NB_TEST_NOT_SET" }
         for stored in ["Local Storage/leveldb", "IndexedDB/https_dash.example.com_0.indexeddb.leveldb", "Extensions/kept"] {
             std::fs::create_dir_all(default_dir.join(stored)).unwrap();
         }
+        let nb_browser = Path::new(&created.path).join(NB_BROWSER_FOLDER);
+        std::fs::create_dir_all(&nb_browser).unwrap();
 
         let (listed, _) = discover_browser_profiles();
         let found = listed.iter().find(|p| p.id == "prof_work-chrome").unwrap();
@@ -1780,6 +1791,7 @@ env_http_headers = { "X-Home" = "PATH", "X-None" = "NB_TEST_NOT_SET" }
         assert!(!default_dir.join("Cookies-journal").exists());
         assert!(!default_dir.join("Local Storage").exists());
         assert!(!default_dir.join("IndexedDB").exists());
+        assert!(!nb_browser.exists());
         assert!(default_dir.join("Extensions/kept").exists());
 
         // 6. Activate then delete resets active back to nb-default

@@ -338,7 +338,7 @@ fn summarize_page(seen: &Value, max_elements: usize, include_page_text: bool) ->
     for key in ["session_id", "label", "profile_id", "url", "title", "state_id", "viewport_w", "viewport_h", "auth_gate"] {
         summary[key] = seen[key].clone();
     }
-    for key in ["notice", "load_error", "tabs", "scroll_y", "page_height", "result"] {
+    for key in ["browser", "notice", "load_error", "tabs", "scroll_y", "page_height", "result"] {
         if !seen[key].is_null() {
             summary[key] = seen[key].clone();
         }

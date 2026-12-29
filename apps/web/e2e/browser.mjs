@@ -5,7 +5,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { patient } from "./helpers.mjs";
 import { keyFor } from "./sandbox.mjs";
 
@@ -17,12 +17,15 @@ const CHROMES = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 
 export async function launch() {
   const profile = mkdtempSync(join(tmpdir(), "nb-chrome-"));
-  const bin = process.env.NB_BROWSER_BIN ?? CHROMES.find(existsSync);
+  const envBin = process.env.NB_BROWSER_BIN;
+  const bin = (envBin && basename(envBin) !== "blood-browser" ? envBin : null) ?? CHROMES.find(existsSync);
   const args = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-dev-shm-usage", "--hide-scrollbars", "about:blank"];
   // Chrome keeps the notifications of a page to itself, instead of showing them on this computer's screen.
   args.unshift("--disable-features=SystemNotifications");
   // A microphone that beeps, and nobody to ask whether it may be used.
   args.unshift("--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream");
+  // On a Mac Chrome would otherwise ask the person at the screen about their keychain.
+  if (process.platform === "darwin") args.unshift("--use-mock-keychain");
   // Checks answer for the public website themselves (`serve`). What Chrome asks for on its own, such as a newer service worker a
   // second after a page opens, isn't handed to them, and would bring in the published one in the middle of a check.
   args.unshift("--host-resolver-rules=MAP *.norfbay.ai ~NOTFOUND, MAP *.norfbay.com ~NOTFOUND");

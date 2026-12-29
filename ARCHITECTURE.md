@@ -171,7 +171,8 @@ A window is one limit: `id`, `usedPercent` or `leftPercent`, `resetsAt`, `durati
 | Variable | Meaning |
 | --- | --- |
 | `NB_CODE_HOME` | Data folder instead of `~/.nb-code`. Can't be set in `fleet.json`. |
-| `NB_BROWSER_BIN` | A browser based on Chromium to use instead of the installed one. Can't be set in `fleet.json`. |
+| `NB_BROWSER_BIN` | A browser based on Chromium to use instead of the installed one, or NB Browser (`blood-browser`): then Chrome does only what that can't, and the answer says why. Can't be set in `fleet.json`. |
+| `NB_BROWSER_TRIES` | The SHA-256 of the one NB Browser program that is taken although NB Code's checks have not passed with it yet. For those checks. Can't be set in `fleet.json`. |
 | `NB_CODE_BIND` | Address and port, normally `127.0.0.1:7337`. Only addresses of this computer itself are allowed |
 | `NB_CODE_ALLOWED_LOGINS` | Other Tailscale accounts that may use this computer's NB Code |
 | `NB_FLEET_HARNESS_URL`, `NB_FLEET_FALLBACK_URL` | Your model router, and where to go when it doesn't answer |

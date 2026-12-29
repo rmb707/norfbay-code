@@ -6,7 +6,7 @@ use crate::browser_asks::Asker;
 use crate::browser_desk::{Desk, OpenPage};
 use crate::browser_live::PAGE_JS;
 use crate::browser_look::PageLook;
-use crate::browser_pipe::Place;
+use crate::browser_pipe::{Place, read_said};
 use crate::browser_places::without_password;
 use crate::browser_save::keep;
 use crate::browser_steps::{Act, Seen, Steps};
@@ -260,7 +260,7 @@ async fn see(
             }
         }
         Some("Runtime.bindingCalled") if params["name"] == "nbStep" && Utc::now() > hidden => {
-            let Ok(mut told) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or_default()) else { return };
+            let Ok(mut told) = read_said::<Value>(params["payload"].as_str().unwrap_or_default()) else { return };
             if told["kind"] == "fill" && !is_public(told["when"].as_f64()) {
                 (told["value"], told["secret"]) = (json!(""), json!(true));
             }

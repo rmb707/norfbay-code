@@ -91,7 +91,8 @@ pub fn discover_nb_browser_binary() -> Option<PathBuf> {
         }
     }
     let home = std::env::home_dir();
-    let mut candidates = Vec::new();
+    // The one that comes with the app is beside NB Code itself.
+    let mut candidates: Vec<PathBuf> = std::env::current_exe().iter().map(|own| own.with_file_name("blood-browser")).collect();
     if let Some(h) = &home {
         candidates.push(nb_core::nb_home_dir().join("bin").join("nb-browser-engine"));
         candidates.push(h.join(".local").join("bin").join("nb-browser-engine"));
@@ -148,6 +149,10 @@ impl Drop for OwnFolder {
 }
 
 pub async fn fast_fetch(asked: &FastFetchRequest) -> Result<FastFetchResponse> {
+    if cfg!(windows) {
+        // There it renders pages in its main process, which nothing keeps from starting programs.
+        bail!("`fast` doesn't work on Windows yet. Open the page without `fast`.");
+    }
     let engine = discover_nb_browser_binary().context("NB Browser isn't installed here. Open the page without `fast`.")?;
     read_page(&engine, &asked.url).await
 }
@@ -517,5 +522,11 @@ mod tests {
             let asked = serde_json::from_value::<FastFetchRequest>(json!({ "url": "a.test", more: "eval" }));
             assert!(asked.unwrap_err().to_string().contains("unknown field"), "{more}");
         }
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reads_no_page_without_a_process_of_its_own() {
+        let problem = fast_fetch(&FastFetchRequest { url: "https://example.com/".into() }).await.unwrap_err();
+        assert!(problem.to_string().contains("Windows"), "{problem}");
     }
 }

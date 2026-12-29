@@ -382,6 +382,10 @@ cp "$STAGING_DIR/target/release/nbd" "$STAGE_SLOT/nbd"
 chmod +x "$STAGE_SLOT/nbd"
 cp -R "$STAGING_DIR/apps/web/dist" "$STAGE_SLOT/dist"
 cp "$STAGE_SLOT/dist/nb-build.json" "$STAGE_SLOT/nb-build.json"
+# As it is, because NB Code opens only the very file that was checked, and signing would change it.
+if [ -f "$STAGING_DIR/target/release/blood-browser" ]; then
+  cp -p "$STAGING_DIR/target/release/blood-browser" "$STAGE_SLOT/blood-browser"
+fi
 
 # Beside `nbd`, so that going back to the previous version takes its own along.
 SCREEN_APP="NB Code Screen.app"
@@ -407,6 +411,8 @@ prepare_desktop_app() {
   cp -Rp "$APP_BUNDLE" "$next" \
     && cp "$STAGING_DIR/apps/web/src-tauri/target/release/nb-code-desktop" "$next/Contents/MacOS/nb-code-desktop" \
     && cp "$STAGE_SLOT/nbd" "$next/Contents/MacOS/nbd" \
+    && rm -f "$next/Contents/MacOS/blood-browser" \
+    && { [ ! -f "$STAGE_SLOT/blood-browser" ] || cp -p "$STAGE_SLOT/blood-browser" "$next/Contents/MacOS/blood-browser"; } \
     && rm -rf "$next/Contents/Resources/dist" \
     && mkdir -p "$next/Contents/Resources" \
     && cp -R "$STAGE_SLOT/dist" "$next/Contents/Resources/dist" \

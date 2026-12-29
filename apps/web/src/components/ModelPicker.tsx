@@ -535,7 +535,7 @@ function ModelDialog({
                     <ModelIcon model={m.id} provider={provider} className="size-4" />
                     <span className="min-w-0 flex-1">
                       <span className="flex min-w-0 items-center gap-1.5">
-                        <span className={`truncate font-medium ${current ? "text-[var(--accent)]" : ""}`}>{label}</span>
+                        <span className={`min-w-0 font-medium [overflow-wrap:anywhere] ${current ? "text-[var(--accent)]" : ""}`}>{label}</span>
                         {trained && <OwnBadge own={trained} />}
                       </span>
                       {hint && <span className="block truncate text-[11px] text-[var(--fg-muted)]">{hint}</span>}

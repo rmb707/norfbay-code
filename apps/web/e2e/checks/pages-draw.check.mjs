@@ -15,7 +15,15 @@ export default async function ({ sandbox, chrome, check }) {
   const web = createServer((asked, answer) => answer.setHeader("content-type", "text/html; charset=utf-8").end(asked.url === "/more" ? PAGE.replace("Prices", "More") : PAGE));
   await new Promise((resolve) => web.listen(sandbox.port + 10, resolve));
   const { project, threads: [thread] } = sandbox.projects[0];
-  const ask = async (path, body, headers) => (await (await fetch(`${sandbox.base}/api/browser/sessions${path}`, { method: "POST", headers: { "content-type": "application/json", "x-nb-key": sandbox.key, ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) })).json());
+  const askRaw = async (path, body, headers) => {
+    const res = await fetch(`${sandbox.base}/api/browser/sessions${path}`, { method: "POST", headers: { "content-type": "application/json", "x-nb-key": sandbox.key, ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) });
+    return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+  };
+  const ask = async (path, body, headers) => {
+    const { ok, status, data } = await askRaw(path, body, headers);
+    if (!ok) throw new Error(`POST /api/browser/sessions${path}: ${status} ${JSON.stringify(data)}`);
+    return data;
+  };
   const shot = async (page, name) => void (process.env.E2E_SHOTS && (await page.shot(`${process.env.E2E_SHOTS}/${name}.jpg`)));
   const page = await chrome.page(sandbox.base, "desktop");
   const canvas = `document.querySelector('canvas[aria-label^="Page: "]:not([aria-busy="true"])')`;
@@ -42,7 +50,7 @@ export default async function ({ sandbox, chrome, check }) {
   const AROUND = ring(580, 164, 220, 100), HOOK = [[100, 160], [150, 160], [210, 160]];
   const drew = (count, on = page) => on.until(`${LINES}.length === ${count}`);
   try {
-    const { observation: { session_id: id } } = await ask(`?thread=${thread.id}`, { url: `http://localhost:${sandbox.port + 10}/` });
+    const { observation: { session_id: id, browser: startedIn } } = await ask(`?thread=${thread.id}`, { url: `http://localhost:${sandbox.port + 10}/` });
     const inPage = async (script, headers) => (await ask(`/${id}/evaluate`, { script }, headers)).result?.value;
     const open = async (on) => {
       await on.goto(`/?project=${project.id}&thread=${thread.id}&panel=browser`);
@@ -122,6 +130,18 @@ export default async function ({ sandbox, chrome, check }) {
     await drew(1);
     const look = await fetch(`${sandbox.base}/api/browser/sessions/${id}/state`, { headers: { "x-nb-key": sandbox.key, "x-nb-asker": thread.id } });
     check("the agent sees the current page before acting", look.ok && !!(await look.json()).observation?.state_id);
+    if (startedIn === "NB Browser") {
+      // Supervised agent actions fall back to Chrome; assert the 400 explains the reload and action-not-done, then reconnect on Chrome.
+      const moved = await askRaw(`/${id}/evaluate`, { script: "scrollTo(0, 300)" }, { "x-nb-asker": thread.id });
+      check("a supervised agent action on NB Browser reloads in Chrome and says it was not done", !moved.ok && moved.status === 400 && /loaded it again in Chrome/i.test(moved.data.error ?? "") && /Your action was not done/i.test(moved.data.error ?? ""), moved);
+      await open(page);
+      await page.click('button[aria-label="Point at something"]');
+      await page.until("document.querySelector('[data-point-bar]')");
+      await page.click('[data-point-bar] button[aria-label="Draw"]');
+      await drag(page, HOOK);
+      await drew(1);
+      await fetch(`${sandbox.base}/api/browser/sessions/${id}/state`, { headers: { "x-nb-key": sandbox.key, "x-nb-asker": thread.id } });
+    }
     await inPage("scrollTo(0, 300)", { "x-nb-asker": thread.id });
     check("and an agent that scrolls", await drew(0));
     const apart = "(([bar, pill]) => bar && pill && (bar.bottom <= pill.top || bar.top >= pill.bottom))(['[data-point-bar]', '[data-page-control=agent]'].map((it) => document.querySelector(it)?.getBoundingClientRect()))";

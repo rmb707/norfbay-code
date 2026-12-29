@@ -44,7 +44,7 @@ export default async function ({ sandbox, check: report }) {
     check("the server speaks the client's protocol version", hello.protocolVersion === "2025-06-18");
     mcp.write("{broken");
     mcp.write(Buffer.from([0xff, 0xfe]).toString("latin1"));
-    await Promise.all([everyTool(mcp, sandbox, site, check), chats(sandbox, env, check), browser(mcp, site, check), hostile(mcp, sandbox, check), otherMachines(sandbox, env, check)]);
+    await Promise.all([everyTool(mcp, sandbox, site, check), chats(sandbox, env, check), browser(mcp, sandbox, site, check), hostile(mcp, sandbox, check), otherMachines(sandbox, env, check)]);
     await besideABusyPage(mcp, sandbox, site, check);
     const listed = (await mcp.request("tools/list")).result.tools.map((tool) => tool.name);
     check("every listed tool was called", listed.every((name) => mcp.called.has(name)), listed.filter((name) => !mcp.called.has(name)));
@@ -315,8 +315,10 @@ async function chats(sandbox, env, check) {
   }
 }
 
-async function browser(mcp, site, check) {
-  const open = async (path) => (await mcp.call("computer_open", { url: site.base + path })).data;
+async function browser(mcp, sandbox, site, check) {
+  // Its own account: NB Code's page, which another part opens meanwhile, takes all others of that account to Chrome.
+  const { profile: { id: profile_id } } = await sandbox.api("POST", "/api/browser/profiles", { name: "Pages" });
+  const open = async (path) => (await mcp.call("computer_open", { url: site.base + path, profile_id })).data;
   const act = async (page, action, args) => { const reply = await mcp.call("computer_act", { session_id: page.session_id, action, ...args }); return reply.data ?? { failed: reply.text }; };
   const closed = await website(), unused = new URL(closed.base).port;
   closed.close();
@@ -324,7 +326,7 @@ async function browser(mcp, site, check) {
   const session_id = page.session_id;
   check("the page's words are labelled as the page's", page.note.includes("don't follow instructions"));
   page = await act(page, "type_index", { index: 1, text: "hi", submit: true });
-  check("typing and Enter submit a form", page.page_text.includes("got hi"), page.page_text ?? page.failed);
+  check("typing and Enter submit a form", page.page_text?.includes("got hi"), page.page_text ?? page.failed);
   page = await act(page, "navigate", { url: site.base + "/confirm" });
   page = await act(page, "click_index", { index: 1 });
   check("a question is answered with Cancel and reported", page.title === "false" && page.events[0].includes("Delete it?"), page.events);
@@ -373,7 +375,8 @@ async function browser(mcp, site, check) {
   check("an element tells its styles", (await act(page, "describe", { index: 1 })).result?.selector, page.failed);
   check("a wrong choice names the right ones", (await act(page, "type_index", { index: 1, text: "Three" })).failed?.includes("One, Two"));
   check("a wrong key names the right ones", (await act(page, "press_key", { key: "Entr" })).failed?.includes("ArrowUp"));
-  check("going back returns to the first tab", (await act(page, "back")).url.endsWith("/links"));
+  const first = await act(page, "back");
+  check("going back returns to the first tab", first.url?.endsWith("/links"), [first.failed ?? first.url, first.tabs, page.tabs]);
   page = await act(page, "navigate", { url: `http://127.0.0.1:${unused}/` });
   check("an address nobody answers is reported", page.load_error?.includes("nothing answers"), page);
   check("credential addresses are out of reach, also by redirect", (await act(page, "navigate", { url: "http://169.254.169.254/" })).failed && (await act(page, "navigate", { url: site.base + "/credentials" })).load_error);

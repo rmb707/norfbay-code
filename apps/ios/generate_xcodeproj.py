@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PROJ_DIR = ROOT / "NBCode.xcodeproj"
 SCHEME_DIR = PROJ_DIR / "xcshareddata" / "xcschemes"
-# The app has the version of the NB Code it is released with: 0.16.4 is build 1604.
+# The app has the version of the NB Code it is released with: 0.16.6 is build 1606.
 VERSION = json.loads((ROOT / "../web/package.json").read_text())["version"]
 MAJOR, MINOR, PATCH = map(int, VERSION.split("."))
 BUILD = MAJOR * 10000 + MINOR * 100 + PATCH

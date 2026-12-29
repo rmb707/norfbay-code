@@ -153,6 +153,8 @@ const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 #[test]
 fn a_build_that_starts_replaces_nbd_and_the_app() {
     let machine = Machine::new(NBD);
+    write_program(&machine.path("staging/target/release/blood-browser"), "new browser");
+    write(&machine.path("home/Applications/NB Code.app/Contents/MacOS/blood-browser"), "old browser");
     let out = machine.swap(&["--checkpoint-resume", "--desktop"], "");
     let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
@@ -165,6 +167,11 @@ fn a_build_that_starts_replaces_nbd_and_the_app() {
     assert!(machine.read(&format!("{app}/Info.plist")).contains("9.0.0"));
     assert!(machine.read(&format!("{app}/Resources/dist/nb-build.json")).contains(&machine.sha));
     assert_eq!(machine.read("home/opened").lines().count(), 1);
+    // NB Code looks for it beside itself, and takes no other file than the one that was checked.
+    for place in ["home/.nb-code/releases/current", &format!("{app}/MacOS")] {
+        assert_eq!(machine.read(&format!("{place}/blood-browser")), "new browser", "{log}");
+    }
+    assert!(!machine.read("home/codesign.log").contains("blood-browser"), "signing changes the file");
     for place in ["home/.nb-code/releases/current", &format!("{app}/Helpers")] {
         let screen = format!("{place}/NB Code Screen.app/Contents");
         assert_eq!(machine.read(&format!("{screen}/MacOS/nb-screen")), "screen\n", "{log}");

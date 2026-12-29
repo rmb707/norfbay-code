@@ -117,6 +117,9 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, press, act, 
     await inPicture(goesOn, [...clicks(field), { type: "text", text: "half" }, pause, clicksToo, { type: "text", text: "more" }], () => true);
     const all = await passwordIn(goesOn);
     check("nor does one that wants to act, so the next keys arrive too", refused.text.includes("is typing a password here") && all === "halfmore", [refused.text.slice(0, 300), all]);
+    const beside = await act(await ownPage(site.at("beside", "/stay")), "click_xy", { x: 5, y: 5 });
+    const still = await passwordIn(goesOn);
+    check("nor one that acts in another page of the account", beside.text.includes("using another page of this account") && still === "halfmore", [beside.text.slice(0, 300), still]);
 
     const asked = await ownPage(site.at("interrupts", "/interrupts"));
     let kinds;
@@ -190,7 +193,9 @@ export default onSites(PAGES, ({ sandbox, page, agent, site, check, press, act, 
     const answers = async () => before.push(await run(session, "1"), await act(session, "click_xy", { x: 5, y: 5, accept_dialog: false }));
     await inPicture(session, [{ type: "take_over" }, ...typed, { type: "give_back" }, answers], (notes) => notes.some(({ type }) => type === "question"));
     const left = await passwordIn(session);
-    check("an agent that answers a question of the page doesn't get what the owner typed", before[0].includes("Your action was not done") && before[1].text.includes("took the password") && left === "", [left, before]);
+    // Which of the two it hears first depends on whether they have given the page back by then.
+    const waits = ["Your action was not done", "The page shows a question and waits for the person"].some((why) => before[0].includes(why));
+    check("an agent that answers a question of the page doesn't get what the owner typed", waits && before[1].text.includes("took the password") && left === "", [left, before]);
   },
   async "a window of its own"() {
     const inWindow = (path) => ownPage(site.at("window", path), { window: true });

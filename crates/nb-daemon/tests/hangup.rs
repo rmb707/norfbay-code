@@ -2,6 +2,7 @@
 #![cfg(unix)]
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -10,7 +11,16 @@ fn start(first: &str) -> (Child, std::path::PathBuf) {
     let root = std::env::temp_dir().join(nb_core::new_id("nbd-hangup"));
     std::fs::create_dir_all(&root).unwrap();
     let address: SocketAddr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let mut nbd = Command::new("/bin/sh")
+    let mut nbd = Command::new("/bin/sh");
+    // Tests that were started with `nohup` pass on that a closed terminal means nothing, and `sh` can't take that back.
+    // SAFETY: `signal` may be called between `fork` and `exec`.
+    unsafe {
+        nbd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        })
+    };
+    let mut nbd = nbd
         .args(["-c", &format!("{first} exec \"$0\""), env!("CARGO_BIN_EXE_nbd")])
         .env("HOME", &root)
         .env("NB_CODE_HOME", root.join("home"))

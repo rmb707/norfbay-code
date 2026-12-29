@@ -16,9 +16,37 @@ export async function poll(done, ms = 6000) {
   return false;
 }
 
+/** Calls `each` with every message of a stream, in which a zero byte ends one. */
+export function messages(from, each) {
+  let begun = [];
+  from.on("data", (piece) => {
+    for (let end; (end = piece.indexOf(0)) >= 0; piece = piece.subarray(end + 1)) {
+      each(Buffer.concat([...begun, piece.subarray(0, end)]));
+      begun = [];
+    }
+    begun.push(piece);
+  });
+}
+export const pass = (to) => (message) => to.write(Buffer.concat([message, Buffer.from([0])]));
+
 /** The programs that draw pages, of the sandbox in this folder only. */
-export const drawing = (home) => execFileSync("ps", ["axww", "-o", "pid,command"], { encoding: "utf8", maxBuffer: 64 << 20 })
-  .split("\n").filter((line) => line.includes("--type=renderer") && line.includes(home)).map((line) => parseInt(line, 10));
+export const drawing = (home) => {
+  const rows = execFileSync("ps", ["axww", "-o", "pid=,ppid=,command="], { encoding: "utf8", maxBuffer: 64 << 20 })
+    .split("\n")
+    .map((line) => /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line))
+    .filter(Boolean)
+    .map(([, pid, ppid, cmd]) => ({ pid: Number(pid), ppid: Number(ppid), cmd }));
+  const nbParents = new Set(
+    rows.filter(({ cmd }) => cmd.includes("blood-browser") && cmd.includes("--remote-debugging-pipe") && cmd.includes(home)).map(({ pid }) => pid)
+  );
+  return rows
+    .filter(
+      ({ ppid, cmd }) =>
+        (cmd.includes("--type=renderer") && cmd.includes(home)) ||
+        (nbParents.has(ppid) && (cmd.includes("__cdp-page") || cmd.includes("__cdp-pool-page")))
+    )
+    .map(({ pid }) => pid);
+};
 
 /** Ends them, as a crash does. One can be gone already. */
 export function crash(home) {

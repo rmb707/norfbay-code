@@ -17,6 +17,7 @@ mod browser_asks;
 mod browser_by_hand;
 mod browser_compare;
 pub mod browser_desk;
+mod browser_engine;
 mod browser_guard;
 mod browser_icons;
 pub mod browser_live;
@@ -31,6 +32,7 @@ mod browser_save;
 mod browser_sign_in;
 mod browser_source;
 mod browser_steps;
+mod browser_storage;
 mod browser_studio;
 mod browser_typed;
 mod browser_video;
@@ -110,6 +112,7 @@ pub use browser::{
     BrowserOpenOptions, BrowserSessionSummary, MAX_ELEMENTS, OWN_WINDOW_HEADER, QUESTION_OPEN, agent_key, discover_real_chrome_binary,
     is_singleton_lock_alive, not_open, own_window_pass,
 };
+pub use browser_pipe::read_said;
 pub use browser_sign_in::{AuthGate, BrowserSignInReq, SignInCheckpoint};
 pub use claude_kept::{BackgroundNews, BackgroundTask, background_news};
 

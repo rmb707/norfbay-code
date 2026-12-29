@@ -12,6 +12,7 @@ process.env.NB_BROWSER_HEADLESS = "1";
 export const options = { projects: 1, threads: 3, messages: 0 };
 
 export const ADA = { account: "ada@example.com", password: "correct horse battery", code_key: "JBSWY3DPEHPK3PXP" };
+const DAN = { account: "dan@example.com", password: "copper violin meadow" };
 const BEN = { account: "ben@example.com", password: "staple tower lantern" };
 export const SHEET = "document.querySelector('[data-sign-in-sheet]')";
 
@@ -65,7 +66,7 @@ async function startSite(port) {
     "/passkeys": PASSKEYS,
   };
   const answers = {
-    "/login": ({ email, password }) => (password === ADA.password && email === ADA.account ? "/code" : password === BEN.password ? "/home" : "/login"),
+    "/login": ({ email, password }) => ((password === ADA.password && email === ADA.account) || password === DAN.password ? "/code" : password === BEN.password ? "/home" : "/login"),
     "/steps": () => "/password",
     "/password": ({ password }) => (password === ADA.password ? "/code" : "/password"),
     "/code": ({ code: typed }) => ([-1, 0, 1].some((steps) => code(steps) === typed) ? "/home" : "/code"),
@@ -213,14 +214,26 @@ export default async function ({ sandbox, chrome, check }) {
     await page.click(`[data-sign-in-sheet] [aria-label="Password"]`);
     await page.type("wrong");
     await page.key("Enter");
-    check("a wrong one is reported and not saved", (await page.until(`${SHEET}?.querySelector('[role=alert]')?.innerText.length > 10`, 25_000)) && !(await sandbox.api("GET", "/api/sign-ins")).sign_ins.some((one) => one.account === BEN.account));
+    const ofBen = async () => (await sandbox.api("GET", "/api/sign-ins")).sign_ins.filter((one) => one.account === BEN.account);
+    const reported = await page.until(`${SHEET}?.querySelector('[role=alert]')?.innerText.includes("saved, marked as not tested yet")`, 25_000);
+    const refusedOnes = await ofBen();
+    check("one that the site doesn't take is reported, and kept as not tested", reported && refusedOnes.length === 1 && refusedOnes[0].untested === true, refusedOnes);
     await page.click(`[data-sign-in-sheet] [aria-label="Password"]`);
     await page.type(BEN.password);
     await page.key("Enter");
     const byHand = await answer;
     check("the agent goes on by itself afterwards", byHand.data?.result?.signed_in === true && byHand.data.title === "Home", byHand.text.slice(0, 600));
     check("and the password is saved for next time", await poll(async () => (await sandbox.api("GET", "/api/sign-ins")).sign_ins.some((one) => one.account === BEN.account && one.site.endsWith(String(sandbox.port + 11)))));
+    // The agent can go on a moment before the password is saved.
+    check("and takes the place of the one that didn't work", await poll(async () => { const all = await ofBen(); return all.length === 1 && !all[0].untested; }), await ofBen());
     await close(fourth);
+
+    // A site that goes on to ask for a code took the password, although nobody is signed in yet.
+    const { session_id: withCode } = await open(`${other.base}/login`);
+    const asked = await sandbox.api("POST", `/api/browser/sessions/${withCode}/sign-in`, { ...DAN, save: true });
+    const ofDan = (await sandbox.api("GET", "/api/sign-ins")).sign_ins.filter((one) => one.account === DAN.account);
+    check("a password that leads to the question for a code is saved as one that works", asked.auth_gate?.kind === "code" && !asked.result.why.includes("not tested") && ofDan.length === 1 && !ofDan[0].untested, [asked.result, asked.auth_gate?.kind, ofDan]);
+    await close(withCode);
 
     // Passkeys, in a browser without a window.
     const { session_id: fifth, elements } = await open(`${site.base}/passkeys`);
@@ -302,7 +315,7 @@ export default async function ({ sandbox, chrome, check }) {
     await press("Not now");
     await answer;
 
-    const kept = filesWith(sandbox.root, [ADA.password, BEN.password, ADA.code_key]);
+    const kept = filesWith(sandbox.root, [ADA.password, BEN.password, DAN.password, ADA.code_key]);
     check("only the store has the passwords, and only its owner can read that", kept.join() === join(sandbox.home, "secrets.json") && (statSync(kept[0]).mode & 0o777) === 0o600, kept);
 
     const remove = `document.querySelector('[aria-label="Delete ${BEN.account} for localhost:${sandbox.port + 11}"]')`;

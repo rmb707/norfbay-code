@@ -5,6 +5,7 @@ pub mod agent_settings;
 pub mod agents;
 pub mod alerts;
 pub mod arenas;
+pub mod aside;
 pub mod automation_events;
 pub mod automations;
 pub mod backup;
@@ -108,13 +109,13 @@ pub use settings::{
 pub use store::Store;
 pub use swarm::{SwarmCaller, SwarmReply, changes_board, swarm_tools};
 pub use t3_import::{
-    BrowserProfileInfo, ChatImportReport, FullImportReport, FullImportRequest, ImportPreview, McpServerConfig, SubscriptionImportInfo,
-    SystemChromeProfileHint, T3ImportReport, active_browser_profile_dir, active_browser_profile_id, browser_profile_dir_by_id,
-    browser_profile_meta_dir, browser_profile_name, clear_profile_cookies, create_browser_profile, default_t3_userdata,
-    delete_browser_profile, discover_browser_profiles, discover_ecosystem_mcps, discover_mcps_beside_t3, discover_system_chrome_profiles,
-    expand_env, import_t3_chats, import_t3_projects, import_t3_projects_with_opts, installed_providers, load_saved_mcps,
-    mcp_headers_service, mcp_secrets, preview_ecosystem_import, profile_cookie_summary, save_mcps, set_active_browser_profile,
-    system_chrome_folder, touch_browser_profile_last_used, update_browser_profile,
+    BrowserProfileInfo, ChatImportReport, FullImportReport, FullImportRequest, ImportPreview, McpServerConfig, NB_BROWSER_FOLDER,
+    SubscriptionImportInfo, SystemChromeProfileHint, T3ImportReport, active_browser_profile_dir, active_browser_profile_id,
+    browser_profile_dir_by_id, browser_profile_meta_dir, browser_profile_name, clear_profile_cookies, create_browser_profile,
+    default_t3_userdata, delete_browser_profile, discover_browser_profiles, discover_ecosystem_mcps, discover_mcps_beside_t3,
+    discover_system_chrome_profiles, expand_env, import_t3_chats, import_t3_projects, import_t3_projects_with_opts, installed_providers,
+    load_saved_mcps, mcp_headers_service, mcp_secrets, preview_ecosystem_import, profile_cookie_summary, save_mcps,
+    set_active_browser_profile, system_chrome_folder, touch_browser_profile_last_used, update_browser_profile,
 };
 pub use turn_mode::{TurnMode, is_quiet_reply};
 
@@ -140,9 +141,21 @@ pub static IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 #[doc(hidden)]
 pub fn begin_tests() {
     IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
-    // Conversations that tests write down don't belong among the user's either.
     // SAFETY: Nothing else runs yet that could read or change them.
-    unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", nb_home_dir().join("claude")) };
+    unsafe {
+        // An agent inside NB Code passes on the settings of the running app, and tests would ask its real servers.
+        if std::env::var_os("NB_CODE_BY_AGENT").is_some() {
+            for (name, _) in std::env::vars_os() {
+                // Whoever starts the tests sets these two for them.
+                let is_for_tests = |name: &str| ["NB_CODE_HOME", "NB_RECORD_DATABASE"].contains(&name);
+                if name.to_str().is_some_and(|name| name.starts_with("NB_") && !is_for_tests(name)) {
+                    std::env::remove_var(name);
+                }
+            }
+        }
+        // Conversations that tests write down don't belong among the user's either.
+        std::env::set_var("CLAUDE_CONFIG_DIR", nb_home_dir().join("claude"));
+    }
 }
 
 /// Belongs in every crate that has tests. It keeps them away from the user's own files and keys, also when their program was

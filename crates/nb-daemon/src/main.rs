@@ -426,6 +426,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    nb_core::aside::keep_listening(rt.handle().clone())?;
     rt.block_on(run_daemon())
 }
 

@@ -5,8 +5,7 @@
 use crate::browser::{
     Actor, BrowserController, BrowserElement, BrowserObservation, BrowserOpenOptions, CdpClient, ManagedBrowserSession, NO_BROWSER,
     browser_prefers_headed, capture_observation, connection_to, delete_left_folder, discover_real_chrome_binary, dispatch_click,
-    dispatch_key, extract_domain, first_page, follow_tabs, locate_element, open_pages, owner_url, spawn_chrome_process, start_over,
-    wait_until_loaded,
+    dispatch_key, extract_domain, first_page, follow_tabs, locate_element, open_pages, owner_url, start_over, wait_until_loaded,
 };
 use crate::browser_asks::{Answer, Asker, SignInAsk, Wants};
 use crate::browser_by_hand::{asks_openly, hides_typing, is_filled_in, not_by_hand};
@@ -257,7 +256,7 @@ impl BrowserController {
 
     /// Opens a window for just this passkey. The Mac's own, a phone and a security key work in any.
     async fn ask_other_chrome(&self, ask: &SignInAsk) -> Result<Value> {
-        let bin = discover_real_chrome_binary().or_else(|| self.executable_path().cloned()).context(NO_BROWSER)?;
+        let bin = discover_real_chrome_binary().or_else(|| self.executable.clone()).context(NO_BROWSER)?;
         let folder = nb_core::nb_home_dir().join("browser-sessions").join(nb_core::new_id("passkey"));
         std::fs::create_dir_all(folder.join("Default"))?;
         // Passkeys that Chrome made itself are kept by the system, for the profile with these settings.
@@ -265,7 +264,7 @@ impl BrowserController {
             let _ = std::fs::copy(profile.join("Default/Preferences"), folder.join("Default/Preferences"));
         }
         let passkey = async {
-            let (pipe, mut chrome) = spawn_chrome_process(&bin, &folder, (1280, 800), browser_prefers_headed(&bin), &asks_at(ask))?;
+            let (pipe, mut chrome) = crate::browser_engine::start(&bin, &folder, (1280, 800), browser_prefers_headed(&bin), &asks_at(ask))?;
             let page = CdpClient::open(&pipe.page(&first_page(&pipe, &mut chrome).await?)).await?;
             if let Some(pid) = chrome.id() {
                 nb_core::fingerprint::bring_forward(pid);
@@ -385,15 +384,28 @@ impl BrowserController {
             }
         };
 
-        let problem = self.go_through(session_id, &mut login).await.err();
+        let mut problem = self.go_through(session_id, &mut login).await.err();
         drop(chosen);
-        let mut page = {
+        // Its owner doesn't type it twice: it can be right although the site let nobody in just now. One that led to the question
+        // for a code was right, and is saved below.
+        if let (Some(why), None, Some(password), None, true) = (&problem, &saved, &login.password, &actor.agent, req.save)
+            && (login.code.is_some() || !self.asks_for_code(session_id).await)
+        {
+            problem = Some(anyhow::anyhow!("{why}. {}", keep_untested(&site, &login, password).await));
+        }
+        let looked = async {
             let mut s = self.get_handle(session_id).await?.lock_owned().await;
             if problem.is_none() || actor.agent.is_some() {
-                self.show_to_agent(s, actor.agent.is_some()).await?
+                self.show_to_agent(s, actor.agent.is_some()).await
             } else {
-                capture_observation(&mut s, true).await?
+                capture_observation(&mut s, true).await
             }
+        };
+        let mut page = match (looked.await, &problem) {
+            (Ok(page), _) => page,
+            // What became of the password is said although the page is gone.
+            (Err(e), Some(problem)) => return Err(e.context(problem.to_string())),
+            (Err(e), None) => return Err(e),
         };
         page.result = Some(match (&problem, &page.auth_gate) {
             (None, None) => json!({ "signed_in": true }),
@@ -405,7 +417,7 @@ impl BrowserController {
         if problem.is_none() || (next == Some(GateKind::Code) && login.code.is_none()) {
             match (saved, login.password) {
                 (Some(one), _) => off_thread(move || sign_ins::mark_used(&one.id)).await?,
-                // Saved only once the site took it, so a typo never replaces a good password.
+                // Only one that the site took replaces a good password.
                 (None, Some(password)) if req.save && !login.account.is_empty() => {
                     let mut hands_free = actor.agent.is_none() && req.hands_free;
                     if hands_free && nb_core::fingerprint::is_available() {
@@ -455,6 +467,13 @@ impl BrowserController {
         let page = self.desk(session_id)?.page.borrow().cdp.clone();
         let offers = page.offer.lock().expect("offer lock").is_some();
         Ok(offers)
+    }
+
+    /// Whether the page asks for a code now. One that is gone doesn't.
+    async fn asks_for_code(&self, session_id: &str) -> bool {
+        let Ok(session) = self.get_handle(session_id).await else { return false };
+        let page = capture_observation(&mut *session.lock().await, false).await;
+        page.is_ok_and(|page| page.auth_gate.is_some_and(|gate| gate.kind == GateKind::Code))
     }
 
     /// Fills one step after the other until the site asks for nothing more.
@@ -560,6 +579,19 @@ impl BrowserController {
                 () = tokio::time::sleep_until(end) => {}
             }
         }
+    }
+}
+
+/// Keeps a password that the site did not take, and says so.
+async fn keep_untested(site: &str, login: &Login, password: &str) -> String {
+    if login.account.is_empty() {
+        return "The password was not saved, because the user name is missing".into();
+    }
+    let (at, account) = (site.to_owned(), login.account.clone());
+    let secret = Secret::Password { password: password.into(), code_key: login.code_key.clone() };
+    match off_thread(move || sign_ins::save_untested(&at, &account, &secret)).await {
+        Ok(_) => "The password is saved, marked as not tested yet".into(),
+        Err(e) => format!("The password could not be saved: {e:#}"),
     }
 }
 

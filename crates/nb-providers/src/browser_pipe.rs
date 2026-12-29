@@ -2,11 +2,13 @@
 //! program that reaches this computer, and a container does. Whoever steers Chrome can read the owner's files with it
 //! and is signed in wherever they are.
 
+use crate::browser_engine::{Engine, refusal, why_chrome};
 #[cfg(windows)]
 use crate::cli_process::JobHandle;
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 #[cfg(unix)]
@@ -15,9 +17,10 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -42,6 +45,15 @@ pub(crate) struct Chrome {
     to_chrome: Mutex<Option<mpsc::UnboundedSender<String>>>,
     lines: Arc<Mutex<Lines>>,
     pid: Option<u32>,
+    pub(crate) engine: Engine,
+    /// Which program this is and why, where NB Browser is the one to use.
+    pub(crate) shown_by: OnceLock<String>,
+    /// What one of its pages needs and NB Browser can't do yet.
+    pub(crate) lacks: OnceLock<String>,
+    /// Why its pages stay here all the same.
+    pub(crate) stays: OnceLock<String>,
+    /// Whether it stops a script at its first effect when it is told to, once that was tried.
+    pub(crate) stops_effects: tokio::sync::OnceCell<bool>,
     life: Arc<Mutex<Option<Life>>>,
     /// The one persistent browser-level request watcher for this Chrome, shared by all gates.
     pub(crate) watch: crate::browser_guard::ChromeWatch,
@@ -113,22 +125,29 @@ impl Chrome {
         hand_over(&mut command, [&chrome_reads.as_fd(), &chrome_writes.as_fd(), &to_chrome.as_fd(), &from_chrome.as_fd()])?;
         #[cfg(windows)]
         hand_over(&mut command, &chrome_reads, &chrome_writes)?;
+        let engine = Engine::of(Path::new(command.as_std().get_program()));
         let mut child = command.spawn()?;
         drop((chrome_reads, chrome_writes)); // Otherwise nobody would learn that Chrome closed its own.
         let kept = keep(&child, &to_chrome, &from_chrome);
         let (life, keeper) = kept.inspect_err(|_| _ = child.start_kill()).context("Chrome could not be tied to NB Code")?;
-        let chrome = Self::over_with(to_chrome, from_chrome, child.id(), Some(life));
+        let chrome = Self::over_with(to_chrome, from_chrome, child.id(), engine, Some(life));
         chrome.ends_with(&child, keeper);
         Ok((chrome, child))
     }
 
     #[cfg(test)]
     fn over(to: impl Write + Send + 'static, from: impl Read + Send + 'static) -> Arc<Self> {
-        Self::over_with(to, from, None, None)
+        Self::over_with(to, from, None, Engine::Chrome, None)
     }
 
     /// Pipes block, so each has a thread. Both end with Chrome.
-    fn over_with(mut to: impl Write + Send + 'static, from: impl Read + Send + 'static, pid: Option<u32>, life: Option<Life>) -> Arc<Self> {
+    fn over_with(
+        mut to: impl Write + Send + 'static,
+        from: impl Read + Send + 'static,
+        pid: Option<u32>,
+        engine: Engine,
+        life: Option<Life>,
+    ) -> Arc<Self> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let (to_chrome, mut commands) = mpsc::unbounded_channel::<String>();
         std::thread::spawn(move || {
@@ -159,9 +178,27 @@ impl Chrome {
             to_chrome: Mutex::new(Some(to_chrome)),
             lines,
             pid,
+            engine,
+            shown_by: OnceLock::new(),
+            lacks: OnceLock::new(),
+            stays: OnceLock::new(),
+            stops_effects: tokio::sync::OnceCell::new(),
             life: Arc::new(Mutex::new(life)),
             watch: crate::browser_guard::ChromeWatch::default(),
         })
+    }
+
+    /// Has its pages go on in Chrome when their agent comes back.
+    pub(crate) fn lacks(&self, problem: &anyhow::Error) {
+        if self.engine == Engine::NbBrowser {
+            let _ = self.lacks.set(why_chrome(problem));
+        }
+    }
+
+    pub(crate) fn can_not_show(&self, what: &str) {
+        if self.engine == Engine::NbBrowser {
+            let _ = self.lacks.set(format!("NB Browser can't show {what} yet"));
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -370,9 +407,48 @@ fn close(lines: &Mutex<Lines>) {
     lines.asked.clear();
 }
 
+/// A page can send and show halves of a letter (a lone `\ud800`), and nearly every video has some. Chrome passes them
+/// on, but no Rust text can hold them, so each becomes a `\u{fffd}`. Otherwise the message can't be read: a request that
+/// waits for the guard would wait forever. The site still gets what the page sent, as Chrome keeps that itself.
+fn whole_letters(text: &str) -> Cow<'_, str> {
+    if !text.contains("\\ud") && !text.contains("\\uD") {
+        return text.into();
+    }
+    let bytes = text.as_bytes();
+    let half = |at: usize| {
+        let digits = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        let unit = u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+        (0xD800..0xE000).contains(&unit).then_some(unit)
+    };
+    let (mut mended, mut copied, mut at) = (String::with_capacity(text.len()), 0, 0);
+    while let Some(next) = bytes.get(at..).and_then(|rest| rest.iter().position(|byte| *byte == b'\\')) {
+        let escape = at + next;
+        at = match half(escape) {
+            None => escape + 2, // Also passes the second of two backslashes: `\\ud800` is no letter.
+            Some(..0xDC00) if half(escape + 6).is_some_and(|second| second >= 0xDC00) => escape + 12,
+            Some(_) => {
+                mended.push_str(&text[copied..escape]);
+                mended.push(char::REPLACEMENT_CHARACTER);
+                copied = escape + 6;
+                copied
+            }
+        };
+    }
+    mended.push_str(&text[copied..]);
+    mended.into()
+}
+
+/// Reads JSON that Chrome or a script in a page wrote, also with halves of letters in it.
+pub fn read_said<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+    serde_json::from_str(&whole_letters(text))
+}
+
 /// Passes on what Chrome says. Gives back what to tell it in return.
 fn hear(lines: &Mutex<Lines>, text: &str) -> Option<String> {
-    let said: Said = serde_json::from_str(text).ok()?;
+    let text = &*whole_letters(text);
+    let said: Said = serde_json::from_str(text)
+        .inspect_err(|err| tracing::warn!("Chrome said something that can't be read ({} bytes): {err}", text.len()))
+        .ok()?;
     let mut lines = lines.lock().expect("lines lock");
     let about = |what: &[&str]| -> Option<Value> {
         said.method.as_deref().filter(|method| what.contains(method)).and_then(|_| serde_json::from_str(text).ok())
@@ -385,7 +461,7 @@ fn hear(lines: &Mutex<Lines>, text: &str) -> Option<String> {
         let Asked { answers, hears } = lines.asked.remove(&said.id?)?;
         let mut answer: Value = serde_json::from_str(text).ok()?;
         if !answer["error"].is_null() {
-            let _ = answers.send(Err(anyhow::anyhow!("CDP error: {}", answer["error"])));
+            let _ = answers.send(Err(refusal(&answer["error"])));
             return None;
         }
         let opened = answer["result"]["sessionId"].as_str().map(String::from);
@@ -617,6 +693,32 @@ mod tests {
         heard
     }
 
+    #[test]
+    fn halves_of_letters_are_mended_and_nothing_else_changes() {
+        for same in [r#"{"a":"b"}"#, r#""\ud83d\ude00""#, r#""\\ud800""#, r#""\\\ud83d\ude00 \u00e9 é\n""#, r#""\ud8"#, "\"\\é \\ud8é"] {
+            assert_eq!(whole_letters(same), same);
+        }
+        for (halves, whole) in [
+            (r#""A\ud800B""#, "A\u{fffd}B"),
+            (r#""\uDC00\uD800""#, "\u{fffd}\u{fffd}"),
+            (r#""\ud800\ud83d\ude00\ude00""#, "\u{fffd}\u{1f600}\u{fffd}"),
+            (r#""\\\udfff\ud800\n""#, "\\\u{fffd}\u{fffd}\n"),
+        ] {
+            assert_eq!(serde_json::from_str::<String>(&whole_letters(halves)).unwrap(), whole, "{halves}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_half_a_letter_is_heard() {
+        let (chrome, _child) = echo();
+        let mut page = open(&chrome, "s1");
+        let asks = r#"{"method":"Fetch.requestPaused","params":{"requestId":"r1","request":{"postData":"A\ud800B"}},"sessionId":"s1"}"#;
+        hear(&chrome.lines, asks);
+        let heard: Value = serde_json::from_str(&page.try_recv().expect("it is passed on")).unwrap();
+        assert_eq!(heard["params"]["requestId"], "r1");
+        assert_eq!(heard["params"]["request"]["postData"], "A\u{fffd}B");
+    }
+
     #[tokio::test]
     async fn the_two_talk_over_pipes_and_end_together() {
         let (chrome, mut child) = echo();
@@ -686,7 +788,7 @@ mod tests {
             hangs.push(one[0] as char);
         }
         let hangs: libc::pid_t = hangs.trim().parse().unwrap();
-        let chrome = Chrome::over_with(to_chrome, from_chrome, child.id(), Some(life));
+        let chrome = Chrome::over_with(to_chrome, from_chrome, child.id(), Engine::Chrome, Some(life));
         chrome.ends_with(&child, keeper);
         child.kill().await.unwrap();
         // SAFETY: signal 0 only asks whether the program is there.

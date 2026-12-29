@@ -150,6 +150,7 @@ impl ByHand {
             self.is_half = false;
             return;
         }
+        // One with half a letter in it is left out: mended, it would be another password.
         let told = serde_json::from_str::<Option<Field>>(params["payload"].as_str().unwrap_or_default());
         let Some(told) = told.ok().filter(|_| !self.others.iter().any(|other| other == page)) else { return };
         if self.done.is_none_or(|done| done.elapsed() > COMES_LATE) {

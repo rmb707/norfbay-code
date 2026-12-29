@@ -1350,6 +1350,8 @@ export interface SavedSignIn {
   account: string;
   /** NB Code also enters the code of an authenticator app. */
   has_code?: boolean;
+  /** The site did not take this password when it was typed. */
+  untested?: boolean;
   /** Agents can sign in on this exact site without asking each time. */
   hands_free?: boolean;
   last_used_at?: string | null;

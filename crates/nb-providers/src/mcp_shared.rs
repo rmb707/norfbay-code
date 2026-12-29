@@ -745,9 +745,9 @@ done"#;
 
     #[tokio::test]
     async fn a_program_that_ends_or_hangs_in_the_middle_fails_its_calls_and_starts_again() {
-        for (tool, says) in [("crash", "the server stopped: lost …"), ("hang", "the server hung")] {
-            // Long enough for fifty calls on a busy computer.
-            let fake = Fake::new(4, 60_000, 4_000);
+        // One that crashes must not count as hung before it gets there, however busy the computer is.
+        for (tool, says, silence) in [("crash", "the server stopped: lost …", 60_000), ("hang", "the server hung", 4_000)] {
+            let fake = Fake::new(4, 60_000, silence);
             let id = fake.offer("repowise");
             let calls = (0..50).map(|n| {
                 let (fake, asker) = (&fake, fake.asker(&format!("thr_{n}"), "a", &id));

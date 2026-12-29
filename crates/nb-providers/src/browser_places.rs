@@ -279,7 +279,7 @@ fn keep_icon(db: &Connection, site: &str, kind: &str, picture: &[u8]) -> rusqlit
 }
 
 /// Chrome locks its databases for as long as it is open, and only this way of reading doesn't ask for the lock.
-fn open_theirs(at: &Path) -> Result<Connection> {
+pub(crate) fn open_theirs(at: &Path) -> Result<Connection> {
     let mut address = Url::from_file_path(at).ok().context("This is no folder of Chrome")?;
     address.set_query(Some("immutable=1"));
     Ok(Connection::open_with_flags(address.as_str(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?)

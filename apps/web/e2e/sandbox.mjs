@@ -5,7 +5,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { startMockModel } from "./mock-model.mjs";
@@ -35,6 +35,12 @@ export function daemon() {
   // NB Code looks for a program of this name to serve its tools, and its agents have none when there is none.
   if (program && !["nbd", "nbd.exe"].includes(basename(program))) throw new Error(`${program} has to be called nbd: put each build into a folder of its own`);
   return program;
+}
+
+/** The NB Browser beside that build, which it uses when nobody names another browser, as in the app that people install. */
+export function bundledBrowser() {
+  const program = join(dirname(daemon()), "blood-browser");
+  return existsSync(program) ? program : undefined;
 }
 
 /** Starts a sandbox. `projects`, `threads` and `messages` size the made-up data; `onboarded: false` keeps the first-run screens, `router` is the address of the owner's own model router, or true for the scripted model, and `env`, or what it returns for the port, adds to what the daemon inherits. */

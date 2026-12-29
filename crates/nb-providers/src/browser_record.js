@@ -60,7 +60,7 @@
   const covered = (el) => {
     const { x, y, width, height } = el.getBoundingClientRect();
     const hit = el.getRootNode().elementFromPoint(x + width / 2, y + height / 2);
-    return !width || !there(el) || (hit && hit !== el);
+    return width <= 1 || height <= 1 || !there(el) || (hit && hit !== el);
   };
   /** How a test finds this element again: as a person would tell it first, as the page is built last. */
   const find = (el) => {
@@ -99,10 +99,12 @@
     } catch { /* A frame of another site can't be looked at from inside. */ }
     return path;
   };
+  /** Its beginning, without half of a letter at the end. */
+  const cut = (text, most) => text.slice(0, most).replace(/[\ud800-\udbff]$/, "");
   const about = (el) => {
     const found = find(el);
     // A part of the page that is only there to hold others goes by the first thing it says.
-    const called = found.by === "css" && !role(el) && !typed(el) ? words(el.innerText?.trim().split("\n")[0]).slice(0, 40) : name(el).slice(0, 60) || words(el.placeholder);
+    const called = found.by === "css" && !role(el) && !typed(el) ? cut(words(el.innerText?.trim().split("\n")[0]), 40) : cut(name(el), 60) || words(el.placeholder);
     return { ...found, called, frames: frames() };
   };
 

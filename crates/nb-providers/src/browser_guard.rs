@@ -269,7 +269,7 @@ impl ChromeWatch {
                     "NB Code could not start its browser request watcher, so the browser was closed for safety ({e:#}). Open the page again."
                 );
                 fail_watch(&self.inner, chrome, &reason);
-                bail!("{reason}");
+                return Err(e.context(reason));
             }
             Err(_) => {
                 let reason =
@@ -1540,7 +1540,8 @@ impl Gate {
     }
 
     /// Ends the guard, once it knows all that was sent until then. Chrome sends on what a connection had not looked at yet when
-    /// it ends, such as the script of a page that just opened. It hears first that this is no crash, so that it may.
+    /// it ends, such as the script of a page that just opened. NB Browser never does: it can't know that NB Code didn't crash.
+    /// So it hears first that this is no crash, so that it may.
     fn hang_up_after(self: &Arc<Self>, wait: Duration) {
         let (gate, this) = (self.clone(), Instant::now());
         self.guard().ends = Some(this);
@@ -2410,7 +2411,7 @@ enum Kind {
     Page,
     /// A page that opened during an action.
     Opened,
-    /// Another site's frame, and whether it came during an action.
+    /// Another site's frame, and whether an agent's script can have made it.
     Frame {
         new: bool,
     },
@@ -2534,7 +2535,7 @@ impl Guard {
             "service_worker" if anywhere && (origin(text("url")) == "null" || !self.is_of_ours(text("url"))) => return Arrival::Foreign,
             // Two pages can have the same service worker.
             _ if self.knows(text("targetId")) => return Arrival::Foreign,
-            "iframe" => Kind::Frame { new },
+            "iframe" => Kind::Frame { new: new && self.scripted },
             "service_worker" => Kind::Service,
             _ => Kind::Worker,
         };
@@ -3370,7 +3371,7 @@ mod tests {
         assert_eq!(guard.judge("tab", &order("https://pay.example/session", "Fetch")), Verdict::Goes, "what the new page loads");
         assert_eq!(
             guard.arrived(&arrives("ad", "f1", "iframe", "https://ads.example/", ""), Some("page")),
-            Arrival::Ours(Kind::Frame { new: true })
+            Arrival::Ours(Kind::Frame { new: false })
         );
         assert_eq!(guard.judge("ad", &order("https://ads.example/seen", "Fetch")), Verdict::Goes);
         guard.turn_on(Action { in_frame: true, ..Action::default() }, "p1", SHOP.into());
@@ -3546,12 +3547,12 @@ mod tests {
         assert_eq!(guard.judge("page", &order), Verdict::Goes, "the person allowed everything there");
         assert_eq!(
             guard.arrived(&arrives("ad", "f1", "iframe", "https://ads.example/", ""), Some("page")),
-            Arrival::Ours(Kind::Frame { new: true })
+            Arrival::Ours(Kind::Frame { new: false })
         );
         let seen = sent_by("https://ads.example", "POST", "https://pay.bank.example/seen", "Fetch");
         assert_eq!(guard.judge("ad", &seen), Verdict::Goes, "an advertisement goes on");
         guard.turn_on(Action { by: By::Script, elsewhere_only: true, ..Action::default() }, "p1", "https://news.example".into());
-        assert_eq!(guard.judge("ad", &seen), Verdict::Waits, "a script can have opened that frame");
+        assert_eq!(guard.judge("ad", &seen), Verdict::Waits, "a script can send through that frame");
     }
 
     #[test]
@@ -4205,6 +4206,50 @@ mod tests {
             page.cdp.gate.turn_on(&page.cdp, &["page".into()], Action::default()).await.unwrap();
             assert_eq!(page.cdp.gate.is_connected().await, open, "{apart:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn what_comes_with_a_new_document_is_not_the_work_of_a_script() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closes = closed.clone();
+        let page = page_with(&[], move |session, method| {
+            closes.fetch_or(method == "Target.closeTarget", Ordering::SeqCst);
+            let new = |one: &str, kind: &str| json!({ "method": "Target.attachedToTarget", "sessionId": session, "params": { "sessionId": one, "waitingForDebugger": true, "targetInfo": { "targetId": one, "type": kind, "url": SHOP } } });
+            match method {
+                "Runtime.enable" if session == "s4" => json!({ "result": {}, "says": [new("made", "iframe")] }),
+                "Page.reload" => json!({ "result": {}, "says": [
+                    { "method": "Page.frameNavigated", "sessionId": session, "params": { "frame": { "url": SHOP, "loaderId": "two" } } },
+                    new("video", "iframe"),
+                    new("shared", "shared_worker"),
+                ] }),
+                _ => json!({ "result": {} }),
+            }
+        })
+        .await;
+        let gate = &page.cdp.gate;
+        let kind = async |session: &str| {
+            for _ in 0..200 {
+                if let Some(source) = gate.guard().sources.get(session) {
+                    return Some(source.kind);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            None
+        };
+        let scripted = async || gate.turn_on(&page.cdp, &["page".into()], doing(By::Script, false)).await.unwrap();
+        scripted().await;
+        let line = gate.line().unwrap();
+        line.call_in(Some("s4"), "Runtime.enable", json!({})).await.unwrap();
+        assert_eq!(kind("made").await, Some(Kind::Frame { new: true }), "it came after the script");
+        line.call_in(Some("s4"), "Page.reload", json!({})).await.unwrap();
+        assert_eq!(kind("video").await, Some(Kind::Frame { new: false }));
+        assert_eq!(kind("shared").await, Some(Kind::Shared));
+        assert!(!gate.is_on() && !closed.load(Ordering::SeqCst), "the page has its own shared worker");
+        scripted().await;
+        gate.page_left("page", SHOP, "two");
+        assert!(gate.is_on(), "the page itself tells of the same document later, which ends nothing");
+        gate.page_left("page", SHOP, "three");
+        assert!(!gate.is_on());
     }
 
     #[tokio::test]

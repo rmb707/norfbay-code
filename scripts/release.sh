@@ -16,6 +16,8 @@
 #   NB_OTHER_FILES      folder with the Windows and Linux installers of this version, as
 #                       scripts/build-installer.mjs names them. A stable release can't be published without them
 # Optional:
+#   NB_BROWSER_PROGRAM  the NB Browser for the app. NB Code's checks must have passed with exactly this file, see
+#                       PASSED in crates/nb-providers/src/browser_engine.rs
 #   NB_UPDATE_FEED      https address where feed.json will be. The app looks there for updates
 #   NB_DOWNLOAD_BASE    https address of the folder with the files, if that is not the GitHub release
 #   NB_TESTED_TREE      what the dry run printed on another computer after its tests. For exactly that source this
@@ -132,6 +134,8 @@ for address in "${FEED:-https://}" "$DOWNLOAD_BASE"; do
   [[ "$address" == https://* ]] || fail "$address has to start with https://, or NB Code will refuse the update."
 done
 
+checksum() { shasum -a 256 "$1" | awk '{print $1}'; }
+
 CAN_BUILD_APP=0
 if [ "$(uname -sm)" = "Darwin arm64" ]; then CAN_BUILD_APP=1; fi
 IDENTITY="-"
@@ -160,6 +164,13 @@ if [ -n "$OTHERS" ]; then
 elif [ "$MODE" = "publish" ] && [ "$CHANNEL" = "stable" ]; then
   # The one-line installers come from the newest release, so it has to have all of them.
   fail "Set NB_OTHER_FILES to the folder with the Windows and Linux installers of $VERSION."
+fi
+
+if [ -n "${NB_BROWSER_PROGRAM:-}" ]; then
+  [ "$CAN_BUILD_APP" -eq 1 ] || fail "NB_BROWSER_PROGRAM is only for the app, which can't be built here."
+  TESTED=$(checksum "$NB_BROWSER_PROGRAM")
+  grep -qF "\"$TESTED\"" crates/nb-providers/src/browser_engine.rs ||
+    fail "NB Code's checks have not passed with this NB Browser: $TESTED"
 fi
 
 echo "=== NB Code $VERSION ($CHANNEL), commit $SHA, $MODE ==="
@@ -207,6 +218,24 @@ fi
 record_database
 git diff --quiet -- crates/nb-core/src/testdata ||
   fail "The database changed after --prepare. Run scripts/release.sh $VERSION --prepare --channel $CHANNEL again, then commit."
+
+STAMP=()
+if [ "$IDENTITY" != "-" ]; then STAMP=(--timestamp --options runtime); fi
+# Signs $1 so that macOS allows it what is in $2.
+sign() {
+  # ${STAMP[@]+…}: the bash of macOS calls an empty list an unset variable.
+  codesign --force ${STAMP[@]+"${STAMP[@]}"} --entitlements "apps/web/src-tauri/$2" --sign "$IDENTITY" "$1"
+}
+# Signing changes the file, and NB Code opens only the very program whose checksum it was built with.
+NB_BROWSER="$CARGO_TARGET_DIR/blood-browser"
+if [ -n "${NB_BROWSER_PROGRAM:-}" ]; then
+  mkdir -p "$CARGO_TARGET_DIR"
+  cp "$NB_BROWSER_PROGRAM" "$NB_BROWSER"
+  [ "$(checksum "$NB_BROWSER")" = "$TESTED" ] || fail "NB_BROWSER_PROGRAM changed since it was looked at."
+  sign "$NB_BROWSER" NbBrowser.plist
+  NB_BROWSER_SIGNED=$(checksum "$NB_BROWSER")
+  export NB_BROWSER_SIGNED
+fi
 cargo build --release --locked --bin nbd
 
 rm -rf "$OUT"
@@ -225,12 +254,10 @@ if [ "$CAN_BUILD_APP" -eq 1 ]; then
   scripts/build-screen-helper.sh "$SCREEN"
   NBD="$APP/Contents/MacOS/nbd"
   DIST="$APP/Contents/Resources/dist"
+  [ -z "${NB_BROWSER_PROGRAM:-}" ] || cp "$NB_BROWSER" "$APP/Contents/MacOS/blood-browser"
 
-  STAMP=()
-  if [ "$IDENTITY" != "-" ]; then STAMP=(--timestamp --options runtime); fi
   for part in "$SCREEN" "$NBD" "$APP/Contents/MacOS/nb-code-desktop" "$APP"; do
-    # ${STAMP[@]+…}: the bash of macOS calls an empty list an unset variable.
-    codesign --force ${STAMP[@]+"${STAMP[@]}"} --entitlements apps/web/src-tauri/Entitlements.plist --sign "$IDENTITY" "$part"
+    sign "$part" Entitlements.plist
   done
   codesign --verify --deep --strict "$APP"
 fi
@@ -282,9 +309,11 @@ fi
 
 NAME="NB-Code-macos-arm64.tar.gz"
 if [ "$CAN_BUILD_APP" -eq 1 ]; then
+  [ -z "${NB_BROWSER_PROGRAM:-}" ] || [ "$(checksum "$APP/Contents/MacOS/blood-browser")" = "$NB_BROWSER_SIGNED" ] ||
+    fail "NB Browser in the finished app is not the one that NB Code was built with. NB Code would open Chrome instead."
   # Without this, tar adds a "._" file for every file.
   COPYFILE_DISABLE=1 tar -czf "$OUT/$NAME" -C "$OUT" "NB Code.app"
-  shasum -a 256 "$OUT/$NAME" | awk '{print $1}' > "$OUT/$NAME.sha256"
+  checksum "$OUT/$NAME" > "$OUT/$NAME.sha256"
 
   # What people download for the first time. No file of a release has the version in its name, so that one link
   # always gives the newest.

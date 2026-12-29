@@ -55,7 +55,7 @@ If you don't trust what an agent did on a page, load it again yourself before yo
 
 On a site where you are signed in, NB Code checks what a supervised agent's click, key or script tries to send. A yes applies only to what that question showed. An answer to an old question can't approve a new request. After a no, the script's page stays blocked until it reloads, and NB Code also ends the site's service worker before the page works again. This can take some seconds. If it can't, the page stays closed and says so; try again or close the page.
 
-#### Two ways a request can still go out without a question in 0.16.4
+#### Two ways a request can still go out without a question in 0.16.6
 
 - A script can signal another open page of the same site in the same browser profile. If that page's own code responds by sending an order, it can do so even after a no on the first page. This happened in all four trials on a site built to test it, and was there before (also measured on 0.15.8 across broadcast, storage and shared worker, before and after a no). If another page of the same site is open and shares a worker with the script's page, an order the script gave that shared worker earlier can still go out after a no, once the page is loaded again or taken over (measured on this release's code). Close other tabs of that site before the agent starts.
 - A script that sent nothing and never prompted you can send when you take over the page. Save anything you typed and reload the page before you use it. Reloading clears the script in the page. If the script gave the site's service worker something to send, that can still go out after the reload. Closing the agent's session instead ends the service worker too.

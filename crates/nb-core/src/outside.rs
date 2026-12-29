@@ -171,9 +171,12 @@ fn within(split_any: fn(&Path) -> Option<(PathBuf, PathBuf)>, path: &Path) -> Op
         return None;
     }
     let around: Vec<&Path> = path.ancestors().collect();
-    around.into_iter().rev().find_map(|folder| {
-        let (top, inside) = split_any(&folder.canonicalize().ok()?)?;
-        Some((top, inside.join(path.strip_prefix(folder).ok()?)))
+    // An agent can name any path, also one on a disk or a server that takes its time.
+    crate::aside::aside(|| {
+        around.into_iter().rev().find_map(|folder| {
+            let (top, inside) = split_any(&folder.canonicalize().ok()?)?;
+            Some((top, inside.join(path.strip_prefix(folder).ok()?)))
+        })
     })
 }
 

@@ -15,7 +15,7 @@ const PAGE = (elsewhere) => `<!doctype html><title>Staging</title><body style="m
 <form action="/sent" style="position:absolute;left:20px;top:20px"><input name="name" style="width:200px;height:40px"><button style="width:80px;height:44px">Send</button></form>
 <a href="/away" style="position:absolute;left:20px;top:100px;width:200px;height:44px;background:#fff">Go away</a>
 <select onchange="fetch('/chose?' + this.value)" style="position:absolute;left:320px;top:20px;width:160px;height:44px"><option>red<option>blue</select>
-<button onclick="fetch('/said?' + confirm('Sure?'))" style="position:absolute;left:320px;top:100px;width:160px;height:44px">Ask</button>
+<button onclick="fetch('/said?' + confirm('Sure?\\ud800'))" style="position:absolute;left:320px;top:100px;width:160px;height:44px">Ask</button>
 <a href="/tab" target="_blank" style="position:absolute;left:320px;top:160px;width:160px;height:44px;background:#fff">New tab</a>
 <h1 style="position:absolute;left:20px;top:160px">Private staging</h1>
 <script>(async () => {
