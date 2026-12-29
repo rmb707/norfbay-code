@@ -38,20 +38,20 @@ Under **Automatic updates**, set the check interval to 1, 6, 12, or 24 hours. Yo
 
 ## Release files
 
-For **[0.16.7](https://github.com/rmb707/norfbay-code/releases/tag/v0.16.7)**, choose one installer. The other files support verification and updates.
+For **[0.16.8](https://github.com/rmb707/norfbay-code/releases/tag/v0.16.8)**, choose one installer. The other files support verification and updates.
 
 | File | Purpose |
 | --- | --- |
-| [NB-Code-macos-arm64.dmg](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-macos-arm64.dmg) | Apple silicon Mac. Open the disk image and drag NB Code to Applications. |
-| [NB-Code-windows-x64-setup.exe](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-windows-x64-setup.exe) | Windows 10/11 x64. Unsigned, so SmartScreen may warn. |
-| [NB-Code-linux-x64.deb](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-linux-x64.deb) | Debian package for supported x86_64 systems. |
-| [NB-Code-linux-x64.AppImage](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-linux-x64.AppImage) | Portable Linux build. Mark it executable before launch. |
-| [install.sh](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/install.sh) · [install.ps1](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/install.ps1) | Mac/Linux shell and Windows PowerShell installers with pinned checksums. |
-| [SHA256SUMS](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/SHA256SUMS) | SHA-256 values for the four installers and Mac update archive. |
-| [Mac update archive](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-macos-arm64.tar.gz) · [archive hash](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-macos-arm64.tar.gz.sha256) | Application bundle and checksum used by the Mac updater. |
-| [feed.json](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/feed.json) | Machine-readable version, channel, release highlights, and download metadata. |
+| [NB-Code-macos-arm64.dmg](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-macos-arm64.dmg) | Apple silicon Mac. Open the disk image and drag NB Code to Applications. |
+| [NB-Code-windows-x64-setup.exe](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-windows-x64-setup.exe) | Windows 10/11 x64. Unsigned, so SmartScreen may warn. |
+| [NB-Code-linux-x64.deb](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-linux-x64.deb) | Debian package for supported x86_64 systems. |
+| [NB-Code-linux-x64.AppImage](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-linux-x64.AppImage) | Portable Linux build. Mark it executable before launch. |
+| [install.sh](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/install.sh) · [install.ps1](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/install.ps1) | Mac/Linux shell and Windows PowerShell installers with pinned checksums. |
+| [SHA256SUMS](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/SHA256SUMS) | SHA-256 values for the four installers and Mac update archive. |
+| [Mac update archive](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-macos-arm64.tar.gz) · [archive hash](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-macos-arm64.tar.gz.sha256) | Application bundle and checksum used by the Mac updater. |
+| [feed.json](https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/feed.json) | Machine-readable version, channel, release highlights, and download metadata. |
 
-The [video tour](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-0.16.7-tour.mp4) is optional. It is separate from the ten release and update files.
+The [video tour](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-0.16.7-tour.mp4) was recorded on 0.16.7 and remains available separately.
 
 GitHub also creates source archives. They contain the repository at the tag and need a build toolchain.
 
@@ -88,12 +88,12 @@ Stop if verification fails. Download the file and checksums again from the relea
 
 ## Verification and known gaps
 
-| 0.16.7 check | Result |
+| 0.16.8 check | Result |
 | --- | --- |
 | Mac | Apple notarized the app and disk image. The release workspace tests and installer checks passed locally. |
 | Linux | Both packages contained the checked browser. The Ubuntu 24.04 smoke test loaded a local page and rejected an unauthenticated workspace request. |
-| Windows | The [Windows packaging run](https://github.com/rmb707/norfbay-code/actions/runs/52563566285) tested installation, browser identity, update, and removal. The installer is unsigned. |
+| Windows | The x64 installer is unsigned. Check its SHA-256 against the release before running it. |
 | Authentication | Tests used disposable accounts. Real Keychain visibility, password manager behavior, and MFA depend on the site and device. |
-| General CI | [PR #1's full run](https://github.com/rmb707/norfbay-code/actions/runs/52551331560) failed Linux and browser checks. The Mac job was cancelled after failures. Some checks expected Chrome, and others reported sandbox, process, sign-in, or timing failures. The release-specific checks do not resolve those failures. |
+| General CI | The [stability run](https://github.com/rmb707/norfbay-code/actions/runs/52607224068) passed all ten jobs. Service worker reloads exceeded the time limit on a busy Mac during local testing and passed on rerun. |
 
 If an update fails, open **Settings → Health** and **Settings → Updates**. Record the installed version, operating system, installer type, and exact error. Keep credentials, device keys, and private logs out of public issues. For security reports use [the private reporting route](../SECURITY.md#report-a-problem).

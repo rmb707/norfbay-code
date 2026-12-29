@@ -3,13 +3,13 @@
   "product": "NB Code",
   "repo": "rmb707/norfbay-code",
   "latest": {
-    "stable": "0.16.7",
+    "stable": "0.16.8",
     "beta": "0.16.8"
   },
   "releases": [
     {
       "version": "0.16.8",
-      "channel": "beta",
+      "channel": "stable",
       "released_at": "2026-12-29",
       "headline": "Safer sign-ins across tabs",
       "summary": "NB Code pauses agent actions in other tabs of the same profile while you sign in. Password protection stays active when a page rewrites its form.",

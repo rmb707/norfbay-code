@@ -8,7 +8,7 @@
 
 Give several agents the same job, compare their changes, and merge the version you trust. **NB Code** is a free, open-source desktop workspace for your existing coding tools, API keys, and local models.
 
-**[Download NB Code](https://github.com/rmb707/norfbay-code/releases/latest)** · [Download the 66-second tour](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-0.16.7-tour.mp4) · [Install](#install) · [What's new in 0.16.7](docs/UPDATES.md) · [Known limits](#before-you-start)
+**[Download NB Code](https://github.com/rmb707/norfbay-code/releases/latest)** · [Download the 66-second tour](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-0.16.7-tour.mp4) · [Install](#install) · [What's new in 0.16.8](CHANGELOG.md#0168) · [Known limits](#before-you-start)
 
 [![Recorded in NB Code. A developer opens a Git diff, marks a change as reviewed, stages it, then switches threads.](docs/media/review.gif)](docs/FEATURES.md#review-the-work)
 
@@ -41,7 +41,7 @@ irm https://github.com/rmb707/norfbay-code/releases/latest/download/install.ps1 
 
 These commands run downloaded scripts. You can inspect [install.sh](scripts/install.sh) and [install.ps1](scripts/install.ps1) first. The release scripts verify the installer checksum.
 
-Homebrew and Scoop are separate distributions. Check the [cask](https://github.com/rmb707/homebrew-tap/blob/main/Casks/nb-code.rb) or [bucket](https://github.com/rmb707/scoop-bucket/blob/main/bucket/nb-code.json) version first. Both still listed 0.16.4 when 0.16.7 shipped.
+Homebrew and Scoop are separate distributions. Check the [cask](https://github.com/rmb707/homebrew-tap/blob/main/Casks/nb-code.rb) or [bucket](https://github.com/rmb707/scoop-bucket/blob/main/bucket/nb-code.json) version first. These listings can lag behind the GitHub installers.
 
 ```sh
 brew install --cask rmb707/tap/nb-code
@@ -81,7 +81,7 @@ Try `/compare` when you want competing solutions. Each candidate uses its own Gi
 - **Security.** New projects start supervised. OS sandboxing is a separate opt-in setting on Mac and Linux. Windows has no equivalent NB Code OS sandbox. [Read the boundaries](#security).
 - **Browser.** Desktop installers bundle NB Browser. Some sites and profiles still require Chrome or Chromium. Automatic sign-in depends on the site, account, and approval.
 - **Mobile.** The companion app needs a running desktop for live projects. The offline demo has sample conversations and approvals. It cannot open the live Changes panel.
-- **Release checks.** The 0.16.7 installers passed dedicated tests. The [full CI run](https://github.com/rmb707/norfbay-code/actions/runs/52551331560) did not pass. [See the results and remaining gaps](docs/UPDATES.md#verification-and-known-gaps).
+- **Release checks.** All ten [stability checks](https://github.com/rmb707/norfbay-code/actions/runs/52607224068) passed before packaging. [See verification and known gaps](docs/UPDATES.md#verification-and-known-gaps).
 
 ## Security
 
