@@ -9,7 +9,7 @@ import { STLExporter } from "three/addons/exporters/STLExporter.js";
 import { connect } from "../helpers.mjs";
 import { daemon } from "../sandbox.mjs";
 
-export const options = { projects: 1, threads: 4, messages: 2 };
+export const options = { projects: 1, threads: 4, messages: 2, opensPages: false };
 
 function fixtures(dir) {
   const mesh = new Mesh(new IcosahedronGeometry());

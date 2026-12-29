@@ -72,7 +72,7 @@ async function run(name, slot) {
     let told = false;
     watched = () => told || ((told = true), unwatch());
     sandbox.close = () => (watched(), close());
-    open.add((chrome = await launch()));
+    open.add((chrome = await launch({ models: name === "models" })));
     await body({ sandbox, chrome, check });
   } catch (error) {
     // "fetch failed" alone says nothing; what went wrong is in its cause.

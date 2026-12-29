@@ -394,7 +394,7 @@ async fn an_action_that_an_agent_starts_is_in_its_sandbox() {
         use std::os::linux::net::SocketAddrExt;
         let name = nb_core::new_id("nb-sandbox");
         let connect = format!("import socket; socket.socket(socket.AF_UNIX).connect(chr(0) + '{name}'); print('reached')");
-        script.push_str(&format!("; python3 -c \"{connect}\""));
+        script.push_str(&format!("; echo; python3 -c \"{connect}\""));
         std::os::unix::net::UnixListener::bind_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap()).unwrap()
     };
     std::fs::write(folder.join("try.sh"), script).unwrap();

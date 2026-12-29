@@ -15,7 +15,7 @@ const SIZES = { desktop: [1440, 900, false, 1], laptop: [1180, 760, false, 1], t
 const KEY_CODES = { Escape: 27, Enter: 13, Tab: 9, Backspace: 8, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, "\\": 220, "/": 191, "?": 191, ",": 188 };
 const CHROMES = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"];
 
-export async function launch() {
+export async function launch({ models = false } = {}) {
   const envBin = process.env.NB_BROWSER_BIN;
   const bin = (envBin && basename(envBin) !== "blood-browser" ? envBin : null) ?? CHROMES.find(existsSync);
   if (!bin) throw new Error("Chrome or Chromium is required for the web test driver");
@@ -32,6 +32,10 @@ export async function launch() {
   args.unshift("--host-resolver-rules=MAP *.norfbay.ai ~NOTFOUND, MAP *.norfbay.com ~NOTFOUND");
   // Without a mouse attached, Chrome on Linux says that nothing can hover, which is how the app knows a phone.
   if (process.platform === "linux") args.unshift("--no-sandbox", "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4");
+  // Hosted Linux runners have no GPU. Only the local model fixtures need WebGL 2.
+  if (models && process.platform === "linux" && process.env.GITHUB_ACTIONS === "true") {
+    args.unshift("--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader");
+  }
   const chrome = spawn(bin, args, { stdio: "ignore" });
   let stopped;
   const gone = new Promise((resolve) => {
