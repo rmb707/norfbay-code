@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "nb-attest"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "nb-context"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "nb-core"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "nb-daemon"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "nb-providers"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2015,7 +2015,7 @@ dependencies = [
 
 [[package]]
 name = "nb-training"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "anyhow",
  "chrono",

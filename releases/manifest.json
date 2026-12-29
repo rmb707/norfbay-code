@@ -4,9 +4,28 @@
   "repo": "rmb707/norfbay-code",
   "latest": {
     "stable": "0.16.6",
-    "beta": "0.16.6"
+    "beta": "0.16.7"
   },
   "releases": [
+    {
+      "version": "0.16.7",
+      "released_at": "2026-12-28",
+      "channel": "beta",
+      "headline": "Dictation tells you when it hears you",
+      "summary": "The new dictation bar shows microphone activity and lets you switch microphones if it hears silence.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "Start speaking right away",
+          "summary": "Dictation starts audio capture on Mac and picks the active channel on microphones with multiple inputs."
+        },
+        {
+          "badge": "NEW",
+          "title": "Open pages in NB Browser",
+          "summary": "Sign-in pages can open in their own NB Code window. Previews, screenshots and recordings use the bundled browser."
+        }
+      ]
+    },
     {
       "version": "0.16.6",
       "released_at": "2026-12-28",
