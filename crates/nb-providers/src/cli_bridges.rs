@@ -383,6 +383,22 @@ fn codex_address(provider: &ProviderInstanceConfig) -> Option<String> {
     Some(if bare { format!("{url}/v1") } else { url.into() })
 }
 
+/// The server that Codex's own settings name, when NB Code sends it to none. Those are also there without a home of its own.
+fn codex_settings_address(provider: &ProviderInstanceConfig) -> Option<String> {
+    if provider.driver != ProviderDriverKind::CodexCli || codex_address(provider).is_some() {
+        return None;
+    }
+    nb_core::leaving_t3::codex_goes_to(&codex_home(provider)?)
+}
+
+/// An error when Codex's own settings send it to a GLM Coding Plan, which its maker doesn't allow.
+pub(crate) fn check_codex_settings(provider: &ProviderInstanceConfig) -> Result<()> {
+    match codex_settings_address(provider).and_then(|url| glm_plan_problem(&provider.driver, &url)) {
+        Some(problem) => bail!(problem),
+        None => Ok(()),
+    }
+}
+
 /// The options that send Codex to the user's own server.
 pub(crate) fn codex_server_args(provider: &ProviderInstanceConfig) -> Vec<String> {
     let Some(url) = codex_address(provider) else { return vec![] };
@@ -415,6 +431,7 @@ pub(crate) fn set_account(provider: &ProviderInstanceConfig, cmd: &mut Command) 
         ProviderDriverKind::CodexCli => ("CODEX_HOME", CODEX_SERVER),
         _ => return Ok(()),
     };
+    check_codex_settings(provider)?;
     if let Some(dir) = &provider.home_path {
         cmd.env(home, dir);
     }
@@ -3036,6 +3053,48 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Still her
             std::fs::write(home.join("config.toml"), named).unwrap();
             assert_eq!(refused(&codex), is_plan, "{address}");
         }
+    }
+
+    #[test]
+    fn codex_does_not_use_a_glm_plan_that_only_its_own_settings_name() {
+        const PLAN: &str = "[model_providers.glm]\nbase_url = \"https://api.z.ai/api/coding/paas/v4\"\n";
+        // Where Codex keeps its settings comes from the environment, which other tests share. So this runs in a program of its own.
+        if std::env::var_os("NB_TEST_ALONE").is_none() {
+            let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("codex-glm-home")));
+            std::fs::create_dir_all(&*home).unwrap();
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            alone.args(["--exact", "cli_bridges::tests::codex_does_not_use_a_glm_plan_that_only_its_own_settings_name", "--nocapture"]);
+            let done = alone.env("NB_TEST_ALONE", "1").env("CODEX_HOME", &*home).output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            return;
+        }
+        let settings = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap()).join("config.toml");
+        let mut codex = Fake::new(CodexCli, "").provider.clone();
+        (codex.base_url, codex.home_path) = (None, None);
+        let is_problem = |done: Result<()>| done.is_err_and(|e| e.to_string().contains("GLM Coding Plan"));
+        let refused = |codex: &ProviderInstanceConfig| {
+            let alone = is_problem(set_account(codex, &mut Command::new("codex")));
+            let folder = std::env::temp_dir();
+            let shared = is_problem(crate::codex_server::process_key(codex, &folder, false, &json!({})).map(drop));
+            assert_eq!(alone, shared, "a Codex of its own and a shared one");
+            alone
+        };
+        assert!(!refused(&codex), "without settings it goes to its maker");
+        for (chosen, is_plan) in [
+            ("model_provider = \"glm\"\n", true),
+            ("profile = \"x\"\n[profiles.x]\nmodel_provider = \"glm\"\n", true),
+            ("model_provider = \"glm\"\nprofile = \"x\"\n[profiles.x]\nmodel_provider = \"openai\"\n", false),
+            ("model_provider = \"glm\"\nprofile = \"x\"\n[profiles.x]\nmodel = \"m\"\n", true),
+            ("[profiles.x]\nmodel_provider = \"glm\"\n", false),
+        ] {
+            std::fs::write(&settings, format!("{chosen}{PLAN}")).unwrap();
+            assert_eq!(refused(&codex), is_plan, "{chosen}");
+            assert!(!has_own_server(&codex));
+        }
+        std::fs::write(&settings, format!("model_provider = \"glm\"\n{PLAN}")).unwrap();
+        codex.base_url = Some("https://mine.example/v1".into());
+        assert!(!refused(&codex), "it is sent somewhere else");
     }
 
     #[test]
