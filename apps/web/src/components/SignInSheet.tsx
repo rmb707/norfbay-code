@@ -3,6 +3,7 @@ import { AppWindow, Check, Eye, Fingerprint, KeyRound } from "lucide-react";
 import { api, errorText } from "../api";
 import { openBrowserWindow } from "../browser/BrowserWindow";
 import type { SignInCheckpoint } from "../types";
+import { ConnectLogin } from "./ConnectLogin";
 import { Modal } from "./Modal";
 
 const mainButton =
@@ -39,12 +40,14 @@ export function SignInSheet({
   const [save, setSave] = useState(true);
   const [handsFree, setHandsFree] = useState(false);
   const [canSave, setCanSave] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [keychain, setKeychain] = useState(false);
   const [busy, setBusy] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [error, setError] = useState("");
   const [windowId, setWindowId] = useState<string | null>(null);
 
-  useEffect(() => void api.signIns().then(({ can_save }) => setCanSave(can_save), () => {}), []);
+  useEffect(() => void api.signIns().then(({ can_save, site_keychain }) => { setCanSave(can_save); setKeychain(Boolean(site_keychain)); }, () => {}), []);
 
   const run = async (work: () => Promise<void>, working = setBusy) => {
     working(true);
@@ -100,6 +103,15 @@ export function SignInSheet({
       if (!observation.auth_gate) return finish();
       setError(`${site} still asks for a sign-in.`);
     });
+
+  if (connecting) {
+    return <ConnectLogin key={sessionId + checkpoint.url} url={checkpoint.url} keychain={keychain}
+      onClose={() => setConnecting(false)}
+      onConnected={one => {
+        setConnecting(false);
+        void signIn({ sign_in_id: one.id });
+      }} />;
+  }
 
   const canAlwaysAllow = ask?.wants === "sign_in" && !ask.saved_for && !ask.by_fingerprint && Boolean(ask.sign_in_id);
   const yesNo = (yes: string) => (
@@ -197,6 +209,11 @@ export function SignInSheet({
                 </button>
               );
             })}
+            {takesPassword && canSave && checkpoint.url.startsWith("https://") && (
+              <button type="button" disabled={busy} onClick={() => setConnecting(true)} className={quietButton}>
+                <KeyRound className="h-4 w-4" /> Use a saved login
+              </button>
+            )}
             {takesPassword && (
               <form onSubmit={submit} className="space-y-2.5">
                 <input

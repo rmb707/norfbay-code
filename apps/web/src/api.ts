@@ -1264,7 +1264,13 @@ export const api = {
   browserAnswer: (askId: string, yes: boolean, always = false) =>
     jsonFetch<{ ok: boolean }>(`/api/browser/asks/${encodeURIComponent(askId)}`, { method: "POST", body: JSON.stringify({ yes, always }) }),
   /** `can_save` is false on a computer that can't ask its owner. */
-  signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean }>("/api/sign-ins"),
+  signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean; site_keychain?: boolean }>("/api/sign-ins"),
+  connectAutoFill: (site: string, account: string, password: string) =>
+    jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins/autofill", { method: "POST", body: JSON.stringify({ site, account, password }) }),
+  keychainAccounts: (site: string) =>
+    jsonFetch<{ site: string; accounts: string[] }>("/api/sign-ins/keychain/accounts", { method: "POST", body: JSON.stringify({ site }) }),
+  connectKeychain: (site: string, account: string) =>
+    jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins/keychain/connect", { method: "POST", body: JSON.stringify({ site, account }) }),
   signInSave: (body: { site: string; account: string; password: string; code_key?: string; hands_free?: boolean }) =>
     jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins", { method: "POST", body: JSON.stringify(body) }),
   signInSetHandsFree: (id: string, hands_free: boolean) =>

@@ -3,6 +3,7 @@ import { Fingerprint, KeyRound, Trash2 } from "lucide-react";
 import { api, errorText } from "../api";
 import { bringPasswords } from "../browser/passwordFile";
 import type { OlderPassword, SavedSignIn } from "../types";
+import { ConnectLogin } from "./ConnectLogin";
 import { ActionDialog } from "./ActionDialog";
 
 const quiet = "h-8 shrink-0 rounded-lg border border-[var(--border)] px-2.5 text-[11.5px] text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-45";
@@ -20,6 +21,8 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
   const [canSave, setCanSave] = useState(true);
   const [older, setOlder] = useState<OlderPassword[]>([]);
   const [failed, setFailed] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const [keychain, setKeychain] = useState(false);
   const [filter, setFilter] = useState("");
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
   const [removing, setRemoving] = useState<SavedSignIn | OlderPassword | null>(null);
@@ -32,6 +35,7 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
       setList(saved.sign_ins);
       setByFingerprint(saved.by_fingerprint);
       setCanSave(saved.can_save);
+      setKeychain(Boolean(saved.site_keychain));
       setFailed("");
     } catch (err) {
       setFailed(errorText(err));
@@ -107,6 +111,7 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
         <h3 className="min-w-0 flex-1 font-semibold text-[var(--fg)]">Sign-ins</h3>
         {canSave && (
           <>
+            <button type="button" disabled={busy} className="nb-tool-btn" onClick={() => setConnecting(true)}>Connect login</button>
             <button type="button" disabled={busy} aria-expanded={Boolean(adding)} onClick={() => setAdding(adding ? null : EMPTY)} className="nb-tool-btn">
               Add
             </button>
@@ -128,6 +133,13 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
           }}
         />
       </div>
+
+      {connecting && <ConnectLogin keychain={keychain} onClose={() => setConnecting(false)}
+        onConnected={one => {
+          setConnecting(false);
+          onNotify(`Connected ${one.account} for ${one.site}`);
+          void load();
+        }} />}
 
       {adding && (
         <form onSubmit={save} className="space-y-1.5 rounded-xl border border-[var(--border)] p-2.5">

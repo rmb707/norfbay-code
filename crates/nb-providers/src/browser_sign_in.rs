@@ -359,7 +359,14 @@ impl BrowserController {
                 let at = site.clone();
                 let fitting = off_thread(move || sign_ins::for_site(&at)).await?;
                 let offered = passkey_button(&page.elements).is_some() || self.takes_passkey(session_id)?;
-                let one = choose(fitting, offered, req.sign_in_id.as_deref(), req.account.as_deref());
+                let one = choose(
+                    fitting,
+                    &site,
+                    offered,
+                    page.auth_gate.as_ref().is_some_and(|g| g.kind == GateKind::LoginForm),
+                    req.sign_in_id.as_deref(),
+                    req.account.as_deref(),
+                );
                 let one = match one {
                     Some(one) => one,
                     None => match &actor.agent {
@@ -636,11 +643,30 @@ fn explain(problem: NotOpened) -> anyhow::Error {
 }
 
 /// The sign-in to use: the one asked for, or else a passkey where the page takes one, or else a password.
-fn choose(mut fitting: Vec<SignIn>, takes_passkey: bool, id: Option<&str>, account: Option<&str>) -> Option<SignIn> {
+fn choose(
+    mut fitting: Vec<SignIn>,
+    site: &str,
+    takes_passkey: bool,
+    takes_password: bool,
+    id: Option<&str>,
+    account: Option<&str>,
+) -> Option<SignIn> {
     fitting.retain(|one| id.is_none_or(|id| one.id == id) && account.is_none_or(|account| one.account.eq_ignore_ascii_case(account)));
     let wanted = if takes_passkey { Kind::Passkey } else { Kind::Password };
-    let at = fitting.iter().position(|one| one.kind == wanted).unwrap_or(0);
-    (!fitting.is_empty()).then(|| fitting.swap_remove(at))
+    let first = fitting.iter().find(|one| one.kind == wanted).or_else(|| fitting.first())?;
+    // Keep the account the caller chose. For that account, a site may offer a passkey
+    // alongside a password the owner already approved.
+    let approved = |one: &&SignIn| {
+        !one.untested
+            && one.account.eq_ignore_ascii_case(&first.account)
+            && sign_ins::opens_without_asking(one, site)
+            && match one.kind {
+                Kind::Password => takes_password,
+                Kind::Passkey => takes_passkey,
+            }
+    };
+    let best = fitting.iter().filter(approved).min_by_key(|one| one.kind != wanted);
+    Some(best.unwrap_or(first).clone())
 }
 
 /// Whether they can type in a page where a script of an agent may be. It has to be loaded again first when it hides what is
@@ -951,6 +977,29 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_does_not_displace_an_approved_login() {
+        let login = |id: &str, account: &str, hands_free: bool| {
+            serde_json::from_value::<SignIn>(
+                json!({ "id": id, "kind": "password", "site": "shop.example", "account": account, "hands_free": hands_free, "created_at": "2026-01-01T00:00:00Z" }),
+            ).unwrap()
+        };
+        let mut approved = login("approved", "ada", true);
+        let recent = login("ask", "ada", false);
+        let select = |entries, account| choose(entries, "shop.example", false, true, None, account).map(|one| one.id);
+        assert_eq!(select(vec![recent.clone(), approved.clone()], None).as_deref(), Some("approved"));
+        assert_eq!(select(vec![login("bob", "bob", false), approved.clone()], Some("bob")).as_deref(), Some("bob"));
+        let mut key = recent.clone();
+        key.kind = Kind::Passkey;
+        let both = vec![key, approved.clone()];
+        assert_eq!(choose(both.clone(), "shop.example", true, true, None, None).unwrap().id, "approved");
+        assert_eq!(choose(both.clone(), "shop.example", true, false, None, None).unwrap().kind, Kind::Passkey);
+        assert_eq!(choose(both.clone(), "other.example", true, true, None, None).unwrap().kind, Kind::Passkey);
+        assert_eq!(choose(both, "shop.example", true, true, Some("ask"), None).unwrap().id, "ask");
+        approved.untested = true;
+        assert_eq!(select(vec![recent, approved], None).as_deref(), Some("ask"));
+    }
+
+    #[test]
     fn the_passkey_is_used_where_the_page_takes_one() {
         let one = |id: &str, kind: &str, account: &str| {
             serde_json::from_value(
@@ -959,8 +1008,9 @@ mod tests {
             .unwrap()
         };
         let saved: Vec<SignIn> = vec![one("a", "password", "ada"), one("b", "passkey", "ada"), one("c", "password", "Anna")];
-        let choose =
-            |takes: bool, id: Option<&str>, account: Option<&str>| super::choose(saved.clone(), takes, id, account).map(|one| one.id);
+        let choose = |takes: bool, id: Option<&str>, account: Option<&str>| {
+            super::choose(saved.clone(), "shop.example", takes, !takes, id, account).map(|one| one.id)
+        };
         assert_eq!(choose(true, None, None).as_deref(), Some("b"));
         assert_eq!(choose(false, None, None).as_deref(), Some("a"));
         assert_eq!(choose(true, None, Some("anna")).as_deref(), Some("c"), "she has no passkey");
