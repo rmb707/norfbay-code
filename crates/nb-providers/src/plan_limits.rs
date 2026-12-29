@@ -12,7 +12,7 @@ use nb_core::makers::{Service, glm_plan_problem, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// These figures move slowly, and the makers count every question.
@@ -22,32 +22,53 @@ const HOURS: u64 = 300;
 const WEEK: u64 = 10_080;
 const MONTH: u64 = 43_200;
 
-/// By provider, address and key: another key is another plan.
-static KEPT: LazyLock<Mutex<HashMap<String, (Instant, Duration, PoolQuota)>>> = LazyLock::new(Mutex::default);
+struct Kept {
+    /// By address and key: another key is another plan.
+    account: String,
+    at: Instant,
+    good_for: Duration,
+    pool: PoolQuota,
+}
+
+/// The last answer for each provider. It is held while its maker is asked, so that whoever wants to know the same waits for
+/// that answer instead of asking as well.
+static KEPT: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Kept>>>>>> = LazyLock::new(Mutex::default);
 
 /// The plans among these providers. An answer is kept for a while, and so is none, unless it has to be `fresh`.
 pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fresh: bool) -> Vec<PoolQuota> {
-    let plans = providers.iter().filter(|p| p.enabled).filter_map(plan_of);
-    futures::future::join_all(plans.map(|(provider, service, url, key)| async move {
-        let account = format!("{} {url} {}", provider.id, key.as_deref().unwrap_or_default());
-        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).get(&account).cloned();
-        if let Some((.., pool)) = kept.filter(|(at, good_for, _)| !fresh && at.elapsed() < *good_for) {
-            return pool;
-        }
-        let said = match key {
-            Ok(key) => ask(&url, &key).await,
-            Err(refusal) => Err(refusal),
-        };
-        let now = Utc::now();
-        let pool = pool_of(&provider.id, service, said, now);
-        KEPT.lock().unwrap_or_else(PoisonError::into_inner).insert(account, (Instant::now(), good_for(&pool, now), pool.clone()));
-        pool
-    }))
-    .await
+    let since = fresh.then(Instant::now);
+    let asked = providers.iter().filter(|p| p.enabled).map(|provider| limits_of(provider.clone(), since));
+    futures::future::join_all(asked).await.into_iter().flatten().collect()
+}
+
+/// With `since`, only an answer from after that counts. `None` for a provider without a plan.
+async fn limits_of(provider: ProviderInstanceConfig, since: Option<Instant>) -> Option<PoolQuota> {
+    let settings = serde_json::to_string(&provider).ok()?;
+    let place = KEPT.lock().unwrap_or_else(PoisonError::into_inner).entry(settings).or_default().clone();
+    let mut kept = place.lock().await;
+    if let Some(kept) = kept.as_ref().filter(|kept| since.is_some_and(|since| kept.at >= since)) {
+        return Some(kept.pool.clone());
+    }
+    let id = provider.id.clone();
+    // The key can be in the keychain, which a program is asked for.
+    let (service, url, key) = tokio::task::spawn_blocking(move || plan_of(&provider)).await.ok()??;
+    let account = format!("{url} {}", key.as_deref().unwrap_or_default());
+    let is_good = |kept: &&Kept| since.is_none() && kept.account == account && kept.at.elapsed() < kept.good_for;
+    if let Some(kept) = kept.as_ref().filter(is_good) {
+        return Some(kept.pool.clone());
+    }
+    let said = match key {
+        Ok(key) => ask(&url, &key).await,
+        Err(refusal) => Err(refusal),
+    };
+    let now = Utc::now();
+    let pool = pool_of(&id, service, said, now);
+    *kept = Some(Kept { account, at: Instant::now(), good_for: good_for(&pool, now), pool: pool.clone() });
+    Some(pool)
 }
 
 /// The limits of a plan at this moment, for one that just refused: none when its maker doesn't say. `None` for a provider
-/// without such a plan.
+/// without such a plan. Those that are refused together share one answer.
 pub async fn plan_now(provider: &ProviderInstanceConfig) -> Option<Vec<QuotaWindowSummary>> {
     Some(probe_plan_limits(std::slice::from_ref(provider), true).await.pop()?.windows)
 }
@@ -61,7 +82,7 @@ fn good_for(pool: &PoolQuota, now: DateTime<Utc>) -> Duration {
 }
 
 /// Where to ask about a provider's plan, with the key that goes there.
-fn plan_of(provider: &ProviderInstanceConfig) -> Option<(&ProviderInstanceConfig, Service, String, Result<String, Refusal>)> {
+fn plan_of(provider: &ProviderInstanceConfig) -> Option<(Service, String, Result<String, Refusal>)> {
     let is_claude = provider.driver == ProviderDriverKind::ClaudeCli;
     let address = if is_claude { claude_address(provider)? } else { provider.base_url.clone()? };
     if !matches!(service_at(&address)?.0, Service::KimiCode | Service::GlmPlan) || glm_plan_problem(&provider.driver, &address).is_some() {
@@ -80,7 +101,7 @@ fn plan_of(provider: &ProviderInstanceConfig) -> Option<(&ProviderInstanceConfig
         Service::GlmPlan if is_claude => glm_quota_url(host),
         _ => return None,
     };
-    Some((provider, service, url, key))
+    Some((service, url, key))
 }
 
 fn pool_of(id: &str, service: Service, said: Result<Value, Refusal>, now: DateTime<Utc>) -> PoolQuota {
@@ -368,7 +389,7 @@ mod tests {
                 "base_url": address, "api_key_ref": "env:PATH", "default_model": "", "allowed_models": [],
             }))
             .unwrap();
-            plan_of(&provider).map(|(_, _, url, key)| (url, key.is_ok()))
+            plan_of(&provider).map(|(_, url, key)| (url, key.is_ok()))
         };
         let at = |url: &str| Some((url.to_string(), true));
         assert_eq!(asked("open_ai_compat", "https://api.kimi.com/coding/v1"), at("https://api.kimi.com/coding/v1/usages"));
@@ -396,5 +417,54 @@ mod tests {
         assert!(plan_of(&sent_away).is_some());
         sent_away.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://mine.example", "ANTHROPIC_AUTH_TOKEN": "x" } }));
         assert!(plan_of(&sent_away).is_none());
+    }
+
+    fn kimi_plan(key: &str) -> ProviderInstanceConfig {
+        serde_json::from_value(json!({
+            "id": "kimi-plan", "display_name": "Kimi", "driver": "open_ai_compat", "enabled": true, "is_open_weight": true,
+            "base_url": "https://api.kimi.com/coding/v1", "api_key_ref": key, "default_model": "", "allowed_models": [],
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_keychain_is_not_asked_where_everyone_is_answered() {
+        use futures::FutureExt;
+        // The only thread for long work is taken, so what is done there can't be over by the first look.
+        let others = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).build().unwrap();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        others.spawn_blocking(move || held.recv());
+        let there = others.enter();
+        // Without a key there is nothing else to wait for.
+        assert!(plan_now(&kimi_plan("env:NB_TEST_NO_KEY")).now_or_never().is_none());
+        drop((there, go_on));
+        others.shutdown_background();
+    }
+
+    /// Only a build for tests can ask a stand-in.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn many_that_are_refused_together_ask_once() {
+        use crate::http::fake::{answer, server};
+        // The address of the stand-in comes from the environment, which other tests share. So this runs in a program of its own.
+        if std::env::var_os("NB_TEST_ALONE").is_none() {
+            let used = |share: f64| answer(200, "", &json!({ "usages": { "limit_7d": { "used_ratio": share } } }).to_string());
+            let (url, asked) = server(vec![used(0.1), used(0.2)]).await;
+            let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+            alone.args(["--exact", "plan_limits::tests::many_that_are_refused_together_ask_once", "--nocapture"]);
+            alone.env("NB_TEST_ALONE", "a-key").env("NB_TEST_MAKERS", url.trim_end_matches("/v1"));
+            let done = alone.output().await.unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            assert_eq!(asked.await.unwrap().len(), 2);
+            return;
+        }
+        let plan = kimi_plan("env:NB_TEST_ALONE");
+        let left = |windows: Option<Vec<QuotaWindowSummary>>| windows.unwrap().first().map(|week| week.left_percent.round());
+        let together = futures::future::join_all((0..40).map(|_| plan_now(&plan))).await;
+        assert!(together.into_iter().map(left).all(|left| left == Some(90.0)), "one answer for all of them");
+        assert_eq!(left(plan_now(&plan).await), Some(80.0), "one that is refused later asks again");
+        let page = probe_plan_limits(std::slice::from_ref(&plan), false).await;
+        assert_eq!(page[0].windows[0].left_percent.round(), 80.0, "the page shows what was heard last");
     }
 }
