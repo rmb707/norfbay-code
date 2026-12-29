@@ -11,7 +11,7 @@ members = [
 exclude = ["apps/web/src-tauri", "third_party"]
 
 [workspace.package]
-version = "0.16.7"
+version = "0.16.8"
 edition = "2024"
 authors = ["The NB Code authors"]
 license = "MIT"

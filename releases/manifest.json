@@ -4,9 +4,28 @@
   "repo": "rmb707/norfbay-code",
   "latest": {
     "stable": "0.16.7",
-    "beta": "0.16.7"
+    "beta": "0.16.8"
   },
   "releases": [
+    {
+      "version": "0.16.8",
+      "channel": "beta",
+      "released_at": "2026-12-29",
+      "headline": "Safer sign-ins across tabs",
+      "summary": "NB Code pauses agent actions in other tabs of the same profile while you sign in. Password protection stays active when a page rewrites its form.",
+      "highlights": [
+        {
+          "badge": "FIX",
+          "title": "Keep sign-ins private",
+          "summary": "A sandboxed page without its own origin can no longer request a passkey for the host site."
+        },
+        {
+          "badge": "FIX",
+          "title": "Keep unsaved browser work",
+          "summary": "If a browser switch would lose unsaved data, the action reports why the page stayed open."
+        }
+      ]
+    },
     {
       "version": "0.16.7",
       "released_at": "2026-12-29",

@@ -4,6 +4,14 @@
 
 # NB Code changelog
 
+## 0.16.8 beta
+
+December 29, 2026 · Desktop preview
+
+- Agent actions wait while you sign in on another tab of the same browser profile.
+- Password protection stays active when a page rewrites itself. Sandboxed pages without a site origin cannot request that site’s passkeys.
+- If unsaved changes prevent a browser switch, the action explains why the page stayed open.
+
 ## 0.16.7
 
 [Installers](https://github.com/rmb707/norfbay-code/releases/tag/v0.16.7) · [Update instructions](docs/UPDATES.md) · [Release checks and limitations](docs/UPDATES.md#verification-and-known-gaps)
