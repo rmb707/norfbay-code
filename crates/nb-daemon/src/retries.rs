@@ -15,6 +15,7 @@ use chrono::{DateTime, Datelike, Local, Months, NaiveDate, Offset, TimeDelta, Ti
 use nb_core::retries::{Retry, RetryReason, Whose};
 use nb_core::{ProviderInstanceConfig, Thread};
 use nb_providers::QuotaWindowSummary;
+use nb_providers::usage::USED_UP_PERCENT;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::hash::BuildHasher;
@@ -107,7 +108,15 @@ pub async fn opens(
     let told = told_reset(&failure.detail, Local::now());
     // What credit is left says nothing about a plan, so a plan's reset doesn't bring it back.
     let of_plan = told.is_none() && failure.cause == "usage_limit" && !says_credit(&failure.detail);
-    let planned = if of_plan { plan_reset(state, provider, model).await } else { None };
+    let mut planned = None;
+    if of_plan {
+        // What the page shows can be from before the limit ran out, so a maker that can be asked is asked again. When it
+        // doesn't say, or says that there is room, the work still goes on by itself: a plan always comes back.
+        if let Some(windows) = nb_providers::plan_now(provider).await {
+            return Some(all_back(&windows, model, Utc::now()));
+        }
+        planned = plan_reset(state, provider, model).await;
+    }
     room_at(failure, told.or(planned), Utc::now())
 }
 
@@ -141,21 +150,15 @@ fn next_try(in_a_row: u32, room_at: Option<DateTime<Utc>>, now: DateTime<Utc>, l
 /// When the plan of this provider has room again, as far as its usage says. That is once all its used-up limits are
 /// back, so it is unknown when one of them doesn't say.
 async fn plan_reset(state: &AppState, provider: &ProviderInstanceConfig, model: &str) -> Option<DateTime<Utc>> {
-    // What the page shows can be from before the limit ran out, so a maker that can be asked is asked again.
-    let pool = match nb_providers::plan_now(provider).await {
-        Some(pool) => pool,
-        None => {
-            let status = tokio::time::timeout(Duration::from_secs(5), fetch_live_status_cached(state)).await.ok()?;
-            status.pools.into_iter().find(|pool| pool.pool == provider.id)?
-        }
-    };
-    let model = model.to_lowercase();
-    all_back(&pool.windows, &model, Utc::now())
+    let status = tokio::time::timeout(Duration::from_secs(5), fetch_live_status_cached(state)).await.ok()?;
+    let pool = status.pools.into_iter().find(|pool| pool.pool == provider.id)?;
+    all_back(&pool.windows, model, Utc::now())
 }
 
 fn all_back(windows: &[QuotaWindowSummary], model: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let model = model.to_lowercase();
     let used_up = windows.iter().filter(|window| {
-        window.left_percent <= 0.5
+        window.left_percent <= USED_UP_PERCENT
             && window.model.as_deref().is_none_or(|only| model.contains(&only.to_lowercase()))
             && window.still_counts(now)
     });
@@ -471,11 +474,10 @@ mod tests {
     async fn a_plan_that_just_refused_is_asked_when_it_is_back() {
         use std::sync::Mutex;
         let reset = Utc::now().timestamp() + 3 * 3600;
-        // Each question gets the next answer.
-        let used = Arc::new(Mutex::new(vec![100, 96]));
-        let asked = used.clone();
+        // Each question gets the next answer: a share, or none that can be read.
+        let answers = Arc::new(Mutex::new([Some(100), Some(99), Some(96), Some(0), None].into_iter()));
         let quota = move || {
-            let used = asked.lock().unwrap().pop();
+            let used = answers.lock().unwrap().next().flatten();
             let limit = json!({ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": used, "nextResetTime": reset * 1000 });
             async move { Json(json!({ "code": 200, "success": true, "data": { "limits": [limit] } })) }
         };
@@ -502,9 +504,20 @@ mod tests {
         let (state, ..) = crate::orchestrator::tests::make_test_state();
         *state.providers.write().unwrap() = vec![provider.clone()];
         let refused = TurnFailure::from_error("GLM", Some("claude_cli_failed"), "GLM stopped here: the 5-hour limit is used up.");
-        assert_eq!(opens(&state, &provider, "glm-5.4", &refused).await, None, "its figures say that it has room");
-        let back = opens(&state, &provider, "glm-5.4", &refused).await;
-        assert_eq!(back, Some(DateTime::from_timestamp(reset, 0)), "a figure from a moment ago would leave the work lying there");
+        let back = Some(DateTime::from_timestamp(reset, 0));
+        for (answer, expected) in [
+            ("used up", back),
+            ("99%, which the rest of the app calls used up", back),
+            ("96%, right after it refused", Some(None)),
+            ("0%", Some(None)),
+            ("nothing it can read, while what it said before is still there", Some(None)),
+        ] {
+            assert_eq!(opens(&state, &provider, "glm-5.4", &refused).await, expected, "{answer}");
+        }
+        let locked = ProviderInstanceConfig { extra_body: None, api_key_ref: Some("env:NB_TEST_NO_KEY".into()), ..provider.clone() };
+        assert_eq!(opens(&state, &locked, "glm-5.4", &refused).await, Some(None), "its key can't be read now");
+        let credit = TurnFailure::from_error("GLM", Some("claude_cli_failed"), "GLM stopped here: the credit on your account is used up.");
+        assert_eq!(opens(&state, &provider, "glm-5.4", &credit).await, None, "no wait brings that back");
     }
 
     #[test]

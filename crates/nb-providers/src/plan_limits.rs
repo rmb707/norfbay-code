@@ -8,7 +8,7 @@ use crate::makers::{Refusal, UNREADABLE, ask, glm_quota_url};
 use crate::openai_compat::resolve_runtime_api_key;
 use crate::usage::{PoolQuota, QuotaWindowSummary, compute_window_pace, format_pacific_reset, num, pool_from_windows};
 use chrono::{DateTime, TimeDelta, Utc};
-use nb_core::makers::{Service, service_at};
+use nb_core::makers::{Service, glm_plan_problem, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -35,8 +35,8 @@ pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fres
             return pool;
         }
         let said = match key {
-            Some(key) => ask(&url, &key).await,
-            None => Err(Refusal::Key),
+            Ok(key) => ask(&url, &key).await,
+            Err(refusal) => Err(refusal),
         };
         let now = Utc::now();
         let pool = pool_of(&provider.id, service, said, now);
@@ -46,10 +46,10 @@ pub(crate) async fn probe_plan_limits(providers: &[ProviderInstanceConfig], fres
     .await
 }
 
-/// What a plan has left at this moment, for one that just refused. `None` for a provider without such a plan, and when
-/// its maker doesn't say.
-pub async fn plan_now(provider: &ProviderInstanceConfig) -> Option<PoolQuota> {
-    probe_plan_limits(std::slice::from_ref(provider), true).await.pop().filter(|pool| !pool.windows.is_empty())
+/// The limits of a plan at this moment, for one that just refused: none when its maker doesn't say. `None` for a provider
+/// without such a plan.
+pub async fn plan_now(provider: &ProviderInstanceConfig) -> Option<Vec<QuotaWindowSummary>> {
+    Some(probe_plan_limits(std::slice::from_ref(provider), true).await.pop()?.windows)
 }
 
 /// How long an answer counts: until the first of its limits starts over, and not long when it says nothing.
@@ -61,14 +61,19 @@ fn good_for(pool: &PoolQuota, now: DateTime<Utc>) -> Duration {
 }
 
 /// Where to ask about a provider's plan, with the key that goes there.
-fn plan_of(provider: &ProviderInstanceConfig) -> Option<(&ProviderInstanceConfig, Service, String, Option<String>)> {
+fn plan_of(provider: &ProviderInstanceConfig) -> Option<(&ProviderInstanceConfig, Service, String, Result<String, Refusal>)> {
     let is_claude = provider.driver == ProviderDriverKind::ClaudeCli;
     let address = if is_claude { claude_address(provider)? } else { provider.base_url.clone()? };
-    if !matches!(service_at(&address)?.0, Service::KimiCode | Service::GlmPlan) {
+    if !matches!(service_at(&address)?.0, Service::KimiCode | Service::GlmPlan) || glm_plan_problem(&provider.driver, &address).is_some() {
         return None;
     }
     // Its own settings can send Claude Code somewhere else, and the key is for there.
-    let (address, key) = if is_claude { own_server(provider).ok()? } else { (address, resolve_runtime_api_key(provider)) };
+    let (address, key) = match is_claude.then(|| own_server(provider)) {
+        Some(Ok((address, key))) => (address, key.ok_or(Refusal::Key)),
+        // The plan is there all the same, and what it has left is unknown.
+        Some(Err(_)) => (address, Err(Refusal::Other("Its key could not be read".into()))),
+        None => (address, resolve_runtime_api_key(provider).ok_or(Refusal::Key)),
+    };
     let (service, host) = service_at(&address)?;
     let url = match service {
         Service::KimiCode => format!("https://{host}/coding/v1/usages"),
@@ -363,7 +368,7 @@ mod tests {
                 "base_url": address, "api_key_ref": "env:PATH", "default_model": "", "allowed_models": [],
             }))
             .unwrap();
-            plan_of(&provider).map(|(_, _, url, key)| (url, key.is_some()))
+            plan_of(&provider).map(|(_, _, url, key)| (url, key.is_ok()))
         };
         let at = |url: &str| Some((url.to_string(), true));
         assert_eq!(asked("open_ai_compat", "https://api.kimi.com/coding/v1"), at("https://api.kimi.com/coding/v1/usages"));
