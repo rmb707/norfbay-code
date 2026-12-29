@@ -399,16 +399,25 @@ impl Asker {
     }
 
     fn show(&self, ask: SignInAsk) -> Asked {
+        self.enqueue(ask, &mut self.asks.open.lock().expect("asks lock"))
+    }
+
+    fn enqueue(&self, ask: SignInAsk, open: &mut Vec<(SignInAsk, oneshot::Sender<Answer>)>) -> Asked {
         let (answered, answer) = oneshot::channel();
         let asked = Asked { asks: self.asks.clone(), id: ask.id.clone(), answer };
-        self.asks.open.lock().expect("asks lock").push((ask, answered));
+        open.push((ask, answered));
         self.asks.changed.send_replace(());
         asked
     }
 
-    /// Shows that an agent waits. An answer means that its owner doesn't want to sign in.
-    pub(crate) async fn by_hand(&self, site: &str, url: &str) -> Asked {
-        self.show(self.ask(Wants::ByHand, (site, ""), url).await)
+    /// A second tab doesn't need a second request to sign in to the same site in this profile.
+    pub(crate) async fn by_hand(&self, site: &str, url: &str) -> Option<Asked> {
+        let ask = self.ask(Wants::ByHand, (site, ""), url).await;
+        let mut open = self.asks.open.lock().expect("asks lock");
+        if open.iter().any(|(other, _)| other.wants == Wants::ByHand && other.profile_id == self.profile_id && other.site == site) {
+            return None;
+        }
+        Some(self.enqueue(ask, &mut open))
     }
 
     async fn wait_for(&self, ask: SignInAsk) -> Answer {
@@ -499,6 +508,21 @@ mod tests {
         let asker = Asker::new(session, profile, true, asks.clone());
         *asker.agent.lock().unwrap() = Some(agent.into());
         asker
+    }
+
+    #[tokio::test]
+    async fn one_manual_sign_in_per_site_and_profile() {
+        let asks = Arc::default();
+        let first = asker("brw_1", "work", &asks, "a");
+        let other = asker("brw_2", "work", &asks, "b");
+        let personal = asker("brw_3", "personal", &asks, "a");
+        let request = first.by_hand("shop.example", "https://shop.example/login").await.unwrap();
+        assert!(other.by_hand("shop.example", "https://shop.example/signin").await.is_none());
+        assert!(other.by_hand("mail.example", "https://mail.example/").await.is_some());
+        assert!(personal.by_hand("shop.example", "https://shop.example/").await.is_some());
+        assert_eq!(asks.list().len(), 1);
+        drop(request);
+        assert!(other.by_hand("shop.example", "https://shop.example/").await.is_some());
     }
 
     #[test]

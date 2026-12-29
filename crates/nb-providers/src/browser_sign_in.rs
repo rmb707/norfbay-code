@@ -548,24 +548,38 @@ impl BrowserController {
     /// Waits until the owner signed in some other way.
     async fn wait_for_owner(&self, session_id: &str, agent: &Agent, site: &str, url: &str) -> Result<BrowserObservation> {
         let asker = self.desk(session_id)?.asker.clone();
-        let mut asked = asker.by_hand(site, url).await;
-        let mut changes = self.asks.changed.subscribe();
+        let Some(mut asked) = asker.by_hand(site, url).await else {
+            bail!("Sign-in is already pending for {site} in this profile. Use the existing page without asking again.");
+        };
         let end = Instant::now() + BY_HAND;
         let mut refused = false;
+        let mut settled = Settled::default();
+        let mut check_again = Instant::now();
         loop {
             let mut s = self.get_handle(session_id).await?.lock_owned().await;
-            if !s.wants_sign_in() {
-                tokio::time::sleep(LOOKS_AGAIN).await;
-                let _ = capture_observation(&mut s, false).await; // it can be between two addresses
-            }
-            if !s.wants_sign_in() || refused || Instant::now() >= end {
-                let mut page = self.show_to_agent(s, true).await?;
-                page.result = Some(match page.auth_gate {
-                    None => json!({ "signed_in": true }),
-                    Some(_) if refused => json!({ "signed_in": false, "why": "the person doesn't want to sign in here now" }),
-                    Some(_) => {
-                        json!({ "signed_in": false, "why": format!("its owner has to sign in to {site} in NB Code, and didn't yet") })
+            // A saved login can finish without a click in NB Code. Only give the page back once
+            // the form has stayed gone through a second look, away from any pending passkey.
+            let mut done = false;
+            if Instant::now() >= check_again {
+                match capture_observation(&mut s, false).await {
+                    Ok(page) if page.auth_gate.is_none() && !s.cdp.waits_for_answer().await => {
+                        done = settled.on(Step::of(&page));
+                        check_again = Instant::now() + LOOKS_AGAIN;
                     }
+                    _ => {
+                        settled = Settled::default();
+                        check_again = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
+            if done || refused || Instant::now() >= end {
+                let mut page = self.show_to_agent(s, true).await?;
+                page.result = Some(if refused {
+                    json!({ "signed_in": false, "why": "the person doesn't want to sign in here now" })
+                } else if done && page.auth_gate.is_none() {
+                    json!({ "signed_in": true })
+                } else {
+                    json!({ "signed_in": false, "why": format!("Sign-in to {site} was not confirmed in this profile. Check for an existing authorized session before asking again.") })
                 });
                 return Ok(page);
             }
@@ -575,8 +589,7 @@ impl BrowserController {
                     refused = true;
                     self.asks.refuse(agent.chat.clone(), url);
                 }
-                _ = changes.changed() => {}
-                () = tokio::time::sleep_until(end) => {}
+                () = tokio::time::sleep_until(check_again.min(end)) => {}
             }
         }
     }
