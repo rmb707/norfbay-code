@@ -244,11 +244,10 @@ async fn fill_in_prices(state: &Arc<AppState>) -> Result<()> {
         let mut asked = Asked::default();
         for (provider_id, model) in state.store.unpriced_models()? {
             let Some((provider, address)) = asked.provider(&state, &provider_id) else { continue };
-            if let Some((price, from)) = book.price(&provider, &address, &model, 0, &[]) {
-                // One price goes to all of these replies, and it isn't the same at every hour.
-                if book.has_busy_hours(&provider, &address, &model) {
-                    continue;
-                }
+            let price = |at: &[DateTime<Utc>]| book.price(&provider, &address, &model, 0, at);
+            if book.has_busy_hours(&provider, &address, &model) {
+                state.store.price_usage_by_hour(&provider_id, &model, |at| price(at).map(|(price, _)| price))?;
+            } else if let Some((price, from)) = price(&[]) {
                 state.store.price_usage(&provider_id, &model, price, from == PriceFrom::Own)?;
             }
         }
@@ -1065,30 +1064,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_of_deepseek_without_a_price_stay_without_one_until_the_person_sets_it() {
+    async fn replies_of_deepseek_without_a_price_cost_what_their_hour_does() {
         use nb_core::usage_log::Used;
+        // The clock and the file with the prices come from the environment, which other tests share. So this runs in programs
+        // of its own: one where the clock changes in summer, and one where an hour begins in the middle of others.
+        let Some(home) = std::env::var_os("NB_TEST_ALONE") else {
+            let runs = ["America/Los_Angeles", "Asia/Kolkata"].map(|zone| async move {
+                let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("prices-home")));
+                std::fs::create_dir_all(&*home).unwrap();
+                let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+                let name = "usage_api::tests::replies_of_deepseek_without_a_price_cost_what_their_hour_does";
+                alone.args(["--exact", name, "--nocapture"]).env("TZ", zone).env("NB_CODE_HOME", &*home).env("NB_TEST_ALONE", &*home);
+                let done = alone.output().await.unwrap();
+                let said = String::from_utf8_lossy(&done.stdout);
+                assert!(done.status.success() && said.contains("1 passed"), "{zone}: {said}{}", String::from_utf8_lossy(&done.stderr));
+            });
+            futures::future::join_all(runs).await;
+            return;
+        };
+        assert_eq!(nb_core::nb_home_dir(), std::path::PathBuf::from(home));
         let (state, ..) = crate::orchestrator::tests::make_test_state();
         let (mut direct, mut reseller) = (provider("deepseek", "DeepSeek", "open_router"), provider("router", "Router", "open_router"));
         direct.base_url = Some("https://api.deepseek.com/v1".into());
         reseller.base_url = Some("https://openrouter.ai/api/v1".into());
         *state.providers.write().unwrap() = vec![direct, reseller];
+        let model = "deepseek-v4-pro";
+        let is_half = std::env::var("TZ").unwrap() == "Asia/Kolkata";
+        let times = [
+            // Tuesdays in winter and in summer. The busy hours begin at one, and end at four.
+            ("2026-12-29T00:10:00Z", false),
+            ("2026-12-29T01:10:00Z", true),
+            ("2026-12-29T03:20:00Z", true),
+            ("2026-12-29T04:40:00Z", false),
+            ("2026-07-07T00:10:00Z", false),
+            ("2026-07-07T01:10:00Z", true),
+            // In an hour that is busy from its middle on.
+            ("2026-07-07T00:40:00Z", is_half),
+            // A Sunday.
+            ("2026-12-27T01:10:00Z", false),
+        ];
+        let tokens = prices::Tokens { read: 100_000, written: 1000, ..Default::default() };
         for id in ["deepseek", "router"] {
-            let used = Used {
-                turn_id: nb_core::new_id("turn"),
-                provider_id: id.into(),
-                model: "deepseek-v4-pro".into(),
-                paid_by: "key",
-                tokens: prices::Tokens { read: 1000, written: 10, ..Default::default() },
-                ..Default::default()
-            };
-            state.store.add_usage(&used, Utc::now()).unwrap();
+            for (at, _) in times {
+                let used = Used {
+                    turn_id: nb_core::new_id("turn"),
+                    thread_id: Some(id.into()),
+                    provider_id: id.into(),
+                    model: model.into(),
+                    paid_by: "key",
+                    tokens,
+                    ..Default::default()
+                };
+                state.store.add_usage(&used, at.parse().unwrap()).unwrap();
+            }
         }
+        let paid = |id: &str| state.store.paid(Some(id)).unwrap().1;
+        let is = |id: &str, expected: f64| assert!((paid(id) - expected).abs() < 1e-9, "{id}: {} instead of {expected}", paid(id));
+        let costs = |id: &str| {
+            let provider = state.find_provider(id).unwrap();
+            let address = provider.base_url.clone().unwrap();
+            price_book().price(&provider, &address, model, 0, &[]).unwrap().0.of(tokens)
+        };
+        let (usual, resold) = (costs("deepseek"), costs("router"));
+        let count = times.len() as f64;
+        let busy = times.iter().filter(|(_, is_busy)| *is_busy).count() as f64;
+
         fill_in_prices(&state).await.unwrap();
-        assert_eq!(state.store.unpriced_models().unwrap(), [("deepseek".to_string(), "deepseek-v4-pro".to_string())]);
-        let table = price_table(State(state)).await.unwrap_or_else(|_| panic!("a table")).0;
+        assert!(state.store.unpriced_models().unwrap().is_empty());
+        is("deepseek", (count + busy) * usual);
+        is("router", count * resold);
+
+        // A price of the person's own, and back to the published one.
+        let set = |price| {
+            let req = SetPrice { provider_id: "deepseek".into(), model: model.into(), price };
+            async { set_price(State(state.clone()), Json(req)).await.unwrap_or_else(|_| panic!("a table")).0 }
+        };
+        let own = Price { input: 1.0, out: 0.0, read: None, write: None };
+        set(Some(own)).await;
+        is("deepseek", count * 0.1);
+        let table = set(None).await;
+        is("deepseek", (count + busy) * usual);
         let rows = table["rows"].as_array().unwrap().iter();
-        let rows: Vec<_> =
+        let mut rows: Vec<_> =
             rows.map(|row| (row["provider_id"].as_str().unwrap(), row["off_peak"] == true, row["price"].is_object())).collect();
+        rows.sort();
         assert_eq!(rows, [("deepseek", true, true), ("router", false, true)]);
     }
 
