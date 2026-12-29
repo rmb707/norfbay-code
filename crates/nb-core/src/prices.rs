@@ -192,11 +192,6 @@ fn is_at(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
-/// DeepSeek itself takes twice its usual price at busy hours, whichever agent asks. Those who resell its models don't.
-pub fn has_busy_hours(provider: &ProviderInstanceConfig) -> bool {
-    is_at(&host_of(provider), "deepseek.com")
-}
-
 /// api-docs.deepseek.com/quick_start/pricing, December 28, 2026. Public holidays in China are left out there and not here:
 /// on those days this says too much, which is the safe side for a spending limit.
 fn is_busy(at: DateTime<Utc>) -> bool {
@@ -268,6 +263,28 @@ impl PriceBook {
         &self.list.as_of
     }
 
+    /// What a provider's model costs on the lists, and on whose.
+    fn listed(&self, provider: &ProviderInstanceConfig, model: &str) -> Option<(&'static str, Listed)> {
+        if has_prices_of_china(provider) {
+            return None;
+        }
+        let name = canonical(model);
+        let on = |service: &'static str, name: &str| Some((service, *self.list.services.get(service)?.get(name)?));
+        service_of(provider).and_then(|service| on(service, &name)).or_else(|| {
+            // Routers write "maker/model", and some agents only the model.
+            let bare = after_maker(&name);
+            SERVICES.iter().find_map(|service| on(service, &name).or_else(|| on(service, bare)))
+        })
+    }
+
+    /// Whether the price is twice as high at busy hours. DeepSeek itself does that, whichever agent asks. Those who resell its
+    /// models don't, and so a price of theirs isn't one to double.
+    pub fn has_busy_hours(&self, provider: &ProviderInstanceConfig, model: &str) -> bool {
+        is_at(&host_of(provider), "deepseek.com")
+            && !self.own.contains_key(&own_price_key(&provider.id, model))
+            && self.listed(provider, model).is_some_and(|(service, _)| service == "deepseek")
+    }
+
     /// The price for requests of about `size` tokens `at` a time, or else outside of busy hours. `None` when nobody published one.
     pub fn price(
         &self,
@@ -279,18 +296,9 @@ impl PriceBook {
         if let Some(own) = self.own.get(&own_price_key(&provider.id, model)) {
             return Some((*own, PriceFrom::Own));
         }
-        if has_prices_of_china(provider) {
-            return None;
-        }
-        let name = canonical(model);
-        let on = |service: &str, name: &str| self.list.services.get(service)?.get(name).copied();
-        let listed = service_of(provider).and_then(|service| on(service, &name)).or_else(|| {
-            // Routers write "maker/model", and some agents only the model.
-            let bare = after_maker(&name);
-            SERVICES.iter().find_map(|service| on(service, &name).or_else(|| on(service, bare)))
-        })?;
+        let (_, listed) = self.listed(provider, model)?;
         let price = listed.long.filter(|(above, _)| size > *above).map_or(listed.price, |(_, price)| price);
-        let is_double = has_busy_hours(provider) && at.is_some_and(is_busy);
+        let is_double = at.is_some_and(is_busy) && self.has_busy_hours(provider, model);
         Some((if is_double { price.doubled() } else { price }, PriceFrom::List))
     }
 }
@@ -452,6 +460,19 @@ mod tests {
         }
         book.own.insert(own_price_key("mine", "deepseek-v4-pro"), usual);
         assert_eq!(cost(&book, OpenAiCompat, direct, busy), usual, "the person's own price is what they pay");
+    }
+
+    #[test]
+    fn a_price_of_a_reseller_is_not_doubled() {
+        let mut book = book();
+        let direct = provider(ProviderDriverKind::OpenAiCompat, "https://api.deepseek.com/v1");
+        assert!(book.has_busy_hours(&direct, "deepseek-v4-pro"));
+        // A model that is new at DeepSeek and only on the list of someone else yet.
+        let known = book.list.services["deepseek"]["deepseek-v4-pro"];
+        book.list.services.get_mut("openrouter").unwrap().insert("deepseek/deepseek-new".into(), known);
+        let new = |at: Option<&str>| book.price(&direct, "deepseek/deepseek-new", 1000, at.map(|at| at.parse().unwrap())).unwrap().0;
+        assert_eq!(new(Some("2026-12-28T02:00:00Z")), new(None));
+        assert!(!book.has_busy_hours(&direct, "deepseek/deepseek-new"), "so the table doesn't say it either");
     }
 
     #[test]
