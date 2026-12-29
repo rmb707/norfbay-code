@@ -94,11 +94,15 @@ export default async function ({ sandbox, chrome, check }) {
   const tunnels = () => running(`-- ${host}`);
   const folder = join(sandbox.home, "browser-sessions"); // made by the first browser
   const profiles = () => existsSync(folder) ? readdirSync(folder).filter((name) => name.startsWith("preview_")) : [];
-  // What an open preview has in the folder for temporary files: the connection's sockets, and Chrome's lock.
+  // NB Browser keeps its state in the profile. Chrome also has a separate socket directory.
   const temporary = new Set();
   const remember = () => {
     for (const { line } of tunnels()) temporary.add(dirname(/ -S (\S+)/.exec(line)[1]));
-    for (const name of profiles()) temporary.add(dirname(readlinkSync(join(folder, name, "SingletonSocket"))));
+    const native = chromes().some(({ line }) => /^\s*\d+ (?:.*\/)?blood-browser /.test(line));
+    for (const name of profiles()) {
+      const profile = join(folder, name);
+      temporary.add(native ? profile : dirname(readlinkSync(join(profile, "SingletonSocket"))));
+    }
     return temporary.size;
   };
   const kept = () => [...profiles(), ...[...temporary].filter((path) => existsSync(path))];

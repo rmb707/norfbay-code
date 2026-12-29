@@ -230,9 +230,9 @@ export default async function ({ sandbox, chrome, check }) {
 
     // A site that goes on to ask for a code took the password, although nobody is signed in yet.
     const { session_id: withCode } = await open(`${other.base}/login`);
-    const asked = await sandbox.api("POST", `/api/browser/sessions/${withCode}/sign-in`, { ...DAN, save: true });
+    const { observation: asked } = await sandbox.api("POST", `/api/browser/sessions/${withCode}/sign-in`, { ...DAN, save: true });
     const ofDan = (await sandbox.api("GET", "/api/sign-ins")).sign_ins.filter((one) => one.account === DAN.account);
-    check("a password that leads to the question for a code is saved as one that works", asked.auth_gate?.kind === "code" && !asked.result.why.includes("not tested") && ofDan.length === 1 && !ofDan[0].untested, [asked.result, asked.auth_gate?.kind, ofDan]);
+    check("a password that leads to the question for a code is saved as one that works", asked.auth_gate?.kind === "code" && asked.result.signed_in === false && !asked.result.why.includes("not tested") && ofDan.length === 1 && !ofDan[0].untested, [asked.result, asked.auth_gate?.kind, ofDan]);
     await close(withCode);
 
     // Passkeys, in a browser without a window.

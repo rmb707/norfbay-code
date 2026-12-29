@@ -444,6 +444,21 @@ pub struct BrowserActionReq {
     pub project: Option<PathBuf>,
 }
 
+// A sandboxed document without allow-same-origin cannot ask for the site's passkeys.
+// A response can carry multiple enforced policies. Any one can remove the origin.
+fn sandboxed_origin(headers: &Value) -> bool {
+    headers.as_object().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-security-policy")
+                && value.as_str().unwrap_or_default().split([',', ';', '\n']).any(|directive| {
+                    let mut words = directive.split_ascii_whitespace();
+                    words.next().is_some_and(|word| word.eq_ignore_ascii_case("sandbox"))
+                        && !words.any(|word| word.eq_ignore_ascii_case("allow-same-origin"))
+                })
+        })
+    })
+}
+
 fn headers_contain_set_cookie(headers: Option<&Value>) -> bool {
     headers.and_then(|v| v.as_object()).is_some_and(|map| map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie")))
 }
@@ -695,6 +710,8 @@ impl CdpClient {
         tokio::spawn(async move {
             // When each page was asked for that has not opened yet.
             let mut asked: HashMap<String, DateTime<Utc>> = HashMap::new();
+            // NB Browser can report the URL origin even for an opaque document.
+            let mut sandboxed = HashSet::<String>::new();
             while let Some(txt) = from_page.recv().await {
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                     continue;
@@ -721,7 +738,9 @@ impl CdpClient {
                 match val.get("method").and_then(|m| m.as_str()) {
                     Some("Runtime.executionContextCreated") => {
                         let context = &val["params"]["context"];
-                        let origin = context["origin"].as_str().unwrap_or("").to_string();
+                        let frame = context["auxData"]["frameId"].as_str().unwrap_or_default();
+                        let origin =
+                            if sandboxed.contains(frame) { String::new() } else { context["origin"].as_str().unwrap_or("").to_string() };
                         origins_r.lock().expect("origins lock").insert(context["id"].to_string(), (origin, context["uniqueId"].clone()));
                         if context["name"] == WORLD {
                             let world = World { number: context["id"].clone(), name: context["uniqueId"].clone() };
@@ -899,6 +918,15 @@ impl CdpClient {
                         let status = resp.get("status").and_then(|v| v.as_u64()).map(|s| s as u16);
                         let resp_url = without_password(resp["url"].as_str().unwrap_or("")).chars().take(400).collect::<String>();
                         let resource_type = p.get("type").and_then(|v| v.as_str()).unwrap_or("Other").to_string();
+                        if resource_type == "Document"
+                            && let Some(frame) = p["frameId"].as_str()
+                        {
+                            if sandboxed_origin(&resp["headers"]) {
+                                sandboxed.insert(frame.to_owned());
+                            } else {
+                                sandboxed.remove(frame);
+                            }
+                        }
                         let has_sc = headers_contain_set_cookie(resp.get("headers"));
                         let is_ok = status.is_none_or(|s| s < 400);
 
@@ -3241,6 +3269,16 @@ impl BrowserController {
                 return Ok(session);
             }
             session.leave_sign_in_alone().await?;
+            // An action in a sibling tab can affect a login in progress even when
+            // both tabs stay in the same engine. Keep the owner's own actions available.
+            for id in self.sessions_on(&session.profile_id) {
+                if id != session_id
+                    && let Ok(other) = self.desk(&id)
+                    && (other.asker.is_signing_in() || other.types_password().await)
+                {
+                    bail!("The person is using another page of this account to sign in. Wait until they finish.");
+                }
+            }
             // Someone can have taken over while this waited for another action.
             if desk.who() != Control::Person {
                 return Ok(session);
@@ -3355,7 +3393,7 @@ impl BrowserController {
 
     pub async fn act(&self, session_id: &str, req: BrowserActionReq, actor: &Actor) -> Result<BrowserObservation> {
         let goes_to = req.url.clone().filter(|_| normalize_browser_action(&req.action, false, false) == "navigate");
-        let done = match (self.act_here(session_id, req, actor).await, goes_to) {
+        let mut done = match (self.act_here(session_id, req, actor).await, goes_to) {
             (Ok(seen), Some(url)) => self.show_in_chrome(session_id, &url, seen, actor.agent.is_some()).await,
             (done, _) => done,
         };
@@ -3367,7 +3405,12 @@ impl BrowserController {
             // When they can't leave now, the agent hears what went wrong with its action.
             self.leave_nb_browser(session_id, actor.agent.is_some()).await;
             if actor.agent.is_some() {
-                session.lock().await.tell_what_is_gone()?;
+                let mut session = session.lock().await;
+                if let Err(moved) = session.tell_what_is_gone() {
+                    done = Err(moved);
+                } else if let Some(reason) = session.chrome.stays.get() {
+                    done = done.context(reason.clone());
+                }
             }
         }
         self.forget_allowed_once(session_id, actor).await;
@@ -5662,6 +5705,15 @@ pub(crate) async fn test_page_that(answer: impl Fn(&Value) -> Value + Send + 'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_policy_can_remove_the_site_of_a_document() {
+        let blocks = |policy| sandboxed_origin(&json!({ "Content-Security-Policy": policy }));
+        assert!(blocks("default-src 'self'; Sandbox allow-scripts"));
+        assert!(blocks("sandbox allow-same-origin, sandbox"));
+        assert!(!blocks("sandbox allow-scripts allow-same-origin"));
+        assert!(!sandboxed_origin(&json!({ "Content-Security-Policy-Report-Only": "sandbox" })));
+    }
 
     #[test]
     fn what_comes_with_the_app_shows_pages_unless_the_person_named_a_browser() {

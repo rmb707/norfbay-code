@@ -110,7 +110,8 @@ export default async function ({ sandbox, check }) {
 
     const { session_id: own } = await sandbox.api("POST", "/api/browser/profiles/nb-default/window", { url: at("/") });
     const beside = await look(back);
-    check("a window is Chrome's, and the agent's page goes on there with the reason", /^Chrome, because NB Browser has no window/.test(beside.browser) && signedIn(beside) && running().join() === "Chrome", [says(beside), running()]);
+    const listed = (await sandbox.api("GET", "/api/browser/sessions")).sessions.find(s => s.session_id === own);
+    check("the window streams NB Browser without moving the agent's page", listed?.mode === "window" && beside.browser === "NB Browser" && signedIn(beside) && running().join() === "NB Browser", [says(beside), running()]);
     await sandbox.api("POST", `/api/browser/sessions/${own}/window-done`);
     await close(back);
     check("and closes with it", await poll(() => running().length === 0), running());
@@ -133,34 +134,38 @@ export default async function ({ sandbox, check }) {
     await close(later);
 
     const ours = await open(base);
-    check("NB Code itself is in Chrome", /^Chrome, because NB Browser can't show NB Code itself/.test(ours.browser), says(ours));
+    check("NB Code itself opens in NB Browser", ours.browser === "NB Browser" && ours.url.startsWith(base) && running().join() === "NB Browser", says(ours));
     await close(ours);
     const goes = await open("/"), led = await act(goes, "navigate", { url: base });
-    check("also when a page goes there", goes.browser === "NB Browser" && /in Chrome.*was not done/s.test(led.text) && (await look(goes)).url?.startsWith(at("/")), [says(goes), led.text]);
+    const arrived = await look(goes);
+    check("navigation to NB Code stays in NB Browser", !led.failed && goes.browser === "NB Browser" && arrived.browser === "NB Browser" && arrived.url?.startsWith(base) && running().join() === "NB Browser", [says(arrived), led.failed]);
     await close(goes);
 
     const page = await open("/");
     await act(page, "eval_js", { script: "void fetch('/once',{method:'POST'})" });
     await works("propose");
-    const stops = await act(page, "eval_js", { script: "fetch('/twice',{method:'POST'})" }), there = await look(page);
-    check("an agent that has to ask goes on in Chrome, also with a page that was open", page.browser === "NB Browser" && /in Chrome.*was not done/s.test(stops.text) && /^Chrome, because NB Browser can't stop everything/.test(there.browser) && signedIn(there) && running().join() === "Chrome", [stops.text, says(there)]);
-    check("what the page sent before went out once", orders.splice(0).join() === "/once", orders);
+    const attempt = act(page, "eval_js", { script: "fetch('/twice',{method:'POST'})" });
+    const permission = await answers("Don't allow");
+    const stops = await attempt, there = await look(page);
+    check("a supervised agent is refused in the existing NB Browser", permission?.includes("click, type and run scripts") && stops.failed && there.browser === "NB Browser" && signedIn(there) && running().join() === "NB Browser", [permission, stops.failed, says(there)]);
+    check("only the request before supervision went out, exactly once", orders.splice(0).join() === "/once", orders);
     const waits = act(page, "eval_js", { script: "fetch('/held',{method:'POST'}).then(() => 'sent', () => 'stopped')" });
-    check("there it is asked", (await answers("Allow"))?.includes("click, type and run scripts") && await poll(question) && (await question()).question.includes("/held") && !orders.length, [await question(), orders]);
+    check("the site permission does not allow a POST", (await answers("Allow"))?.includes("click, type and run scripts") && await poll(async () => (await question())?.question.includes("/held")) && !orders.length, [await question(), orders]);
     const { session_id: shown } = await sandbox.api("POST", "/api/browser/profiles/nb-default/window", { url: at("/") });
-    await answers("Allow");
+    check("opening a window cannot release a held request", (await question())?.question.includes("/held") && !orders.length && running().join() === "NB Browser");
+    await answers("Don't allow");
     const said = await waits;
-    check("what waits for a yes while the page moves never goes out", !/"sent"/.test(said.text) && !(await poll(() => orders.length, 2000)), [said.text, orders]);
+    check("the refused request never goes out", !/"sent"/.test(said.text) && !(await poll(() => orders.length, 2000)), [said.text, orders]);
     await sandbox.api("POST", `/api/browser/sessions/${shown}/window-done`);
     await close(page);
     const supervised = await open("/");
-    check("a new page of such an agent is in Chrome as well", /^Chrome, because NB Browser can't stop everything/.test(supervised.browser) && signedIn(supervised), says(supervised));
+    check("new supervised pages stay signed in with NB Browser", supervised.browser === "NB Browser" && signedIn(supervised) && running().join() === "NB Browser", says(supervised));
     await close(supervised);
     await works("full_bypass");
 
     const full = { profile_id: await account("Full disk") }, only = await open("/in", full);
     const kept = await act(only, "navigate", { url: at("/film") });
-    const video = await agent.call("computer_open", { url: base, ...full }), stays = await look(only);
+    const video = await act(only, "save_pdf"), stays = await look(only);
     check("the answer says so at once", /NB Browser, although .*, because NB Browser has data that it could not save/.test(kept.text), kept.text);
     check("an account stays where it is while NB Browser has something that it could not save", only.browser === "NB Browser" && /^NB Browser, although .*, because NB Browser has data that it could not save/.test(stays.browser) && video.failed && /could not save/.test(video.text) && running().join() === "NB Browser", [says(stays), video.text]);
     await close(only);

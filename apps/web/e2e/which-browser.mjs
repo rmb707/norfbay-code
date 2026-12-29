@@ -35,6 +35,10 @@ const SUPERVISED = "NB Browser can't stop everything yet that an agent has to as
 const WINDOW = "NB Browser has no window yet";
 const OWN_WINDOW = "NB Browser can't show NB Code itself to an agent yet";
 const STILL_IN_CHROME = "NB Browser can't take over here (the sign-ins of this account are still in Chrome and move when its pages there are closed)";
+const IN_NB = new Set([
+  "sign-in", "sign-in-by-hand", "sign-in-hands-free", "sign-in-returns", "sign-in-typed",
+  "pages", "pages-asking", "pages-asking-windows", "private-preview",
+]);
 const IN_CHROME = {
   "agent-browser": [SUPERVISED],
   "agent-rights": [OWN_WINDOW],
@@ -44,10 +48,7 @@ const IN_CHROME = {
   "inline-edit-hunks": [OWN_WINDOW],
   "page-attacks-asleep": [SUPERVISED, STILL_IN_CHROME],
   "page-attacks-turns": [SUPERVISED],
-  pages: [SUPERVISED],
   "pages-after-no": [SUPERVISED],
-  "pages-asking": [SUPERVISED],
-  "pages-asking-windows": [WINDOW],
   "pages-click-after-no": [SUPERVISED],
   "pages-concurrent-close": [WINDOW],
   "pages-dead-tab": [WINDOW],
@@ -60,13 +61,9 @@ const IN_CHROME = {
   "pages-left-after-no": [SUPERVISED],
   "pages-old-question": [SUPERVISED],
   "pages-stuck-move": [SUPERVISED, WINDOW],
-  "private-preview": [], // always, and it is no page of an agent
   replay: [SUPERVISED],
-  "sign-in": [SUPERVISED],
   "sign-in-dropped": [WINDOW],
-  "sign-in-safety": [SUPERVISED],
   "sign-in-slow": [WINDOW],
-  "sign-in-typed": [SUPERVISED],
   "sign-ins-last": [SUPERVISED, WINDOW],
   "thread-sessions": [SUPERVISED],
 };
@@ -99,10 +96,13 @@ export function watchBrowsers(name, sandbox, named, opensPages, check) {
     const programs = [...reasons, ...[...seen].map(([file, { looks, sum }]) => `${file} for ${Math.round((looks * EVERY) / 1000)} s, sha256 ${sum}`)].join("; ");
     if (!opensPages) return check("no page is opened here, so this says nothing about NB Browser", seen.size === 0, programs);
     const shown = [...seen.keys()].some((file) => basename(file) === "blood-browser"), expected = IN_CHROME[name];
-    // Neither reusing a saved sign-in nor waiting for its return requires a Chrome fallback.
-    if (name === "sign-in-hands-free" || name === "sign-in-returns") {
+    // This check also uses a separate Chrome window as the owner's hardware authenticator.
+    if (name === "sign-in-safety") {
+      return check("NB Browser handled the pages without a fallback", shown && !reasons.length, programs || "no browser ran");
+    }
+    if (IN_NB.has(name)) {
       const onlyBundled = shown && [...seen.keys()].every((file) => basename(file) === "blood-browser");
-      return check("only NB Browser handled the sign-in", onlyBundled && !reasons.length, programs || "no browser ran");
+      return check("only NB Browser handled the pages", onlyBundled && !reasons.length, programs || "no browser ran");
     }
     if (expected) return check("Chrome shows the pages here, only for the known reasons", !shown && reasons.length === expected.length && reasons.every((why) => expected.includes(why)), programs);
     // Most checks open no page. Only who names NB Browser for a check wants to see it there.

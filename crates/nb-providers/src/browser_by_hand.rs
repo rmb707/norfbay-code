@@ -32,7 +32,7 @@ const LISTENS_JS: &str = r#"(() => {
   const isAccount = IS_ACCOUNT;
   // Not by its label or the words beside it: a message about passwords is none, and what this finds is taken out again.
   const isSecret = (el, names = `${el.name} ${el.id} ${el.autocomplete}`) =>
-    getComputedStyle(el).webkitTextSecurity !== 'none' || (el.type !== 'email' && /passw|passphrase|pwd|one-time-code/i.test(names));
+    el.type === 'password' || getComputedStyle(el).webkitTextSecurity !== 'none' || (el.type !== 'email' && /passw|passphrase|pwd|one-time-code/i.test(names));
   globalThis.nbFields ??= [];
   globalThis.nbFilled ??= new WeakSet();
   globalThis.nbListens ??= (event) => {
@@ -50,7 +50,15 @@ const LISTENS_JS: &str = r#"(() => {
     const accounts = () => [...document.querySelectorAll('input')].filter((other) => other !== el && isAccount(other)).map(({ value }) => value);
     nbTells(JSON.stringify(at < 0 ? null : { at, name: el.name || el.id, text: el.value, accounts: accounts() }));
   };
-  for (const type of ['focusin', 'input', 'submit']) addEventListener(type, nbListens, true);
+  const attach = () => {
+    for (const type of ['focusin', 'input', 'submit']) addEventListener(type, nbListens, true);
+  };
+  attach();
+  // document.open clears window listeners. Some engines omit Page.documentOpened.
+  if (!globalThis.nbDocumentObserver) {
+    globalThis.nbDocumentObserver = new MutationObserver(attach);
+    nbDocumentObserver.observe(document, { childList: true });
+  }
 })()"#;
 
 /// Whether anything in a page would be lost by loading it again. Some sites write what a field holds into its
