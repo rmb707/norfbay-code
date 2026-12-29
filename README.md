@@ -1,34 +1,91 @@
+<div align="center">
+
+<img src="apps/web/public/icon-192.png" alt="NB Code" width="76" height="76" />
+
 # NB Code
 
-NB Code is a desktop workspace for people who work with coding agents. It runs the agents you already have (Claude Code, Codex, Cursor, a model on your own computer, or an API key) next to each other in one window, keeps every conversation, and shows what they changed.
+**The open-source, model-agnostic desktop workspace for running coding agents in parallel.**
 
-**[Install](#install)** on Mac, Linux or Windows · Open source, [MIT license](LICENSE)
+Run Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP agents, local models, or raw API keys side by side in isolated git worktrees — with inline diffs, PR review, visual answers, a shared browser, an opt-in OS sandbox, and private phone access over Tailscale.
 
-![NB Code with example projects: an agent answers with a chart and a diagram](apps/web/public/app.jpg)
+[![MIT License](https://img.shields.io/badge/license-MIT-2563eb.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/rmb707/norfbay-code?label=release&color=2563eb)](https://github.com/rmb707/norfbay-code/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-111827.svg)](#which-systems)
+[![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%20%2B%20React-1f2937.svg)](ARCHITECTURE.md)
+[![Branches](https://img.shields.io/badge/branches-main%20(prod)%20%2B%20beta-10b981.svg)](#what-is-live-what-we-are-fixing-and-what-is-in-beta)
 
-- Many conversations at once, in as many projects as you like, each with its own agent and model.
-- Changes, files, a terminal and a browser beside the conversation. Point at something on a page to say what should change.
-- Goals that an agent works toward until they are met, and pull requests from the first commit to the merge.
-- Issues from GitHub, GitLab, Linear and Jira beside your code: read them, mention them, and hand one to an agent.
-- Separate working copies, so two agents don't edit the same files.
-- One conversation can lead a whole project: it starts others, and you see, message and stop them in one panel.
-- A sandbox that lets agents write only in their project and keeps your keys from them, on macOS and Linux. It is off until you turn it on.
-- Agents spread their work over the computers you name, and see how busy each one is.
-- Long chats make room by themselves, and commands they left running go on.
-- Automations that start on a schedule or when something happens, and the same prompt sent to several models to compare.
-- Works from your phone and other computers through your own Tailscale network.
+[Install](#install) · [Why NB Code](#why-nb-code) · [Status & Beta](#what-is-live-what-we-are-fixing-and-what-is-in-beta) · [Security](#security) · [CLI & CI](#from-scripts-ci-and-your-editor) · [Build It Yourself](#build-it-yourself)
 
-NB Code requires no account and sends no usage data. The agents and models you connect have their own accounts and prices.
+<br />
+
+<img src="docs/media/hero-workspace.gif" alt="NB Code workspace tour: visual answers, inline diff review, pull requests, and light/midnight themes" width="960" />
+
+*Zero vendor lock-in. Zero subscription markup. Zero telemetry. Requires no NB Code account.*
+
+</div>
+
+---
+
+## Why NB Code
+
+Most AI coding tools lock you into one provider, one editor, or one thread at a time. NB Code is a local-first Rust + Tauri + React cockpit built for engineers who run multiple agents across multiple repositories all day:
+
+| Pillar | What NB Code gives you |
+| --- | --- |
+| **Model- & agent-agnostic cockpit** | Run **Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP-installable agents, Ollama / LM Studio, and raw API keys** side by side — including multiple Claude or Codex accounts. No vendor lock-in, no markup, and no telemetry. |
+| **True parallel execution** | Give every task its own **isolated git worktree**, run **Master threads** that coordinate up to **7 verified helper agents**, benchmark up to 4 models head-to-head with **`/compare`**, run autonomous **`/goal`** loops, and let auto-compact + automatic rate-limit resume keep long jobs moving. |
+| **Built-in verification & visual answers** | Review **line-by-line diffs and GitHub/GitLab PRs** beside the chat, read answers as **interactive charts, diagrams, live previews, and 3D models**, annotate a **shared agent/human browser** with Playwright test recording, and automate recurring work with **`nb.json`** actions and webhooks. |
+| **Real security & remote control** | Listens strictly on **`127.0.0.1`**. Adds an **opt-in OS sandbox** (macOS Seatbelt / Linux `bubblewrap`), Docker dev containers, SSH threads, and a runaway-memory guard on Mac & Linux, **Touch ID browser sign-ins** on Mac, and encrypted remote control from your phone or tablet over **Tailscale**. |
+
+---
+
+## Parallel Execution, `/compare` Arena & Master Threads
+
+<p align="center">
+  <img src="docs/media/compare-and-crew.gif" alt="NB Code /compare arena, Master threads, /goal autonomous loops, and interactive plans" width="960" />
+</p>
+
+- **`/compare` Arena:** Send one prompt to up to **4 models** at once, each in its own isolated git worktree. Run checks across all four, inspect diffs side by side, and merge the winner cleanly.
+- **Master threads & 7 verified helpers:** Let one lead thread plan, spawn, and coordinate parallel worker threads across your repo while you steer, answer questions, or stop everything from one panel ([`docs/masters.md`](docs/masters.md), [`docs/agents.md`](docs/agents.md)).
+- **`/goal` autonomous loops:** Give an agent a concrete target — it iterates, self-checks after every reply, and stops when tests pass, it gets stuck, or it hits your turn limit.
+- **Interactive plans & resilient threads:** Edit plan steps and verification commands before building. Long conversations compact automatically, running commands survive restarts, and rate-limited threads resume automatically once quota returns.
+
+---
+
+## Shared Browser, Automations, Integrations & OS Sandbox
+
+<p align="center">
+  <img src="docs/media/browser-and-security.gif" alt="NB Code opt-in OS sandbox, scheduled automations, multi-provider setup, and GitLab/Linear/Jira/Slack integrations" width="960" />
+</p>
+
+- **Shared agent/human browser:** On Apple silicon Macs, agent pages run in the bundled **NB Browser** (Chrome/Chromium is still used for supervised chats, pop-out windows, and video; on Windows and Linux, Chrome/Chromium powers the built-in browser). Click or draw annotations on live pages, test phone/tablet viewports, compare before/after, or record flows straight into a video, steps, and a Playwright test.
+- **Touch ID browser sign-ins (macOS):** When an agent hits a login wall on macOS, Touch ID fills the saved credential and strips it from the page before the agent looks again — supporting passkeys and TOTP codes (see [limits](SECURITY.md#passwords-in-the-built-in-browser)).
+- **Opt-in OS sandbox (macOS & Linux):** Enforced by macOS Seatbelt or Linux `bubblewrap`. Confines writes to the project workspace and blocks reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, browser profiles, and other chats — plus an **Offline** mode for local models.
+- **Automations & native integrations:** Trigger agents on schedules, PR events, failed CI checks, file changes, or webhooks. Connect **GitHub, GitLab, Linear, Jira, and Slack** with tokens stored in your OS keychain.
+
+---
+
+## Steer Agents from Your Phone & Tablet
+
+<p align="center">
+  <img src="docs/media/mobile-remote.gif" alt="NB Code mobile web workspace over Tailscale: approve prompts, inspect diffs and diagrams, light and dark themes" width="960" />
+</p>
+
+- **Private Tailscale access:** Pair your iPhone, iPad, Android phone, or another computer in **Settings → Phone and tablet** using a QR code and a 4-digit verification match — no cloud relay required.
+- **Approve & steer on the move:** Tap quick replies, answer waiting agents, inspect charts and diffs, and receive push notifications when you add the web app to your Home Screen.
+- **Native mobile apps status:** Native iOS and Android apps (`apps/ios`, `apps/android`) are built and signed for store submission, not yet live on the App Store or Google Play; mobile browser access over Tailscale is live today.
+
+---
 
 ## Install
 
-**Mac** (Apple chip) **or Linux** (x86_64), in a terminal:
+**macOS** (Apple silicon) **or Linux** (`x86_64`), in a terminal:
 
 ```bash
 curl -fsSL https://github.com/rmb707/norfbay-code/releases/latest/download/install.sh | sh
 ```
 
-**Windows** (10 or 11, x64), in PowerShell:
+**Windows** (10 or 11, `x64`), in PowerShell:
 
 ```powershell
 irm https://github.com/rmb707/norfbay-code/releases/latest/download/install.ps1 | iex
@@ -36,154 +93,102 @@ irm https://github.com/rmb707/norfbay-code/releases/latest/download/install.ps1 
 
 Or with a package manager:
 
-| | |
+| Platform | Command |
 | --- | --- |
-| Homebrew, on a Mac | `brew install --cask rmb707/tap/nb-code` |
-| Scoop, on Windows | `scoop bucket add rmb707 https://github.com/rmb707/scoop-bucket`, then `scoop install rmb707/nb-code` |
+| **Homebrew** (macOS) | `brew install --cask rmb707/tap/nb-code` |
+| **Scoop** (Windows) | `scoop bucket add rmb707 https://github.com/rmb707/scoop-bucket` && `scoop install rmb707/nb-code` |
 
-Or download it yourself: the [Mac disk image](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg), the [Windows installer](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-windows-x64-setup.exe), or for Linux the [AppImage](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.AppImage) or [.deb](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.deb). [SHA256SUMS](https://github.com/rmb707/norfbay-code/releases/latest/download/SHA256SUMS) has their checksums.
+Or download directly: [macOS `.dmg`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg) · [Windows `.exe`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-windows-x64-setup.exe) · [Linux `.AppImage`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.AppImage) · [Linux `.deb`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.deb) · [`SHA256SUMS`](https://github.com/rmb707/norfbay-code/releases/latest/download/SHA256SUMS)
 
-- The Mac app is signed and checked by Apple. The Windows installer is not signed, so Windows warns when you open one that you downloaded yourself.
-- NB Code needs [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win): agents run their commands in its Git Bash. On a Mac with an Apple chip, agents' pages open in the bundled NB Browser (Chrome or Chromium is still used for supervised chats, pop-out windows and video). On Windows and Linux, the built-in browser needs Chrome or Chromium.
-- Linux has to be Ubuntu 24.04 or as new. For an older one, an Intel Mac or Linux on Arm, [build it yourself](#build-it-yourself).
-- The one-line installers check what they download against the checksum of the release, and ask for no administrator rights.
+- The Mac app is signed and notarized by Apple. The Windows installer is currently unsigned, so SmartScreen warns when you open a manual download.
+- NB Code requires [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win) (agents run commands in Git Bash). On Apple silicon Macs, agents' pages open in the bundled NB Browser (Chrome or Chromium is still used for supervised chats, pop-out windows, and video). On Windows and Linux, the built-in browser needs Chrome or Chromium.
+- Linux releases target Ubuntu 24.04 or newer (`x86_64`). For older distros, Intel Macs, or Linux ARM64, [build it yourself](#build-it-yourself).
+- The one-line installers verify release checksums and require no administrator rights.
 
-**To update:** on a Mac, the app does it itself. On Linux and Windows, quit NB Code and run the same line again, or `scoop update nb-code`. Your conversations and settings stay.
+**To update:** On macOS, the desktop app updates itself in-app. On Linux and Windows, quit NB Code and run the same install command again, or `scoop update nb-code`. Your conversations and settings stay intact.
 
 ### Which systems
 
-| | macOS 13+ | Linux | Windows 10/11 |
+| Capability | macOS 13+ | Linux | Windows 10/11 |
 | --- | --- | --- | --- |
 | NB Code in a web browser | yes | yes | yes |
 | Desktop app (Tauri) | yes (`.app`/`.dmg`) | yes (`.deb`/`.AppImage`) | yes (`.exe`) |
 | Seeing and controlling this computer's screen | yes | no | no |
 | Seeing and controlling Windows PCs over SSH ([setup](ARCHITECTURE.md#your-own-servers-and-computers)) | yes | yes | yes |
-| Dictation | in English with Riku, a 58 MB download the first time; in other languages with `mlx-audio` or `whisper.cpp`, and `ffmpeg` | Riku, or `whisper.cpp` and `ffmpeg` | Riku, or `whisper.cpp` and `ffmpeg` |
+| Local dictation | English via Riku (58 MB first download); other languages via `mlx-audio` or `whisper.cpp` + `ffmpeg` | Riku, or `whisper.cpp` + `ffmpeg` | Riku, or `whisper.cpp` + `ffmpeg` |
 | Reading aloud | yes | with `espeak-ng` | no |
 | Saved secrets store | macOS Keychain | Secret Service, or `secrets.json` without a keyring | Windows Credential Manager |
 | Saved browser sign-ins for agents | yes | no | no |
 | Keep computer awake while working | yes (`caffeinate`) | yes (`systemd-inhibit`) | yes (`SetThreadExecutionState`) |
-| List of running dev servers | yes | yes, with `lsof` or `ss` | yes; it knows the project only if the server's command names its folder |
+| List of running dev servers | yes | yes (`lsof` or `ss`) | yes (matches project if command names folder) |
 | Threads in a container or over SSH | yes | yes | no |
-| Agents that may only look are kept from changing files by the system | yes | no, only by their instructions and tools | no, only by their instructions and tools |
-| Programs of agents that take all the memory are ended | yes | yes | no |
-| Agents in the tray / menu bar, system notifications | desktop app | desktop app (`notify-send` / tray) | desktop app (Windows toast / tray) |
-| Updates from inside the app | desktop app only | no | no |
+| OS-enforced read-only / workspace sandbox | yes (Seatbelt) | workspace/offline via `bubblewrap`; read-only by instructions/tools | no (instructions/tools only) |
+| Runaway-memory guard (OOM killer for agent children) | yes | yes | no |
+| Tray / menu bar & system notifications | desktop app | desktop app (`notify-send` / tray) | desktop app (Windows toast / tray) |
+| In-app self-updates | desktop app only | no | no |
 
 A Windows or Linux PC can also [use another machine's NB Code from its browser](#use-it-from-your-other-devices).
+
+---
 
 ## What is live, what we are fixing, and what is in beta
 
 `main` is the production branch (tested, signed releases). New features land on `beta` first and merge into `main` once they pass checks.
 
 **Live in production (`0.16.6`)**
-- Desktop and web workspace on macOS (Apple silicon, signed and notarized with in-app auto-updates), Linux (Ubuntu 24.04+ x86_64 `.deb`/`.AppImage`) and Windows 10/11 (x64 `.exe`, Scoop).
-- Multi-agent orchestration across Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP-installable agents, Ollama/LM Studio and API keys — with parallel threads, git worktrees, master threads, 7 verified helper agents, `/goal`, `/compare` and automatic rate-limit resume.
-- Code review, PRs, `nb.json` actions, automations, webhooks, `nb run` CLI, VS Code extension, and GitHub, GitLab, Linear, Jira and Slack integrations.
-- Bundled NB Browser on Apple silicon Macs (with Chrome fallback for supervised chats, pop-out windows and video), kept-password support when a site refuses sign-in, live sessions, page annotations, test recording and Tailscale phone/tablet access.
+- Desktop and web workspace on macOS (Apple silicon, signed and notarized with in-app auto-updates), Linux (Ubuntu 24.04+ `x86_64` `.deb`/`.AppImage`), and Windows 10/11 (`x64` `.exe`, Scoop).
+- Multi-agent orchestration across Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP-installable agents, Ollama/LM Studio, and API keys — with parallel threads, git worktrees, master threads, 7 verified helper agents, `/goal`, `/compare`, and automatic rate-limit resume.
+- Code review, PRs, `nb.json` actions, automations, webhooks, `nb run` CLI, VS Code extension, and GitHub, GitLab, Linear, Jira, and Slack integrations.
+- Bundled NB Browser on Apple silicon Macs (with Chrome fallback for supervised chats, pop-out windows, and video), kept-password support when a site refuses sign-in, live sessions, page annotations, test recording, and Tailscale phone/tablet access.
 
 **Currently open and being fixed**
 - **Windows installer signing:** the Windows `.exe` installer is unsigned and triggers a SmartScreen warning while code signing is set up.
 - **NB Browser on Windows and Linux (and pop-out windows):** moving all platforms and pop-out windows onto NB Browser so Chrome is no longer required.
 - **Mobile apps on the stores:** native iOS and Android apps (`apps/ios`, `apps/android`) are built and signed for store submission, not yet live on the App Store or Google Play. Background notifications when closed currently work only through the browser app over Tailscale.
-- **Platform parity:** the OS sandbox, dev containers, SSH threads and runaway-memory guard are macOS and Linux only; local screen control and saved browser sign-ins are macOS only; read-aloud is macOS and Linux only.
+- **Platform parity:** the OS sandbox, dev containers, SSH threads, and runaway-memory guard are macOS and Linux only; local screen control and saved browser sign-ins are macOS only; read-aloud is macOS and Linux only.
 
 **Working on in `beta`**
-- First-class **Kimi, GLM, Mistral and DeepSeek** providers with live usage and billing tracking (usable today via OpenRouter or local servers).
+- First-class **Kimi, GLM, Mistral, and DeepSeek** providers with live usage and billing tracking (usable today via OpenRouter or local servers).
 - Full **NB Browser** cross-platform parity without Chrome, including lightweight pop-out windows.
 - Long-session webview memory bounds.
 
-## Build it yourself
-
-For a system without a download, or to change NB Code. You need:
-
-| | |
-| --- | --- |
-| [Rust](https://rustup.rs) | current stable |
-| [Bun](https://bun.sh) 1.3 or newer, or npm with Node 20 or newer | builds the interface |
-| [Git](https://git-scm.com/downloads) 2.38 or newer and a C compiler | `xcode-select --install` on a Mac |
-
-**On a Mac or Linux.** On a new Ubuntu or Debian, this installs what you need:
-
-```bash
-sudo apt install build-essential curl git unzip
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-curl -fsSL https://bun.sh/install | bash
-```
-
-The Git of Ubuntu 22.04 is too old. For a newer one, run `sudo add-apt-repository -y ppa:git-core/ppa` first.
-
-Open a new terminal, so that it finds them. Then:
-
-```bash
-git clone https://github.com/rmb707/norfbay-code.git
-cd norfbay-code
-cd apps/web && bun install && bun run build && cd ../..
-cargo build --release --bin nbd
-./nb-code
-```
-
-With npm, the third line is `cd apps/web && npm install && npm run build && cd ../..`. The first `cargo build` takes several minutes.
-
-Then open <http://127.0.0.1:7337>. NB Code runs until you press `Ctrl+C` or close the terminal. To keep it running without one: `nohup ./nb-code > nb-code.log 2>&1 &`.
-
-**On Windows**, install [Rust](https://rustup.rs) (MSVC toolchain), [Node.js](https://nodejs.org) 24+ and Git for Windows. Then in PowerShell:
-
-```powershell
-git clone https://github.com/rmb707/norfbay-code.git
-cd norfbay-code
-cd apps\web; npm install; npm run build; cd ..\..
-cargo build --release --bin nbd
-.\target\release\nbd.exe
-```
-
-**The desktop app.** Build the interface as above, install Python 3, and run:
-
-```bash
-node scripts/build-installer.mjs
-```
-
-On Ubuntu or Debian this also needs `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`. It makes a `.exe`, or a `.deb` and an `.AppImage`, in `apps/web/src-tauri/target/release/bundle`. They are not signed.
-
-On a Mac with an Apple chip, run `scripts/release.sh <version>` with the version from `Cargo.toml`. It runs all tests first, so it takes a while. The app is then in `dist-releases`. It is not signed, so it opens on your own Mac only.
-
-**To update** what you built, run `git pull`, build again with the same commands, and start NB Code again.
+---
 
 ## First steps
 
-1. **Choose an agent.** Setup lists what it finds on your computer, and installs others with a click. No agent yet? Start [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai) with a model: that is free and works offline.
-2. **Choose a folder**, or let NB Code make a new one.
-3. **Send the message** that is waiting for you. The agent reads the project and answers.
+1. **Choose an agent.** Setup detects agents already installed on your machine and installs others with one click. No agent yet? Start [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai) with a local model — free and completely offline.
+2. **Choose a folder**, or let NB Code create a new one.
+3. **Send the starter message.** The agent reads your project and replies.
 
-New projects start **supervised**: the agent edits files and runs ordinary commands by itself, and asks before a risky one, such as `git push` or deleting a folder. The button below the message box switches a project to unsupervised. Only do that for folders you could afford to lose.
+New projects start **supervised**: the agent edits files and runs ordinary commands on its own, and asks before risky actions such as `git push` or deleting a folder. The button below the composer switches a project to unsupervised — only use that on folders you can afford to lose.
 
-`⌘K` finds every action. In the text of a file it asks for an edit of the chosen lines instead. Where this page says `⌘`, press `Ctrl` on Linux and Windows. Settings can open setup again.
+`⌘K` finds every action (press `Ctrl` instead of `⌘` on Linux and Windows). Selecting lines inside an open file lets `⌘K` request an inline edit on those lines. Settings can reopen setup at any time.
 
 ## Working with agents
 
-- **While an agent works**, `Return` steers it and `⌘Return` lines the message up for afterwards. Messages between threads arrive the same way: the agent reads them at its next step, and nothing is stopped.
-- **A thread you stop stays stopped**, also after a restart. Stop ends its helpers and what they left running as well. Whatever other agents, automations or pull requests send it waits above the message box and goes to the agent with your next message. Threads that it leads go on, unless you stop all of them.
-- **In the message box**, `@` finds files and threads, `#` pull requests and issues, also those of Linear and Jira, `/` commands. `⌘S` puts a message aside and brings it back. A long paste becomes a file.
-- **Files open large.** Click a file, a picture or a diagram in an answer to read it in one big window. Zoom with two fingers, or with `⌘+`, `⌘−` and `⌘0`. Right-click it to copy the file, save it or show it in its folder. A button in the window moves it beside the conversation.
-- **Dictate** with the microphone or `⇧⌘D`. Your words are written down on your computer and no recording leaves it. For English, NB Code offers to download Riku, NorfBay's own speech model. For other languages it uses `mlx-audio` or `whisper.cpp`, if you have one.
-- **`/goal`** gives an agent something to reach. It keeps going, checks itself after each reply, and stops when it is done, stuck, or at the limit you set.
-- **A refusal is not the end.** When a provider has too many requests, a plan is used up or the connection drops, the thread says when it tries again and goes on by itself, also after a restart. It stays on its model and waits. If you would rather not wait, *When a subscription is used up* in Settings → Behavior lets helpers and new threads whose provider NB Code picked go on with another subscription. **Try now** and **Stop** are beside it.
-- **Answers you can see**: when there are numbers to compare, steps or a layout, agents answer with a chart, a diagram or a small preview instead of a long text. Charts are drawn by NB Code from the numbers in the answer; point at one or use the arrow keys to read its values, or switch it to a table. Ask for one any time ("show me that as a chart"), or turn the default off in Settings → Behavior. *Comment* on a demo lets you click something in it and write what should change.
-- **Changes** shows what an agent did. Comment on a line, and the comment goes out with your next message. The same works for pull requests, with their checks, reviews and merging.
-- **In a company**, people can sign in with their company account, and a log keeps who did what. [How to set it up](docs/company.md).
-- **GitHub Copilot** brings its models, commands and custom agents. Choose a custom agent in the mode menu, go on with a conversation from the terminal through `⌘K`, "Earlier agent conversations", and see what is left of your plan with the other limits.
-- [**Live sessions**](docs/live-sessions.md) let you take over a page in a reply, compare two signed-in users, open private SSH previews and run an approved Linux program on its own display.
-- **The browser** is shared by you and your agents. Click something on a page, or draw on it, and write a note about it, try phone and tablet sizes, compare before and after, or record what you do and get a video, the steps and a Playwright test. Agents use it, and the screens of your computers, without opening a window or taking yours; press *Show* to watch. All pages of an account share one Chrome, so whoever signs in, you or an agent, does it for all of them, and it lasts for as long as the site allows. When you open a window for an account, the pages that agents have there load again in it.
-- **Models and accounts**: setup finds the agents on your computer, and installs and signs in to others with one click. **Settings → Providers** adds API keys, a second Claude or Codex account, or a server of your own.
-- **Sign-ins**: when an agent gets to a login, your Mac asks for your fingerprint, or for the Mac's password if it has no reader. NB Code then types the password for the agent and takes it out of the page before the agent looks again. A password goes only to the site you saved it for; for another site of the same owner, the question names both. For a site you use all day, turn on **Without asking** in the list, and agents sign in there by themselves. Save sign-ins in the browser panel or import them from another password app. Codes from an authenticator app and passkeys work too. This has [limits you should know](SECURITY.md#passwords-in-the-built-in-browser). On Linux and Windows nothing is saved, and you sign in yourself.
-- **In a container, or on another computer**: *Container or SSH* above the message box chooses where a thread works. A container uses Docker and the project's `devcontainer.json`, and asks before it does what that file wants. SSH takes a name from `~/.ssh/config`, or `user@host`. The files stay the same here and there.
-- **Several models at once**: `/compare`, or *Compare models* in the `+` menu, gives one job to up to four models. They work side by side, each in its own copy of the project. Merge the one you like best.
-- **Many threads** stay in order: they name themselves, and you can pin, snooze, settle and search them.
-- **Your computer keeps running** when something an agent started would take all its memory, such as a test browser with a leak: NB Code ends that program, and the agent hears why.
+- **While an agent works**, `Return` steers it immediately and `⌘Return` queues a message for afterwards. Messages between threads arrive the same way: the agent reads them at its next step without stopping.
+- **A thread you stop stays stopped**, even across restarts. Stopping ends its helpers and background commands too. Incoming messages from other agents, automations, or pull requests wait above the composer until your next message. Child threads led by a master keep running unless you stop all of them.
+- **In the composer**, `@` finds files and threads, `#` finds pull requests and issues (including Linear and Jira), and `/` runs commands. `⌘S` stashes and restores a draft. Long pastes automatically become file attachments.
+- **Files open large.** Click any file, image, or diagram in an answer to inspect it in a full viewer. Zoom with two fingers or `⌘+` / `⌘−` / `⌘0`, right-click to copy/save/reveal, or dock it beside the conversation.
+- **Local dictation** with the microphone button or `⇧⌘D`. Audio never leaves your machine. For English, NB Code downloads Riku (NorfBay's speech model); for other languages it uses `mlx-audio` or `whisper.cpp`.
+- **`/goal`** gives an agent a finish condition. It iterates, evaluates itself after each turn, and stops when done, blocked, or at your limit.
+- **Automatic rate-limit recovery.** When a provider throttles requests, exhausts a plan, or drops the connection, the thread shows when it will retry and resumes on its own (even after a restart). Under **Settings → Behavior** (*When a subscription is used up*), helpers and auto-picked threads can also spill over to another subscription. **Try now** and **Stop** are always right beside it.
+- **Visual answers:** When comparing numbers, flows, or layouts, agents reply with native charts, diagrams, or interactive previews. Point or use arrow keys to inspect chart values, toggle to a table, or click *Comment* on a live preview to point at what should change.
+- **Changes & Pull Requests:** Inspect diffs beside the chat, comment on any line (sent with your next message), view CI checks and reviews, and merge directly from the workspace.
+- **Company SSO & audit logs:** Teams can sign in with a company identity provider and keep an audit log of actions ([`docs/company.md`](docs/company.md)).
+- **GitHub Copilot:** Brings Copilot models, commands, custom agents in the mode menu, terminal conversation resume via `⌘K` ("Earlier agent conversations"), and plan quota tracking alongside your other providers.
+- [**Live sessions**](docs/live-sessions.md) let you take over a page inside a reply, compare two signed-in users side by side, open private SSH previews, and run an approved Linux program on its own display.
+- **Shared browser & screen control:** Annotate pages, test phone/tablet sizes, compare before/after, or record interactions into a video, step list, and Playwright test. Agents work without stealing your window; press *Show* to watch. Pages of an account share one browser profile so sign-ins persist across agent and human sessions.
+- **Models and accounts:** **Settings → Providers** adds API keys, additional Claude or Codex accounts, or your own OpenAI-compatible servers.
+- **Browser sign-ins (macOS):** When an agent reaches a login form, Touch ID (or your Mac password) fills the saved credential and removes it from the page before the agent looks again. Credentials only fill on the exact saved site (cross-site reuse prompts with both domains). Supports TOTP codes, passkeys, password-manager import, and a per-site **Without asking** toggle. See [security limits](SECURITY.md#passwords-in-the-built-in-browser). On Linux and Windows nothing is saved and you sign in yourself.
+- **Containers & SSH:** *Container or SSH* above the composer runs a thread inside Docker (`devcontainer.json`, asking before executing container setup) or over SSH (`~/.ssh/config` host or `user@host`), keeping files synced.
+- **`/compare`:** Gives one task to up to four models in parallel isolated worktrees so you can merge the best result.
+- **Thread organization:** Threads auto-title and support pinning, snoozing, settling, and full-text search.
+- **Runaway-memory guard (macOS & Linux):** If an agent child process (such as a leaking test browser) threatens to exhaust RAM, NB Code terminates it and tells the agent why.
 
-## Projects that set themselves up
+## Projects that set themselves up (`nb.json`)
 
-*Actions* in the command palette or a project's menu runs the project's own commands and shows their output in a terminal tab. Without any preparation it offers what it finds in `package.json`, a `justfile`, a `Makefile`, `Cargo.toml` or `t3.json`. To choose them yourself, edit them there, or put an `nb.json` in the repository:
+*Actions* in the command palette or project menu runs project commands in a terminal tab. Out of the box it discovers scripts from `package.json`, `justfile`, `Makefile`, `Cargo.toml`, or `t3.json`. Customize them in the UI or commit an `nb.json`:
 
 ```json
 {
@@ -202,16 +207,16 @@ New projects start **supervised**: the agent edits files and runs ordinary comma
 }
 ```
 
-- `setup` runs in every new separate copy, and the agent waits for it. `cleanup` runs before the copy is removed.
-- `copy` names files that git ignores and a separate copy needs.
-- `agent` and `supervision` are only offered: `supervised`, `within-limits` or `unsupervised`.
-- **Nothing in a repository runs until you have agreed to that exact command.** When the command, or a package script, recipe or shell script behind it, changes, NB Code asks again. It can't tell when the packages a command installs or the source code it starts have changed.
+- `setup` runs in every new git worktree before the agent starts; `cleanup` runs before the worktree is removed.
+- `copy` lists gitignored files to copy into each new worktree.
+- `agent` and `supervision` (`supervised`, `within-limits`, or `unsupervised`) are suggestions only.
+- **Nothing in a repository runs until you approve that exact command.** If a command, package script, recipe, or referenced shell script changes, NB Code asks again. (It cannot detect changes inside installed packages or the application source code a command executes.)
 
-## Work that starts by itself
+## Work that starts by itself (Automations)
 
-An automation sends a prompt at set times, or when something happens: a new or changed pull request or issue, a failed check, a changed file, the end of another automation, or a request to its own secret address. It can have several steps and wait for your yes in between. *Test with an example* shows what would start it and what the agent would get, before you turn it on.
+An automation sends a prompt on a schedule or when an event occurs: a new or updated pull request or issue, a failed CI check, a changed file, another automation finishing, or a webhook request to its secret URL. Automations can run multiple steps and pause for your approval between steps. *Test with an example* previews the exact trigger and agent payload before you enable it.
 
-They run while NB Code runs. A request from the internet needs a way in, which you open yourself. This makes the addresses of automations public, and nothing else:
+Automations run while NB Code is running. To expose webhook URLs (and nothing else) to the internet via Tailscale Funnel:
 
 ```bash
 tailscale funnel --bg --https=8443 --set-path=/api/webhooks http://127.0.0.1:7337/api/webhooks
@@ -219,151 +224,193 @@ tailscale funnel --bg --https=8443 --set-path=/api/webhooks http://127.0.0.1:733
 
 ## GitLab, Linear, Jira and Slack
 
-**Settings → Integrations** connects them. Tokens go to the keychain, not into a settings file.
+Connect them in **Settings → Integrations** (tokens are stored in your OS keychain, never in a plain settings file).
 
-`⌘K`, "Pull requests and issues" lists what is open in a project, with a tab for each of them. **Work on this** gives one to an agent in its own copy of the project. Mention an issue with `#` and its key, such as `#WEB-42`, and the agent gets what it says. What other people wrote in it is marked as a quotation.
+`⌘K` → *"Pull requests and issues"* lists open items with a tab per source. **Work on this** hands an issue to an agent in a dedicated worktree. Mention any issue with `#` and its key (e.g. `#WEB-42`); content written by other people is marked as a quotation.
 
-- **GitLab**, gitlab.com or your own server: merge requests and issues work where GitHub's do. Paste a personal access token with the `api` scope.
-- **Linear**: paste an API key. When the pull request of a thread that began with an issue is there, you can post it on the issue.
-- **Jira** works with its cloud and with a company's own server. Paste an API token, then choose which Jira project a project here belongs to. You can make issues, comment on them and move them. So can agents, as you.
-- **Slack**: mention your bot, or message it, and a thread starts in the project you chose. Only the people and channels you list can do that. The thread works in a copy of the project and asks you before every change and command, even in an unsupervised project. It sees no other threads and none of what agents remember, and its last message is posted back. The project has to be a Git repository, and its agent Claude Code or a model with an API key: Codex and the others decide themselves what is harmless.
-
-For Slack, make an app at [api.slack.com/apps](https://api.slack.com/apps) with the bot scopes `app_mentions:read`, `chat:write` and `im:history`, and paste its signing secret and bot token into Settings. Switch Slack on there first, because it only answers while it is on. Open the way in as for automations above, then give the app `https://<computer>.<tailnet>.ts.net:8443/api/webhooks/slack` as its request URL and subscribe to `app_mention` and `message.im`.
+- **GitLab** (`gitlab.com` or self-hosted): merge requests and issues work alongside GitHub. Paste a personal access token with the `api` scope.
+- **Linear:** Paste an API key; when a thread started from an issue opens a PR, you can post it back to the issue.
+- **Jira** (Cloud or Data Center): Paste an API token and map a Jira project to your repo. Both you and your agents can create, comment on, and transition issues as you.
+- **Slack:** Mention your bot or DM it to start a thread in the mapped project (restricted to your allowlisted people and channels). Slack threads always run in a separate worktree, ask before every edit and command (even in unsupervised projects), cannot read other threads or agent memory, and post only their final reply back. Requires a Git repo and Claude Code or an API-key model. Create a Slack app at [api.slack.com/apps](https://api.slack.com/apps) with `app_mentions:read`, `chat:write`, and `im:history`, enable Slack in Settings, expose `/api/webhooks` as above, set the request URL to `https://<computer>.<tailnet>.ts.net:8443/api/webhooks/slack`, and subscribe to `app_mention` and `message.im`.
 
 ## From scripts, CI and your editor
 
-`nb run` gives an agent a job from the terminal ([where `nb` comes from](#use-it-from-your-other-devices)), prints its answer, and says in its exit code how it went:
+`nb run` dispatches an agent task from your terminal or CI ([where `nb` comes from](#use-it-from-your-other-devices)), streams its answer, and reports the outcome via exit code:
 
 ```bash
 nb run "Fix the failing test"                       # in the project around the current folder
-nb run - --json --timeout 600 < task.md              # the prompt from the input, the answer as lines of JSON
-nb run --ephemeral --unsupervised "Update the docs"  # in CI, without the app
+nb run - --json --timeout 600 < task.md              # prompt from stdin, NDJSON output
+nb run --ephemeral --unsupervised "Update the docs"  # headless in CI, without the desktop app
 ```
 
-| It ends with | when |
+| Exit code | Meaning |
 | --- | --- |
-| 0 | the agent is done |
-| 1 | it failed, or could not start |
-| 2 | an option was wrong, or the input was empty, longer than 1 MB or not text |
-| 3 | the agent stopped before it was done: it waits for a person, refused, or reached a limit |
-| 124 | the time was up (`--timeout`, usually 1800 seconds, reading the input included) |
-| 130, 143 | it was stopped with Ctrl+C, or by the system |
+| `0` | Agent finished |
+| `1` | Failed or could not start |
+| `2` | Invalid option, or empty / >1 MB / non-text input |
+| `3` | Stopped early: waiting for human input, refused, or hit a limit |
+| `124` | Timed out (`--timeout`, default 1800s including stdin read) |
+| `130`, `143` | Stopped by `Ctrl+C` or OS signal |
 
-With `--json`, `exit_code` in the last line is the same number. Claude Code and Codex report a refusal or a cut-off reply as an error, which ends with 1, and Cursor doesn't say when a reply was cut short, so that ends with 0. `--worktree` works in a separate copy, `--provider` and `--model` choose who does it. `--ephemeral` starts an NB Code only for this run; the agent has to be installed and signed in there, and `--unsupervised` lets it run commands without asking, so use that only where nothing can be damaged. Agents can't use `--ephemeral`: what they start runs in the app, under its rules. `nb status`, `nb threads`, `nb diff` and `nb doctor` take `--json` too.
+With `--json`, `exit_code` on the final line matches the process exit code. (Claude Code and Codex report refusals/truncations as errors -> `1`; Cursor does not report truncated replies -> `0`.) Useful flags: `--worktree`, `--provider`, `--model`, `--ephemeral` (starts a throwaway daemon for CI; disallowed for agent-spawned processes), and `--unsupervised`. `nb status`, `nb threads`, `nb diff`, and `nb doctor` also support `--json`.
 
-**In your editor**: the arrow in an open file, or beside a changed line, opens it at that line in VS Code, Cursor, Zed, IntelliJ IDEA or Xcode. The other way round, the [extension for VS Code](extensions/vscode-nb-code/README.md) sends code and problems to a thread.
+**In your editor:** Click the open-in-editor arrow on any file or diff line to jump straight to that line in VS Code, Cursor, Zed, IntelliJ IDEA, or Xcode. In the other direction, the [VS Code extension](extensions/vscode-nb-code/README.md) sends selected code and diagnostics directly to a thread.
 
 ## Security
 
-NB Code can read your files, run commands and use a browser, because the agents need that. So:
+NB Code reads files, runs commands, and drives a browser because coding agents need those capabilities. It enforces strict local boundaries:
 
-- It listens on `127.0.0.1` only. Other websites, other computers, other users of this computer and other Tailscale accounts are refused.
-- Every caller needs a key: programs running as you on this computer read `~/.nb-code/access-key.json` (containers and sandboxed apps that can reach `127.0.0.1` cannot), and every browser gets its own key after you allow it once. Don't run NB Code on an account you share.
-- "Supervised" asks before risky commands. What agents can reach is up to the sandbox, which macOS or Linux enforces. It is off until you turn it on, and then agents run with your permissions. Turn it on when you make a project, or under the message box, for the project or for one chat. **Settings → Sandbox** has a choice for all new projects:
-  - **Workspace**: agents and their commands write only in the project and in a folder for temporary files and downloads that is the project's own, so the first build downloads its packages again. They can't read `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, your keychain, your browsers' data, the sign-ins of other agents, other chats or NB Code's own files. So `gh` doesn't work in it, and neither does `git push` over SSH, or over HTTPS with a password from the keychain or a file. Of the keys you saved in NB Code they get those of their own project; for any other one you are asked each time. They also can't reach programs that already listen on this computer, such as a database or Docker, and get no desktop, clipboard or simulator. Xcode doesn't build in it, because it writes in folders that all projects share; `swift build --disable-sandbox` does. To let a project use a database, name its port under **Local ports** in the same menu.
-  - **Offline**: the same, and commands reach no network. It is for models that NB Code runs itself; other agents need the internet and don't start with it.
-  - Claude Code, Codex, Cursor and Grok get a settings folder of their own for each chat, with your settings and sign-in but without your other conversations. Other agents use their usual folder and can write only their conversations there.
-  - If your computer can't enforce what you chose, commands fail and say why; they never run without it. The message box shows that too. On Linux, install `bubblewrap`. There is no sandbox on Windows yet.
-  - Git runs in the sandbox too, whatever NB Code does with it there: an agent can put a link in the place of any file that Git writes. Your own hooks run in there as well, and see no more than an agent does. Only fetching and pushing for pull requests happens outside, in a Git folder of NB Code's own (`~/.nb-code/git-remotes`) that no agent can write to. It goes where the project's remotes led when you turned the sandbox on. When a remote is new, leads somewhere else or uses a proxy, NB Code shows you the address and asks first. Certificates, `http.sslVerify` and sign-in programs count only from your own Git settings there, never from the project's. A partial clone has to be made whole first. If your own Git settings (not the project's) ask for signed commits (`commit.gpgSign`), NB Code signs outside what you commit or merge in the app, and without a signature there is no commit. Commits that agents make themselves aren't signed.
-  - What Git starts for a project, such as hooks, filters and merge tools, runs only once you allowed it under Changes. When it changes, NB Code leaves it out and asks you again. After you turn the sandbox off, it asks once more for the project and for each copy that agents worked in, and from then on for every change. A branch that brings other hooks starts none of them before you allowed them. The same goes for the settings that agents follow, such as `.claude/settings.json`, and then also for chats that never ask. NB Code reads the scripts that are named there, but not installed packages, build folders, or the tests and settings of the tools they start. Git LFS needs no yes. Where a filter that has to run is left out, NB Code refuses to commit those files or to bring them back.
-  - Git follows links in its own folder. If agents left one there that leads out of the project, NB Code doesn't use Git in it once the sandbox is off, and names the link.
-  - It doesn't cover everything:
-    - Agents can read the rest of your files, such as a `.env` in the project. Commands can read the sign-in of the coding agent that runs them, and send it somewhere.
-    - On a Mac, an agent such as Claude Code or Cursor can have its sign-in in the keychain. The keychain is then open to its commands: they can read and change other entries too, also keys you saved in NB Code, and you are not asked. It stays closed when the agent has an API key, a server of yours or its sign-in in a file.
-    - NB Code takes a renewed sign-in back from the sandbox, but no sign-in to another account. Not every agent's sign-in says whose it is, so for those an agent could still swap it. Sign in outside of the sandbox.
-    - What agents write in the project runs without the sandbox when you start it yourself. That includes Git in your terminal inside a repository that an agent made. If the project is your whole home folder, so are the files that your shell starts with.
-    - Servers you connected and web pages that agents open run outside of it.
-    - It is only on this computer. A thread in a container is held by the container instead, and an agent that works over SSH or on a rented computer can do there what its user can. What NB Code runs here for such a thread, such as Git with a project's hooks, is in the sandbox of the project.
-    - A program that starts to listen while an agent works is not closed to it. On a Mac neither are those of other users of the computer. On Linux ports 80 and 443 of this computer are always open to it.
-    - Before Linux 6.7 agents can still reach your other programs. Before 6.12 they can end them, and reach those that listen under an abstract name, which can include your desktop.
-    - On Linux, when you change a project's Git settings in a terminal while a command of an agent runs, that command can change them too until it ends.
-- What other people write in pull requests, issues and requests reaches an agent marked as a quotation. That helps, but no agent is immune to it, so an automation starts only for people who can write to the repository unless you say otherwise.
-- What you send goes to the agent or model you chose, under your agreement with that company. A model on your own computer keeps it there.
-- NB Code itself connects to: the services of the agents and models you use, to show balances and new versions; GitHub, for its own updates and, through `gh`, for your pull requests and issues; GitLab, Linear, Jira and Slack, once you connect them; your company's sign-in service and log system, if one is set up; NorfBay's sign-in and relay, once you sign in to reach this computer from elsewhere; `updates.norfbay.com`, when you dictate (at most once a day to check the signed list for a newer Riku speech model, and to download the model if you choose to; no audio or text is sent); agentclientprotocol.com, for the list of agents you can install; models.dev, for the list of what models cost, without saying which ones you use; and Tailscale, if you have it, to find your other computers. It looks for new versions of your agents at their makers or npm. Installing an agent downloads it from npm, PyPI or its maker. If you turn on notifications, they travel through the push service of your browser's maker, encrypted so that only your device can read them. A page or preview made by an agent, when you look at it, may load code and fonts from cdnjs, jsDelivr, unpkg, Tailwind and Google Fonts, and from nowhere else. Agents, connectors and the built-in browser make their own connections. Sharing with your team and saving conversations as training data are off until you turn them on.
+- **Local-only binding:** Listens exclusively on `127.0.0.1`. Other websites, LAN hosts, other OS users, and other Tailscale accounts are rejected.
+- **Per-caller authentication:** Local CLI callers read `~/.nb-code/access-key.json` (inaccessible to containers/sandboxed apps), and every browser pairs its own key after explicit approval. Do not run NB Code on a shared OS user account.
+- **Opt-in OS sandbox (macOS Seatbelt / Linux `bubblewrap`):** Off by default; enable per-project, per-chat, or globally in **Settings → Sandbox**:
+  - **Workspace:** Writes are restricted to the project and a per-project temp/downloads directory. Blocks reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, your keychain, browser profiles, other agents' sign-ins, other chats, and NB Code's own data. Allowlist specific local ports (e.g. a database) under **Local ports**.
+  - **Offline:** Same as Workspace with all network access blocked (for local models).
+  - **Fail-closed enforcement:** If the OS cannot enforce the selected sandbox mode, commands fail with an explanation instead of running unsandboxed. On Linux, install `bubblewrap`. (No OS sandbox on Windows yet.)
+- **Prompt-injection hardening:** Content authored by third parties in PRs, issues, and external requests is framed as a quotation; automations trigger only for users with repo write access unless you opt in.
+- **No telemetry:** Your prompts go only to the provider or local model you select.
 
-[SECURITY.md](SECURITY.md) says how to report a problem.
+<details>
+<summary><strong>Full sandbox mechanics, Git isolation, known limits, and outbound network list</strong></summary>
+
+- **Per-chat agent settings:** Claude Code, Codex, Cursor, and Grok receive an isolated settings folder per chat (with your settings and sign-in, without other conversations). Other agents use their standard folder with write access restricted to their own conversation.
+- **Sandboxed Git & hooks:** Git operations inside the workspace run inside the sandbox. Fetching and pushing for PRs run outside in an agent-unwritable directory (`~/.nb-code/git-remotes`) locked to the remotes present when the sandbox was enabled; new, changed, or proxied remotes prompt for approval. User-level `commit.gpgSign` signs UI commits/merges outside the sandbox (agent commits are unsigned). Project hooks, filters, merge tools, and repo-level agent config (such as `.claude/settings.json`) require explicit approval and re-prompt whenever changed. If an agent leaves a symlink inside `.git` pointing outside the project, NB Code refuses to run Git there once the sandbox is off and names the link.
+- **Known sandbox limits:**
+  - Agents can read files inside the project (including a project `.env`), and commands can read the sign-in of the coding agent running them.
+  - On macOS, if an agent (such as Claude Code or Cursor) stores its sign-in in Keychain, its commands can access Keychain entries without prompting. Keychain stays closed when using an API key, a local server, or file-based sign-in.
+  - NB Code preserves renewed tokens from inside the sandbox, not account switches; sign in outside the sandbox.
+  - Code or Git repositories written by agents run unsandboxed when you execute them yourself in your own terminal.
+  - Connected MCP servers and browser pages opened by agents run outside the sandbox.
+  - The sandbox applies only on the local machine; container threads are bounded by Docker, and SSH threads run with the remote user's permissions.
+  - Processes that start listening *while* an agent runs are not blocked; on macOS, other local users' listeners are not blocked; on Linux, local ports 80 and 443 remain reachable.
+  - On Linux kernels older than 6.7, agents can reach other local processes; older than 6.12, they can signal them and reach abstract Unix sockets. On Linux, editing a project's Git config in a terminal while an agent command is running allows that command to edit it until it exits.
+  - `gh`, SSH `git push`, and Xcode builds (which write to shared folders) do not work inside Workspace mode; `swift build --disable-sandbox` does.
+- **Outbound connections made by NB Code itself:** Only the providers/models you configure (for balances and version checks); GitHub (updates, and PRs/issues via `gh`); GitLab, Linear, Jira, and Slack once connected; your company SSO/audit endpoint if configured; NorfBay's sign-in and relay if you enable remote relay; `updates.norfbay.com` when dictating (at most daily to check/download the signed Riku speech model; no audio or text is sent); `agentclientprotocol.com` (installable ACP agent catalog); `models.dev` (model pricing table, without reporting which models you use); Tailscale (peer discovery); package registries (`npm`, `PyPI`, vendor releases) when installing/updating agents; your browser vendor's encrypted push service when notifications are enabled; and `cdnjs`, `jsDelivr`, `unpkg`, Tailwind, and Google Fonts when viewing agent-generated HTML previews. Team sharing and training-data export are off unless you explicitly turn them on.
+
+</details>
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Use it from your other devices
 
-Put [Tailscale](https://tailscale.com) on both devices. Then open **Settings → Phone and tablet**: it gives NB Code an address, shows a code to scan, and the phone says what is left to do there.
+Install [Tailscale](https://tailscale.com) on both devices, then open **Settings → Phone and tablet** to get your private address and QR code.
 
-Open that address on your phone, tablet or PC. Each browser gets its own key after you scan the code or allow it on your computer (matching the 4-digit number shown on both). Programs on another device stay out until you turn them on for that device in **Settings → Phone and tablet**, and you can remove any device there at any time. `NB_CODE_ALLOWED_LOGINS` adds other accounts.
+Each browser gets its own hashed device key after you scan the QR code or approve the matching 4-digit code on your computer. Revoke any device at any time in **Settings → Phone and tablet**. (`NB_CODE_ALLOWED_LOGINS` allows additional Tailscale accounts.)
 
-On a phone or tablet, choose *Add to Home Screen* in the browser's menu to use it like any other app. An iPhone or iPad shows notifications only from there.
+On a phone or tablet, choose **Add to Home Screen** in your browser to run it like a native app (required on iPhone/iPad for push notifications). Configure alerts and quiet hours in **Settings → Notifications**, and keep your computer awake while agents work in **Settings → Behavior**.
 
-**Settings → Notifications** tells you there, and on any computer, when an agent needs an answer or an approval, fails or is finished. You can answer many of them right in the notification. Nothing comes while you look at the thread, or during your quiet hours. Agents can only work while the computer is awake: **Settings → Behavior** keeps it awake while they do.
-
-Agents on those devices can work in NB Code too, through MCP, with the `nb` command. The installers for Mac and Linux put it in `~/.local/bin` (add that to your `PATH` if the terminal doesn't find it). Homebrew and Scoop call it `nb-code` (`nb-code open`), because other programs are called `nb`. After another installer on Windows it is `& "$env:LOCALAPPDATA\NB Code\nbd.exe" cli`. In a build of your own it is the program under another name: `mkdir -p ~/.local/bin && ln -s "$PWD/target/release/nbd" ~/.local/bin/nb`.
+Agents on your other devices can also talk to NB Code over MCP using the `nb` CLI. The Mac/Linux installers place `nb` in `~/.local/bin` (Homebrew and Scoop install it as `nb-code`; on Windows manual installs it is `& "$env:LOCALAPPDATA\NB Code\nbd.exe" cli`; for source builds, symlink `target/release/nbd` to `~/.local/bin/nb`):
 
 ```bash
 nb open       # opens NB Code in your browser (or prints a one-time link)
-nb connect    # prints the exact commands for your other computers
-nb tools      # lists the tools
-nb doctor     # says whether everything works, and what to do if not
+nb connect    # prints the exact setup commands for your other computers
+nb tools      # lists available MCP tools
+nb doctor     # checks your environment and explains how to fix issues
 ```
+
+## Build it yourself
+
+<details>
+<summary><strong>Prerequisites, macOS / Linux / Windows source builds, and desktop installer builds</strong></summary>
+
+Requirements:
+- [Rust](https://rustup.rs) (current stable; MSVC toolchain on Windows)
+- [Bun](https://bun.sh) 1.3+ (or npm with Node 20+; Node 24+ on Windows)
+- [Git](https://git-scm.com/downloads) 2.38+ and a C compiler (`xcode-select --install` on macOS)
+
+**macOS or Linux** (on fresh Ubuntu/Debian, install `build-essential curl git unzip`, Rust, and Bun; Ubuntu 22.04 needs `sudo add-apt-repository -y ppa:git-core/ppa` for Git 2.38+):
+
+```bash
+git clone https://github.com/rmb707/norfbay-code.git
+cd norfbay-code
+cd apps/web && bun install && bun run build && cd ../..
+cargo build --release --bin nbd
+./nb-code
+```
+
+With npm, replace the third line with `cd apps/web && npm install && npm run build && cd ../..`. Open <http://127.0.0.1:7337> (or run in the background with `nohup ./nb-code > nb-code.log 2>&1 &`).
+
+**Windows** (PowerShell):
+
+```powershell
+git clone https://github.com/rmb707/norfbay-code.git
+cd norfbay-code
+cd apps\web; npm install; npm run build; cd ..\..
+cargo build --release --bin nbd
+.\target\release\nbd.exe
+```
+
+**Desktop app bundles:** After building `apps/web` (with Python 3 installed), run `node scripts/build-installer.mjs` (on Ubuntu/Debian also install `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`). Output lands in `apps/web/src-tauri/target/release/bundle` (unsigned). On Apple silicon Macs, run `scripts/release.sh <version>` (matching `Cargo.toml`) to run tests and produce an unsigned bundle in `dist-releases`.
+
+To update a source build, `git pull`, rebuild with the same commands, and restart.
+
+</details>
 
 ## Where your data is
 
-Everything is in `~/.nb-code`, or in the folder named by `NB_CODE_HOME`. It has to be on a drive that can lock files, so that
-two NB Codes never use the same folder. Some network drives can't. What matters most there:
+<details>
+<summary><strong>Everything lives locally in <code>~/.nb-code</code> (or <code>NB_CODE_HOME</code>) — backup, migration &amp; file layout</strong></summary>
 
-| | |
+`~/.nb-code` must reside on a filesystem that supports file locking so two daemons never share a data directory.
+
+| Path | Contents |
 | --- | --- |
-| `nb-code.sqlite` | projects and conversations |
-| `backups/` | the last two daily copies of that file, and for 30 days those from before you restored one. Restore them in Settings, under Privacy |
-| `settings.json` | settings |
-| `access-key.json`, `devices.json` | the key for your own programs on this computer, and which browsers and devices are allowed (stored as hashes, never raw browser keys) |
-| `alerts.json` | which devices get notifications, what is muted, and the key that signs them |
-| `shortcuts.json`, `prices.json` | the keys and model prices you changed, only if you did |
-| `browser-profile/`, `browser-profiles/` | the built-in browser: cookies and what sites store, and with them where you are signed in |
-| `browser-pages.json` | the addresses of pages agents had open in the last 24 hours, so they come back after a restart |
-| `sign-ins.json` | on a Mac, passwords and passkeys you saved for agents. Only your fingerprint or the Mac's password opens them, except those you marked "Without asking" |
-| `crashes.json`, `running.json` | what failed in NB Code itself, for **Settings → Health**, and whether it was asked to end the last time. It has no text of your chats, and nothing sends it anywhere |
-| `worktrees/` | separate working copies: **may hold changes you haven't merged** |
-| `scratch/` | folders of threads without a project: **may hold files made there** |
-| `attachments/`, `media/` | files you added and pictures agents made |
-| `training/` | conversations saved as training data, if you turned that on |
-| `accounts/` | the sign-ins and settings of second Claude and Codex accounts: leave it out of backups you share |
-| `untracked/` | what Git last made of files it doesn't track, so that checkpoints are quick. Can be deleted at any time |
-| `fleet.json` | your own servers and computers, only if you write one (see [ARCHITECTURE.md](ARCHITECTURE.md#your-own-servers-and-computers)) |
+| `nb-code.sqlite` | Projects and conversations |
+| `backups/` | Last two daily DB copies plus 30-day pre-restore backups (restore in **Settings → Privacy**) |
+| `settings.json` | Settings |
+| `access-key.json`, `devices.json` | Local CLI key and approved browser/device key hashes (never raw browser keys) |
+| `alerts.json` | Notification targets, mute rules, and signing key |
+| `shortcuts.json`, `prices.json` | Custom shortcuts and model price overrides, if configured |
+| `browser-profile/`, `browser-profiles/` | Built-in browser cookies and site storage |
+| `browser-pages.json` | Open agent page URLs from the last 24 hours for restart recovery |
+| `sign-ins.json` | macOS saved browser passwords/passkeys (gated by Touch ID / Mac password unless marked "Without asking") |
+| `crashes.json`, `running.json` | Local crash diagnostics for **Settings → Health** (no chat text, never sent anywhere) |
+| `worktrees/` | Separate git working copies — **may contain unmerged changes** |
+| `scratch/` | Folders for projectless threads — **may contain files created there** |
+| `attachments/`, `media/` | Attached files and agent-generated images |
+| `training/` | Exported training conversations (only if enabled) |
+| `accounts/` | Secondary Claude/Codex account credentials — exclude from shared backups |
+| `untracked/` | Cached untracked-file snapshots for fast checkpoints (safe to delete) |
+| `fleet.json` | Optional multi-machine fleet config ([`ARCHITECTURE.md`](ARCHITECTURE.md#your-own-servers-and-computers)) |
 
-API keys are kept where the system keeps passwords: in macOS Keychain, in Windows Credential Manager, and on Linux in the keyring of your desktop (Secret Service). Without a keyring, as on most servers, they are in `secrets.json` in this folder, and move into the keyring once NB Code finds one that is unlocked. Most have names that start with `dev.nbcode.` or `nb-code`. Secrets that you or an agent added have the name they were given: **Settings → Privacy** lists those and can delete them. When the `secrets.json` fallback is used, nothing is encrypted inside that file, so leave it out of backups you share.
+API keys are stored in macOS Keychain, Windows Credential Manager, or Linux Secret Service (falling back to unencrypted `secrets.json` on headless servers without a keyring — exclude from shared backups). Most entries use the `dev.nbcode.` or `nb-code` prefix; custom secrets can be managed in **Settings → Privacy**.
 
-To make a backup, quit NB Code and copy the folder. To **move to another computer**, put that copy in the same place there, and your projects in the same folders as before. Then sign in to your agents again. Keys from the macOS Keychain and saved sign-ins do not come along: enter them again.
+To **back up or migrate**, quit NB Code, copy `~/.nb-code` to the same location on the new machine with your projects in matching paths, and re-sign-in to your agents (macOS Keychain keys and saved sign-ins do not transfer).
+
+</details>
 
 ## Remove it
 
-1. Delete your secrets in **Settings → Privacy**. Then quit NB Code, and stop `nbd` if you started it yourself.
+<details>
+<summary><strong>Clean uninstall steps (macOS, Linux, Windows, Tailscale &amp; Git refs)</strong></summary>
+
+1. Delete saved secrets in **Settings → Privacy**, quit NB Code, and stop `nbd` if started manually.
 2. Merge or copy anything you need from `~/.nb-code/worktrees` and `~/.nb-code/scratch`.
-3. Remove the program, the way you installed it:
-   - Homebrew: `brew uninstall --cask nb-code`. Scoop: `scoop uninstall nb-code`.
-   - Windows, any other way: *NB Code* in Settings → Apps.
-   - Mac: delete `NB Code.app` from Applications, and `~/.local/bin/nb`.
-   - Linux: `rm -rf ~/.local/share/nb-code ~/.local/share/applications/nb-code.desktop ~/.local/bin/nb-code ~/.local/bin/nb`, or `sudo apt remove nb-code` for the `.deb`.
-   - A build of your own: delete its folder.
+3. Remove the binary/app:
+   - **Homebrew:** `brew uninstall --cask nb-code` · **Scoop:** `scoop uninstall nb-code`
+   - **Windows (installer):** uninstall *NB Code* in **Settings → Apps**
+   - **macOS (direct):** delete `/Applications/NB Code.app` and `~/.local/bin/nb`
+   - **Linux:** `rm -rf ~/.local/share/nb-code ~/.local/share/applications/nb-code.desktop ~/.local/bin/nb-code ~/.local/bin/nb` (or `sudo apt remove nb-code` for `.deb`)
+   - **Source build:** delete the checkout directory
+   - Delete `~/.nb-code` as well if you do not want to keep conversation history.
+4. Remove remaining `nbcode` / `nb-code` entries in macOS Keychain Access or `NB Code` in your Linux keyring.
+5. If you exposed it over Tailscale: `tailscale serve --https=7337 off`.
 
-   None of this touches `~/.nb-code`, where your conversations are. Delete that folder too if you don't want to keep them.
-4. On a Mac, search for `nbcode` and `nb-code` in Keychain Access and delete what is left. On Linux, look for `NB Code` in your keyring.
-5. If you shared it: `tailscale serve --https=7337 off`.
-
-Your files and your agents' own settings stay as they are. In projects that use Git, NB Code also kept the states you can go back to. To remove those, run this in each project:
+To remove NB Code's Git checkpoint refs in any repository:
 
 ```bash
 git for-each-ref --format='delete %(refname)' refs/nb-code refs/nb | git update-ref --stdin && git worktree prune
 ```
 
-Branches that start with `nb/` are the agents' work in separate copies. They stay until you delete them.
+Branches prefixed with `nb/` hold agent worktree commits and remain until you delete them.
+
+</details>
 
 ## More
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): how it is built
-- [HARNESS.md](HARNESS.md): what NB Code adds around a model
-- [docs/agents.md](docs/agents.md): the agents that come with it, how their work is checked, and what we measured
-- [docs/masters.md](docs/masters.md): one chat that leads others
-- [CONTRIBUTING.md](CONTRIBUTING.md): how to work on it
+- [ARCHITECTURE.md](ARCHITECTURE.md) — how NB Code is built
+- [HARNESS.md](HARNESS.md) — what NB Code adds around a model
+- [docs/agents.md](docs/agents.md) — bundled helper agents, verification, and measurements
+- [docs/masters.md](docs/masters.md) — master threads that coordinate other threads
+- [CONTRIBUTING.md](CONTRIBUTING.md) — how to contribute
 
-NB Code is open source under the [MIT license](LICENSE): anyone may use, change and share it, also at work.
-
-The names and logos belong to NorfBay LLC and are not part of that. [TRADEMARKS.md](TRADEMARKS.md) says what you can do with them.
-
-The libraries NB Code is built with have their own licenses. The app carries them in `licenses.txt`. Code, lists and icons that were copied into this repository have them beside them.
+NB Code is open source under the [MIT license](LICENSE): anyone may use, modify, and share it, including at work. The NB Code names and logos belong to NorfBay LLC and are not covered by the MIT license — see [TRADEMARKS.md](TRADEMARKS.md). Third-party licenses ship in `licenses.txt`.
