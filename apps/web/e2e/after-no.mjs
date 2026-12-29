@@ -1,6 +1,9 @@
 // What the checks share that say no to an agent's script and then end the guard: scripts that go on sending, and a site that counts.
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer as createSafeServer } from "node:https";
 import { answering, asking, at, chat, press, sites, wait, watching } from "./attacker.mjs";
 import { poll } from "./helpers.mjs";
@@ -50,8 +53,15 @@ export async function untilLoadedAgain({ person }) {
 
 /** A key and a certificate that only a Chrome with `NB_BROWSER_ANY_CERTIFICATE` takes. */
 export const certificate = () => {
-  const both = execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=check", "-keyout", "/dev/stdout"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  return { key: both, cert: both };
+  // Node pipes may be sockets on Linux, so OpenSSL cannot reopen /dev/stdout.
+  const dir = mkdtempSync(join(tmpdir(), "nb-test-cert-"));
+  try {
+    const key = join(dir, "key.pem");
+    const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=check", "-keyout", key], { stdio: ["ignore", "pipe", "ignore"] });
+    return { key: readFileSync(key), cert };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 };
 
 /** Starts a site for this chat, with encryption if it `isSafe`, does this with it, and stops it. */

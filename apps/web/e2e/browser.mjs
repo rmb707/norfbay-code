@@ -16,9 +16,10 @@ const KEY_CODES = { Escape: 27, Enter: 13, Tab: 9, Backspace: 8, ArrowLeft: 37, 
 const CHROMES = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"];
 
 export async function launch() {
-  const profile = mkdtempSync(join(tmpdir(), "nb-chrome-"));
   const envBin = process.env.NB_BROWSER_BIN;
   const bin = (envBin && basename(envBin) !== "blood-browser" ? envBin : null) ?? CHROMES.find(existsSync);
+  if (!bin) throw new Error("Chrome or Chromium is required for the web test driver");
+  const profile = mkdtempSync(join(tmpdir(), "nb-chrome-"));
   const args = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-dev-shm-usage", "--hide-scrollbars", "about:blank"];
   // Chrome keeps the notifications of a page to itself, instead of showing them on this computer's screen.
   args.unshift("--disable-features=SystemNotifications");
@@ -32,18 +33,27 @@ export async function launch() {
   // Without a mouse attached, Chrome on Linux says that nothing can hover, which is how the app knows a phone.
   if (process.platform === "linux") args.unshift("--no-sandbox", "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4");
   const chrome = spawn(bin, args, { stdio: "ignore" });
-  const gone = new Promise((resolve) => chrome.once("exit", resolve));
-  let port = 0;
-  for (let i = 0; i < patient(10_000) / 100 && !port; i++) {
-    await sleep(100);
-    try { port = Number(readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]); } catch { /* still starting */ }
-  }
-  if (!port) throw new Error("Chrome did not start");
+  let stopped;
+  const gone = new Promise((resolve) => {
+    chrome.once("error", (error) => resolve(stopped = error.code));
+    chrome.once("exit", (code, signal) => resolve(stopped = signal ?? "exit " + code));
+  });
   const close = async () => {
-    chrome.kill();
+    if (!stopped) chrome.kill();
     await gone;
     rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   };
+  let port = 0;
+  const deadline = Date.now() + patient(10_000);
+  while (!stopped && !port && Date.now() < deadline) {
+    await sleep(100);
+    try { port = Number(readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]); } catch { /* still starting */ }
+  }
+  if (!port || stopped) {
+    const reason = stopped ?? "timed out waiting for DevToolsActivePort";
+    await close();
+    throw new Error("Chrome did not start: " + reason);
+  }
   return { port, close, page: (base, size, options) => openPage(port, base, size, options) };
 }
 

@@ -111,6 +111,15 @@ jobs:
       - run: npx vite build
         working-directory: apps/web
       - run: cargo build --locked -p nb-daemon
+      - name: Install the local relay used by the link test
+        run: npm install --no-audit --no-fund
+        working-directory: apps/relay
+      - name: Provide two distinct local sites for cross-site browser tests
+        run: |
+          sudo ip link add nb-fixture type dummy
+          sudo ip address add 192.0.2.10/32 dev nb-fixture
+          sudo ip address add 192.0.2.11/32 dev nb-fixture
+          sudo ip link set nb-fixture up
       - run: npm run e2e -- $(ls e2e/checks | sed 's/\.check\.mjs$//' | awk 'NR % 4 == ${{ matrix.part }}')
         working-directory: apps/web
 

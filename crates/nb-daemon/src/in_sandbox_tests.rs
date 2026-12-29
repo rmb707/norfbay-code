@@ -413,7 +413,12 @@ async fn an_action_that_an_agent_starts_is_in_its_sandbox() {
         assert_eq!((status, output.contains("ran"), output.contains("KEY-7781")), (StatusCode::OK, true, reads), "{mode}: {said}");
         // An older Linux can't close it, and the settings say so.
         #[cfg(target_os = "linux")]
-        assert_eq!(output.contains("reached"), reads || nb_providers::sandbox::sandbox_status().reason.is_some(), "{mode}: {said}");
+        // Python tracebacks can quote the source of the failed connect, including the marker.
+        assert_eq!(
+            output.lines().any(|line| line.trim() == "reached"),
+            reads || nb_providers::sandbox::sandbox_status().reason.is_some(),
+            "{mode}: {said}"
+        );
     }
     std::fs::remove_file(key).unwrap();
 }

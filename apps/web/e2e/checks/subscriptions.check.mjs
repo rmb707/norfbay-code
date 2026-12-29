@@ -54,13 +54,15 @@ export default async function ({ sandbox, chrome, check }) {
   chmodSync(join(bin, "fake-usage-cli"), 0o755);
   const settings = (more) => writeFileSync(join(home, "settings.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), ...more }));
 
+  // A clean runner may have no subscription CLIs installed. Give it a known plan.
+  await api("POST", "/api/settings/providers", { id: "team-hub", display_name: "Team Hub", driver: "claude_cli", enabled: true, default_model: "claude-opus-5-6", allowed_models: ["claude-opus-5-6"] });
   // Most people have no such program.
   for (const usage_command of [undefined, "  "]) {
     settings({ usage_command });
     const { plans, error } = await api("GET", "/api/usage/plans?refresh=1");
     const { providers } = await api("GET", "/api/settings");
     const named = Object.fromEntries(providers.map((p) => [p.id, p.display_name]));
-    check(`${usage_command === undefined ? "no" : "a blank"} usage command: every plan is a provider here, and nothing failed`, plans.length > 0 && error === null && plans.every((plan) => plan.error === null && plan.name === named[plan.id]), { error, plans: plans.map((plan) => [plan.id, plan.name, plan.error]) });
+    check(`${usage_command === undefined ? "no" : "a blank"} usage command: every plan is a provider here, and nothing failed`, plans.some(plan => plan.id === "team-hub") && error === null && plans.every((plan) => plan.error === null && plan.name === named[plan.id]), { error, plans: plans.map((plan) => [plan.id, plan.name, plan.error]) });
   }
   check("and no program ran", !existsSync(asked));
   {
@@ -71,7 +73,6 @@ export default async function ({ sandbox, chrome, check }) {
   }
   settings({ usage_command: "~/.local/bin/fake-usage-cli --json", usage_labels: { "compute-hours": "Cloud machines", "extra-hub": "Spare accounts" } });
 
-  await api("POST", "/api/settings/providers", { id: "team-hub", display_name: "Team Hub", driver: "claude_cli", enabled: true, default_model: "claude-opus-5-6", allowed_models: ["claude-opus-5-6"] });
   // A new NB Code only has it where its program is installed.
   await api("POST", "/api/settings/providers", { id: "antigravity", display_name: "Antigravity", driver: "antigravity_acp", enabled: true, default_model: "gemini-4-neon", allowed_models: [] });
   await api("POST", "/api/settings/providers", { id: "near", display_name: "NEAR", driver: "open_ai_compat", enabled: true, provider_tier: "open_router", base_url: serviceUrl, api_key: "sk-made-up", default_model: "tiny", allowed_models: ["tiny"] });

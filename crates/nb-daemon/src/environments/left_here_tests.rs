@@ -5,7 +5,15 @@ use crate::pty::ShellKey;
 use portable_pty::CommandBuilder;
 
 /// The same again and again, as a web server does that loads what changed.
-const SERVE: &str = "while :; do [ ! -e new ] || touch \"$1\"; sleep 0.05; done\n";
+// A fresh sleep process on every tick would correctly invalidate the permission.
+// Wait on an empty pipe using shell builtins so the server stays one process.
+const SERVE: &str = r#"if [ -z "$BASH_VERSION" ]; then exec bash "$0" "$@"; fi
+exec 3<>tick
+while :; do
+    [ ! -e new ] || : > "$1"
+    read -t 1 -u 3 tick
+done
+"#;
 /// Starts something that nobody can tell the owner of: it has no parent, a session of its own and no environment.
 const AWAY: &str = "env -i PATH=/usr/bin:/bin perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' sh serve.sh";
 
@@ -16,6 +24,7 @@ impl Chat {
 
     async fn with_server_in(app: App) -> Self {
         let chat = Self::with(app).await;
+        assert!(Command::new("mkfifo").arg(chat.here.join("tick")).status().unwrap().success());
         std::fs::write(chat.here.join("serve.sh"), SERVE).unwrap();
         std::fs::write(chat.here.join("new"), "").unwrap();
         chat
@@ -571,6 +580,7 @@ async fn what_an_agent_started_in_another_folder_goes_on() {
     let chat = Chat::with_server().await;
     let elsewhere = chat.app.workspace.with_extension("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
+    assert!(Command::new("mkfifo").arg(elsewhere.join("tick")).status().unwrap().success());
     std::fs::copy(chat.here.join("serve.sh"), elsewhere.join("serve.sh")).unwrap();
     // As a browser that it opened for the person: that was given the same.
     let start = |args: &[&str]| {
