@@ -41,6 +41,9 @@ fn health(port: u16) -> Option<serde_json::Value> {
 }
 
 fn write_build(folder: &Path, dist: &Path, nbd: &str, sha: &str) {
+    // The stand-in must keep the PID that was spawned, including on a Mac with Homebrew Python.
+    #[cfg(target_os = "macos")]
+    let nbd = &nbd.replacen("#!/usr/bin/env python3", "#!/usr/bin/python3", 1);
     write_program(&folder.join("nbd"), nbd);
     write(&dist.join("index.html"), "<script src=\"/app.js\"></script>");
     write(&dist.join("nb-build.json"), &format!("{{\"sha\":\"{sha}\"}}"));

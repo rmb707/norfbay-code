@@ -495,10 +495,29 @@ mod tests {
     async fn what_only_works_in_the_background_has_no_window() {
         let all = all().await;
         let of = |program: &str| all.iter().find(|one| program_of(one.pid).is_some_and(|path| path.ends_with(program)));
-        // Both are there as long as somebody is signed in. Without that the Mac knows of no program.
-        let (Some(dock), Some(sharing)) = (of("Dock.app/Contents/MacOS/Dock"), of("libexec/sharingd")) else { return };
-        assert_eq!([dock, sharing].map(|one| nb_core::fingerprint::shows_windows(one.pid)), [Some(true), Some(false)]);
-        assert!(has_window(dock.pid) && !has_window(sharing.pid));
+        let Some(dock) = of("Dock.app/Contents/MacOS/Dock") else { return };
+        // A service such as sharingd need not have registered with AppKit in this login session.
+        // Start a known background application and keep it alive until both checks finish.
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let source = r#"import AppKit
+let app = NSApplication.shared
+if app.activationPolicy() != .prohibited { _ = app.setActivationPolicy(.prohibited) }
+print(getpid())
+fflush(stdout)
+_ = readLine()
+"#;
+        let mut child =
+            std::process::Command::new("/usr/bin/swift").args(["-e", source]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let background = line.trim().parse::<u32>().unwrap();
+        let policies = [dock.pid, background].map(nb_core::fingerprint::shows_windows);
+        let windows = [dock.pid, background].map(has_window);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(policies, [Some(true), Some(false)]);
+        assert_eq!(windows, [true, false]);
         assert_eq!(nb_core::fingerprint::shows_windows(std::process::id()), None);
     }
 

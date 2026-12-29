@@ -2187,11 +2187,12 @@ mod tests {
         let policy = |chat: &str| place.policy(WorkspaceWrite).in_chat(Some(chat));
         assert!(!any_in(&project).unwrap());
         let mut servers = vec![];
+        // Keep the name visible even when the interpreter path takes most of the listing.
+        std::fs::write(project.join("server.py"), r#"import subprocess, sys
+subprocess.run([sys.executable, "-c", "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w'), flush=True); time.sleep(300)", sys.argv[1]])
+"#).unwrap();
         for (chat, port) in chats.iter().zip(["one", "two"]) {
-            // The way a server starts another program. Nobody waits for it.
-            let start = format!(
-                "nohup python3 -c 'import subprocess; subprocess.run([\"python3\", \"-c\", \"import os, time; print(os.getpid(), file=open(\\\"{port}\\\", \\\"w\\\"), flush=True); time.sleep(300)\"])' {port} > /dev/null 2>&1 &"
-            );
+            let start = format!("nohup python3 server.py {port} > /dev/null 2>&1 &");
             assert!(place.run_in(&policy(chat), &start).await.0);
             let number = || std::fs::read_to_string(project.join(port)).ok()?.trim().parse::<i32>().ok();
             while number().is_none() {
@@ -2249,7 +2250,12 @@ mod tests {
     #[tokio::test]
     async fn mktemp_works_but_files_of_others_beside_it_stay() {
         let place = Place::new();
-        let other = PathBuf::from(place.run("getconf DARWIN_USER_TEMP_DIR").await.1.trim()).join("other.AbCdEfGhIj");
+        // Ask outside the sandbox. The command inside can see its own DIRHELPER_USER_DIR_SUFFIX.
+        let temp = std::process::Command::new("/usr/bin/getconf").arg("DARWIN_USER_TEMP_DIR").output().unwrap();
+        assert!(temp.status.success());
+        let folder = PathBuf::from(String::from_utf8(temp.stdout).unwrap().trim());
+        assert!(folder.is_absolute());
+        let other = folder.join(format!("{}.AbCdEfGhIj", nb_core::new_id("other")));
         std::fs::write(&other, "x").unwrap();
         std::fs::write(place.0.join("owner/.zshenv"), "OF_THE_PERSON=yes").unwrap();
         let script = "f=$(mktemp) && echo a > $f && d=$(mktemp -d -t name) && cat $f && rm -r $f $d";
