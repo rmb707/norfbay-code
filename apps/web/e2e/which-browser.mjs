@@ -64,7 +64,6 @@ const IN_CHROME = {
   replay: [SUPERVISED],
   "sign-in": [SUPERVISED],
   "sign-in-dropped": [WINDOW],
-  "sign-in-hands-free": [SUPERVISED],
   "sign-in-safety": [SUPERVISED],
   "sign-in-slow": [WINDOW],
   "sign-in-typed": [SUPERVISED],
@@ -100,6 +99,11 @@ export function watchBrowsers(name, sandbox, named, opensPages, check) {
     const programs = [...reasons, ...[...seen].map(([file, { looks, sum }]) => `${file} for ${Math.round((looks * EVERY) / 1000)} s, sha256 ${sum}`)].join("; ");
     if (!opensPages) return check("no page is opened here, so this says nothing about NB Browser", seen.size === 0, programs);
     const shown = [...seen.keys()].some((file) => basename(file) === "blood-browser"), expected = IN_CHROME[name];
+    // Neither reusing a saved sign-in nor waiting for its return requires a Chrome fallback.
+    if (name === "sign-in-hands-free" || name === "sign-in-returns") {
+      const onlyBundled = shown && [...seen.keys()].every((file) => basename(file) === "blood-browser");
+      return check("only NB Browser handled the sign-in", onlyBundled && !reasons.length, programs || "no browser ran");
+    }
     if (expected) return check("Chrome shows the pages here, only for the known reasons", !shown && reasons.length === expected.length && reasons.every((why) => expected.includes(why)), programs);
     // Most checks open no page. Only who names NB Browser for a check wants to see it there.
     if (!seen.size && !isNamed) return;
