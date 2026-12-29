@@ -12,9 +12,9 @@ Run Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP agents, local models, 
 [![Latest Release](https://img.shields.io/github/v/release/rmb707/norfbay-code?label=release&color=2563eb)](https://github.com/rmb707/norfbay-code/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-111827.svg)](#which-systems)
 [![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%20%2B%20React-1f2937.svg)](ARCHITECTURE.md)
-[![Branches](https://img.shields.io/badge/branches-main%20(prod)%20%2B%20beta-10b981.svg)](#what-is-live-what-we-are-fixing-and-what-is-in-beta)
+[![Branches](https://img.shields.io/badge/branches-main%20(prod)%20%2B%20beta-10b981.svg)](#release-status)
 
-[Install](#install) · [Why NB Code](#why-nb-code) · [Status & Beta](#what-is-live-what-we-are-fixing-and-what-is-in-beta) · [Security](#security) · [CLI & CI](#from-scripts-ci-and-your-editor) · [Build It Yourself](#build-it-yourself)
+[Install](#install) · [Changelog](CHANGELOG.md) · [Why NB Code](#why-nb-code) · [Status & Beta](#release-status) · [Security](#security) · [CLI & CI](#from-scripts-ci-and-your-editor) · [Build It Yourself](#build-it-yourself)
 
 <br />
 
@@ -58,8 +58,8 @@ Most AI coding tools lock you into one provider, one editor, or one thread at a 
   <img src="docs/media/browser-and-security.gif" alt="NB Code opt-in OS sandbox, scheduled automations, multi-provider setup, and GitLab/Linear/Jira/Slack integrations" width="960" />
 </p>
 
-- **Shared agent/human browser:** On Apple silicon Macs, agent pages run in the bundled **NB Browser** (Chrome/Chromium is still used for supervised chats, pop-out windows, and video; on Windows and Linux, Chrome/Chromium powers the built-in browser). Click or draw annotations on live pages, test phone/tablet viewports, compare before/after, or record flows straight into a video, steps, and a Playwright test.
-- **Touch ID browser sign-ins (macOS):** When an agent hits a login wall on macOS, Touch ID fills the saved credential and strips it from the page before the agent looks again — supporting passkeys and TOTP codes (see [limits](SECURITY.md#passwords-in-the-built-in-browser)).
+- **Shared browser.** NB Browser ships with the Mac, Linux, and Windows installers. Open a page alongside an agent, annotate it, compare screenshots, or record a flow as a video and a Playwright test.
+- **Website sign-ins on Mac.** Connect one login, then choose when an agent can use it. [See how approval works](#browser-sign-ins-on-mac).
 - **Opt-in OS sandbox (macOS & Linux):** Enforced by macOS Seatbelt or Linux `bubblewrap`. Confines writes to the project workspace and blocks reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, browser profiles, and other chats — plus an **Offline** mode for local models.
 - **Automations & native integrations:** Trigger agents on schedules, PR events, failed CI checks, file changes, or webhooks. Connect **GitHub, GitLab, Linear, Jira, and Slack** with tokens stored in your OS keychain.
 
@@ -73,7 +73,7 @@ Most AI coding tools lock you into one provider, one editor, or one thread at a 
 
 - **Private Tailscale access:** Pair your iPhone, iPad, Android phone, or another computer in **Settings → Phone and tablet** using a QR code and a 4-digit verification match — no cloud relay required.
 - **Approve & steer on the move:** Tap quick replies, answer waiting agents, inspect charts and diffs, and receive push notifications when you add the web app to your Home Screen.
-- **Native mobile apps status:** Native iOS and Android apps (`apps/ios`, `apps/android`) are built and signed for store submission, not yet live on the App Store or Google Play; mobile browser access over Tailscale is live today.
+- **Mobile apps.** [Get NB Code on Google Play](https://play.google.com/store/apps/details?id=com.norfbay.nbcode). The iPhone and iPad app has been submitted to Apple for review. You can also connect through a mobile browser over Tailscale.
 
 ---
 
@@ -101,7 +101,7 @@ Or with a package manager:
 Or download directly: [macOS `.dmg`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-macos-arm64.dmg) · [Windows `.exe`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-windows-x64-setup.exe) · [Linux `.AppImage`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.AppImage) · [Linux `.deb`](https://github.com/rmb707/norfbay-code/releases/latest/download/NB-Code-linux-x64.deb) · [`SHA256SUMS`](https://github.com/rmb707/norfbay-code/releases/latest/download/SHA256SUMS)
 
 - The Mac app is signed and notarized by Apple. The Windows installer is currently unsigned, so SmartScreen warns when you open a manual download.
-- NB Code requires [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win) (agents run commands in Git Bash). On Apple silicon Macs, agents' pages open in the bundled NB Browser (Chrome or Chromium is still used for supervised chats, pop-out windows, and video). On Windows and Linux, the built-in browser needs Chrome or Chromium.
+- NB Code requires [Git](https://git-scm.com/downloads) 2.38 or newer. On Windows that is [Git for Windows](https://git-scm.com/download/win) (agents run commands in Git Bash). The installers include NB Browser. Some sites and existing profiles may still need Chrome or Chromium.
 - Linux releases target Ubuntu 24.04 or newer (`x86_64`). For older distros, Intel Macs, or Linux ARM64, [build it yourself](#build-it-yourself).
 - The one-line installers verify release checksums and require no administrator rights.
 
@@ -131,26 +131,19 @@ A Windows or Linux PC can also [use another machine's NB Code from its browser](
 
 ---
 
-## What is live, what we are fixing, and what is in beta
+## Release status
 
-`main` is the production branch (tested, signed releases). New features land on `beta` first and merge into `main` once they pass checks.
+[0.16.7](CHANGELOG.md#0167) brings saved login selection on Mac, NB Browser on all three desktops, improved dictation, and direct connections to more model providers.
 
-**Live in production (`0.16.6`)**
-- Desktop and web workspace on macOS (Apple silicon, signed and notarized with in-app auto-updates), Linux (Ubuntu 24.04+ `x86_64` `.deb`/`.AppImage`), and Windows 10/11 (`x64` `.exe`, Scoop).
-- Multi-agent orchestration across Claude Code, Codex, Cursor, GitHub Copilot, Grok, ACP-installable agents, Ollama/LM Studio, and API keys — with parallel threads, git worktrees, master threads, 7 verified helper agents, `/goal`, `/compare`, and automatic rate-limit resume.
-- Code review, PRs, `nb.json` actions, automations, webhooks, `nb run` CLI, VS Code extension, and GitHub, GitLab, Linear, Jira, and Slack integrations.
-- Bundled NB Browser on Apple silicon Macs (with Chrome fallback for supervised chats, pop-out windows, and video), kept-password support when a site refuses sign-in, live sessions, page annotations, test recording, and Tailscale phone/tablet access.
+- [main](https://github.com/rmb707/norfbay-code/tree/main) contains the stable source. [GitHub Releases](https://github.com/rmb707/norfbay-code/releases/latest) lists the latest packaged downloads and checksums.
+- [beta](https://github.com/rmb707/norfbay-code/tree/beta) is where new features and fixes are tested before promotion to main.
+- The Windows installer is unsigned. See [Which systems](#which-systems) for platform differences.
 
-**Currently open and being fixed**
-- **Windows installer signing:** the Windows `.exe` installer is unsigned and triggers a SmartScreen warning while code signing is set up.
-- **NB Browser on Windows and Linux (and pop-out windows):** moving all platforms and pop-out windows onto NB Browser so Chrome is no longer required.
-- **Mobile apps on the stores:** native iOS and Android apps (`apps/ios`, `apps/android`) are built and signed for store submission, not yet live on the App Store or Google Play. Background notifications when closed currently work only through the browser app over Tailscale.
-- **Platform parity:** the OS sandbox, dev containers, SSH threads, and runaway-memory guard are macOS and Linux only; local screen control and saved browser sign-ins are macOS only; read-aloud is macOS and Linux only.
+### Browser sign-ins on Mac
 
-**Working on in `beta`**
-- First-class **Kimi, GLM, Mistral, and DeepSeek** providers with live usage and billing tracking (usable today via OpenRouter or local servers).
-- Full **NB Browser** cross-platform parity without Chrome, including lightweight pop-out windows.
-- Long-session webview memory bounds.
+In the browser panel, open **Sign-ins → Connect login**. Enter the website and select a matching Mac Keychain account. You can also use password manager AutoFill where available or choose a single login from an existing Google or Apple password CSV. Review the account and site before selecting **Allow on this site**.
+
+NB Code keeps a protected copy on this Mac. The original stays in your password manager. To require approval again, click **Without asking** next to the account. A sandboxed agent still needs approval, and the website can require a passkey or a second factor.
 
 ---
 
@@ -180,7 +173,7 @@ New projects start **supervised**: the agent edits files and runs ordinary comma
 - [**Live sessions**](docs/live-sessions.md) let you take over a page inside a reply, compare two signed-in users side by side, open private SSH previews, and run an approved Linux program on its own display.
 - **Shared browser & screen control:** Annotate pages, test phone/tablet sizes, compare before/after, or record interactions into a video, step list, and Playwright test. Agents work without stealing your window; press *Show* to watch. Pages of an account share one browser profile so sign-ins persist across agent and human sessions.
 - **Models and accounts:** **Settings → Providers** adds API keys, additional Claude or Codex accounts, or your own OpenAI-compatible servers.
-- **Browser sign-ins (macOS):** When an agent reaches a login form, Touch ID (or your Mac password) fills the saved credential and removes it from the page before the agent looks again. Credentials only fill on the exact saved site (cross-site reuse prompts with both domains). Supports TOTP codes, passkeys, password-manager import, and a per-site **Without asking** toggle. See [security limits](SECURITY.md#passwords-in-the-built-in-browser). On Linux and Windows nothing is saved and you sign in yourself.
+- **Browser sign-ins (macOS).** See [Connect a login](#browser-sign-ins-on-mac) for the setup and [security limits](SECURITY.md#passwords-in-the-built-in-browser) for what an agent can do.
 - **Containers & SSH:** *Container or SSH* above the composer runs a thread inside Docker (`devcontainer.json`, asking before executing container setup) or over SSH (`~/.ssh/config` host or `user@host`), keeping files synced.
 - **`/compare`:** Gives one task to up to four models in parallel isolated worktrees so you can merge the best result.
 - **Thread organization:** Threads auto-title and support pinning, snoozing, settling, and full-text search.

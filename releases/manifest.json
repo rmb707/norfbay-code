@@ -3,26 +3,46 @@
   "product": "NB Code",
   "repo": "rmb707/norfbay-code",
   "latest": {
-    "stable": "0.16.6",
+    "stable": "0.16.7",
     "beta": "0.16.7"
   },
   "releases": [
     {
       "version": "0.16.7",
-      "released_at": "2026-12-28",
-      "channel": "beta",
-      "headline": "Dictation tells you when it hears you",
-      "summary": "The new dictation bar shows microphone activity and lets you switch microphones if it hears silence.",
+      "released_at": "2026-12-29",
+      "channel": "stable",
+      "headline": "Connect a saved login once and reuse it",
+      "summary": "On Mac, choose a website and an account, then decide whether agents can use that login without asking each time. This release also brings NB Browser to Windows and Linux, improves dictation, and adds more model providers.",
       "highlights": [
         {
+          "badge": "NEW",
+          "title": "Choose one saved login",
+          "summary": "Open Sign-ins and choose Connect login. Select an eligible Mac Keychain entry, use AutoFill where available, or choose a matching login from a Google or Apple password CSV. NB Code keeps the approved copy on this computer."
+        },
+        {
           "badge": "FIX",
-          "title": "Start speaking right away",
-          "summary": "Dictation starts audio capture on Mac and picks the active channel on microphones with multiple inputs."
+          "title": "Fewer repeated sign-in requests",
+          "summary": "NB Code notices when a login finishes in the background, combines duplicate requests for the same site and profile, and prefers an approved login for the same account."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "NB Browser on all three desktops",
+          "summary": "The desktop installers bundle NB Browser for Apple silicon Macs, Windows x64, and Linux x64. Sign-in pages can open in their own window."
+        },
+        {
+          "badge": "FIX",
+          "title": "See when the microphone hears you",
+          "summary": "Dictation starts more reliably on Mac, selects the active channel on multi-input microphones, and offers a microphone switch when it hears silence."
         },
         {
           "badge": "NEW",
-          "title": "Open pages in NB Browser",
-          "summary": "Sign-in pages can open in their own NB Code window. Previews, screenshots and recordings use the bundled browser."
+          "title": "More ways to run a model",
+          "summary": "Connect Kimi, GLM, Mistral, or DeepSeek directly. Discover local llama.cpp, vLLM, and MLX servers and check which models fit in memory."
+        },
+        {
+          "badge": "IMPROVED",
+          "title": "Longer sessions",
+          "summary": "NB Code limits how much conversation history and media stay in memory and checks provider limits again after a reset."
         }
       ]
     },
