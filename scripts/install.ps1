@@ -16,6 +16,7 @@ function Install-NBCode {
   $version = '@VERSION@'
   $url = '@RELEASES@/v@VERSION@/NB-Code-windows-x64-setup.exe'
   $want = '@SHA256_WINDOWS@'
+  $browserHash = '@SHA256_BROWSER_WINDOWS@'
   $no = 'NB Code was not installed:'
 
   if ($version.StartsWith('@')) { throw "$no this is the template. Use the install.ps1 of a release." }
@@ -33,12 +34,28 @@ function Install-NBCode {
   $dir = $dir.TrimEnd('\')
   $app = Join-Path $dir 'nb-code-desktop.exe'
 
+  # Not Get-FileHash: Windows PowerShell can't load it when it was started from PowerShell 7.
+  function Get-Checksum($file) {
+    $stream = [IO.File]::OpenRead($file)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($hash.ComputeHash($stream)) -replace '-' }
+    finally { $stream.Dispose(); $hash.Dispose() }
+  }
+  function Confirm-Browser {
+    $browser = Join-Path $dir 'blood-browser.exe'
+    if ($browserHash -or (Test-Path -LiteralPath $browser)) {
+      if (!(Test-Path -LiteralPath $browser -PathType Leaf)) { throw "$no NB Browser is missing." }
+      if ((Get-Checksum $browser) -ne $browserHash) { throw "$no NB Browser does not match the checksum of the release." }
+    }
+  }
+
   $have = if (Test-Path -LiteralPath $app) { (Get-Item -LiteralPath $app).VersionInfo.ProductVersion }
   # A newer one stays. A beta makes way for the release with the same number.
   if ($have) {
     $old = [version]($have -replace '-.*')
     $new = [version]($version -replace '-.*')
     if ($old -gt $new -or ($old -eq $new -and ($have -eq $version -or $have -notmatch '-'))) {
+      if ($have -eq $version) { Confirm-Browser }
       Write-Host "NB Code $have is installed already in $dir. Nothing was changed."
       if ($Start) { Start-Process $app }
       return
@@ -60,10 +77,7 @@ function Install-NBCode {
     try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup }
     catch { throw "$no the download failed ($($_.Exception.Message)). Check your connection and run this again." }
 
-    # Not Get-FileHash: Windows PowerShell can't load it when it was started from PowerShell 7.
-    $stream = [IO.File]::OpenRead($setup)
-    try { $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace '-' }
-    finally { $stream.Dispose() }
+    $got = Get-Checksum $setup
     if ($got -ne $want) { throw "$no the download does not match the checksum of the release. Try again later." }
 
     # /D has to be last and without quotes, also for a folder with spaces.
@@ -74,6 +88,7 @@ function Install-NBCode {
     $installer.WaitForExit()
     if ($installer.ExitCode -ne 0) { throw "$no the installer ended with code $($installer.ExitCode)." }
     if (!(Test-Path -LiteralPath $app)) { throw "$no the installer ran, but NB Code is not in $dir." }
+    Confirm-Browser
   } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }

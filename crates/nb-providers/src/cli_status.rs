@@ -3,9 +3,11 @@
 use crate::cli_bridges::{has_own_server, own_server, set_account};
 use crate::cli_process::{CliProcess, ProcessTree, command_for, explain_failure};
 use crate::cursor_models;
+use crate::makers::{self, Refusal, glm_plan_host, glm_quota_url};
 use crate::openai_compat::list_models;
 use crate::types::{DiscoveredModel, Speed};
 use anyhow::{Context, Result, anyhow, bail};
+use nb_core::makers::{Service, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig, sanitize_model_id};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -85,6 +87,8 @@ pub async fn list_cli_models(provider: &ProviderInstanceConfig) -> Result<Vec<Di
         return Ok(models);
     }
     let models = match provider.driver {
+        // Claude Code only names Claude's models, which this plan doesn't have.
+        ProviderDriverKind::ClaudeCli if glm_plan_host(provider).is_some() => Vec::new(),
         ProviderDriverKind::ClaudeCli if has_own_server(provider) => {
             let (listed, known) = tokio::join!(own_server_models(provider), claude_models(provider));
             described_by(listed?, &known.unwrap_or_default())
@@ -146,6 +150,10 @@ pub async fn check_provider(provider: &ProviderInstanceConfig) -> Result<Checked
     };
     provider.find_program().map_err(anyhow::Error::msg)?;
     if has_own_server(provider) {
+        let (address, key) = own_server(provider)?;
+        if let Some((Service::GlmPlan, host)) = service_at(&address) {
+            return check_glm_plan(provider, &glm_quota_url(host), key).await;
+        }
         own_server_models(provider).await?;
         return Ok(Checked::new("Connected to your server"));
     }
@@ -197,7 +205,7 @@ pub async fn signed_in(provider: &ProviderInstanceConfig) -> Option<bool> {
     let signed_out = |error: &anyhow::Error| {
         let why = format!("{error:#}");
         let of_cli = provider.driver.cli().is_some_and(|cli| why.contains(&cli.signed_out()));
-        of_cli || why.contains("refused the API key") || why.contains("needs an API key")
+        of_cli || why.contains("refused the API key") || why.contains("needs an API key") || why.contains("did not accept the key")
     };
     match (found, &provider.driver) {
         (Err(error), _) => signed_out(&error).then_some(false),
@@ -319,6 +327,22 @@ fn codex_models(catalog: &Value) -> Vec<DiscoveredModel> {
             Some(found)
         })
         .collect()
+}
+
+/// Asks how much of the plan is left, which costs nothing and only works with its key.
+async fn check_glm_plan(provider: &ProviderInstanceConfig, url: &str, key: Option<String>) -> Result<Checked> {
+    let key = key.with_context(|| format!("{} needs the key of your plan. Add it with Edit.", provider.display_name))?;
+    match makers::ask(url, &key).await {
+        Ok(_) => Ok(Checked::new("Connected")),
+        Err(Refusal::Key) => bail!(
+            "{} did not accept the key. Enter it again with Edit, and check that the address is the one the key is for.",
+            provider.display_name
+        ),
+        Err(Refusal::Other(why)) => Ok(Checked {
+            state: "Claude Code is ready".into(),
+            note: format!(". The key was not checked: {why}. Send a message to try it"),
+        }),
+    }
 }
 
 /// What the user's own server offers to an official CLI.
@@ -471,6 +495,43 @@ cat >/dev/null"#;
         api.provider.default_model = "old-1".into();
         let message = check_provider(&api.provider).await.unwrap().with_models(1);
         assert!(message.contains("“old-1”, is not on the list"), "{message}");
+    }
+
+    #[test]
+    fn a_plan_is_where_claude_code_is_sent_and_not_what_the_form_says() {
+        let mut fake = fake(ClaudeCli, "exit 1");
+        let plan = &mut fake.provider;
+        plan.base_url = Some("https://api.z.ai/api/anthropic".into());
+        assert_eq!(glm_plan_host(plan), Some("api.z.ai"));
+        // Its token is for that server, and would otherwise go to Z.ai.
+        plan.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://mine.example/v1", "ANTHROPIC_AUTH_TOKEN": "other" } }));
+        assert_eq!(glm_plan_host(plan), None);
+        plan.base_url = Some("https://mine.example/v1".into());
+        plan.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic" } }));
+        assert_eq!(glm_plan_host(plan), Some("open.bigmodel.cn"));
+    }
+
+    #[tokio::test]
+    async fn the_key_of_a_glm_plan_is_checked() {
+        let mut fake = fake(ClaudeCli, "exit 1");
+        let plan = &mut fake.provider;
+        plan.base_url = Some("https://api.z.ai/api/anthropic".into());
+        assert!(list_cli_models(plan).await.unwrap().is_empty(), "none of Claude's own");
+        let error = check_provider(plan).await.unwrap_err().to_string();
+        assert!(error.contains("needs the key of your plan"), "{error}");
+
+        for (status, body, expected) in [
+            (200, r#"{"code":200,"success":true,"data":{"limits":[]}}"#, Ok("Connected")),
+            (200, r#"{"code":1001,"msg":"no","success":false}"#, Err("did not accept the key")),
+            (503, "", Ok("Claude Code is ready. The key was not checked: It answered with error 503. Send a message to try it")),
+        ] {
+            let (url, _asked) = server(vec![answer(status, "", body)]).await;
+            match (check_glm_plan(plan, &url, Some("made up".into())).await, expected) {
+                (Ok(found), Ok(text)) => assert_eq!(found.with_models(0), text),
+                (Err(error), Err(text)) => assert!(error.to_string().contains(text), "{error}"),
+                (found, _) => panic!("{body}: {found:?}"),
+            }
+        }
     }
 
     #[tokio::test]

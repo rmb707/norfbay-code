@@ -20,6 +20,9 @@ use std::sync::Arc;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/sign-ins", get(list_api).post(save_api))
+        .route("/api/sign-ins/autofill", post(connect_autofill_api))
+        .route("/api/sign-ins/keychain/accounts", post(keychain_accounts_api))
+        .route("/api/sign-ins/keychain/connect", post(connect_keychain_api))
         .route("/api/sign-ins/import", post(import_api).layer(DefaultBodyLimit::max(20 * 1024 * 1024)))
         .route("/api/sign-ins/older", get(older_api).post(move_older_api).delete(delete_older_api))
         .route("/api/sign-ins/{id}", delete(remove_api).patch(update_api))
@@ -31,7 +34,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 /// An agent can ask to be signed in. It can't agree for its owner, or change what is saved.
-async fn people_only(ByAgent(by_agent): ByAgent, request: Request, next: Next) -> Response {
+pub(crate) async fn people_only(ByAgent(by_agent): ByAgent, request: Request, next: Next) -> Response {
     if by_agent {
         return fail(StatusCode::FORBIDDEN, "only a person can do this, in their own window");
     }
@@ -83,27 +86,56 @@ async fn blocking(work: impl FnOnce() -> anyhow::Result<Value> + Send + 'static)
 async fn list_api() -> Response {
     blocking(|| {
         let (by_fingerprint, can_save) = (fingerprint::is_available(), sign_ins::can_keep());
-        Ok(json!({ "sign_ins": sign_ins::list()?, "by_fingerprint": by_fingerprint, "can_save": can_save }))
+        Ok(json!({ "sign_ins": sign_ins::list()?, "by_fingerprint": by_fingerprint, "can_save": can_save, "site_keychain": cfg!(target_os = "macos") && can_save }))
     })
     .await
 }
 
-/// A password that an earlier version saved.
+/// A single website login selected by the owner.
 #[derive(Deserialize)]
-struct OlderReq {
+struct SiteAccount {
     site: String,
     account: String,
+}
+
+#[derive(Deserialize)]
+struct KeychainSite {
+    site: String,
+}
+
+async fn keychain_accounts_api(Json(req): Json<KeychainSite>) -> Response {
+    blocking(move || {
+        let site = sign_ins::keychain_site(&req.site)?;
+        let accounts = sign_ins::keychain_accounts(&site)?;
+        Ok(json!({ "site": site, "accounts": accounts }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AutoFillReq {
+    site: String,
+    account: String,
+    password: String,
+}
+
+async fn connect_autofill_api(Json(req): Json<AutoFillReq>) -> Response {
+    reply(sign_ins::connect_autofill(req.site, req.account, req.password).await.map(|sign_in| json!({ "sign_in": sign_in })))
+}
+
+async fn connect_keychain_api(Json(req): Json<SiteAccount>) -> Response {
+    reply(sign_ins::connect_keychain(req.site, req.account).await.map(|sign_in| json!({ "sign_in": sign_in })))
 }
 
 async fn older_api() -> Response {
     blocking(|| Ok(json!({ "older": sign_ins::older()? }))).await
 }
 
-async fn move_older_api(Json(req): Json<OlderReq>) -> Response {
+async fn move_older_api(Json(req): Json<SiteAccount>) -> Response {
     blocking(move || Ok(json!({ "sign_in": sign_ins::move_older(&req.site, &req.account)? }))).await
 }
 
-async fn delete_older_api(Json(req): Json<OlderReq>) -> Response {
+async fn delete_older_api(Json(req): Json<SiteAccount>) -> Response {
     blocking(move || Ok(json!({ "ok": sign_ins::delete_older(&req.site, &req.account)? }))).await
 }
 
@@ -219,7 +251,7 @@ struct WindowReq {
 }
 
 async fn window_api(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(req): Json<WindowReq>) -> Response {
-    reply(state.browser.open_window(Some(id), req.url).await.map(|page| json!({ "session_id": page.session_id })))
+    reply(state.browser.open_window(Some(id), req.url).await.map(|page| json!({ "session_id": page.session_id, "mode": page.mode })))
 }
 
 async fn window_done_api(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {

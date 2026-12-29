@@ -3,7 +3,7 @@
 use crate::prices::{Price, Tokens};
 use crate::store::Store;
 use anyhow::Result;
-use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -230,12 +230,48 @@ pub struct UsageLine {
 
 const LONGEST_RANKING: usize = 50;
 
+const UNPRICED: &str = "price_usd IS NULL";
+
 pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
 fn hour_of(at: DateTime<Utc>) -> String {
     at.with_timezone(&Local).format("%Y-%m-%d %H").to_string()
+}
+
+/// When a noted hour was: its first and its last second, because an hour here can begin in the middle of one elsewhere, and
+/// each of them twice where the clock was set back.
+fn times_of(hour: &str) -> Vec<DateTime<Utc>> {
+    let Ok(begin) = NaiveDateTime::parse_from_str(&format!("{hour}:00"), "%Y-%m-%d %H:%M") else { return vec![] };
+    let local = [begin, begin + TimeDelta::seconds(3599)].map(|at| at.and_local_timezone(Local));
+    local.iter().flat_map(|at| [at.earliest(), at.latest()]).flatten().map(|at| at.to_utc()).collect()
+}
+
+/// Works out what those of a model's replies cost that `which` is about, all or only from one hour.
+fn set_price(
+    conn: &Connection,
+    (provider_id, model): (&str, &str),
+    price: Price,
+    from: &str,
+    which: &str,
+    hour: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.prepare_cached(&format!(
+        "UPDATE usage_log SET price_from = ?7,
+            price_usd = (MAX(0, tokens_in - cached - cache_writes) * ?3 + cached * ?4 + cache_writes * ?5 + tokens_out * ?6) / 1000000.0
+         WHERE provider_id = ?1 AND model = ?2 AND {which} AND (?8 IS NULL OR hour = ?8)"
+    ))?
+    .execute(params![
+        provider_id,
+        model,
+        price.input,
+        price.read.unwrap_or(price.input),
+        price.write.unwrap_or(price.input),
+        price.out,
+        from,
+        hour,
+    ])
 }
 
 fn paid(conn: &Connection, condition: &str, value: &str) -> rusqlite::Result<f64> {
@@ -399,6 +435,15 @@ impl Store {
         })
     }
 
+    /// Only the total of a report.
+    pub fn usage_sum(&self, which: &Which) -> Result<Sum> {
+        let _ = self.flush_usage();
+        let (condition, values) = which.condition();
+        self.read_aside(|conn| {
+            conn.query_row(&format!("SELECT {SUMS} FROM usage_log u WHERE {condition}"), params_from_iter(&values), |r| sum(r, 0))
+        })
+    }
+
     pub fn usage_lines(&self, which: &Which) -> Result<Vec<UsageLine>> {
         let (condition, values) = which.condition();
         self.read_aside(|conn| {
@@ -465,23 +510,25 @@ impl Store {
     /// provider said the price itself; one from the list only for those that have none yet.
     pub fn price_usage(&self, provider_id: &str, model: &str, price: Price, own: bool) -> Result<usize> {
         let _ = self.flush_usage();
-        let which = if own { "price_from IS NOT 'provider'" } else { "price_usd IS NULL" };
-        Ok(self.connection().execute(
-            &format!(
-                "UPDATE usage_log SET price_from = ?7,
-                    price_usd = (MAX(0, tokens_in - cached - cache_writes) * ?3 + cached * ?4 + cache_writes * ?5 + tokens_out * ?6) / 1000000.0
-                 WHERE provider_id = ?1 AND model = ?2 AND {which}"
-            ),
-            params![
-                provider_id,
-                model,
-                price.input,
-                price.read.unwrap_or(price.input),
-                price.write.unwrap_or(price.input),
-                price.out,
-                if own { "own" } else { "list" },
-            ],
-        )?)
+        let (from, which) = if own { ("own", "price_from IS NOT 'provider'") } else { ("list", UNPRICED) };
+        Ok(set_price(&self.connection(), (provider_id, model), price, from, which, None)?)
+    }
+
+    /// The same for a price from the list that isn't the same at every hour. `price` gets the times an hour was at.
+    pub fn price_usage_by_hour(&self, provider_id: &str, model: &str, price: impl Fn(&[DateTime<Utc>]) -> Option<Price>) -> Result<()> {
+        let _ = self.flush_usage();
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        let hours: Vec<String> = tx
+            .prepare(&format!("SELECT DISTINCT hour FROM usage_log WHERE provider_id = ?1 AND model = ?2 AND {UNPRICED}"))?
+            .query_map([provider_id, model], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for hour in &hours {
+            if let Some(price) = price(&times_of(hour)) {
+                set_price(&tx, (provider_id, model), price, "list", UNPRICED, Some(hour))?;
+            }
+        }
+        Ok(tx.commit()?)
     }
 
     /// Takes back what `price_usage` worked out from the user's own price.

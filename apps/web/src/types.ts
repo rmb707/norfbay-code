@@ -118,6 +118,8 @@ export interface DiscoveredModel {
   supports_audio?: boolean;
   supports_custom_max_tokens?: boolean;
   supports_persistent?: boolean;
+  /** Only for a server on this computer. */
+  memory?: ModelMemory;
   default_max_tokens?: number | null;
   preferred_pool?: string | null;
   remaining_percent?: number | null;
@@ -910,6 +912,8 @@ export interface SystemStatusPayload {
       duration_minutes?: number | null;
       weekly_window?: QuotaWindowSummary | null;
       windows?: QuotaWindowSummary[];
+      /** The names of limits it has, but that could not be read. */
+      missing?: string[];
       /** Every subscription of a hub, the one with the most left first. What is above is about that one. */
       subscriptions?: Subscription[];
     }>;
@@ -1513,10 +1517,20 @@ export interface SetupAgent {
   to_add: boolean;
 }
 
+/** Whether this computer has the memory for a model. The sizes are in bytes, and null when they aren't known. */
+export interface ModelMemory {
+  fit: "loaded" | "fits" | "tight" | "too_large" | "unknown";
+  size: number | null;
+  /** What this computer has in all. */
+  all: number | null;
+}
+
 export interface SetupServer {
   name: string;
   base_url: string;
   models: string[];
+  /** Of the models whose size the server gives. */
+  memory: Record<string, ModelMemory>;
 }
 
 /** What the first-run screen found on this computer. */

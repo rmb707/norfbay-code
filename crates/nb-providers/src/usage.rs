@@ -1,17 +1,20 @@
 use crate::claude_limits::probe_claude_limits;
 use crate::codex_limits::probe_codex_limits;
 use crate::copilot_limits::probe_copilot_limits;
+use crate::makers;
 use crate::muse_limits::probe_muse_limits;
 use crate::nbrouter::NBRouterClient;
-use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use crate::plan_limits::probe_plan_limits;
+use chrono::{DateTime, Datelike, FixedOffset, TimeDelta, Utc};
 use futures::future::join_all;
 use nb_core::ProviderInstanceConfig;
+use nb_core::makers::{Service, service_at};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
@@ -112,6 +115,9 @@ pub struct PoolQuota {
     pub weekly_window: Option<QuotaWindowSummary>,
     #[serde(default)]
     pub windows: Vec<QuotaWindowSummary>,
+    /// The names of limits the plan has, but that nobody could read. Nothing else here says anything about them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// Every account behind a server of your own, the one with the most left first. The fields above are about that one.
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
@@ -151,6 +157,11 @@ impl QuotaWindowSummary {
     pub fn still_counts(&self, now: DateTime<Utc>) -> bool {
         self.resets_at().is_none_or(|at| at > now)
     }
+
+    /// When it is back, for sorting. One that doesn't say comes after all others.
+    fn back(&self) -> DateTime<Utc> {
+        self.resets_at().unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
 }
 
 impl PoolQuota {
@@ -161,7 +172,7 @@ impl PoolQuota {
             let general = windows.iter().enumerate().filter(|(_, window)| window.model.is_none() && window.still_counts(now));
             // Of two that are used up, it waits for the later one.
             let order = |a: &QuotaWindowSummary, b: &QuotaWindowSummary| {
-                a.left_percent.total_cmp(&b.left_percent).then_with(|| b.resets_at().cmp(&a.resets_at()))
+                a.left_percent.total_cmp(&b.left_percent).then_with(|| b.back().cmp(&a.back()))
             };
             general.min_by(|(_, a), (_, b)| order(a, b)).map(|(at, _)| at)
         };
@@ -172,7 +183,7 @@ impl PoolQuota {
             .max_by(|(_, a), (_, b)| {
                 let left = |window: &Option<&QuotaWindowSummary>| window.map_or(-1.0, |window| window.left_percent);
                 // Of two that are used up, the one that is back sooner.
-                let back = |window: &Option<&QuotaWindowSummary>| window.and_then(|window| window.resets_at());
+                let back = |window: &Option<&QuotaWindowSummary>| window.map(|window| window.back());
                 left(a).total_cmp(&left(b)).then_with(|| back(b).cmp(&back(a)))
             })
             .unwrap_or((&[], None))
@@ -186,7 +197,14 @@ impl PoolQuota {
     }
 
     pub fn is_used_up(&self, now: DateTime<Utc>) -> bool {
-        self.status == "exhausted" || self.left_now(now).is_some_and(|left| left <= USED_UP_PERCENT)
+        self.left_now(now).is_some_and(|left| left <= USED_UP_PERCENT) || (self.status == "exhausted" && !self.began_anew(now))
+    }
+
+    /// Whether a used-up limit has started over since the figures were read. Then the status is from before that.
+    fn began_anew(&self, now: DateTime<Utc>) -> bool {
+        let shared = self.subscriptions.iter().filter(|one| one.on).flat_map(|one| &one.windows);
+        let mut general = self.windows.iter().chain(shared).filter(|window| window.model.is_none());
+        general.any(|window| window.left_percent <= USED_UP_PERCENT && !window.still_counts(now))
     }
 
     /// Whether the limit for this very model is used up, whatever the account has left for others.
@@ -222,6 +240,7 @@ impl Default for PoolQuota {
             duration_minutes: None,
             weekly_window: None,
             windows: Vec::new(),
+            missing: Vec::new(),
             subscriptions: Vec::new(),
             observed_at: None,
             error: None,
@@ -249,6 +268,28 @@ pub struct ProviderBalance {
     pub status: String, // "healthy" | "low" | "critical" | "exhausted" | "unknown"
     pub source: String, // "trustedrouter" | "openrouter" | "deepseek" | "compat"
     pub observed_at: String,
+    /// Why its maker didn't say. Without the key or the maker's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Where someone pays afterwards and has no balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spending: Option<Spending>,
+}
+
+/// What a provider cost in a while.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Spending {
+    pub amount: f64,
+    pub currency: String,
+    /// The most it may be. Only the provider knows that.
+    pub limit: Option<f64>,
+    /// The provider says that there is none. Without that, a missing limit is only unknown.
+    pub no_limit: bool,
+    /// The time it is for, such as "this month".
+    pub when: String,
+    /// What the limit holds, such as "this key", when it isn't the whole account.
+    pub held: Option<String>,
+    pub resets_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,6 +492,11 @@ fn parse_window(now: DateTime<Utc>, value: &Value) -> Option<QuotaWindowSummary>
 
 fn pick_primary_weekly_window(windows: &[QuotaWindowSummary]) -> Option<&QuotaWindowSummary> {
     let weekly = || windows.iter().filter(|w| w.duration_minutes >= 1_440);
+    // A used-up month stops everything, however much of the week is left. Of several, the last one to come back.
+    let spent = weekly().filter(|w| w.model.is_none() && !is_third_party(w) && is_spent(w)).max_by_key(|w| w.back());
+    if spent.is_some() {
+        return spent;
+    }
     let most_left = |a: &&QuotaWindowSummary, b: &&QuotaWindowSummary| a.left_percent.total_cmp(&b.left_percent);
     weekly()
         .filter(|w| w.model.is_none() && !is_third_party(w))
@@ -472,13 +518,11 @@ pub(crate) fn pool_from_windows(
         windows.into_iter().map(|w| QuotaWindowSummary { id: stable_id(&pool, &w.id, w.model.as_deref()), ..w }).collect();
     let explicit_exhausted = explicit_exhausted || is_blocked(&windows);
     let weekly = pick_primary_weekly_window(&windows).cloned();
-    // Of the used-up limits, the one that is back first.
-    let back = windows
-        .iter()
-        .filter(|w| is_spent(w))
-        .filter_map(|w| Some((DateTime::parse_from_rfc3339(w.resets_at_utc.as_deref()?).ok()?, w)))
-        .min_by_key(|(at, _)| *at)
-        .map(|(_, w)| (w.resets_at_utc.clone(), w.resets_at_pacific.clone()));
+    // Work goes on once every used-up limit of the plan is back. Of those for single models, the first says something.
+    let general = |w: &&QuotaWindowSummary| w.model.is_none() && !is_third_party(w);
+    let spent = || windows.iter().filter(|w| is_spent(w));
+    let back = spent().filter(general).max_by_key(|w| w.back()).or_else(|| spent().min_by_key(|w| w.back()));
+    let back = back.map(|w| (w.resets_at_utc.clone(), w.resets_at_pacific.clone()));
     let mut p = PoolQuota { pool, healthy_accounts, total_accounts, windows, ..Default::default() };
     if let Some(w) = weekly {
         p.left_percent = Some(w.left_percent);
@@ -810,7 +854,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
     let configured_nodes = enabled_nodes();
     let primary_router_url = primary_router_url(&configured_nodes);
 
-    let (sub_answer, router_res, native_agy, native_claude, native_codex, native_muse, native_copilot) = tokio::join!(
+    let (sub_answer, router_res, native_agy, native_claude, native_codex, native_muse, native_copilot, plans) = tokio::join!(
         run_account_program(program, Duration::from_secs(25)),
         probe_router(&primary_router_url),
         probe_antigravity_usage(Utc::now()),
@@ -818,6 +862,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
         probe_codex_limits(providers),
         probe_muse_limits(providers),
         probe_copilot_limits(providers),
+        probe_plan_limits(providers, fresh),
     );
     let now = Utc::now();
     let (sub_json, failure) = match sub_answer {
@@ -847,7 +892,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
         }
         pool
     });
-    for native in [native_claude, native_codex, native_muse, native_copilot].into_iter().flatten() {
+    for native in [native_claude, native_codex, native_muse, native_copilot].into_iter().flatten().chain(plans) {
         add_native(&mut pools, native);
     }
 
@@ -1140,7 +1185,7 @@ async fn probe_http(url: &str) -> bool {
     matches!(client.get(url).send().await, Ok(r) if r.status().is_success())
 }
 
-fn num(v: Option<&Value>) -> Option<f64> {
+pub(crate) fn num(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
 }
 
@@ -1163,15 +1208,20 @@ pub fn apply_credits_json(out: &mut ProviderBalance, v: &Value) {
     if let Some(tu) = num(d.get("total_usage")) {
         out.total_usage = Some(tu);
     }
-    let avail = num(d.get("available")).or_else(|| out.total_credits.zip(out.total_usage).map(|(t, u)| (t - u).max(0.0))).or_else(|| {
-        // DeepSeek keeps one balance per currency.
-        let all = v.get("balance_infos").and_then(Value::as_array)?;
-        let one = all.iter().find(|x| x["currency"] == "USD").or_else(|| all.first())?;
-        if let Some(currency) = one["currency"].as_str().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())) {
-            out.currency = currency.into();
-        }
-        num(one.get("total_balance"))
-    });
+    // Kimi calls it `available_balance`. What someone owes there is below zero.
+    let avail = num(d.get("available"))
+        .or_else(|| num(d.get("available_balance")))
+        .or_else(|| out.total_credits.zip(out.total_usage).map(|(t, u)| (t - u).max(0.0)))
+        .or_else(|| {
+            // DeepSeek keeps one balance per currency.
+            let all = v.get("balance_infos").and_then(Value::as_array)?;
+            let one = all.iter().find(|x| x["currency"] == "USD").or_else(|| all.first())?;
+            if let Some(currency) = one["currency"].as_str().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()))
+            {
+                out.currency = currency.into();
+            }
+            num(one.get("total_balance"))
+        });
     if avail.is_some() {
         out.available = avail;
     }
@@ -1215,13 +1265,22 @@ async fn fetch_json_if_ok(client: &Client, url: &str, key: &str) -> Option<Value
     resp.json::<Value>().await.ok()
 }
 
+fn kimi_host(provider: &ProviderInstanceConfig) -> Option<&'static str> {
+    let (service, host) = service_at(provider.base_url.as_deref()?)?;
+    (service == Service::Kimi).then_some(host)
+}
+
 /// Which service a provider's balance comes from. Decided by its address and not its name, because
 /// the provider's key is sent there.
 fn balance_source(provider: &ProviderInstanceConfig) -> &'static str {
     let host = provider.base_url.as_deref().and_then(|url| reqwest::Url::parse(url).ok());
     let host = host.as_ref().and_then(|url| url.host_str()).unwrap_or_default();
     let at = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-    if provider.id == crate::nbrouter::NBROUTER_PROVIDER_ID {
+    if kimi_host(provider).is_some() {
+        "kimi"
+    } else if provider.base_url.as_deref().and_then(service_at).is_some_and(|(service, _)| service == Service::Mistral) {
+        "mistral"
+    } else if provider.id == crate::nbrouter::NBROUTER_PROVIDER_ID {
         "nbrouter"
     } else if provider.id == "fleet-trustedrouter" || at("trustedrouter.com") || at("trustedrouter.ai") {
         "trustedrouter"
@@ -1232,6 +1291,164 @@ fn balance_source(provider: &ProviderInstanceConfig) -> &'static str {
     } else {
         "compat"
     }
+}
+
+const CAP_OF_MISTRAL: &str = "https://api.mistral.ai/v1/admin/spending-cap";
+const LIMITS_OF_MISTRAL: &str = "https://api.mistral.ai/v1/billing/spending-limits/me";
+
+/// What was spent at Mistral. An admin key learns it for the whole organization, and an ordinary one for the limits that
+/// hold it.
+async fn with_spending(out: ProviderBalance, provider: &ProviderInstanceConfig) -> ProviderBalance {
+    static LAST: Mutex<LastGood<ProviderBalance>> = Mutex::new(BTreeMap::new());
+    let admin_key = nb_core::load_user_settings().admin_key_refs.get(&provider.id).cloned();
+    let is_admin = admin_key.is_some();
+    let asks = ProviderInstanceConfig { api_key_ref: admin_key.or(provider.api_key_ref.clone()), ..provider.clone() };
+    let key = crate::openai_compat::resolve_runtime_api_key(&asks);
+    let account = format!("{} {is_admin} {}", provider.id, key.as_deref().unwrap_or_default());
+    let said = match key {
+        // `/v1/admin/spend-limit` says the same until March 2027.
+        Some(key) => makers::ask(if is_admin { CAP_OF_MISTRAL } else { LIMITS_OF_MISTRAL }, &key).await,
+        None => Err(makers::Refusal::Key),
+    };
+    spending_or_last(&mut LAST.lock().unwrap_or_else(PoisonError::into_inner), out, is_admin, &account, said, Utc::now())
+}
+
+/// The new figure, or the last good one with its age and with what failed: NB Code's own count in another currency would
+/// look like a sudden change.
+fn spending_or_last(
+    last: &mut LastGood<ProviderBalance>,
+    mut out: ProviderBalance,
+    is_admin: bool,
+    account: &str,
+    said: Result<Value, makers::Refusal>,
+    now: DateTime<Utc>,
+) -> ProviderBalance {
+    let understood = said.and_then(|said| {
+        let understood = if is_admin { apply_spending(&mut out, &said) } else { apply_own_limits(&mut out, &said) };
+        understood.ok_or_else(|| makers::Refusal::Other(makers::UNREADABLE.into()))
+    });
+    let refusal = match understood {
+        Ok(()) => {
+            finalize_balance(&mut out);
+            last.insert(account.into(), (now, out.clone()));
+            return out;
+        }
+        Err(refusal) => refusal,
+    };
+    let why = match refusal {
+        makers::Refusal::Key if is_admin => "It did not accept the admin key. Enter it again in Settings → Providers.".into(),
+        refusal => refusal.to_string(),
+    };
+    let still_counts = |(taken, old): &&(DateTime<Utc>, ProviderBalance)| {
+        let Some(spending) = &old.spending else { return false };
+        let reset = spending.resets_at.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        // Mistral's months are those of UTC.
+        let is_this_month = (taken.year(), taken.month()) == (now.year(), now.month());
+        now - *taken < TimeDelta::hours(24) && is_this_month && reset.is_none_or(|at| at > now)
+    };
+    match last.get(account).filter(still_counts) {
+        Some((_, old)) => ProviderBalance { error: Some(why), ..old.clone() },
+        // Nobody set anything up to learn more than NB Code's own count, so there is nothing to put right.
+        None => ProviderBalance { error: is_admin.then_some(why), ..out },
+    }
+}
+
+fn currency_of(said: &Value) -> Option<String> {
+    said.as_str().filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())).map(String::from)
+}
+
+/// `None` when the answer doesn't say how much it was. It counts only what is billed beyond what a plan includes.
+fn apply_spending(out: &mut ProviderBalance, said: &Value) -> Option<()> {
+    let of = &said["limits"]["completion"];
+    let used = num(of.get("usage")).filter(|used| *used >= 0.0)?;
+    let limit = num(of.get("usage_limit")).filter(|limit| *limit >= 0.0);
+    let spending = Spending {
+        amount: used,
+        currency: currency_of(&said["limits"]["currency"])?,
+        limit,
+        no_limit: limit.is_none() && of["no_monthly_limit"] == true,
+        when: "this month".into(),
+        ..Default::default()
+    };
+    spent(out, spending, of["monthly_limit_reached"] == true);
+    Some(())
+}
+
+fn spent(out: &mut ProviderBalance, spending: Spending, is_reached: bool) {
+    out.currency = spending.currency.clone();
+    out.total_usage = Some(spending.amount);
+    out.limit = spending.limit;
+    out.limit_remaining = spending.limit.map(|limit| if is_reached { 0.0 } else { (limit - spending.amount).max(0.0) });
+    out.spending = Some(spending);
+}
+
+/// The one limit that stops this key first, of those for the key and for its owner. Most have none, and then nothing is
+/// written. `None` when the answer isn't understood: a limit that can't be read may be the one that is used up.
+/// docs.mistral.ai/openapi.yaml, `GetMySpendingLimitsResponse`, December 28, 2026.
+fn apply_own_limits(out: &mut ProviderBalance, said: &Value) -> Option<()> {
+    let of_owner = said.get("user")?.get("limits").into_iter().map(|limits| (limits, "you"));
+    let of_keys = said["api_keys"].as_array()?.iter().map(|key| (&key["limits"], "this key"));
+    let mut found = Vec::new();
+    for (limits, held) in of_owner.chain(of_keys) {
+        for limit in limits.as_array()? {
+            // A limit on everything can leave the API to a more exact one.
+            let counts_api = limit["products"].as_array()?.iter().any(|product| product == "api");
+            if !counts_api {
+                continue;
+            }
+            let spending = Spending {
+                amount: num(limit.get("used"))?,
+                currency: currency_of(&limit["currency"])?,
+                limit: Some(num(limit.get("amount"))?),
+                no_limit: false,
+                when: time_of_limit(limit)?,
+                held: Some(held.into()),
+                resets_at: limit["resets_at"].as_str().map(String::from),
+            };
+            found.push((limit["reached"] == true, spending));
+        }
+    }
+    let back = |spending: &Spending| {
+        let at = spending.resets_at.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        at.map_or(DateTime::<Utc>::MAX_UTC, |at| at.to_utc())
+    };
+    let used = |spending: &Spending| spending.amount / spending.limit.unwrap_or_default().max(0.01);
+    // Of those that are reached, the last one to come back.
+    let first = found.into_iter().max_by(|(a_reached, a), (b_reached, b)| {
+        let by_return = || if *a_reached { back(a).cmp(&back(b)) } else { std::cmp::Ordering::Equal };
+        a_reached.cmp(b_reached).then_with(by_return).then_with(|| used(a).total_cmp(&used(b)))
+    });
+    if let Some((is_reached, spending)) = first {
+        spent(out, spending, is_reached);
+    }
+    // A limit of others, such as the whole organization, isn't listed. It only says that it is reached.
+    let blocked = said.get("blocked")?.get("api")?;
+    if !blocked.is_null() {
+        out.limit_remaining = Some(0.0);
+        let what = match blocked["reason"].as_str().unwrap_or_default() {
+            "spend_limit_user" => ": your spending limit is used up",
+            "spend_limit_api_key" => ": the spending limit of this key is used up",
+            "spend_limit_workspace" => ": the spending limit of its workspace is used up",
+            "spend_limit_org" => ": the spending limit of its organization is used up",
+            "api_budget_exhausted" => ": the API budget of your plan is used up",
+            _ => "",
+        };
+        out.error = Some(format!("Mistral refuses this key now{what}."));
+    }
+    Some(())
+}
+
+/// How long a limit of Mistral's counts, for a sentence.
+fn time_of_limit(limit: &Value) -> Option<String> {
+    let (count, period) = (limit["period_count"].as_u64()?, limit["period"].as_str()?);
+    Some(match (count, period, limit["anchor"] == "calendar") {
+        (_, "none", _) => "in all".into(),
+        (1, "day", true) => "today".into(),
+        (1, "minute" | "hour" | "week" | "month" | "year", true) => format!("this {period}"),
+        (1, "minute" | "hour" | "day" | "week" | "month" | "year", _) => format!("in 1 {period}"),
+        (_, "minute" | "hour" | "day" | "week" | "month" | "year", _) => format!("in {count} {period}s"),
+        _ => return None,
+    })
 }
 
 async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> ProviderBalance {
@@ -1253,7 +1470,13 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
         status: "unknown".into(),
         source: source.into(),
         observed_at: now,
+        error: None,
+        spending: None,
     };
+
+    if source == "mistral" {
+        return with_spending(out, &provider).await;
+    }
 
     let Some(key) = crate::openai_compat::resolve_runtime_api_key(&provider) else {
         return out;
@@ -1278,13 +1501,32 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
             vec!["https://openrouter.ai/api/v1/key".into(), "https://openrouter.ai/api/v1/auth/key".into()],
         ),
         "deepseek" => (Some("https://api.deepseek.com/user/balance".into()), vec![]),
+        "kimi" => {
+            let host = kimi_host(&provider).unwrap_or_default();
+            // The amount comes without its currency, which goes by the side the account is on.
+            out.currency = if host.ends_with(".cn") { "CNY" } else { "USD" }.into();
+            (Some(format!("https://{host}/v1/users/me/balance")), vec![])
+        }
         _ => (
             if base.is_empty() { None } else { Some(format!("{base}/credits")) },
             if base.is_empty() { vec![] } else { vec![format!("{base}/key"), format!("{base}/auth/key")] },
         ),
     };
 
-    let credits_fut = async { if let Some(url) = credits_url.as_deref() { fetch_json_if_ok(&client, url, &key).await } else { None } };
+    let mut refused = None;
+    let credits_fut = async {
+        match (&credits_url, source) {
+            (Some(url), "kimi") => match makers::ask(url, &key).await {
+                Ok(said) => Some(said),
+                Err(refusal) => {
+                    refused = Some(refusal.to_string());
+                    None
+                }
+            },
+            (Some(url), _) => fetch_json_if_ok(&client, url, &key).await,
+            _ => None,
+        }
+    };
     let key_fut = async {
         for url in &key_urls {
             if let Some(v) = fetch_json_if_ok(&client, url, &key).await {
@@ -1302,13 +1544,15 @@ async fn fetch_balance(provider: ProviderInstanceConfig, client: Client) -> Prov
         apply_key_json(&mut out, &v);
     }
     finalize_balance(&mut out);
+    out.error = refused;
 
     static LAST_BALANCES: Mutex<LastGood<ProviderBalance>> = Mutex::new(BTreeMap::new());
     // Another key or address is another account, with a balance of its own.
     let account = format!("{} {base} {key}", provider.id);
     let new = (out.status != "unknown").then(|| out.clone());
     let good = LAST_BALANCES.lock().ok().and_then(|mut last| or_last_good(&mut last, &account, new, Utc::now()));
-    good.unwrap_or(out)
+    // The old figure comes with what failed.
+    good.map(|good| ProviderBalance { error: out.error.clone(), ..good }).unwrap_or(out)
 }
 
 pub async fn fetch_provider_balances(providers: &[ProviderInstanceConfig]) -> Vec<ProviderBalance> {
@@ -1316,6 +1560,7 @@ pub async fn fetch_provider_balances(providers: &[ProviderInstanceConfig]) -> Ve
     let jobs = providers
         .iter()
         .filter(|p| p.enabled && (p.provider_tier == "open_router" || balance_source(p) != "compat"))
+        .filter(|p| p.base_url.as_deref().and_then(|url| nb_core::makers::glm_plan_problem(&p.driver, url)).is_none())
         .cloned()
         .map(|p| fetch_balance(p, client.clone()));
     join_all(jobs).await
@@ -1327,6 +1572,26 @@ mod tests {
     use crate::http::fake::{answer, server};
     use chrono::TimeZone;
     use serde_json::json;
+
+    #[test]
+    fn a_limit_without_a_reset_is_not_back_with_another_one() {
+        let now = "2026-12-28T12:00:00Z".parse().unwrap();
+        let limit = |id: &str, minutes: u64, reset: Option<&str>| {
+            compute_window_pace(now, id, id, None, 100.0, 0.0, minutes, reset.map(String::from), None)
+        };
+        let soon = Some("2026-12-28T14:00:00Z");
+        let pool = |windows| pool_from_windows("plan".into(), windows, None, None, None, false);
+        let unknown = pool(vec![limit("5h", 300, soon), limit("monthly", 43_200, None)]);
+        assert_eq!(
+            (unknown.status.as_str(), unknown.resets_at_utc.as_deref(), unknown.reset_pacific.as_deref()),
+            ("exhausted", None, None)
+        );
+        assert_eq!(unknown.best_account(now).1.unwrap().id, "monthly", "it waits for the one nobody knows");
+        let weeks = pool(vec![limit("weekly", 10_080, Some("2026-12-30T00:00:00Z")), limit("monthly", 43_200, None)]);
+        assert_eq!((weeks.window_label.as_deref(), weeks.resets_at_utc), (Some("monthly"), None));
+        let known = pool(vec![limit("5h", 300, soon), limit("monthly", 43_200, Some("2027-01-17T00:00:00Z"))]);
+        assert_eq!(known.resets_at_utc.as_deref(), Some("2027-01-17T00:00:00Z"));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1446,6 +1711,29 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_that_was_used_up_is_open_again_after_its_reset() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap();
+        let window = |id: &str, left: f64, reset: Option<&str>| {
+            compute_window_pace(now, id, id, None, 100.0 - left, left, 300, reset.map(String::from), None)
+        };
+        let of = |windows: Vec<QuotaWindowSummary>, says_so: bool| pool_from_windows("plan".into(), windows, None, None, None, says_so);
+        let (hours, week) = ("2026-12-24T03:00:00Z", "2026-12-30T00:00:00Z");
+        let after = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
+
+        let plan = of(vec![window("5h", 0.0, Some(hours)), window("week", 40.0, Some(week))], false);
+        assert_eq!((plan.status.as_str(), plan.is_used_up(now), plan.is_used_up(after)), ("exhausted", true, false));
+        let only = of(vec![window("5h", 0.0, Some(hours))], false);
+        assert_eq!((only.is_used_up(now), only.is_used_up(after), only.left_now(after)), (true, false, None));
+
+        let both = of(vec![window("5h", 0.0, Some(hours)), window("week", 0.0, Some(week))], false);
+        assert!(both.is_used_up(after), "the week is still used up");
+        let silent = of(vec![window("5h", 0.0, None)], false);
+        assert!(silent.is_used_up(after), "nobody knows when it is back");
+        let told = of(vec![window("5h", 60.0, Some(hours)), window("week", 60.0, Some(week))], true);
+        assert!(told.is_used_up(after), "the program says so for another reason");
+    }
+
+    #[test]
     fn exhausted_window_reports_full_reset_shortfall() {
         let now = Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap();
         let reset = "2026-12-20T05:00:00Z".to_string();
@@ -1543,6 +1831,8 @@ mod tests {
             status: "unknown".into(),
             source: "trustedrouter".into(),
             observed_at: String::new(),
+            error: None,
+            spending: None,
         };
         apply_credits_json(&mut tr, &json!({"data":{"total_credits":25.3,"total_usage":12.90805,"available":12.39195}}));
         apply_key_json(&mut tr, &json!({"data":{"usage_daily":1.264316,"usage_weekly":12.90805,"limit":null,"limit_remaining":null}}));
@@ -1659,6 +1949,20 @@ mod tests {
         assert_eq!(balance_source(&provider), "openrouter");
         provider.base_url = Some("https://api.deepseek.com".into());
         assert_eq!(balance_source(&provider), "deepseek");
+        for (address, host) in [
+            ("https://api.moonshot.ai/v1", Some("api.moonshot.ai")),
+            ("https://api.moonshot.cn/v1", Some("api.moonshot.cn")),
+            ("http://api.moonshot.ai/v1", None),
+            ("https://api.moonshot.ai.example.com/v1", None),
+            ("https://api.kimi.ai/coding/v1", None),
+        ] {
+            provider.base_url = Some(address.into());
+            assert_eq!((kimi_host(&provider), balance_source(&provider) == "kimi"), (host, host.is_some()), "{address}");
+        }
+        for (address, source) in [("https://api.mistral.ai/v1", "mistral"), ("https://api.mistral.ai.example.com/v1", "compat")] {
+            provider.base_url = Some(address.into());
+            assert_eq!(balance_source(&provider), source, "{address}");
+        }
     }
 
     #[test]
@@ -1679,9 +1983,138 @@ mod tests {
             status: String::new(),
             source: "deepseek".into(),
             observed_at: String::new(),
+            error: None,
+            spending: None,
         };
         apply_credits_json(&mut balance, &json!({ "balance_infos": [{ "currency": "CNY", "total_balance": "110.00" }] }));
         assert_eq!((balance.currency.as_str(), balance.available), ("CNY", Some(110.0)));
+
+        // Kimi's answer names no currency, and can be below zero.
+        balance.available = None;
+        let kimi = json!({ "code": 0, "data": { "available_balance": -0.5, "voucher_balance": 0, "cash_balance": -0.5 }, "scode": "0x0", "status": true });
+        apply_credits_json(&mut balance, &kimi);
+        finalize_balance(&mut balance);
+        assert_eq!((balance.currency.as_str(), balance.available, balance.status.as_str()), ("CNY", Some(-0.5), "exhausted"));
+        balance.available = None;
+        apply_credits_json(&mut balance, &json!({ "code": 0, "data": { "balance": "plenty" }, "status": true }));
+        finalize_balance(&mut balance);
+        assert_eq!((balance.available, balance.status.as_str()), (None, "unknown"));
+
+        let spent = |usage: Value, limit: Value, reached: bool| json!({ "limits": { "currency": "EUR", "completion": { "usage": usage, "usage_limit": limit, "monthly_limit_reached": reached, "no_monthly_limit": limit.is_null() } } });
+        let mut read = |said: Value| {
+            (balance.available, balance.limit, balance.limit_remaining, balance.total_usage) = (None, None, None, None);
+            let understood = apply_spending(&mut balance, &said).is_some();
+            finalize_balance(&mut balance);
+            (understood, balance.total_usage, balance.limit, balance.available, balance.status.clone())
+        };
+        assert_eq!(read(spent(json!(12.5), json!(50), false)), (true, Some(12.5), Some(50.0), Some(37.5), "healthy".into()));
+        assert_eq!(read(spent(json!(49.0), json!(50), true)), (true, Some(49.0), Some(50.0), Some(0.0), "exhausted".into()));
+        assert_eq!(
+            read(spent(json!(12.5), json!(null), false)),
+            (true, Some(12.5), None, None, "unknown".into()),
+            "no limit is not a full one"
+        );
+        assert_eq!(read(spent(json!("much"), json!(50), false)), (false, None, None, None, "unknown".into()));
+        assert_eq!(read(json!({ "completion": 5 })), (false, None, None, None, "unknown".into()));
+        assert_eq!(balance.currency, "EUR");
+
+        let no_limit = |said: Value| {
+            let mut out = balance.clone();
+            apply_spending(&mut out, &said).unwrap();
+            out.spending.unwrap().no_limit
+        };
+        assert!(no_limit(spent(json!(1), json!(null), false)));
+        assert!(!no_limit(json!({ "limits": { "currency": "EUR", "completion": { "usage": 1 } } })), "unknown isn't none");
+    }
+
+    fn mistral() -> ProviderBalance {
+        let empty = json!({ "provider_id": "m", "display_name": "Mistral", "currency": "USD", "status": "unknown", "source": "mistral", "observed_at": "" });
+        serde_json::from_value(empty).unwrap()
+    }
+
+    #[test]
+    fn an_ordinary_key_of_mistral_knows_the_limits_that_hold_it() {
+        let limit = |product: &str, products: Value, (used, amount): (f64, u64), more: Value| {
+            let mut limit = json!({ "product": product, "products": products, "used": used, "amount": amount, "currency": "EUR",
+                "period": "month", "period_count": 1, "anchor": "calendar", "resets_at": "2027-01-01T00:00:00Z", "reached": used >= amount as f64 });
+            limit.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            limit
+        };
+        let said = |owner: Value, key: Value, blocked: Value| json!({ "user": { "exempt": false, "limits": owner }, "api_keys": [{ "api_key_id": "x", "limits": key }], "blocked": { "api": blocked, "vibe": null } });
+        let read = |said: Value| {
+            let mut out = mistral();
+            apply_own_limits(&mut out, &said).map(|()| {
+                finalize_balance(&mut out);
+                out
+            })
+        };
+        let month = limit("all", json!(["api", "vibe_and_studio"]), (42.17, 100), json!({}));
+        let day = limit("api", json!(["api"]), (4.5, 5), json!({ "period": "day" }));
+        let vibe = limit("vibe_code", json!(["vibe_code"]), (9.0, 9), json!({}));
+        // Not the one with the most spent, but the one that ends first. What is only for Vibe doesn't count.
+        let out = read(said(json!([month, vibe]), json!([day]), json!(null))).unwrap();
+        let spending = out.spending.unwrap();
+        assert_eq!((spending.amount, spending.limit, spending.currency.as_str()), (4.5, Some(5.0), "EUR"));
+        assert_eq!((spending.when.as_str(), spending.held.as_deref(), out.available), ("today", Some("this key"), Some(0.5)));
+
+        // Of two that are reached, the later one. One that never resets is the last.
+        let fixed = limit("api", json!(["api"]), (7.0, 7), json!({ "period": "none", "resets_at": null }));
+        let spent_day = limit("api", json!(["api"]), (6.0, 5), json!({ "period": "day", "resets_at": "2026-12-29T00:00:00Z" }));
+        let out = read(said(json!([month, fixed]), json!([spent_day]), json!(null))).unwrap();
+        assert_eq!((out.spending.unwrap().when.as_str(), out.status.as_str()), ("in all", "exhausted"));
+
+        // Without a limit there is nothing to say, unless others are stopped too.
+        let none = read(said(json!([]), json!([]), json!(null))).unwrap();
+        assert_eq!((none.spending, none.available, none.error), (None, None, None));
+        let blocked = json!({ "reason": "spend_limit_org", "message": "somebody's own words", "limit": null });
+        let stopped = read(said(json!([month]), json!([]), blocked)).unwrap();
+        assert_eq!(stopped.status, "exhausted");
+        assert_eq!(stopped.error.as_deref(), Some("Mistral refuses this key now: the spending limit of its organization is used up."));
+
+        // The key of a service has no owner.
+        let service = json!({ "user": null, "api_keys": [], "blocked": { "api": null } });
+        assert!(read(service).unwrap().spending.is_none());
+        let strange = limit("api", json!(["api"]), (1.0, 5), json!({ "period": "moon" }));
+        for unclear in [json!({}), json!({ "user": null, "api_keys": [] }), said(json!([strange]), json!([]), json!(null))] {
+            assert!(read(unclear).is_none());
+        }
+    }
+
+    #[test]
+    fn a_silent_mistral_keeps_its_last_figure_with_its_age() {
+        let mut last = LastGood::new();
+        let cap = || Ok(json!({ "limits": { "currency": "EUR", "completion": { "usage": 41.2, "usage_limit": 150 } } }));
+        let silent = || Err(makers::Refusal::Other("It could not be reached".into()));
+        let mut ask = |said, at: &str, is_admin: bool| {
+            let out = ProviderBalance { observed_at: at.into(), ..mistral() };
+            spending_or_last(&mut last, out, is_admin, if is_admin { "admin" } else { "key" }, said, at.parse().unwrap())
+        };
+        assert!(ask(silent(), "2026-12-30T09:00:00Z", true).spending.is_none(), "there is none before");
+        let good = ask(cap(), "2026-12-30T10:00:00Z", true);
+        let kept = ask(silent(), "2026-12-30T20:00:00Z", true);
+        assert_eq!((&kept.spending, kept.available), (&good.spending, Some(150.0 - 41.2)));
+        assert_eq!((kept.observed_at.as_str(), kept.error.as_deref()), ("2026-12-30T10:00:00Z", Some("It could not be reached.")));
+        assert!(ask(silent(), "2026-12-31T10:00:00Z", true).spending.is_none(), "a day later it is unknown");
+        ask(cap(), "2026-12-31T23:50:00Z", true);
+        assert!(ask(silent(), "2027-01-01T00:10:00Z", true).spending.is_none(), "another month has another figure");
+        // Whoever set up no admin key isn't told that it failed.
+        assert_eq!(ask(silent(), "2027-01-01T00:20:00Z", false).error, None);
+    }
+
+    #[test]
+    fn a_plan_that_does_not_answer_keeps_its_last_reading_with_its_age() {
+        let (then, now) = (Utc.with_ymd_and_hms(2026, 12, 28, 10, 0, 0).unwrap(), Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap());
+        let week = compute_window_pace(then, "weekly", "Weekly", None, 20.0, 80.0, 10_080, Some("2026-12-31T00:00:00Z".into()), None);
+        let read =
+            PoolQuota { observed_at: Some(then.to_rfc3339()), ..pool_from_windows("kimi".into(), vec![week], None, None, None, false) };
+        let failed =
+            PoolQuota { pool: "kimi".into(), status: "error".into(), error: Some("It could not be reached.".into()), ..Default::default() };
+        let mut last = LastGood::new();
+        fill_in_pools(&mut last, &mut vec![read], None, then);
+        let mut pools = vec![failed];
+        fill_in_pools(&mut last, &mut pools, None, now);
+        assert_eq!((pools[0].status.as_str(), pools[0].left_percent), ("stale", Some(80.0)));
+        assert_eq!((pools[0].observed_at.clone(), pools[0].error.as_deref()), (Some(then.to_rfc3339()), Some("It could not be reached.")));
     }
 
     #[test]

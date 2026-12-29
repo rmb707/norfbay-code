@@ -1,6 +1,6 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { formatProviderName } from "../modelLabels";
-import { ago, clamp, moment, money, percent } from "./format";
+import { ago, backAt, clamp, moment, money, percent } from "./format";
 import { Meter, TONE, type Tone } from "./Meter";
 import type { Plan, PlanAccount, PlanWindow } from "./usage";
 
@@ -33,9 +33,18 @@ export function stateOf(plan: Plan): { word: string; tone: Tone } {
   return { word: "Active", tone: "good" };
 }
 
-/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. */
-export const mainWindow = (windows: PlanWindow[]) =>
-  windows.find((w) => w.id === "gemini-weekly") ?? windows.find((w) => /^(Weekly|Monthly|Plan|Cycle)$/.test(w.label)) ?? windows[0];
+/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. Before it goes one that is used up, the last to come back or one that doesn't say when. */
+export function mainWindow(windows: PlanWindow[]): PlanWindow | undefined {
+  const long = windows.filter((w) => /^(Weekly|Monthly|Plan|Cycle)$/.test(w.label));
+  const [spent] = long.filter((w) => w.left_percent <= 0).sort((a, b) => (b.resets_at ?? "9999").localeCompare(a.resets_at ?? "9999"));
+  return windows.find((w) => w.id === "gemini-weekly") ?? spent ?? long[0] ?? windows[0];
+}
+
+/** When an account can go on. A limit of a single model doesn't hold it up. */
+export const backOf = (windows: PlanWindow[]) => backAt(windows.filter((w) => w.left_percent <= 0 && !w.model).map((w) => w.resets_at));
+
+/** "At least $3.07": replies without a known price are missing in it. */
+export const spentText = ({ amount, currency, partial }: NonNullable<Plan["spent"]>) => `${partial ? "At least " : ""}${money(amount, currency)}`;
 
 const whole = (n: number) => Math.round(n).toLocaleString();
 
@@ -55,7 +64,7 @@ export function RefreshButton({ busy, onClick, className }: { busy: boolean; onC
   );
 }
 
-function Windows({ windows, dense }: { windows: PlanWindow[]; dense?: boolean }) {
+function Windows({ windows, missing, dense }: { windows: PlanWindow[]; missing?: string[]; dense?: boolean }) {
   return (
     <div className={`mt-2 grid gap-x-6 gap-y-3 ${dense ? "grid-cols-1" : "grid-cols-2 max-sm:grid-cols-1"}`}>
       {windows.map((window) => {
@@ -88,13 +97,22 @@ function Windows({ windows, dense }: { windows: PlanWindow[]; dense?: boolean })
           </div>
         );
       })}
+      {missing?.map((name) => (
+        <div key={name} data-missing-window={name} className="min-w-0 text-[11px] text-[var(--fg-muted)]">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="truncate">{name}</span>
+            <span className="shrink-0">Unknown</span>
+          </div>
+          <div aria-hidden className="my-1.5 h-1.5 rounded-full border border-dashed border-[var(--border-strong)]" />
+          <span>Its maker did not say how much is left.</span>
+        </div>
+      ))}
     </div>
   );
 }
 
 function Account({ one, dense }: { one: PlanAccount; dense?: boolean }) {
-  const spent = one.windows.filter((window) => window.left_percent <= 0);
-  const back = one.resets_at ?? spent.flatMap((window) => window.resets_at ?? []).sort()[0];
+  const back = one.resets_at ?? backOf(one.windows);
   return (
     <li data-subscription={one.name} className="py-2.5 last:pb-0">
       <div className="flex items-center gap-2">
@@ -141,7 +159,30 @@ function Body({ plan, dense }: { plan: Plan; dense?: boolean }) {
       </>
     );
   }
-  const { balance, hours } = plan;
+  const { balance, hours, spent } = plan;
+  if (spent) {
+    return (
+      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+        <p>
+          {spent.partial && "At least "}
+          <span className="text-[15px] font-semibold tabular-nums text-[var(--fg)]">{money(spent.amount, spent.currency)}</span>
+          {spent.limit != null && ` of ${money(spent.limit, spent.currency)}`} {spent.when}
+        </p>
+        {spent.limit != null && spent.limit > 0 && (
+          <span className="my-1.5 block">
+            <Meter parts={[{ width: clamp((spent.amount / spent.limit) * 100), color: TONE[spent.amount >= spent.limit ? "bad" : plan.balance?.low ? "warn" : "good"] }]} />
+          </span>
+        )}
+        <p>
+          {spent.counted_here
+            ? "NB Code's own count, without what you used elsewhere."
+            : spent.held
+              ? `The limit for ${spent.held}.${spent.resets_at ? ` Resets ${moment(spent.resets_at)}.` : ""}`
+              : `Billed beyond what your plan includes.${spent.no_limit ? " No limit is set." : ""}`}
+        </p>
+      </div>
+    );
+  }
   if (balance && balance.remaining_usd != null) {
     return (
       <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
@@ -173,7 +214,7 @@ function Body({ plan, dense }: { plan: Plan; dense?: boolean }) {
       </ul>
     );
   }
-  if (plan.windows.length > 0) return <Windows windows={plan.windows} dense={dense} />;
+  if (plan.windows.length > 0 || plan.missing) return <Windows windows={plan.windows} missing={plan.missing} dense={dense} />;
   if (plan.note) return quiet(plan.note);
   return quiet(plan.kind === "balance" ? "Doesn't report a balance." : "Doesn't report quota.");
 }
@@ -208,7 +249,9 @@ export function PlanLine({ plan }: { plan: Plan }) {
   const main = mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows);
   const left = plan.hours?.used_percent != null ? 100 - plan.hours.used_percent : plan.status === "not_reported" ? null : (main?.left_percent ?? null);
   const accounts = plan.subscriptions.filter((one) => one.on).length;
-  const value = plan.balance
+  const value = plan.spent
+    ? `${spentText(plan.spent)} spent`
+    : plan.balance
     ? plan.balance.remaining_usd == null ? "—" : money(plan.balance.remaining_usd, plan.balance.currency)
     : plan.hours?.left != null
       ? `${whole(plan.hours.left)} h`

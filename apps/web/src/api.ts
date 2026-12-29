@@ -133,7 +133,7 @@ export function errorText(err: unknown): string {
 
 /** The newest answer from an address, kept so the daemon can say "unchanged" instead of sending it again. */
 const lastAnswer = new Map<string, { tag: string; body: unknown }>();
-const ANSWERS_KEPT = 12;
+const ANSWERS_KEPT = 6;
 
 /** On another device the browser keeps the answers too, to show at the next start. On this computer that would only wear out the disk. */
 const browserKeeps = () =>
@@ -1059,9 +1059,9 @@ export const api = {
       `/api/browser/profiles/${encodeURIComponent(id)}/cookies`,
       { method: "DELETE" },
     ),
-  /** Opens a Chrome window with this profile's sign-ins on the computer of NB Code. */
+  /** Opens a separate page with this profile's sign-ins. */
   browserWindow: (profileId: string, url: string) =>
-    jsonFetch<{ session_id: string }>(`/api/browser/profiles/${encodeURIComponent(profileId)}/window`, { method: "POST", body: JSON.stringify({ url }) }),
+    jsonFetch<{ session_id: string; mode: string }>(`/api/browser/profiles/${encodeURIComponent(profileId)}/window`, { method: "POST", body: JSON.stringify({ url }) }),
   /** Closes that window. The pages without one are then signed in too. */
   browserWindowDone: (sessionId: string) =>
     jsonFetch<{ ok: boolean }>(`/api/browser/sessions/${encodeURIComponent(sessionId)}/window-done`, { method: "POST" }),
@@ -1264,7 +1264,13 @@ export const api = {
   browserAnswer: (askId: string, yes: boolean, always = false) =>
     jsonFetch<{ ok: boolean }>(`/api/browser/asks/${encodeURIComponent(askId)}`, { method: "POST", body: JSON.stringify({ yes, always }) }),
   /** `can_save` is false on a computer that can't ask its owner. */
-  signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean }>("/api/sign-ins"),
+  signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean; site_keychain?: boolean }>("/api/sign-ins"),
+  connectAutoFill: (site: string, account: string, password: string) =>
+    jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins/autofill", { method: "POST", body: JSON.stringify({ site, account, password }) }),
+  keychainAccounts: (site: string) =>
+    jsonFetch<{ site: string; accounts: string[] }>("/api/sign-ins/keychain/accounts", { method: "POST", body: JSON.stringify({ site }) }),
+  connectKeychain: (site: string, account: string) =>
+    jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins/keychain/connect", { method: "POST", body: JSON.stringify({ site, account }) }),
   signInSave: (body: { site: string; account: string; password: string; code_key?: string; hands_free?: boolean }) =>
     jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins", { method: "POST", body: JSON.stringify(body) }),
   signInSetHandsFree: (id: string, hands_free: boolean) =>

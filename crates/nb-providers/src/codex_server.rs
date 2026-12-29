@@ -1,7 +1,7 @@
 //! Talks to one `codex app-server`: JSON-RPC messages, one on each line of its input and output.
 
 use crate::away::Away;
-use crate::cli_bridges::{codex_home, codex_server_args, escape_toml_string, has_own_server, set_account, text_of};
+use crate::cli_bridges::{check_codex_settings, codex_home, codex_server_args, escape_toml_string, has_own_server, set_account, text_of};
 use crate::cli_process::{CliProcess, command_for, hold};
 use crate::cli_status;
 use crate::outside_commands::StepsAtWork;
@@ -241,6 +241,7 @@ fn request_id() -> i64 {
 /// A guarded process therefore stays in the one folder its Git rules cover.
 pub(crate) fn process_key(provider: &ProviderInstanceConfig, folder: &Path, guarded: bool, setup: &Value) -> Result<Value> {
     use sha2::{Digest, Sha256};
+    check_codex_settings(provider)?;
     let home = codex_home(provider);
     let stamp = |name: &str| std::fs::metadata(home.as_ref()?.join(name)).ok()?.modified().ok();
     let (program, revision) = program_of(provider)?;

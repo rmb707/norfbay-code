@@ -123,7 +123,7 @@ pub fn computer_tools(pages: bool, desktops: bool) -> Vec<ToolDef> {
         let session = || json!({ "session_id": { "type": "string", "description": "The open page" } });
         tools.push(tool(
             "computer_sign_in",
-            &[(true, "Sign in to the page a session shows, with a password or passkey the person saved in NB Code. Sign-ins the person marked \"without asking\" sign in automatically with no prompt; others ask for their fingerprint or a click, and every step is filled in for you, also a code from an authenticator app. If nothing is saved for the site, the person is asked to sign in themselves, and this waits up to 10 minutes for it. The password is not shown to you. Use this instead of asking for one or giving up.")],
+            &[(true, "Sign in to the page a session shows, with a password or passkey the person saved in NB Code. Sign-ins the person marked \"without asking\" sign in automatically with no prompt; others ask for their fingerprint or a click, and every step is filled in for you, also a code from an authenticator app. If no sign-in matches in NB Code, this asks the person to sign in and waits up to 10 minutes. First check for an authorized signed-in tab in the right browser profile. Never repeat a pending request, switch accounts, or read passwords or cookies.")],
             &[(true, session()), (true, json!({ "account": { "type": "string", "description": "Which one, when several are saved" } }))],
             &["session_id"],
         ));

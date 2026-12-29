@@ -500,12 +500,20 @@ fn without_session(text: &str, session: &str) -> String {
     message.to_string()
 }
 
+/// Unix uses fixed descriptors. Windows passes the inherited handles by number.
+pub(crate) fn debugging_pipe(command: &mut Command, handles: Option<[usize; 2]>) {
+    command.arg("--remote-debugging-pipe");
+    if let Some([reads, writes]) = handles {
+        command.arg(format!("--remote-debugging-io-pipes={reads},{writes}"));
+    }
+}
+
 /// Chrome reads commands from file 3 and writes to file 4. It also gets the other ends of both, so they stay open for as long
 /// as it lives and it never sees that NB Code is gone.
 #[cfg(unix)]
 fn hand_over(command: &mut Command, ends: [&BorrowedFd; 4]) -> std::io::Result<()> {
     let ends = ends.map(AsRawFd::as_raw_fd);
-    command.arg("--remote-debugging-pipe");
+    debugging_pipe(command, None);
     // SAFETY: only calls that are allowed between `fork` and `exec`. The caller keeps all ends open until then.
     unsafe {
         command.pre_exec(move || {
@@ -574,8 +582,7 @@ fn hand_over(command: &mut Command, reads: &PipeReader, writes: &PipeWriter) -> 
             return Err(std::io::Error::last_os_error());
         }
     }
-    let [reads, writes] = ends.map(|end| end as usize);
-    command.arg("--remote-debugging-pipe").arg(format!("--remote-debugging-io-pipes={reads},{writes}"));
+    debugging_pipe(command, Some(ends.map(|end| end as usize)));
     Ok(())
 }
 

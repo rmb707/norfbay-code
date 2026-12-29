@@ -80,31 +80,39 @@ pub struct NbBrowserInfo {
 
 /// Discovers the installed NB Browser / Blood Browser engine binary.
 pub fn discover_nb_browser_binary() -> Option<PathBuf> {
-    // There the engine runs a page's own commands without a process of its own around them.
-    if cfg!(windows) {
-        return None;
-    }
     if let Ok(env_bin) = std::env::var("NB_BLOOD_BROWSER_BIN") {
         let p = PathBuf::from(env_bin.trim());
         if is_executable(&p) {
             return Some(p);
         }
     }
-    let home = std::env::home_dir();
-    // The one that comes with the app is beside NB Code itself.
-    let mut candidates: Vec<PathBuf> = std::env::current_exe().iter().map(|own| own.with_file_name("blood-browser")).collect();
-    if let Some(h) = &home {
-        candidates.push(nb_core::nb_home_dir().join("bin").join("nb-browser-engine"));
-        candidates.push(h.join(".local").join("bin").join("nb-browser-engine"));
-        candidates.push(h.join(".local").join("bin").join("blood-browser"));
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join("nb-browser-engine"));
-            candidates.push(dir.join("blood-browser"));
-        }
-    }
-    candidates.into_iter().find(|p| is_executable(p))
+    installed_browser(std::env::current_exe().ok().as_deref())
+}
+
+/// Live pages also use these locations, but only with a checked program and never the fast reader's override.
+pub(crate) fn installed_browser(own: Option<&Path>) -> Option<PathBuf> {
+    let local = if cfg!(windows) { std::env::var_os("LOCALAPPDATA").map(PathBuf::from) } else { std::env::home_dir() };
+    let path = std::env::var_os("PATH");
+    find_browser(cfg!(windows), own, &nb_core::nb_home_dir(), local.as_deref(), path.iter().flat_map(std::env::split_paths))
+}
+
+fn find_browser(
+    windows: bool,
+    own: Option<&Path>,
+    home: &Path,
+    local: Option<&Path>,
+    path: impl Iterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let names = if windows { ["blood-browser.exe", "nb-browser-engine.exe"] } else { ["blood-browser", "nb-browser-engine"] };
+    let local = local.map(|dir| if windows { dir.join("Programs").join("Blood Browser") } else { dir.join(".local/bin") });
+    let beside = own.and_then(Path::parent).map(Path::to_owned);
+    beside
+        .into_iter()
+        .chain([home.join("bin")])
+        .chain(local)
+        .chain(path)
+        .flat_map(|dir| names.map(|name| dir.join(name)))
+        .find(|bin| is_executable(bin))
 }
 
 pub fn info() -> NbBrowserInfo {
@@ -149,12 +157,15 @@ impl Drop for OwnFolder {
 }
 
 pub async fn fast_fetch(asked: &FastFetchRequest) -> Result<FastFetchResponse> {
-    if cfg!(windows) {
+    read_page(&fast_engine(cfg!(windows))?, &asked.url).await
+}
+
+fn fast_engine(windows: bool) -> Result<PathBuf> {
+    if windows {
         // There it renders pages in its main process, which nothing keeps from starting programs.
         bail!("`fast` doesn't work on Windows yet. Open the page without `fast`.");
     }
-    let engine = discover_nb_browser_binary().context("NB Browser isn't installed here. Open the page without `fast`.")?;
-    read_page(&engine, &asked.url).await
+    discover_nb_browser_binary().context("NB Browser isn't installed here. Open the page without `fast`.")
 }
 
 /// All of it ends when nobody waits for the answer any more.
@@ -523,6 +534,48 @@ mod tests {
             assert!(asked.unwrap_err().to_string().contains("unknown field"), "{more}");
         }
     }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_then_private_then_local_then_path_on_windows_and_linux() {
+        let root = OwnFolder::new().unwrap();
+        let own = root.0.join("app/nbd");
+        let path = root.0.join("path");
+        for windows in [true, false] {
+            let local = if windows { "Programs/Blood Browser" } else { ".local/bin" };
+            let find = || find_browser(windows, Some(&own), &root.0, Some(&root.0), std::iter::once(path.clone()));
+            let dirs = [own.parent().unwrap().to_owned(), root.0.join("bin"), root.0.join(local), path.clone()];
+            for name in ["blood-browser", "nb-browser-engine"] {
+                let name = if windows { format!("{name}.exe") } else { name.into() };
+                assert_eq!(find(), None);
+                for dir in dirs.iter().rev() {
+                    std::fs::create_dir_all(dir).unwrap();
+                    let bin = dir.join(&name);
+                    std::fs::write(&bin, "").unwrap();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        assert_ne!(find(), Some(bin.clone()));
+                        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    }
+                    assert_eq!(find(), Some(bin));
+                }
+                for dir in &dirs {
+                    std::fs::remove_file(dir.join(&name)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_never_chooses_a_one_shot_engine() {
+        assert!(fast_engine(true).unwrap_err().to_string().contains("Windows"));
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_reads_no_page_without_a_process_of_its_own() {

@@ -5,7 +5,7 @@
 use crate::access::ByAgent;
 use crate::api::{MasterMessageReq, TurnMessage, fail, fetch_live_status_cached, resumable_session, spawn_thread_turn_with};
 use crate::orchestrator::AppState;
-use crate::turn_failure::TurnFailure;
+use crate::turn_failure::{TurnFailure, says_credit};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,6 +14,8 @@ use axum::{Json, Router};
 use chrono::{DateTime, Datelike, Local, Months, NaiveDate, Offset, TimeDelta, TimeZone, Utc};
 use nb_core::retries::{Retry, RetryReason, Whose};
 use nb_core::{ProviderInstanceConfig, Thread};
+use nb_providers::QuotaWindowSummary;
+use nb_providers::usage::USED_UP_PERCENT;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::hash::BuildHasher;
@@ -66,10 +68,7 @@ pub struct Refused<'a> {
 /// Plans the next try. `None` when waiting doesn't help, or it was tried often enough.
 pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
     let failure = refused.failure;
-    if !failure.passes() && !(failure.cause == "usage_limit" && told_reset(&failure.detail, Local::now()).is_some()) {
-        return None;
-    }
-    let room_at = room_at(state, refused.provider, refused.model, failure).await;
+    let room_at = opens(state, refused.provider, refused.model, failure).await?;
     let before = state.store.retry(refused.whose.id()).ok().flatten().map(|retry| retry.why).unwrap_or_default();
     if before.refused >= MOST_TRIES {
         return None;
@@ -99,11 +98,37 @@ pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
     }
 }
 
-/// When a provider that refused has room again, as far as it is known.
-pub async fn room_at(state: &AppState, provider: &ProviderInstanceConfig, model: &str, failure: &TurnFailure) -> Option<DateTime<Utc>> {
-    match told_reset(&failure.detail, Local::now()) {
-        None if failure.cause == "usage_limit" => plan_reset(state, &provider.id, model).await,
-        told => told,
+/// When a provider that refused has room again, with nothing inside when that isn't known. `None` when waiting doesn't help.
+pub async fn opens(
+    state: &AppState,
+    provider: &ProviderInstanceConfig,
+    model: &str,
+    failure: &TurnFailure,
+) -> Option<Option<DateTime<Utc>>> {
+    let told = told_reset(&failure.detail, Local::now());
+    // What credit is left says nothing about a plan, so a plan's reset doesn't bring it back.
+    let of_plan = told.is_none() && failure.cause == "usage_limit" && !says_credit(&failure.detail);
+    let mut planned = None;
+    if of_plan {
+        // What the page shows can be from before the limit ran out, so a maker that can be asked is asked again. When it
+        // doesn't say, or says that there is room, the work still goes on by itself: a plan always comes back.
+        if let Some(windows) = nb_providers::plan_now(provider).await {
+            return Some(all_back(&windows, model, Utc::now()));
+        }
+        planned = plan_reset(state, provider, model).await;
+    }
+    room_at(failure, told.or(planned), Utc::now())
+}
+
+fn room_at(failure: &TurnFailure, known: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    if failure.cause != "usage_limit" {
+        return failure.passes().then_some(known);
+    }
+    match known {
+        // Nobody waits that long, and trying every few hours until then only repeats the refusal.
+        Some(at) if at - now >= FARTHEST => None,
+        Some(at) => Some(Some(at)),
+        None => failure.passes().then_some(None),
     }
 }
 
@@ -122,16 +147,23 @@ fn next_try(in_a_row: u32, room_at: Option<DateTime<Utc>>, now: DateTime<Utc>, l
     at
 }
 
-/// When the plan of this provider has room again, as far as its usage says.
-async fn plan_reset(state: &AppState, provider_id: &str, model: &str) -> Option<DateTime<Utc>> {
+/// When the plan of this provider has room again, as far as its usage says. That is once all its used-up limits are
+/// back, so it is unknown when one of them doesn't say.
+async fn plan_reset(state: &AppState, provider: &ProviderInstanceConfig, model: &str) -> Option<DateTime<Utc>> {
     let status = tokio::time::timeout(Duration::from_secs(5), fetch_live_status_cached(state)).await.ok()?;
-    let pool = status.pools.iter().find(|pool| pool.pool == provider_id)?;
+    let pool = status.pools.into_iter().find(|pool| pool.pool == provider.id)?;
+    all_back(&pool.windows, model, Utc::now())
+}
+
+fn all_back(windows: &[QuotaWindowSummary], model: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let model = model.to_lowercase();
-    let used_up = pool
-        .windows
-        .iter()
-        .filter(|window| window.left_percent <= 0.5 && window.model.as_deref().is_none_or(|only| model.contains(&only.to_lowercase())));
-    used_up.filter_map(|window| window.resets_at_utc.as_deref()?.parse().ok()).filter(|at| *at > Utc::now()).max()
+    let used_up = windows.iter().filter(|window| {
+        window.left_percent <= USED_UP_PERCENT
+            && window.model.as_deref().is_none_or(|only| model.contains(&only.to_lowercase()))
+            && window.still_counts(now)
+    });
+    let resets: Option<Vec<DateTime<Utc>>> = used_up.map(|window| window.resets_at_utc.as_deref()?.parse().ok()).collect();
+    resets?.into_iter().max()
 }
 
 /// The time a refusal names, such as "resets 3pm" or "try again in 2 hours".
@@ -407,6 +439,85 @@ mod tests {
         assert_eq!(next_try(0, Some(now + TimeDelta::days(400)), now, 0.0, &[]), now + TimeDelta::minutes(1), "misread");
         let taken = [60, 65, 72].map(|seconds| now + TimeDelta::seconds(seconds));
         assert_eq!(next_try(0, None, now, 0.0, &taken), now + TimeDelta::seconds(80));
+    }
+
+    #[test]
+    fn a_used_up_limit_with_a_name_waits_only_for_a_reset_that_is_known() {
+        let now: DateTime<Utc> = "2026-12-28T12:00:00Z".parse().unwrap();
+        let of = |error: &str| TurnFailure::from_error("Mine", Some("stream_failed"), error);
+        let plain = of("Mistral stopped here: a limit of your account is used up.");
+        assert_eq!(room_at(&plain, None, now), None, "it would be sent again and again");
+        let soon = now + TimeDelta::hours(3);
+        assert_eq!(room_at(&plain, Some(soon), now), Some(Some(soon)));
+        assert_eq!(room_at(&plain, Some(now + TimeDelta::days(200)), now), None);
+        // Others go on as they did.
+        assert_eq!(room_at(&of("You've hit your usage limit."), None, now), Some(None));
+        assert_eq!(room_at(&of("HTTP 429: slow down"), None, now), Some(None));
+        assert_eq!(room_at(&of("HTTP 401: no"), None, now), None);
+    }
+
+    #[test]
+    fn a_plan_is_back_once_every_used_up_limit_is() {
+        let now: DateTime<Utc> = "2026-12-28T12:00:00Z".parse().unwrap();
+        let limit = |reset: Option<&str>| {
+            nb_providers::usage::compute_window_pace(now, "5h", "5-hour", None, 100.0, 0.0, 300, reset.map(String::from), None)
+        };
+        let (soon, later) = (limit(Some("2026-12-28T14:00:00Z")), limit(Some("2026-12-31T00:00:00Z")));
+        assert_eq!(all_back(&[soon.clone(), later], "", now), "2026-12-31T00:00:00Z".parse().ok());
+        assert_eq!(all_back(&[soon, limit(None)], "", now), None);
+        assert_eq!(all_back(&[], "", now), None);
+    }
+
+    /// Only a build for tests can ask a stand-in.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_plan_that_just_refused_is_asked_when_it_is_back() {
+        use std::sync::Mutex;
+        let reset = Utc::now().timestamp() + 3 * 3600;
+        // Each question gets the next answer: a share, or none that can be read.
+        let answers = Arc::new(Mutex::new([Some(100), Some(99), Some(96), Some(0), None].into_iter()));
+        let quota = move || {
+            let used = answers.lock().unwrap().next().flatten();
+            let limit = json!({ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": used, "nextResetTime": reset * 1000 });
+            async move { Json(json!({ "code": 200, "success": true, "data": { "limits": [limit] } })) }
+        };
+        let maker = Router::new().fallback(axum::routing::get(quota));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        // The address of the stand-in comes from the environment, which other tests share. So this runs in a program of its own.
+        if std::env::var_os("NB_TEST_ALONE").is_none() {
+            tokio::spawn(async move { axum::serve(listener, maker).await });
+            let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+            alone.args(["--exact", "retries::tests::a_plan_that_just_refused_is_asked_when_it_is_back", "--nocapture"]);
+            let done = alone.env("NB_TEST_ALONE", reset.to_string()).env("NB_TEST_MAKERS", address).output().await.unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            return;
+        }
+        let reset = std::env::var("NB_TEST_ALONE").unwrap().parse().unwrap();
+        let provider: ProviderInstanceConfig = serde_json::from_value(json!({
+            "id": "glm-plan", "display_name": "GLM", "driver": "claude_cli", "enabled": true, "is_open_weight": true,
+            "provider_tier": "frontier", "base_url": "https://api.z.ai/api/anthropic", "default_model": "glm-5.4", "allowed_models": [],
+            "extra_body": { "env": { "ANTHROPIC_AUTH_TOKEN": "of-the-stand-in" } }
+        }))
+        .unwrap();
+        let (state, ..) = crate::orchestrator::tests::make_test_state();
+        *state.providers.write().unwrap() = vec![provider.clone()];
+        let refused = TurnFailure::from_error("GLM", Some("claude_cli_failed"), "GLM stopped here: the 5-hour limit is used up.");
+        let back = Some(DateTime::from_timestamp(reset, 0));
+        for (answer, expected) in [
+            ("used up", back),
+            ("99%, which the rest of the app calls used up", back),
+            ("96%, right after it refused", Some(None)),
+            ("0%", Some(None)),
+            ("nothing it can read, while what it said before is still there", Some(None)),
+        ] {
+            assert_eq!(opens(&state, &provider, "glm-5.4", &refused).await, expected, "{answer}");
+        }
+        let locked = ProviderInstanceConfig { extra_body: None, api_key_ref: Some("env:NB_TEST_NO_KEY".into()), ..provider.clone() };
+        assert_eq!(opens(&state, &locked, "glm-5.4", &refused).await, Some(None), "its key can't be read now");
+        let credit = TurnFailure::from_error("GLM", Some("claude_cli_failed"), "GLM stopped here: the credit on your account is used up.");
+        assert_eq!(opens(&state, &provider, "glm-5.4", &credit).await, None, "no wait brings that back");
     }
 
     #[test]

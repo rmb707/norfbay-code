@@ -24,6 +24,15 @@ pub fn is_available() -> bool {
     !crate::is_trial() && mac::available()
 }
 
+/// Website accounts are requested only by the owner. Tests never use the real Keychain.
+#[cfg(target_os = "macos")]
+pub(crate) fn site_keychain(host: &str, name: &str) -> Result<Vec<u8>, Refused> {
+    if !is_available() {
+        return Err(Refused::ByMac("Keychain sign-in is unavailable".into()));
+    }
+    mac::site_keychain(host, name)
+}
+
 /// A new key: what seals for it, and what the Secure Enclave needs to find it again.
 pub fn new_key() -> Result<(Vec<u8>, Vec<u8>)> {
     let mut public = mac::make_key().map_err(anyhow::Error::from)?;
@@ -103,6 +112,14 @@ mod mac {
     use super::Refused;
 
     unsafe extern "C" {
+        fn nb_site_keychain(
+            host: *const u8,
+            host_size: isize,
+            name: *const u8,
+            name_size: isize,
+            out: *mut *mut u8,
+            size: *mut isize,
+        ) -> i32;
         fn nb_touch_available() -> bool;
         fn nb_touch_make_key(out: *mut *mut u8, size: *mut isize) -> i32;
         fn nb_touch_make_hands_free_key(out: *mut *mut u8, size: *mut isize) -> i32;
@@ -176,6 +193,10 @@ mod mac {
 
     pub fn available() -> bool {
         unsafe { nb_touch_available() }
+    }
+
+    pub(super) fn site_keychain(host: &str, name: &str) -> Result<Vec<u8>, Refused> {
+        take(|out, count| unsafe { nb_site_keychain(host.as_ptr(), host.len() as isize, name.as_ptr(), name.len() as isize, out, count) })
     }
 
     pub fn make_key() -> Result<Vec<u8>, Refused> {

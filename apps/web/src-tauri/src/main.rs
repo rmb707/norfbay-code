@@ -857,7 +857,7 @@ fn open_external_url(url: &str) {
     let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status();
 }
 
-/// Opens a window: the main one, or one that holds a single thread. It shows only NB Code's own pages,
+/// Opens a window: the main one, or one for a thread or browser page. It shows only NB Code's own pages,
 /// so nothing else can pass for the app or use its window; links to anywhere else go to the browser.
 fn open_window<R: tauri::Runtime>(app: &impl Manager<R>, label: &str, query: &[(&str, &str)]) -> tauri::Result<tauri::WebviewWindow<R>> {
     let mut config = app.config().app.windows[0].clone();
@@ -891,7 +891,7 @@ fn open_window<R: tauri::Runtime>(app: &impl Manager<R>, label: &str, query: &[(
         background::PAGE_IS_THERE.store(false, Ordering::Relaxed);
         builder
     } else {
-        // Its page is named after the thread, and that changes.
+        // The title can change while this window is open.
         builder.on_document_title_changed(|window, title| {
             let _ = window.set_title(&title);
         })
@@ -905,17 +905,25 @@ fn open_window<R: tauri::Runtime>(app: &impl Manager<R>, label: &str, query: &[(
 /// Gives a thread a window of its own, or brings the one it has to the front.
 #[tauri::command]
 async fn open_thread_window(app: tauri::AppHandle, thread_id: String) -> Result<(), String> {
-    // The id becomes the name of the window, which allows only these characters.
-    if thread_id.is_empty() || !thread_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err("That thread has no usable ID.".into());
+    open_secondary(&app, "thread", &thread_id, &[("thread", &thread_id), ("pane", "1")])
+}
+
+#[tauri::command]
+async fn open_browser_window<R: tauri::Runtime>(app: tauri::AppHandle<R>, session_id: String) -> Result<(), String> {
+    open_secondary(&app, "browser", &session_id, &[("browser", &session_id)])
+}
+
+fn open_secondary<R: tauri::Runtime>(app: &tauri::AppHandle<R>, kind: &str, id: &str, query: &[(&str, &str)]) -> Result<(), String> {
+    // The id becomes part of a window label.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!("That {kind} has no usable ID."));
     }
-    let label = format!("thread-{thread_id}");
+    let label = format!("{kind}-{id}");
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
         return window.set_focus().map_err(|e| e.to_string());
     }
-    open_window(&app, &label, &[("thread", &thread_id), ("pane", "1")]).map_err(|e| e.to_string())?;
-    Ok(())
+    open_window(app, &label, query).map(drop).map_err(|e| e.to_string())
 }
 
 /// Opens a thread in the main window, with a side panel if one is named. The main window may have been closed since.
@@ -988,7 +996,7 @@ fn main() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| background::open(app, None)));
     builder
         .manage(ZoomState(zoom_state.clone()))
-        .invoke_handler(tauri::generate_handler![set_native_zoom, open_thread_window, show_in_main_window, drag_out::start_file_drag])
+        .invoke_handler(tauri::generate_handler![set_native_zoom, open_thread_window, open_browser_window, show_in_main_window, drag_out::start_file_drag])
         .setup(move |app| {
             // Start the running note only once this copy is known to stay (after single-instance checks).
             app_running::start(nb_home());
@@ -1246,6 +1254,20 @@ mod tests {
     }
 
     #[test]
+    fn one_browser_window_per_session_on_the_apps_own_page() {
+        let app = tauri::test::mock_builder().build(context()).unwrap();
+        let open = |id: &str| tauri::async_runtime::block_on(open_browser_window(app.handle().clone(), id.to_owned()));
+        for bad in ["", "../bad", "a&thread=t", "https://example.com"] {
+            assert!(open(bad).is_err());
+        }
+        open("brw_1").unwrap();
+        open("brw_1").unwrap();
+        assert_eq!(app.webview_windows().len(), 1);
+        let window = app.get_webview_window("browser-brw_1").unwrap();
+        assert_eq!(window.url().unwrap().query(), Some("browser=brw_1"));
+    }
+
+    #[test]
     fn only_the_apps_own_page_can_ask_the_window_for_something() {
         use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder};
         let app = mock_builder()
@@ -1259,6 +1281,7 @@ mod tests {
         let main = open_window(&app, "main", &[]).unwrap();
         let thread = open_window(&app, "thread-thr_1", &[("thread", "thr_1"), ("pane", "1")]).unwrap();
         assert_eq!(thread.url().unwrap().query(), Some("thread=thr_1&pane=1"));
+        let browser = open_window(&app, "browser-brw_1", &[("browser", "brw_1")]).unwrap();
         let ask = |window: &tauri::WebviewWindow<_>, cmd: &str, url: &str| {
             let request = tauri::webview::InvokeRequest {
                 cmd: cmd.into(),
@@ -1271,8 +1294,9 @@ mod tests {
             };
             get_ipc_response(window, request).is_ok()
         };
+        assert!(!ask(&browser, "open_browser_window", "http://127.0.0.1:7337/?browser=brw_1"));
         for window in [&main, &thread] {
-            for command in ["set_native_zoom", "open_thread_window", "show_in_main_window", "start_file_drag"] {
+            for command in ["set_native_zoom", "open_thread_window", "open_browser_window", "show_in_main_window", "start_file_drag"] {
                 assert!(ask(window, command, "http://127.0.0.1:7337/?thread=t1"));
                 assert!(!ask(window, command, "http://127.0.0.1:8080/"));
                 assert!(!ask(window, command, "https://evil.example/"));

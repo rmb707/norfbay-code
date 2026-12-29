@@ -2,8 +2,8 @@
 use crate::code_review::instead_for_question;
 use crate::orchestrator::AppState;
 use anyhow::{Result, anyhow, bail};
-use chrono::Utc;
-use nb_core::prices::{PriceFrom, Tokens, price_book};
+use chrono::{DateTime, Utc};
+use nb_core::prices::{Price, PriceFrom, Tokens, price_book};
 use nb_core::usage_log::{InputTokens, SpendingLimits, Used, normalize_token_usage};
 use nb_core::{ProviderInstanceConfig, load_user_settings, new_id};
 use nb_providers::outside_commands::{StepsAtWork, asks_for_commands, heed_step};
@@ -65,9 +65,11 @@ pub async fn run_metered_with_permit(
             bail!(reached);
         }
     }
+    let asked = provider.clone();
     let mut meter = Meter {
         state: state.clone(),
         provider: provider.clone(),
+        address: tokio::task::spawn_blocking(move || nb_providers::cli_bridges::server_address(&asked)).await?,
         used: Used {
             turn_id: new_id("use"),
             project_id: whose.project_id.into(),
@@ -81,6 +83,9 @@ pub async fn run_metered_with_permit(
         counted: Tokens::default(),
         charged: 0.0,
         context: 0,
+        began: Utc::now(),
+        latest: Tokens::default(),
+        read_at_start: Tokens::default(),
         untold: None,
         last_look: Instant::now(),
         stop: None,
@@ -171,6 +176,8 @@ pub async fn run_metered_with_permit(
 struct Meter {
     state: Arc<AppState>,
     provider: ProviderInstanceConfig,
+    /// Where its requests really go.
+    address: String,
     /// What is not in the store yet.
     used: Used,
     counted: Tokens,
@@ -178,6 +185,12 @@ struct Meter {
     charged: f64,
     /// The size of the latest request. Some models cost more above a size.
     context: i64,
+    /// When the call began that is counted next. Of an agent that doesn't say it, when the one before was counted.
+    began: DateTime<Utc>,
+    /// What was counted last.
+    latest: Tokens,
+    /// What the call at work read, if that was counted as it began: at the price of that moment.
+    read_at_start: Tokens,
     /// What a call used that hasn't told it yet, by its size. Servers tell only at the end, so one that is stopped never does.
     untold: Option<Tokens>,
     last_look: Instant,
@@ -186,11 +199,17 @@ struct Meter {
 
 impl Meter {
     fn note(&mut self, event: &StreamEvent) {
+        self.note_at(event, Utc::now());
+    }
+
+    fn note_at(&mut self, event: &StreamEvent, at: DateTime<Utc>) {
         match event {
             StreamEvent::Meta { model, .. } if !model.is_empty() => self.used.model = model.clone(),
             StreamEvent::Context(size) => self.context = size.tokens,
             StreamEvent::CallStarted { read } => {
-                self.settle();
+                self.settle(at);
+                self.began = at;
+                self.read_at_start = if *read == 0 { self.latest } else { Tokens::default() };
                 // Within a turn, a server that keeps a cache has the call before in it.
                 let cached = if self.counted.cached > 0 { self.context.min(*read) } else { 0 };
                 self.untold = Some(Tokens { read: *read, cached, ..Default::default() });
@@ -205,11 +224,12 @@ impl Meter {
                 self.counted = now;
                 let charged = cost_usd.map(|cost| (cost - self.charged).max(0.0));
                 self.charged = cost_usd.unwrap_or(self.charged);
-                self.save(self.used.model.clone(), charged);
+                self.latest = self.used.tokens;
+                self.save_call(charged, at);
             }
             StreamEvent::HelperUsage { model, tokens } => {
                 self.used.tokens = normalize_token_usage(InputTokens::IncludeCached, *tokens);
-                self.save(model.clone(), None);
+                self.save(model.clone(), None, Tokens::default(), at);
             }
             _ => {}
         }
@@ -223,11 +243,22 @@ impl Meter {
     }
 
     /// Counts what a call used that ended without telling.
-    fn settle(&mut self) {
+    fn settle(&mut self, at: DateTime<Utc>) {
         if let Some(untold) = self.untold.take().filter(|untold| *untold != Tokens::default()) {
             self.used.tokens = Tokens { written: untold.written / 4, ..untold };
-            self.save(self.used.model.clone(), None);
+            self.save_call(None, at);
         }
+    }
+
+    /// Counts a call that ends now, or what it read as it begins.
+    fn save_call(&mut self, charged: Option<f64>, at: DateTime<Utc>) {
+        let read_at_start = std::mem::take(&mut self.read_at_start);
+        self.save(self.used.model.clone(), charged, read_at_start, at);
+        self.began = at;
+    }
+
+    fn price(&self, model: &str, at: &[DateTime<Utc>]) -> Option<(Price, PriceFrom)> {
+        price_book().price(&self.provider, &self.address, model, self.context, at)
     }
 
     /// Waiting for the user to answer is not work.
@@ -241,14 +272,19 @@ impl Meter {
         }
     }
 
-    fn save(&mut self, model: String, charged: Option<f64>) {
+    fn save(&mut self, model: String, charged: Option<f64>, read_at_start: Tokens, at: DateTime<Utc>) {
         self.time_passed();
         let mut used = Used { model, ..self.used.clone() };
         (used.price_usd, used.price_from) = match charged {
             _ if used.paid_by == "local" || used.tokens == Tokens::default() && charged.is_none() => (Some(0.0), None),
             Some(cost) => (Some(cost), Some("provider")),
-            None => match price_book().price(&self.provider, &used.model, self.context) {
-                Some((price, from)) => (Some(price.of(used.tokens)), Some(if from == PriceFrom::Own { "own" } else { "list" })),
+            None => match self.price(&used.model, &[self.began, at]) {
+                Some((price, from)) => {
+                    // Now that its end is known, what it read may cost more than it did as it began.
+                    let before = self.price(&used.model, &[self.began]).map_or(0.0, |(before, _)| before.of(read_at_start));
+                    let cost = price.of(used.tokens) + price.of(read_at_start) - before;
+                    (Some(cost), Some(if from == PriceFrom::Own { "own" } else { "list" }))
+                }
                 None => (None, None),
             },
         };
@@ -257,14 +293,14 @@ impl Meter {
         // in ~100ns and flushes up to 256 rows per single SQLite WAL commit on a background task,
         // preventing 4,400+ synchronous writer-mutex locks on Tokio worker threads.
         if used.paid_by != "key" {
-            let queued = self.state.store.queue_usage(used, Utc::now());
+            let queued = self.state.store.queue_usage(used, at);
             schedule_usage_flush(self.state.store.clone(), queued >= 64);
             return;
         }
         // Only serialize behind LEDGER when paid_by == "key" (spending-limit accounting).
         static LEDGER: Mutex<()> = Mutex::new(());
         let turn = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(error) = self.state.store.add_usage(&used, Utc::now()) {
+        if let Err(error) = self.state.store.add_usage(&used, at) {
             tracing::warn!("usage: {error:#}");
             return;
         }
@@ -315,10 +351,11 @@ fn schedule_usage_flush(store: nb_core::Store, urgent: bool) {
 /// A reply that is stopped has worked until then too.
 impl Drop for Meter {
     fn drop(&mut self) {
-        self.settle();
+        let now = Utc::now();
+        self.settle(now);
         self.time_passed();
         if self.used.worked_ms > 0 && self.counted != Tokens::default() {
-            self.save(self.used.model.clone(), None);
+            self.save_call(None, now);
         }
     }
 }
@@ -352,4 +389,85 @@ fn warning(limits: &SpendingLimits, spent: f64, today: f64, thread: f64) -> Opti
     let limit = limits.thread.filter(|limit| passed(*limit, thread))?;
     let what = format!("This thread spent {} of {}", dollars(thread), dollars(limit.usd));
     Some(if limit.stop { format!("{what}. It stops at the limit.") } else { format!("{what}.") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_call_that_reaches_into_a_busy_hour_costs_what_that_hour_does() {
+        let (state, _, thread) = crate::orchestrator::tests::make_test_state();
+        let provider = crate::orchestrator::tests::make_mock_provider("deepseek", "deepseek-v4-pro", None, true);
+        // Early on a Monday. The busy hours are from one to four.
+        let at = |time: &str| format!("2026-12-28T{time}Z").parse::<DateTime<Utc>>().unwrap();
+        let used = |read, written| StreamEvent::Usage {
+            prompt_tokens: read,
+            completion_tokens: written,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            latency_ms: 0,
+            cost_usd: None,
+        };
+        // What these calls cost, in the price outside of busy hours.
+        let cost = |calls: &[(&str, StreamEvent)]| {
+            let mut meter = Meter {
+                state: state.clone(),
+                provider: provider.clone(),
+                address: "https://api.deepseek.com/v1".into(),
+                used: Used {
+                    turn_id: new_id("use"),
+                    provider_id: provider.id.clone(),
+                    thread_id: Some(thread.id.clone()),
+                    model: "deepseek-v4-pro".into(),
+                    paid_by: "key",
+                    ..Default::default()
+                },
+                counted: Tokens::default(),
+                charged: 0.0,
+                context: 0,
+                began: at("00:30:00"),
+                latest: Tokens::default(),
+                read_at_start: Tokens::default(),
+                untold: None,
+                last_look: Instant::now(),
+                stop: None,
+            };
+            let before = state.store.paid(Some(&thread.id)).unwrap().1;
+            for (time, event) in calls {
+                meter.note_at(event, at(time));
+            }
+            let paid = state.store.paid(Some(&thread.id)).unwrap().1 - before;
+            let usual = meter.price("deepseek-v4-pro", &[]).unwrap().0;
+            paid / usual.of(Tokens { read: 1000, written: 100, ..Default::default() })
+        };
+        let starts = |read| StreamEvent::CallStarted { read };
+        for (what, calls, times) in [
+            ("before", vec![("00:40:00", starts(900)), ("00:50:00", used(1000, 100))], 1.0),
+            ("into it", vec![("00:59:00", starts(900)), ("01:01:00", used(1000, 100))], 2.0),
+            ("out of it", vec![("03:59:00", starts(900)), ("04:01:00", used(1000, 100))], 2.0),
+            ("after", vec![("04:01:00", starts(900)), ("04:02:00", used(1000, 100))], 1.0),
+            ("without a begin", vec![("00:40:00", used(0, 0)), ("01:01:00", used(1000, 100))], 2.0),
+            (
+                "read and written counted apart",
+                vec![("00:59:00", used(1000, 0)), ("00:59:00", starts(0)), ("01:01:00", used(1000, 100))],
+                2.0,
+            ),
+            (
+                "the call after it",
+                vec![
+                    ("00:50:00", used(1000, 0)),
+                    ("00:50:00", starts(0)),
+                    ("00:51:00", used(1000, 100)),
+                    ("00:52:00", starts(900)),
+                    ("01:01:00", used(2000, 200)),
+                ],
+                3.0,
+            ),
+        ] {
+            let cost = cost(&calls);
+            assert!((cost - times).abs() < 1e-6, "{what}: {cost} instead of {times}");
+        }
+    }
 }

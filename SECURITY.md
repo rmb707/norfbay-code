@@ -35,11 +35,13 @@ These are known limits, not holes:
 
 ### Websites and the built-in browser
 
-The built-in browser is the Chrome on your computer. It doesn't tell websites that a program steers it, because many would then refuse to let you sign in. Some sites don't allow automation. You are responsible for following the rules of the sites you let your agents use.
+Desktop installers bundle NB Browser. Some pages or existing profiles may still open in Chrome or Chromium. Some sites don't allow automation. You are responsible for following the rules of the sites you let your agents use.
 
 Some sites give you a new sign-in each time a page asks them for something, and take the one before for stolen. When NB Code closes at the very moment such a page is asking, that new sign-in can be lost, and you have to sign in there again. NB Code saves all that came before.
 
 ### Passwords in the built-in browser
+
+On Mac, **Connect login** saves one account after you approve the website and user name. Only eligible HTTPS internet passwords are available through the Mac Keychain picker. AutoFill depends on your password manager and browser. If you select a CSV here, NB Code filters it locally and sends only the selected login to your local daemon. The separate **Import** command imports the full list. A CSV can contain unencrypted passwords, so keep it private and delete it when finished.
 
 NB Code types a saved password into the page for the agent, and takes it out again before the agent can look. This is what it can't prevent:
 
@@ -55,7 +57,7 @@ If you don't trust what an agent did on a page, load it again yourself before yo
 
 On a site where you are signed in, NB Code checks what a supervised agent's click, key or script tries to send. A yes applies only to what that question showed. An answer to an old question can't approve a new request. After a no, the script's page stays blocked until it reloads, and NB Code also ends the site's service worker before the page works again. This can take some seconds. If it can't, the page stays closed and says so; try again or close the page.
 
-#### Two ways a request can still go out without a question in 0.16.6
+#### Two ways a request can still go out without a question
 
 - A script can signal another open page of the same site in the same browser profile. If that page's own code responds by sending an order, it can do so even after a no on the first page. This happened in all four trials on a site built to test it, and was there before (also measured on 0.15.8 across broadcast, storage and shared worker, before and after a no). If another page of the same site is open and shares a worker with the script's page, an order the script gave that shared worker earlier can still go out after a no, once the page is loaded again or taken over (measured on this release's code). Close other tabs of that site before the agent starts.
 - A script that sent nothing and never prompted you can send when you take over the page. Save anything you typed and reload the page before you use it. Reloading clears the script in the page. If the script gave the site's service worker something to send, that can still go out after the reload. Closing the agent's session instead ends the service worker too.

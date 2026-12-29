@@ -1,10 +1,9 @@
 //! Passkeys for the pages that NB Code opens. A page asks for one as in any browser (`browser_passkeys.js`), its
-//! owner agrees with a fingerprint, and NB Code signs this one request with the key it saved. Chrome only makes new
+//! owner agrees with a fingerprint, and NB Code signs this one request with the key it saved. The browser only makes new
 //! keys: one of its own that signs could be asked again before anyone takes it away.
 
 use crate::browser::{CdpClient, note};
 use crate::browser_asks::Asker;
-use crate::browser_engine::Engine;
 use crate::browser_pipe::read_said;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -22,7 +21,7 @@ use std::time::Duration;
 
 const PAGE: &str = include_str!("browser_passkeys.js");
 const BINDING: &str = "nbPasskey";
-/// Chrome makes a key at once. The page may still think about what it got.
+/// The browser makes a key at once. The page may still think about what it got.
 const MADE_WITHIN: Duration = Duration::from_secs(30);
 /// The marks of a signature (WebAuthn, "Authenticator Data").
 const OWNER_WAS_THERE: u8 = 1;
@@ -97,7 +96,7 @@ pub(crate) fn watch(cdp: &Arc<CdpClient>, asker: Arc<Asker>) {
     cdp.tell(None, "Page.addScriptToEvaluateOnNewDocument", script);
     tokio::spawn(async move {
         let mut running: Vec<Running> = Vec::new();
-        // Chrome made a key, which it does only after its owner said yes. The page says when it has it, and could lie.
+        // The browser made a key, which it does only after its owner said yes. The page says when it has it, and could lie.
         let mut has_key = false;
         while let Some(event) = events.recv().await {
             let Some(cdp) = page.upgrade().filter(|_| event["sessionId"].is_null()) else { continue };
@@ -143,7 +142,7 @@ fn request_in(params: &Value) -> Option<Request> {
 
 /// `waits` for the passkey that is being saved: the page can sign in with it at once.
 async fn serve(cdp: Arc<CdpClient>, asker: Arc<Asker>, context: Value, request: Request, waits: bool) {
-    // The page could say anything about itself. Chrome knows, also when a site locked a page in, which then no longer
+    // The page could say anything about itself. The browser knows, also when a site locked a page in, which then no longer
     // belongs to it: the address still does.
     let (url, place) = cdp.origin_of(&context).unwrap_or_default();
     let around = json!({ "expression": AROUND_JS, "uniqueContextId": place, "returnByValue": true });
@@ -156,7 +155,7 @@ async fn serve(cdp: Arc<CdpClient>, asker: Arc<Asker>, context: Value, request: 
     let only = if waits { Some(asker.passkey.lock().await) } else { asker.passkey.try_lock().ok() };
     let Some(only) = only else { return asked.reply(&cdp, json!({ "refused": true })).await };
     let reply = match site {
-        // Chrome says what is wrong with it.
+        // The browser says what is wrong with it.
         None => json!({}),
         Some(site) if asked.request.kind == "create" => match create(&cdp, &asker, &asked, &site).await {
             Some(reply) => reply,
@@ -283,24 +282,18 @@ async fn create(cdp: &Arc<CdpClient>, asker: &Asker, asked: &Asked, site: &str) 
         note(&cdp.console, "warning", "NB Code can't keep a passkey here: this computer can't ask for a fingerprint.").await;
         return no;
     }
-    // Its owner is asked only for what can be done.
-    if cdp.place.chrome.engine == Engine::NbBrowser
-        && let Err(problem) = cdp.call("WebAuthn.enable", json!({ "enableUI": false })).await
-    {
-        cdp.place.chrome.lacks(&problem);
-        note(
-            &cdp.console,
-            "warning",
-            "NB Browser can't make a passkey yet. This page goes on in Chrome with the next action, where it can ask again.",
-        )
-        .await;
-        return no;
-    }
     if asked.request.conditional || !may_ask(cdp, asker, asked).await || !asker.may_save_passkey(site, &account, &asked.url).await {
         return no;
     }
+    let key = match virtual_authenticator(cdp).await {
+        Ok(key) => key,
+        Err(_) => {
+            note(&cdp.console, "warning", "The browser couldn't start a passkey for this page.").await;
+            return no;
+        }
+    };
     let made = async {
-        let made = make_key(cdp, asked).await?;
+        let made = make_key(key, asked).await?;
         let part = |name: &str| made[name].as_str().map(String::from);
         let secret = Secret::Passkey { private_key: part("privateKey").context("it has no key")?, user_handle: part("userHandle") };
         let (site, id) = (site.to_string(), part("credentialId"));
@@ -316,7 +309,7 @@ async fn create(cdp: &Arc<CdpClient>, asker: &Asker, asked: &Asked, site: &str) 
     None
 }
 
-/// Takes Chrome's stand-in for a security key away again, also when the page left in the middle.
+/// Takes the virtual key away even if the page leaves in the middle of registration.
 struct InUse<'a>(&'a CdpClient);
 
 impl Drop for InUse<'_> {
@@ -325,16 +318,22 @@ impl Drop for InUse<'_> {
     }
 }
 
-/// Lets the page make a key in a security key that Chrome plays, and gives that key back.
-async fn make_key(cdp: &CdpClient, asked: &Asked) -> Result<Value> {
-    let mut events = cdp.events();
+/// Both browsers use the same page session. Refuse before telling the page it can proceed if setup fails.
+async fn virtual_authenticator(cdp: &CdpClient) -> Result<(InUse<'_>, String)> {
     cdp.call("WebAuthn.enable", json!({ "enableUI": false })).await?;
-    let _in_use = InUse(cdp);
+    let in_use = InUse(cdp);
     let options = json!({
         "protocol": "ctap2", "ctap2Version": "ctap2_1", "transport": "internal",
         "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true, "automaticPresenceSimulation": true,
     });
-    let authenticator = cdp.call("WebAuthn.addVirtualAuthenticator", json!({ "options": options })).await?["authenticatorId"].clone();
+    let added = cdp.call("WebAuthn.addVirtualAuthenticator", json!({ "options": options })).await?;
+    let id = added["authenticatorId"].as_str().filter(|id| !id.is_empty()).context("no virtual authenticator")?;
+    Ok((in_use, id.to_owned()))
+}
+
+async fn make_key((in_use, authenticator): (InUse<'_>, String), asked: &Asked) -> Result<Value> {
+    let cdp = in_use.0;
+    let mut events = cdp.events();
     asked.reply(cdp, json!({ "ready": true })).await;
     let mut made = None;
     let done = async {
@@ -351,7 +350,7 @@ async fn make_key(cdp: &CdpClient, asked: &Asked) -> Result<Value> {
         bail!("the page closed")
     };
     tokio::time::timeout(MADE_WITHIN, done).await.context("the page did not answer")??;
-    made.context("Chrome did not give it out")
+    made.context("the browser did not return the credential")
 }
 
 /// What a security key answers the site: the one signature that its owner said yes to. The page never gets near the
@@ -385,7 +384,7 @@ fn assertion(one: &SignIn, private_key: &str, user_handle: Option<&str>, asked: 
     }))
 }
 
-/// Chrome makes a key of the first of these kinds that the site names.
+/// The browser makes a key of the first of these kinds that the site names.
 fn sign(key: &[u8], message: &[u8]) -> Option<Vec<u8>> {
     let random = SystemRandom::new();
     if let Ok(key) = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key, &random) {
@@ -404,6 +403,55 @@ fn sign(key: &[u8], message: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use ring::signature::{ECDSA_P256_SHA256_ASN1, KeyPair, UnparsedPublicKey};
+
+    #[tokio::test]
+    async fn nb_browser_registers_one_key_and_stays_on_the_page_even_if_setup_fails() {
+        use crate::browser_engine::Engine;
+        use crate::browser_pipe::test_chrome;
+        for fails in [None, Some("WebAuthn.enable"), Some("WebAuthn.addVirtualAuthenticator")] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let mut engine = test_chrome(move |call| {
+                let method = call["method"].as_str().unwrap();
+                if method.starts_with("WebAuthn.") {
+                    log.lock().unwrap().push(method.to_owned());
+                }
+                if Some(method) == fails {
+                    return json!({"error":{"code":-32601,"message":"unsupported"}});
+                }
+                match method {
+                    "WebAuthn.addVirtualAuthenticator" => json!({"result":{"authenticatorId":"one"}}),
+                    "Runtime.evaluate" => json!({"result":{}, "says":[
+                        {"sessionId":call["sessionId"],"method":"WebAuthn.credentialAdded","params":{"authenticatorId":"one","credential":{"credentialId":"new"}}},
+                        {"sessionId":call["sessionId"],"method":"Runtime.bindingCalled","params":{"name":BINDING,"payload":json!({"kind":"done","id":"a","ok":true}).to_string()}}
+                    ]}),
+                    _ => json!({"result":{}}),
+                }
+            });
+            Arc::get_mut(&mut engine).unwrap().engine = Engine::NbBrowser;
+            let cdp = CdpClient::open(&engine.page("page")).await.unwrap();
+            let key = virtual_authenticator(&cdp).await;
+            if fails.is_some() {
+                assert!(key.is_err());
+                drop(key);
+            } else {
+                let asked = Asked {
+                    context: json!(1),
+                    place: json!("here"),
+                    url: "https://shop.example".into(),
+                    inside: None,
+                    request: serde_json::from_value(json!({"kind":"create","id":"a"})).unwrap(),
+                };
+                assert_eq!(make_key(key.unwrap(), &asked).await.unwrap()["credentialId"], "new");
+            }
+            cdp.call("Browser.getVersion", json!({})).await.unwrap();
+            assert!(engine.lacks.get().is_none());
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls.iter().filter(|name| *name == "WebAuthn.enable").count(), 1);
+            assert_eq!(calls.iter().any(|name| name == "WebAuthn.setAutomaticPresenceSimulation"), fails.is_none());
+            assert_eq!(calls.last().unwrap() == "WebAuthn.disable", fails != Some("WebAuthn.enable"));
+        }
+    }
 
     #[test]
     fn a_page_gets_passkeys_of_its_own_site_only() {

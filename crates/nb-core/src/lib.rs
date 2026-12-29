@@ -33,6 +33,7 @@ pub mod keychain;
 pub mod leaving_t3;
 pub mod lessons;
 mod machine;
+pub mod makers;
 pub mod memory;
 pub mod model_catalog;
 #[cfg(test)]
@@ -83,7 +84,7 @@ pub use domain::*;
 pub use fleet::{Fleet, FleetComputer, apply_fleet_env, fleet, fleet_proxy_origin};
 #[cfg(windows)]
 pub use machine::windows_memory_status;
-pub use machine::{all_memory, system_start};
+pub use machine::{all_memory, may_have_graphics_card, system_start};
 pub use memory::{Memory, MemoryCounts, MemoryKind, MemoryPatch, MemoryScope, MemoryStatus, NewMemory};
 pub use model_catalog::{ModelSpec, effort_description, effort_label, model_spec};
 pub use organize::{Before, Organize, ThreadPlace};

@@ -2,16 +2,41 @@ import { useEffect, useState } from "react";
 import { Globe } from "lucide-react";
 
 const pictures = new Map<string, Promise<string>>();
+const MAX_SITE_ICONS = 64;
+
+/** Evicts the oldest cached icon blob URL once the cap is exceeded so long sessions don't leak blobs. */
+export function rememberIcon(
+  cache: Map<string, Promise<string>>,
+  name: string,
+  loads: Promise<string>,
+  limit = MAX_SITE_ICONS,
+  revoke: (url: string) => void = (url) => URL.revokeObjectURL(url),
+): Promise<string> {
+  cache.delete(name);
+  cache.set(name, loads);
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = cache.get(oldest);
+    cache.delete(oldest);
+    if (evicted) void evicted.then((url) => url.startsWith("blob:") && revoke(url));
+  }
+  return loads;
+}
 
 /** Asks for each picture once. */
 function load(name: string, from: string, again: boolean): Promise<string> {
   const known = pictures.get(name);
-  if (known) return known;
+  if (known) {
+    pictures.delete(name);
+    pictures.set(name, known);
+    return known;
+  }
   const loads = fetch(from).then(
     async (answer) => (answer.ok ? URL.createObjectURL(await answer.blob()) : ""),
     () => "",
   );
-  pictures.set(name, loads);
+  rememberIcon(pictures, name, loads);
   if (again) void loads.then((picture) => picture || pictures.delete(name));
   return loads;
 }

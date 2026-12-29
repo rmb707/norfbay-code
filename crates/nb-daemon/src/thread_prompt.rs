@@ -315,7 +315,7 @@ pub fn about_app(tools: &Tools) -> String {
         lines.push("When an MCP server is missing or signed out, set it up yourself with `nb_mcp_list`, `nb_mcp_save`, `nb_mcp_probe` and `nb_mcp_auth` instead of asking the user to edit files.".into());
     }
     if tools.all(&["computer_open", "computer_sign_in"]) {
-        lines.push("`computer_open` opens a page without a window, where the user may be signed in already. When a site asks for a sign-in, call `computer_sign_in`: the user gives their fingerprint and NB Code fills in what they saved, which is not shown to you.".into());
+        lines.push("Before asking for sign-in, reuse the authorized tab and profile for this account. If `computer_open` shows no saved sign-in, check for an existing session in the permitted browser first. Apple Passwords and Google Password Manager can fill the site in their own browser. Never read or copy passwords or cookies. Use `computer_sign_in` for NB Code sign-ins, then verify the destination. Never request a password in chat or repeat a pending prompt.".into());
     }
     if let Some(spawn) = tools.any(&SPAWN) {
         let wait =

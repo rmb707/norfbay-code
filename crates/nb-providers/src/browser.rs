@@ -3,7 +3,7 @@ use crate::browser_asks::{Asker, Asks, SignInAsk};
 use crate::browser_by_hand::{self, ByHand, FOCUSED_JS, hides_typing, not_by_hand, remembers_hiding};
 use crate::browser_compare::Kept;
 use crate::browser_desk::{Agent, Control, Desk, GIVEN, OpenPage, TYPES_PASSWORD};
-use crate::browser_engine::{self, Engine, NotYet, SHOWS_VIDEO, is_pdf, keeps_held_requests, not_shown, refusal, was_checked, why_chrome};
+use crate::browser_engine::{self, Engine, NotYet, SHOWS_VIDEO, is_pdf, keeps_held_requests, not_shown, refusal, why_chrome};
 use crate::browser_guard::{Action, By, Gate, can_be_written, sounds_final, undoes_something};
 use crate::browser_look::{LookChange, NetworkSpeed, PageLook};
 use crate::browser_notes::describe;
@@ -386,7 +386,7 @@ pub struct BrowserOpenOptions {
     pub label: Option<String>,
     pub url: Option<String>,
     pub profile_id: Option<String>,
-    /// Opens a Chrome window on this computer's screen instead, with everything the profile keeps.
+    /// The person wants a separate window for this page.
     #[serde(default)]
     pub window: bool,
     /// The size of the page. A window sizes itself.
@@ -1375,6 +1375,8 @@ pub(crate) struct ManagedBrowserSession {
     /// Its browser has a window, and people don't see it there.
     hidden: Option<HiddenPage>,
     headed: bool,
+    /// NB Code shows this page in its own window. The browser itself stays headless.
+    streamed_window: bool,
     chrome: Arc<Chrome>,
     target_id: String,
     pub(crate) cdp: Arc<CdpClient>,
@@ -1437,11 +1439,6 @@ const NEEDS_CHROME: &str =
     "NB Browser can't do everything yet that this page needs, so NB Code loaded it again in Chrome. What was filled in is gone";
 const USES_ANOTHER: &str = "The person is using another page of this account, which would be loaded again and lose what they filled in. \
      Your action was not done. Try again in a minute, or go on without the page";
-/// The engine runs a script that `only_reads` wants stopped at its first effect, and lets sockets past the guard. The check
-/// `pages-asking` has to pass with it before this can go.
-const SUPERVISED: &str = "NB Browser can't stop everything yet that an agent has to ask for in a supervised chat";
-/// A page can take the mark of an agent (`mark_requests`) off its requests there, with a header or cookies of its own.
-const OWN_WINDOW: &str = "NB Browser can't show NB Code itself to an agent yet";
 /// How long an account stays in Chrome after NB Browser did not start on it.
 const TRIES_AGAIN_AFTER: Duration = Duration::from_secs(3600);
 
@@ -1610,6 +1607,16 @@ pub(crate) struct BrowserPage {
 }
 
 impl ManagedBrowserSession {
+    fn mode(&self) -> String {
+        if self.streamed_window {
+            "window".into()
+        } else if self.headed {
+            "real_chrome".into()
+        } else {
+            "headless".into()
+        }
+    }
+
     /// Whether an action still waits for the answer to this question.
     fn waits_for(&self, asked: u64) -> bool {
         self.paused.as_ref().is_some_and(|paused| paused.asked == asked)
@@ -1663,7 +1670,7 @@ impl ManagedBrowserSession {
             session_id: self.session_id.clone(),
             label: self.label.clone(),
             profile_id: self.profile_id.clone(),
-            mode: if self.headed { "real_chrome".into() } else { "headless".into() },
+            mode: self.mode(),
             url: seen.map_or_else(|| "about:blank".into(), |page| page.url.clone()),
             title: seen.map_or_else(|| "New Session".into(), |page| page.title.clone()),
             state_id: seen.map(|page| page.state_id.clone()).unwrap_or_default(),
@@ -2026,11 +2033,6 @@ impl BrowserController {
         self.nb_browser.as_ref().or(self.executable.as_ref())
     }
 
-    /// Chrome itself, for what NB Browser can't show yet.
-    pub fn chrome_path(&self) -> Option<&PathBuf> {
-        self.executable.as_ref()
-    }
-
     /// Drops sessions whose browser or page is gone, for example because someone closed the window.
     async fn forget_closed_sessions(&self) {
         if self.quits.load(Ordering::SeqCst) {
@@ -2233,10 +2235,9 @@ impl BrowserController {
     ) -> Result<BrowserObservation> {
         let (viewport_w, viewport_h) = options.viewport();
         let BrowserOpenOptions { label, url: initial_url, profile_id, mobile, beside, window, .. } = options;
-        // The other one can be a Chromium that has no window to show.
-        let chrome = window.then(discover_real_chrome_binary).flatten().or_else(|| self.executable.clone());
-        let needs_chrome = needs_chrome(actor.asks_first, [None, initial_url.as_deref()]).await;
-        if chrome.is_none() && (window || needs_chrome.is_some() || self.nb_browser.is_none()) {
+        let streamed_window = window && self.nb_browser.is_some();
+        let chrome = (window && !streamed_window).then(discover_real_chrome_binary).flatten().or_else(|| self.executable.clone());
+        if chrome.is_none() && self.nb_browser.is_none() {
             bail!(NO_BROWSER);
         }
         let resolved_profile_id = profile_or_active(profile_id);
@@ -2250,26 +2251,25 @@ impl BrowserController {
         let profile_dir = folder_of(&resolved_profile_id)?; // its owner can have deleted it meanwhile
         let session_id = existing_id.unwrap_or_else(|| new_id("brw"));
         drop(self.hold_start(&resolved_profile_id).await); // whoever asked for it may have given up meanwhile
-        let in_window = window && chrome.as_deref().is_some_and(browser_prefers_headed);
-        // An account has only one browser, and this one can't show a window.
-        let needs_window = in_window && !self.has_window(&resolved_profile_id).await;
-        let nb_browser = self.nb_browser_of(&resolved_profile_id).await;
-        let makes_way = needs_window || needs_chrome.is_some() && nb_browser.is_some();
-        if makes_way && let Some(nb_browser) = nb_browser {
-            if actor.agent.is_some() {
-                self.leave_person_alone(&resolved_profile_id, None).await?;
-            }
-            self.can_leave(&nb_browser, &profile_dir).await?;
-            if actor.agent.is_some() {
-                self.nobody_uses(&resolved_profile_id, None).await?;
-            }
-        }
-        let waiting = if makes_way { self.set_pages_aside(&resolved_profile_id).await } else { Vec::new() };
+        let headed_window = window && !streamed_window && chrome.as_deref().is_some_and(browser_prefers_headed);
+        // Only a native browser window requires restarting a headless account.
+        let waiting = if headed_window && !self.has_window(&resolved_profile_id).await {
+            self.set_pages_aside(&resolved_profile_id).await
+        } else {
+            Vec::new()
+        };
         let page = match self.new_page(&resolved_profile_id, window).await? {
             Some(page) => page,
             None => {
-                let why = if in_window { Some("NB Browser has no window yet") } else { needs_chrome }.map(String::from);
-                self.start_browser(chrome.as_deref(), &resolved_profile_id, &profile_dir, (viewport_w, viewport_h), in_window, why).await?
+                self.start_browser(
+                    chrome.as_deref(),
+                    &resolved_profile_id,
+                    &profile_dir,
+                    (viewport_w, viewport_h),
+                    streamed_window || headed_window,
+                    None,
+                )
+                .await?
             }
         };
         let headed = page.is_shown();
@@ -2301,6 +2301,7 @@ impl BrowserController {
             lane_id,
             profile_dir,
             headed,
+            streamed_window,
             chrome: page.place.chrome.clone(),
             tabs: vec![BrowserPage::first(page.place.target())],
             desk: self.set_desk(asker.clone(), &cdp, beside, owner),
@@ -2347,8 +2348,7 @@ impl BrowserController {
             Ok(obs)
         };
         let go_on = async {
-            let told = if needs_window { MOVED } else { NEEDS_CHROME };
-            futures::future::join_all(waiting.into_iter().map(|(s, url)| self.go_on(s, url, None, told))).await;
+            futures::future::join_all(waiting.into_iter().map(|(s, url)| self.go_on(s, url, None, MOVED))).await;
             drop(account); // The next page of this account doesn't have to wait for this one to load.
         };
         let opened = match (tokio::join!(opened, go_on).0, address) {
@@ -2362,10 +2362,11 @@ impl BrowserController {
         opened
     }
 
-    /// Renders one page in a throwaway headless Chrome and returns a JPEG. `ready` is a JavaScript
+    /// Renders one page in a throwaway browser and returns a JPEG. `ready` is a JavaScript
     /// expression polled until it is truthy; the picture is taken either way and the flag says which.
     pub async fn render_page(&self, url: &str, (width, height): (u32, u32), ready: &str, wait: Duration) -> Result<(Vec<u8>, bool)> {
-        let bin = self.executable.as_ref().context(NO_BROWSER)?;
+        let bin = self.executable_path().context(NO_BROWSER)?;
+        Engine::checked(bin).await?;
         let dir = nb_core::nb_home_dir().join("browser-sessions").join(new_id("render"));
         std::fs::create_dir_all(&dir)?;
         let result = async {
@@ -2474,6 +2475,18 @@ impl BrowserController {
             self.profile_daemons.write().await.remove(profile_id);
             return Ok(None);
         }
+        if shown && self.nb_browser.is_some() && chrome.engine != Engine::NbBrowser {
+            // The last hidden tab may have closed without its process exiting. Save the profile before changing engines.
+            if !in_window
+                && self.sessions_on(profile_id).is_empty()
+                && chrome.targets().await.is_ok_and(|tabs| !tabs.iter().any(|t| t["type"] == "page"))
+            {
+                self.terminate_profile_daemon(profile_id).await;
+                return Ok(None);
+            }
+            bail!("This account is still open in Chrome. Close its pages before opening a separate window.");
+        }
+        let shown = shown && in_window;
         let _creating = (!shown).then(|| chrome.watch.creating_agent_page());
         if in_window && !shown {
             match open_hidden_page(&chrome, &draws_hidden).await {
@@ -2527,7 +2540,7 @@ impl BrowserController {
         profile_id: &str,
         profile_dir: &Path,
         size: (u32, u32),
-        in_window: bool,
+        window: bool,
         why: Option<String>,
     ) -> Result<NewPage> {
         // One that is just closing needs a moment.
@@ -2539,8 +2552,12 @@ impl BrowserController {
             bail!("Another Chrome has the profile `{profile_id}` open. Close its window and try again.");
         }
         let Some(nb_browser) = &self.nb_browser else {
-            return self.start_program(chrome.context(NO_BROWSER)?, None, false, profile_id, profile_dir, size, in_window).await;
+            return self.start_program(chrome.context(NO_BROWSER)?, None, false, profile_id, profile_dir, size, window).await;
         };
+        // A pop-out streams this engine directly. Neither a previous failure nor a failed check may start Chrome.
+        if window {
+            return self.start_program(nb_browser, None, true, profile_id, profile_dir, size, true).await;
+        }
         let has_choice = why.is_some();
         let why = match why.or_else(|| self.why_given_up(profile_id)) {
             Some(why) => {
@@ -2560,7 +2577,7 @@ impl BrowserController {
             },
         };
         let chrome = chrome.with_context(|| format!("{why}. {NO_BROWSER}"))?;
-        self.start_program(chrome, Some(&why), has_choice, profile_id, profile_dir, size, in_window).await
+        self.start_program(chrome, Some(&why), has_choice, profile_id, profile_dir, size, window).await
     }
 
     /// What sites keep in databases of the browser that is not `engine`, where the account is.
@@ -2587,13 +2604,10 @@ impl BrowserController {
         profile_id: &str,
         profile_dir: &Path,
         size: (u32, u32),
-        in_window: bool,
+        window: bool,
     ) -> Result<NewPage> {
-        let engine = Engine::of(bin);
-        if engine == Engine::NbBrowser {
-            let bin = bin.to_path_buf();
-            off_thread(move || was_checked(&bin, std::env::var("NB_BROWSER_TRIES").ok().as_deref())).await?;
-        }
+        let engine = Engine::checked(bin).await?;
+        let in_window = window && engine == Engine::Chrome;
         let folder = engine.folder(profile_dir);
         std::fs::create_dir_all(&folder)?;
         let account = profile_dir.to_path_buf();
@@ -2608,7 +2622,12 @@ impl BrowserController {
             }
             Ok(stored) => (stored, true),
         };
-        let databases = self.databases_beside(engine, profile_dir, &stored).await;
+        let databases = if window && engine == Engine::NbBrowser {
+            // Reading a Chrome database would itself launch an offline Chrome.
+            Databases::unread(&stored, "data that only Chrome can read")
+        } else {
+            self.databases_beside(engine, profile_dir, &stored).await
+        };
         if has_choice {
             databases.are_all_read()?;
         }
@@ -2710,24 +2729,28 @@ impl BrowserController {
         waiting
     }
 
-    /// Pages that need what NB Browser can't do yet go on in Chrome, with all others of their account. `next` is where
-    /// this one is about to go.
-    async fn leave_nb_browser(&self, session_id: &str, asks_first: bool, next: Option<&str>, by_agent: bool) -> Result<()> {
-        let Ok(session) = self.get_handle(session_id).await else { return Ok(()) };
-        let (profile_id, chrome, shown) = {
+    /// When NB Browser reports something it can't do, all pages of that account move together.
+    async fn leave_nb_browser(&self, session_id: &str, by_agent: bool) {
+        let Ok(session) = self.get_handle(session_id).await else { return };
+        let (profile_id, chrome) = {
             let s = session.lock().await;
-            if s.chrome.engine == Engine::Chrome {
-                return Ok(());
-            }
-            (s.profile_id.clone(), s.chrome.clone(), page_url(&s.cdp).await.ok())
+            (s.profile_id.clone(), s.chrome.clone())
         };
-        let needed = needs_chrome(asks_first, [shown.as_deref(), next]).await;
-        let Some(why) = chrome.lacks.get().cloned().or_else(|| needed.map(String::from)) else { return Ok(()) };
-        if needed.is_none() && chrome.stays.get().is_some() {
-            return Ok(());
+        if chrome.engine == Engine::Chrome || chrome.stays.get().is_some() {
+            return;
         }
+        let Some(why) = chrome.lacks.get().cloned() else { return };
         let left = async {
             let _account = self.hold_account(&profile_id).await;
+            // A separate NB Code window must keep its live page and any sign-in in progress.
+            let pages = self.sessions_on(&profile_id);
+            let streaming = {
+                let listed = self.listed.lock().expect("listed lock");
+                pages.iter().any(|id| listed.get(id).is_some_and(|page| page.mode == "window"))
+            };
+            if streaming {
+                return Ok(());
+            }
             if session.lock().await.chrome.number != chrome.number {
                 return Ok(()); // Another page needed it as well.
             }
@@ -2736,28 +2759,20 @@ impl BrowserController {
             }
             let (bin, folder) = (self.executable.as_deref().context(NO_BROWSER)?, folder_of(&profile_id)?);
             if let Err(problem) = self.can_leave(&chrome, &folder).await {
-                let _ = chrome.lacks.set(why.clone());
                 let _ = chrome.stays.set(format!("NB Browser, although {why}, because {problem}"));
                 return Err(problem);
             }
             if by_agent {
                 self.nobody_uses(&profile_id, Some(session_id)).await?; // They can have begun meanwhile.
             }
-            // Only now: what refuses above leaves no mark by which the person's next address would load all pages again.
-            let _ = chrome.lacks.set(why.clone());
             let waiting = self.set_pages_aside(&profile_id).await;
             let size = BrowserOpenOptions::default().viewport();
             let mut first = Some(self.start_browser(Some(bin), &profile_id, &folder, size, false, Some(why.clone())).await?);
             futures::future::join_all(waiting.into_iter().map(|(s, url)| self.go_on(s, url, first.take(), NEEDS_CHROME))).await;
             anyhow::Ok(())
         };
-        match left.await {
-            Err(e) if needed.is_some() => Err(e),
-            Err(e) => {
-                tracing::warn!("a page did not go on in Chrome: {e:#}");
-                Ok(())
-            }
-            Ok(()) => Ok(()),
+        if let Err(e) = left.await {
+            tracing::warn!("a page did not go on in Chrome: {e:#}");
         }
     }
 
@@ -2780,11 +2795,6 @@ impl BrowserController {
             bail!(if here == Some(id.as_str()) { TYPES_PASSWORD } else { USES_ANOTHER });
         }
         Ok(())
-    }
-
-    async fn nb_browser_of(&self, profile_id: &str) -> Option<Arc<Chrome>> {
-        let daemons = self.profile_daemons.read().await;
-        daemons.get(profile_id).map(|daemon| daemon.chrome.clone()).filter(|chrome| chrome.engine == Engine::NbBrowser)
     }
 
     /// Whether all that sites stored in this NB Browser can go along to Chrome. To be asked before it closes: until then it
@@ -2987,7 +2997,7 @@ impl BrowserController {
         let _ = is_singleton_lock_alive(&daemon.profile_dir);
     }
 
-    /// Opens a Chrome window on a profile, in front of everything else, for its owner to sign in.
+    /// Opens a page for the owner to sign in, in a separate window on this profile.
     pub async fn open_window(&self, profile_id: Option<String>, url: Option<String>) -> Result<BrowserObservation> {
         let profile_id = profile_or_active(profile_id);
         let options = BrowserOpenOptions {
@@ -2998,7 +3008,9 @@ impl BrowserController {
             ..Default::default()
         };
         let page = self.open_session(options, &Actor::default()).await?;
-        self.bring_window_forward(&profile_id).await;
+        if page.mode == "real_chrome" {
+            self.bring_window_forward(&profile_id).await;
+        }
         Ok(page)
     }
 
@@ -3052,7 +3064,7 @@ impl BrowserController {
             return Ok(page);
         }
         if by_agent {
-            self.leave_nb_browser(session_id, false, None, true).await?;
+            self.leave_nb_browser(session_id, true).await;
         }
         let mut s = if by_agent { self.take_look(session_id).await? } else { self.get_handle(session_id).await?.lock_owned().await };
         // The browser panel looks again after every click of the person, which must not answer for them.
@@ -3202,7 +3214,7 @@ impl BrowserController {
 
     /// The session, for someone who may act in it now.
     pub(crate) async fn take_turn(&self, session_id: &str, actor: &Actor) -> Result<OwnedMutexGuard<ManagedBrowserSession>> {
-        let session = self.wait_for_turn(session_id, actor, None).await?;
+        let session = self.wait_for_turn(session_id, actor).await?;
         if actor.agent.is_none() {
             return Ok(session);
         }
@@ -3215,13 +3227,11 @@ impl BrowserController {
         Ok(session)
     }
 
-    async fn wait_for_turn(&self, session_id: &str, actor: &Actor, next: Option<&str>) -> Result<OwnedMutexGuard<ManagedBrowserSession>> {
+    async fn wait_for_turn(&self, session_id: &str, actor: &Actor) -> Result<OwnedMutexGuard<ManagedBrowserSession>> {
         if actor.agent.is_some() {
             self.desk(session_id)?.agent_turn(actor).await?; // The person may be in the middle of something there.
-        }
-        // What NB Browser once lacked moves the pages when an agent comes back, not under the hands of the person.
-        if actor.agent.is_some() || needs_chrome(false, [None, next]).await.is_some() {
-            self.leave_nb_browser(session_id, actor.asks_first, next, actor.agent.is_some()).await?;
+            // Move pages when an agent comes back, never under the hands of the person.
+            self.leave_nb_browser(session_id, true).await;
         }
         let desk = self.desk(session_id)?;
         loop {
@@ -3355,8 +3365,8 @@ impl BrowserController {
         {
             session.lock().await.chrome.lacks(problem);
             // When they can't leave now, the agent hears what went wrong with its action.
-            let left = self.leave_nb_browser(session_id, false, None, actor.agent.is_some()).await;
-            if actor.agent.is_some() && left.is_ok() {
+            self.leave_nb_browser(session_id, actor.agent.is_some()).await;
+            if actor.agent.is_some() {
                 session.lock().await.tell_what_is_gone()?;
             }
         }
@@ -3370,7 +3380,7 @@ impl BrowserController {
         if session.lock().await.chrome.lacks.get().is_none() {
             return Ok(seen);
         }
-        self.leave_nb_browser(session_id, false, None, by_agent).await?;
+        self.leave_nb_browser(session_id, by_agent).await;
         let mut s = session.lock().await;
         if s.chrome.engine == Engine::NbBrowser {
             let browser = s.chrome.stays.get().cloned().or(seen.browser);
@@ -3408,7 +3418,7 @@ impl BrowserController {
                 }
             }
         }
-        let mut s = self.wait_for_turn(session_id, actor, req.url.as_deref()).await?;
+        let mut s = self.wait_for_turn(session_id, actor).await?;
         // Until it is answered, no script runs in the page and nothing can be taken out of it.
         let is_asked = s.cdp.question().is_some();
         if actor.agent.is_some() && !is_asked {
@@ -3638,7 +3648,7 @@ impl BrowserController {
                 result = Some(describe(&s.cdp, &clicked(&req), req.project.as_deref()).await?);
             }
             "record_start" => {
-                let bin = self.executable.clone().context(NO_BROWSER)?;
+                let bin = self.executable_path().context(NO_BROWSER)?.clone();
                 let title = s.cdp.evaluate_isolated("document.title").await?.as_str().unwrap_or_default().to_string();
                 let url = page_url(&s.cdp).await?;
                 s.desk.start_recording(bin, s.look.clone(), title, &url)?;
@@ -3649,7 +3659,7 @@ impl BrowserController {
                 *s.desk.kept.lock().expect("kept lock") = Some(Arc::new(kept));
             }
             "compare_picture" => {
-                let bin = self.executable.as_ref().context(NO_BROWSER)?;
+                let bin = self.executable_path().context(NO_BROWSER)?;
                 let before = s.desk.kept.lock().expect("kept lock").clone();
                 let before = before.context("There is no picture to compare with. Keep one with keep_picture before the change")?;
                 let now = Kept::now(&s.cdp, page_url(&s.cdp).await?, s.look.viewport()).await?;
@@ -3942,19 +3952,6 @@ async fn gives_picture(chrome: &CdpClient, page: &str) -> bool {
         chrome.call_in(session, "Page.captureScreenshot", json!({ "format": "jpeg" })).await
     };
     tokio::time::timeout(Duration::from_secs(5), picture).await.is_ok_and(|taken| taken.is_ok())
-}
-
-/// Why a page has to be in Chrome whatever it does there. `urls` are where it is and where it goes.
-async fn needs_chrome(asks_first: bool, urls: [Option<&str>; 2]) -> Option<&'static str> {
-    if asks_first {
-        return Some(SUPERVISED);
-    }
-    for url in urls.into_iter().flatten() {
-        if is_own_window(&normalize_browser_url(url).unwrap_or_default()).await {
-            return Some(OWN_WINDOW);
-        }
-    }
-    None
 }
 
 /// Whether an address opens NB Code itself, under any of the names it answers to.
@@ -5432,7 +5429,7 @@ pub(crate) async fn capture_observation(s: &mut ManagedBrowserSession, with_scre
         session_id: s.session_id.clone(),
         label: s.label.clone(),
         profile_id: s.profile_id.clone(),
-        mode: if s.headed { "real_chrome".into() } else { "headless".into() },
+        mode: s.mode(),
         state_id,
         url,
         title,
@@ -5621,8 +5618,7 @@ fn chosen_browser() -> Option<PathBuf> {
 /// The NB Browser that shows pages: the one that comes with the app is beside `own`, NB Code itself. Who named a browser gets
 /// that one, and nothing of ours beside it.
 fn nb_browser_for(own: &Path, chosen: Option<PathBuf>) -> Option<PathBuf> {
-    // On Windows no version has passed the checks.
-    let ours = || Some(own.with_file_name("blood-browser")).filter(|bin| !cfg!(windows) && bin.is_file());
+    let ours = || crate::nb_browser::installed_browser(Some(own));
     chosen.map_or_else(ours, |bin| (Engine::of(&bin) == Engine::NbBrowser).then_some(bin))
 }
 
@@ -5671,13 +5667,71 @@ mod tests {
     fn what_comes_with_the_app_shows_pages_unless_the_person_named_a_browser() {
         let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(new_id("beside")));
         std::fs::create_dir_all(&*folder).unwrap();
-        let (own, ours) = (folder.join("nbd"), folder.join("blood-browser"));
-        assert_eq!(nb_browser_for(&own, None), None, "none came with it");
+        let own = folder.join("nbd");
+        let ours = folder.join(if cfg!(windows) { "blood-browser.exe" } else { "blood-browser" });
         std::fs::write(&ours, "").unwrap();
-        assert_eq!(nb_browser_for(&own, None), (!cfg!(windows)).then_some(ours));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(nb_browser_for(&own, None), Some(ours));
         assert_eq!(nb_browser_for(&own, Some("/opt/chrome".into())), None);
         let other = PathBuf::from("/opt/blood-browser");
         assert_eq!(nb_browser_for(&own, Some(other.clone())), Some(other));
+    }
+
+    #[tokio::test]
+    async fn supervised_and_own_pages_choose_nb_browser_even_without_chrome() {
+        let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(new_id("unchecked")));
+        std::fs::create_dir_all(&*folder).unwrap();
+        let program = folder.join("blood-browser");
+        std::fs::write(&program, "unchecked").unwrap();
+        for (asks_first, url) in
+            [(true, "https://shop.example".to_owned()), (false, format!("http://localhost:{}", crate::shell_policy::own_port()))]
+        {
+            let browser = BrowserController { nb_browser: Some(program.clone()), executable: None, ..BrowserController::new() };
+            let actor = Actor { asks_first, agent: Some(Agent { chat: "chat".into(), ..Agent::default() }), ..Actor::default() };
+            let options = BrowserOpenOptions { url: Some(url), ..BrowserOpenOptions::default() };
+            // Reaching the engine check proves this page wasn't sent directly to Chrome. Nothing runs.
+            let problem = browser.open_session(options, &actor).await.unwrap_err().to_string();
+            assert!(problem.contains("checks have not passed"), "{problem}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn previews_use_chrome_only_when_nb_browser_is_absent() {
+        let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(new_id("preview")));
+        std::fs::create_dir_all(&*folder).unwrap();
+        let program = folder.join("blood-browser");
+        std::fs::write(&program, "unchecked").unwrap();
+        let chrome = folder.join("chrome");
+        let mut browser = BrowserController { nb_browser: Some(program), executable: Some(chrome.clone()), ..BrowserController::new() };
+        let problem = browser.private_preview_command(&folder, (800, 600), 1234).await.unwrap_err();
+        assert!(problem.to_string().contains("checks have not passed"), "{problem}");
+        browser.nb_browser = None;
+        let command = browser.private_preview_command(&folder, (800, 600), 1234).await.unwrap();
+        assert_eq!(command.get_program(), chrome);
+        let args: Vec<_> = command.get_args().collect();
+        for required in ["--remote-debugging-pipe", "--proxy-server=http://127.0.0.1:1234", "--proxy-bypass-list=<-loopback>"] {
+            assert!(args.iter().any(|arg| *arg == required), "{required}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_checks_nb_browser_and_never_retries_in_chrome() {
+        let folder = nb_core::files::Temporary::at(std::env::temp_dir().join(new_id("window")));
+        std::fs::create_dir_all(&*folder).unwrap();
+        let program = folder.join("blood-browser");
+        std::fs::write(&program, "unchecked").unwrap();
+        for executable in [None, Some(folder.join("chrome"))] {
+            let browser = BrowserController { nb_browser: Some(program.clone()), executable, ..BrowserController::new() };
+            browser.given_up.lock().unwrap().insert("nb-default".into(), (Instant::now(), "previous failure".into()));
+            let problem = browser.open_window(Some("nb-default".into()), None).await.unwrap_err().to_string();
+            assert!(problem.starts_with("NB Code's checks have not passed"), "{problem}");
+            assert!(browser.profile_daemons.read().await.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -5836,6 +5890,39 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), own.wait()).await.expect("its own browser must end").unwrap();
         assert!(matches!(foreign.try_wait(), Ok(None)), "a browser on another folder must survive");
         assert!(matches!(other.try_wait(), Ok(None)), "an unrelated process must survive");
+    }
+
+    #[tokio::test]
+    async fn a_window_can_switch_engines_only_after_the_last_hidden_page_has_gone() {
+        let controller = BrowserController { nb_browser: Some("blood-browser".into()), ..BrowserController::new() };
+        for (headed, has_page) in [(true, false), (false, true), (false, false)] {
+            let page = test_page_that(move |request| {
+                let targets = if has_page { json!([{ "type": "page", "targetId": "open" }]) } else { json!([]) };
+                match request["method"].as_str() {
+                    Some("Target.getTargets") => json!({ "result": { "targetInfos": targets } }),
+                    _ => json!({ "result": {} }),
+                }
+            })
+            .await;
+            let page = Arc::into_inner(page.cdp).unwrap();
+            let process = Arc::new(Mutex::new(BrowserProcess(a_program_that_waits().spawn().unwrap())));
+            let daemon = ProfileDaemon {
+                profile_dir: std::env::temp_dir().join(new_id("nb-window")),
+                chrome: page.place.chrome.clone(),
+                headed,
+                process: process.clone(),
+                cookies: Cookies::test(page),
+                draws_hidden: Arc::default(),
+            };
+            controller.profile_daemons.write().await.insert("p".into(), daemon);
+            let result = controller.new_page("p", true).await;
+            if headed || has_page {
+                assert!(result.is_err() && process.lock().await.is_running());
+            } else {
+                assert!(result.unwrap().is_none());
+                assert!(!process.lock().await.is_running());
+            }
+        }
     }
 
     #[tokio::test]

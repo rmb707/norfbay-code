@@ -6,11 +6,13 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, Utc};
+use nb_core::makers::{Service, service_at};
 use nb_core::prices::{self, Price, PriceFrom, price_book};
 use nb_core::usage_log::{SpendingLimits, UsageLine, Which, today};
 use nb_core::{ProviderInstanceConfig, Store, edit_user_settings, load_user_settings, save_user_settings};
-use nb_providers::usage::{ACCOUNT_PROGRAM, LocalNodeHealth, fetch_status};
+use nb_providers::cli_bridges::server_address;
+use nb_providers::usage::{ACCOUNT_PROGRAM, LocalNodeHealth, Spending, fetch_status};
 use nb_providers::{ClusterAndSubStatus, PoolQuota, ProviderBalance, QuotaWindowSummary, fetch_provider_balances};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -174,22 +176,44 @@ struct PriceRow {
     model: String,
     price: Option<Price>,
     own: bool,
+    /// This is the published price outside of busy hours, when it doubles.
+    off_peak: bool,
 }
 
 async fn price_table(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let book = price_book();
-    let mut rows = Vec::new();
-    let store = state.store.clone();
-    for (provider_id, model) in aside(move || store.models_that_cost()).await? {
-        let found = state.find_provider(&provider_id).and_then(|provider| book.price(&provider, &model, 0));
-        rows.push(PriceRow {
-            provider_id,
-            model,
-            price: found.map(|(price, _)| price),
-            own: found.is_some_and(|(_, from)| from == PriceFrom::Own),
+    let table = aside(move || {
+        let book = price_book();
+        let mut rows = Vec::new();
+        let mut asked = Asked::default();
+        for (provider_id, model) in state.store.models_that_cost()? {
+            let provider = asked.provider(&state, &provider_id);
+            let found = provider.as_ref().and_then(|(provider, address)| book.price(provider, address, &model, 0, &[]));
+            rows.push(PriceRow {
+                price: found.map(|(price, _)| price),
+                own: found.is_some_and(|(_, from)| from == PriceFrom::Own),
+                off_peak: provider.is_some_and(|(provider, address)| book.has_busy_hours(&provider, &address, &model)),
+                provider_id,
+                model,
+            });
+        }
+        Ok(json!({ "rows": rows, "as_of": book.as_of(), "agent_names": names(&state) }))
+    });
+    Ok(Json(table.await?))
+}
+
+/// Providers with the address they really send to, each looked up once: a long list has many models of the same ones.
+#[derive(Default)]
+struct Asked(BTreeMap<String, Option<(ProviderInstanceConfig, String)>>);
+
+impl Asked {
+    fn provider(&mut self, state: &AppState, id: &str) -> Option<(ProviderInstanceConfig, String)> {
+        let found = self.0.entry(id.into()).or_insert_with(|| {
+            let provider = state.find_provider(id)?;
+            let address = server_address(&provider);
+            Some((provider, address))
         });
+        found.clone()
     }
-    Ok(Json(json!({ "rows": rows, "as_of": book.as_of(), "agent_names": names(&state) })))
 }
 
 #[derive(Deserialize)]
@@ -217,9 +241,13 @@ async fn fill_in_prices(state: &Arc<AppState>) -> Result<()> {
     let state = state.clone();
     aside(move || {
         let book = price_book();
+        let mut asked = Asked::default();
         for (provider_id, model) in state.store.unpriced_models()? {
-            let Some(provider) = state.find_provider(&provider_id) else { continue };
-            if let Some((price, from)) = book.price(&provider, &model, 0) {
+            let Some((provider, address)) = asked.provider(&state, &provider_id) else { continue };
+            let price = |at: &[DateTime<Utc>]| book.price(&provider, &address, &model, 0, at);
+            if book.has_busy_hours(&provider, &address, &model) {
+                state.store.price_usage_by_hour(&provider_id, &model, |at| price(at).map(|(price, _)| price))?;
+            } else if let Some((price, from)) = price(&[]) {
                 state.store.price_usage(&provider_id, &model, price, from == PriceFrom::Own)?;
             }
         }
@@ -322,11 +350,16 @@ struct PlanRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     windows: Vec<PlanWindow>,
+    /// The names of limits nobody could read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
     /// Every account behind a server of your own.
     subscriptions: Vec<PlanAccount>,
     /// How many of them aren't used up.
     with_some_left: Option<u64>,
     balance: Option<PlanBalance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spent: Option<PlanSpent>,
     hours: Option<PlanHours>,
     local: Option<PlanLocal>,
 }
@@ -348,6 +381,17 @@ struct PlanBalance {
     remaining_usd: Option<f64>,
     currency: String,
     low: bool,
+}
+
+/// What it cost, for a provider that has no balance to report.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct PlanSpent {
+    #[serde(flatten)]
+    spending: Spending,
+    /// NB Code added it up from its own replies, and what was used elsewhere is not in it.
+    counted_here: bool,
+    /// Some replies have no known price and are missing in it.
+    partial: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -446,6 +490,8 @@ fn name_of(pool: &str) -> String {
 
 struct Forecast {
     readings: Readings,
+    /// What NB Code itself counted this month, for the providers that need it.
+    counted: BTreeMap<String, PlanSpent>,
     midnight: DateTime<Utc>,
     now: DateTime<Utc>,
 }
@@ -521,6 +567,7 @@ impl Forecast {
             error: pool.error.clone(),
             note: pool.note.clone(),
             windows: self.windows(pool, first, &pool.windows),
+            missing: pool.missing.clone(),
             subscriptions: subscriptions.collect(),
             with_some_left: pool.healthy_accounts,
             hours,
@@ -555,21 +602,27 @@ impl Forecast {
                 row.balance = Some(shown);
                 continue;
             }
-            // A balance that did not come again is the one from before.
+            let told = balance.spending.clone().map(|spending| PlanSpent { spending, counted_here: false, partial: false });
+            let is_known = balance.available.is_some() || told.is_some();
+            let spent = told.or_else(|| self.counted.get(&balance.provider_id).cloned());
+            // A figure that did not come again is the one from before.
             let taken = balance.observed_at.parse::<DateTime<Utc>>().ok();
-            let status = match balance.available {
-                None => "not_reported",
-                Some(_) if balance.status == "exhausted" => "exhausted",
-                Some(_) if taken.is_some_and(|at| self.now - at > chrono::TimeDelta::minutes(2)) => "stale",
-                Some(_) => "ok",
+            let is_old = balance.error.is_some() || taken.is_some_and(|at| self.now - at > chrono::TimeDelta::minutes(2));
+            let status = match is_known {
+                true if balance.status == "exhausted" => "exhausted",
+                true if is_old => "stale",
+                false if spent.is_none() => "not_reported",
+                _ => "ok",
             };
             rows.push(PlanRow {
                 id: balance.provider_id.clone(),
                 name: Some(balance.display_name.clone()),
                 kind: "balance",
                 status: status.into(),
-                observed_at: balance.available.map(|_| balance.observed_at.clone()),
+                observed_at: is_known.then(|| balance.observed_at.clone()),
                 balance: Some(shown),
+                error: balance.error.clone(),
+                spent,
                 ..Default::default()
             });
         }
@@ -655,13 +708,27 @@ async fn live(state: &AppState, refresh: bool) -> (ClusterAndSubStatus, Vec<Prov
     tokio::join!(status, balances)
 }
 
+/// Mistral tells what someone spent only with an admin key or a limit, which few people have.
+fn counted_this_month(store: &Store, providers: &[ProviderInstanceConfig]) -> Result<BTreeMap<String, PlanSpent>> {
+    let of_mistral = |p: &&ProviderInstanceConfig| p.base_url.as_deref().and_then(service_at).is_some_and(|(at, _)| at == Service::Mistral);
+    let to = today();
+    let count = |p: &ProviderInstanceConfig| {
+        let which = Which { from: to.with_day(1).unwrap_or(to), to, provider_id: Some(p.id.clone()), ..Default::default() };
+        let sum = store.usage_sum(&which)?;
+        let spending = Spending { amount: sum.price_usd, currency: "USD".into(), when: "this month".into(), ..Default::default() };
+        Ok((p.id.clone(), PlanSpent { spending, counted_here: true, partial: sum.unpriced_tokens > 0 }))
+    };
+    providers.iter().filter(|p| p.enabled).filter(of_mistral).map(count).collect()
+}
+
 async fn plans(State(state): State<Arc<AppState>>, Query(query): Query<PlansQuery>) -> Result<Json<Value>, ApiError> {
     let (status, balances) = live(&state, query.refresh.as_deref() == Some("1")).await;
     note_plans(&state.store, &status.pools)?;
     let now = Utc::now();
     let midnight = today().and_time(NaiveTime::MIN).and_local_timezone(Local).earliest().map_or(now, |at| at.to_utc());
-    let forecast = Forecast { readings: state.store.plan_readings(midnight)?, midnight, now };
     let providers = state.providers.read().expect("providers lock").clone();
+    let counted = counted_this_month(&state.store, &providers)?;
+    let forecast = Forecast { readings: state.store.plan_readings(midnight)?, counted, midnight, now };
     let failed = status.pools.iter().find(|pool| pool.pool == ACCOUNT_PROGRAM).and_then(|pool| pool.error.clone());
     Ok(Json(json!({
         "plans": forecast.rows(&status, &balances, &providers, &load_user_settings().usage_labels),
@@ -812,7 +879,7 @@ mod tests {
     }
 
     fn forecast(readings: Readings, now: DateTime<Utc>) -> Forecast {
-        Forecast { readings, midnight: now - chrono::TimeDelta::hours(10), now }
+        Forecast { readings, counted: BTreeMap::new(), midnight: now - chrono::TimeDelta::hours(10), now }
     }
 
     #[test]
@@ -893,6 +960,8 @@ mod tests {
             status: "low".into(),
             source: "compat".into(),
             observed_at: now.to_rfc3339(),
+            error: None,
+            spending: None,
         };
         let providers = [
             provider("near", "NEAR", "open_router"),
@@ -920,6 +989,166 @@ mod tests {
         assert_eq!((&local["local"]["online"], &local["local"]["total"]), (&json!(1), &json!(1)));
         assert!(!rows.to_string().contains("192.0.2.1"), "addresses stay here");
         assert_eq!((&cursor["kind"], &cursor["status"]), (&json!("plan"), &json!("not_reported")));
+    }
+
+    #[test]
+    fn what_mistral_cost_is_its_own_figure_or_named_as_ours() {
+        let now = Utc::now();
+        let mut of_mistral = provider("m", "Mistral", "open_router");
+        of_mistral.base_url = Some("https://api.mistral.ai/v1".into());
+        let balance = |usage: Option<f64>, minutes: i64| ProviderBalance {
+            provider_id: "m".into(),
+            display_name: "Mistral".into(),
+            currency: "EUR".into(),
+            available: None,
+            total_credits: None,
+            total_usage: usage,
+            usage_daily: None,
+            usage_weekly: None,
+            limit: None,
+            limit_remaining: None,
+            is_free_tier: None,
+            remaining_percent: None,
+            status: "unknown".into(),
+            source: "mistral".into(),
+            observed_at: (now - chrono::TimeDelta::minutes(minutes)).to_rfc3339(),
+            error: (usage.is_none() || minutes > 0).then(|| "It could not be reached.".into()),
+            spending: usage.map(|amount| Spending { amount, currency: "EUR".into(), ..Default::default() }),
+        };
+        let mut forecast = forecast(Readings::new(), now);
+        let of_ours = Spending { amount: 3.2, currency: "USD".into(), ..Default::default() };
+        let ours = PlanSpent { spending: of_ours, counted_here: true, partial: true };
+        forecast.counted.insert("m".into(), ours.clone());
+        let row = |balance| {
+            let status = ClusterAndSubStatus::default();
+            forecast.rows(&status, &[balance], std::slice::from_ref(&of_mistral), &BTreeMap::new()).remove(0)
+        };
+        let told = row(balance(Some(12.5), 0));
+        let spent = told.spent.unwrap();
+        assert_eq!((spent.spending.amount, spent.spending.currency.as_str(), spent.counted_here), (12.5, "EUR", false));
+        assert_eq!((told.status.as_str(), told.observed_at.is_some()), ("ok", true));
+        let refused = row(balance(None, 0));
+        assert_eq!((refused.spent, refused.status.as_str(), refused.observed_at), (Some(ours), "ok", None));
+        assert!(refused.error.is_some(), "and why it is not Mistral's");
+        let old = row(balance(Some(12.5), 90));
+        assert_eq!((old.status.as_str(), old.observed_at.is_some(), old.spent.unwrap().counted_here), ("stale", true, false));
+    }
+
+    #[test]
+    fn only_the_replies_of_this_month_count() {
+        use nb_core::usage_log::Used;
+        let store = Store::open_in_memory().unwrap();
+        let mut of_mistral = provider("m", "Mistral", "open_router");
+        of_mistral.base_url = Some("https://api.mistral.ai/v1".into());
+        let used = |provider: &str, price_usd: Option<f64>| Used {
+            turn_id: nb_core::new_id("turn"),
+            provider_id: provider.into(),
+            model: "mistral-large-latest".into(),
+            paid_by: "key",
+            tokens: prices::Tokens { read: 1000, written: 10, ..Default::default() },
+            price_usd,
+            ..Default::default()
+        };
+        let now = Utc::now();
+        for (used, at) in [
+            (used("m", Some(1.5)), now),
+            (used("m", None), now),
+            (used("other", Some(9.0)), now),
+            (used("m", Some(7.0)), now - chrono::TimeDelta::days(40)),
+        ] {
+            store.add_usage(&used, at).unwrap();
+        }
+        let counted = counted_this_month(&store, &[of_mistral, provider("other", "Other", "open_router")]).unwrap();
+        assert_eq!(counted.len(), 1);
+        assert_eq!((counted["m"].spending.amount, counted["m"].partial, counted["m"].counted_here), (1.5, true, true));
+    }
+
+    #[tokio::test]
+    async fn replies_of_deepseek_without_a_price_cost_what_their_hour_does() {
+        use nb_core::usage_log::Used;
+        // The clock and the file with the prices come from the environment, which other tests share. So this runs in programs
+        // of its own: one where the clock changes in summer, and one where an hour begins in the middle of others.
+        let Some(home) = std::env::var_os("NB_TEST_ALONE") else {
+            let runs = ["America/Los_Angeles", "Asia/Kolkata"].map(|zone| async move {
+                let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("prices-home")));
+                std::fs::create_dir_all(&*home).unwrap();
+                let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+                let name = "usage_api::tests::replies_of_deepseek_without_a_price_cost_what_their_hour_does";
+                alone.args(["--exact", name, "--nocapture"]).env("TZ", zone).env("NB_CODE_HOME", &*home).env("NB_TEST_ALONE", &*home);
+                let done = alone.output().await.unwrap();
+                let said = String::from_utf8_lossy(&done.stdout);
+                assert!(done.status.success() && said.contains("1 passed"), "{zone}: {said}{}", String::from_utf8_lossy(&done.stderr));
+            });
+            futures::future::join_all(runs).await;
+            return;
+        };
+        assert_eq!(nb_core::nb_home_dir(), std::path::PathBuf::from(home));
+        let (state, ..) = crate::orchestrator::tests::make_test_state();
+        let (mut direct, mut reseller) = (provider("deepseek", "DeepSeek", "open_router"), provider("router", "Router", "open_router"));
+        direct.base_url = Some("https://api.deepseek.com/v1".into());
+        reseller.base_url = Some("https://openrouter.ai/api/v1".into());
+        *state.providers.write().unwrap() = vec![direct, reseller];
+        let model = "deepseek-v4-pro";
+        let is_half = std::env::var("TZ").unwrap() == "Asia/Kolkata";
+        let times = [
+            // Tuesdays in winter and in summer. The busy hours begin at one, and end at four.
+            ("2026-12-29T00:10:00Z", false),
+            ("2026-12-29T01:10:00Z", true),
+            ("2026-12-29T03:20:00Z", true),
+            ("2026-12-29T04:40:00Z", false),
+            ("2026-07-07T00:10:00Z", false),
+            ("2026-07-07T01:10:00Z", true),
+            // In an hour that is busy from its middle on.
+            ("2026-07-07T00:40:00Z", is_half),
+            // A Sunday.
+            ("2026-12-27T01:10:00Z", false),
+        ];
+        let tokens = prices::Tokens { read: 100_000, written: 1000, ..Default::default() };
+        for id in ["deepseek", "router"] {
+            for (at, _) in times {
+                let used = Used {
+                    turn_id: nb_core::new_id("turn"),
+                    thread_id: Some(id.into()),
+                    provider_id: id.into(),
+                    model: model.into(),
+                    paid_by: "key",
+                    tokens,
+                    ..Default::default()
+                };
+                state.store.add_usage(&used, at.parse().unwrap()).unwrap();
+            }
+        }
+        let paid = |id: &str| state.store.paid(Some(id)).unwrap().1;
+        let is = |id: &str, expected: f64| assert!((paid(id) - expected).abs() < 1e-9, "{id}: {} instead of {expected}", paid(id));
+        let costs = |id: &str| {
+            let provider = state.find_provider(id).unwrap();
+            let address = provider.base_url.clone().unwrap();
+            price_book().price(&provider, &address, model, 0, &[]).unwrap().0.of(tokens)
+        };
+        let (usual, resold) = (costs("deepseek"), costs("router"));
+        let count = times.len() as f64;
+        let busy = times.iter().filter(|(_, is_busy)| *is_busy).count() as f64;
+
+        fill_in_prices(&state).await.unwrap();
+        assert!(state.store.unpriced_models().unwrap().is_empty());
+        is("deepseek", (count + busy) * usual);
+        is("router", count * resold);
+
+        // A price of the person's own, and back to the published one.
+        let set = |price| {
+            let req = SetPrice { provider_id: "deepseek".into(), model: model.into(), price };
+            async { set_price(State(state.clone()), Json(req)).await.unwrap_or_else(|_| panic!("a table")).0 }
+        };
+        let own = Price { input: 1.0, out: 0.0, read: None, write: None };
+        set(Some(own)).await;
+        is("deepseek", count * 0.1);
+        let table = set(None).await;
+        is("deepseek", (count + busy) * usual);
+        let rows = table["rows"].as_array().unwrap().iter();
+        let mut rows: Vec<_> =
+            rows.map(|row| (row["provider_id"].as_str().unwrap(), row["off_peak"] == true, row["price"].is_object())).collect();
+        rows.sort();
+        assert_eq!(rows, [("deepseek", true, true), ("router", false, true)]);
     }
 
     #[test]

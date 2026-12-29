@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "nb-code-desktop"
-version = "0.16.6"
+version = "0.16.7"
 dependencies = [
  "block2",
  "gtk",

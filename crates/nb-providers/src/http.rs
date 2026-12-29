@@ -1,5 +1,6 @@
 //! What the HTTP providers share: one client, retries, and errors a person can act on.
 
+use crate::makers;
 use crate::types::{StreamEvent, TurnOutcome};
 use futures::FutureExt;
 use reqwest::header::{DATE, HeaderMap, RETRY_AFTER};
@@ -255,11 +256,12 @@ pub(crate) async fn send(
         let in_json = serde_json::to_string(key).unwrap_or_default();
         body = body.replace(key, "[key]").replace(in_json.trim_matches('"'), "[key]");
     }
+    let used_up = makers::used_up(url, name, Some(status), &body);
     Err(Failure {
         status: Some(status),
-        message: status_error(name, status, &body, retry_after(&headers)),
         unreachable: false,
-        retry_in: if is_temporary(status, &body) { retry_delay(&headers, attempt) } else { None },
+        retry_in: if used_up.is_none() && is_temporary(status, &body) { retry_delay(&headers, attempt) } else { None },
+        message: used_up.unwrap_or_else(|| status_error(name, status, &body, retry_after(&headers))),
         headers,
         body,
     })

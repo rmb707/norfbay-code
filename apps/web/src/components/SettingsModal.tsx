@@ -29,6 +29,7 @@ import { NotificationSettings } from "../notices/NotificationSettings";
 import { PhoneSetup } from "../notices/PhoneSetup";
 import { SetUpAgent } from "./SetUpAgent";
 import { ProviderLogo } from "./AgentLogo";
+import { OllamaDownload } from "./OllamaDownload";
 import { ModelIcon } from "./ModelIcon";
 import { AgentShelf } from "./AgentShelf";
 import { HooksSettingsSection } from "./HooksSettingsSection";
@@ -40,6 +41,7 @@ import { threadMachines } from "../machines";
 import { ConfirmButton, FIELD, PRIMARY, QUIET, SECONDARY, Segmented, SettingsGroup, SettingsRow, pendingUpdatesLabel } from "./SettingsRows";
 import { SandboxSettings } from "./SandboxSettings";
 import { EFFORT_DEFAULTS } from "../modelEfforts";
+import { homeOf, isMistral, needsKey, PRESETS, presetNamed, type Preset } from "./providerPresets";
 import { StorageSettingsSection } from "./StorageSettingsSection";
 import { ShowAndTellSettings } from "./ShowAndTellSettings";
 import { useShowAndTell } from "../show/showAndTell";
@@ -49,6 +51,7 @@ import { THREAD_RULES, ThreadRulesSettings } from "./ThreadRulesSettings";
 import { TokenBudgetControl, formatWindowTokens } from "./TokenBudgetControl";
 import { UpdatesPanel } from "./UpdatesPanel";
 import { UsageSection } from "../usage/UsageSection";
+import { memoryNote } from "../localModels";
 import { untouchedSince } from "../untouched";
 import {
   Building2,
@@ -100,6 +103,8 @@ export interface ProviderEntry {
   allowed_models: string[];
   api_key_ref?: string | null;
   api_key?: string;
+  /** One to save, or null to forget the one that is saved. */
+  admin_key?: string | null;
 }
 
 export interface HarnessConfig {
@@ -174,6 +179,8 @@ export interface TeamConfig {
 export interface UserSettingsPayload {
   onboarding_completed?: boolean;
   providers: ProviderEntry[];
+  /** The providers with an admin key, by their ids. */
+  admin_keys?: string[];
   model_governance?: ModelGovernanceConfig;
   harness: HarnessConfig;
   tailscale: TailscaleStatus;
@@ -346,34 +353,6 @@ const defaultGovernance: ModelGovernanceConfig = {
 const FIRST_MODEL = "auto";
 const SHOWN_MODELS = 60;
 
-type Preset = { display_name: string; base_url: string; default_model: string; driver?: string };
-const presets: Record<ProviderTier, Preset[]> = {
-  frontier: [
-    { display_name: "Anthropic API", driver: "anthropic_api", base_url: "https://api.anthropic.com/v1", default_model: "claude-sonnet-5-6" },
-    { display_name: "OpenAI API", base_url: "https://api.openai.com/v1", default_model: "gpt-6.3-astra" },
-    { display_name: "Google Gemini API", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", default_model: "gemini-4-neon" },
-    { display_name: "xAI Grok API", base_url: "https://api.x.ai/v1", default_model: "grok-4.7" },
-    { display_name: "Second Claude account", driver: "claude_cli", base_url: "", default_model: "" },
-    { display_name: "Second Codex account", driver: "codex_cli", base_url: "", default_model: "" },
-  ],
-  open_router: [
-    { display_name: "TrustedRouter", base_url: "https://api.confidential.trustedrouter.com/v1", default_model: "deepseek/deepseek-v4.1-flash" },
-    { display_name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", default_model: "deepseek/deepseek-v4.1-flash" },
-    { display_name: "Together AI", base_url: "https://api.together.xyz/v1", default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo" },
-    { display_name: "Fireworks AI", base_url: "https://api.fireworks.ai/inference/v1", default_model: "accounts/fireworks/models/deepseek-v3" },
-    { display_name: "DeepSeek API", base_url: "https://api.deepseek.com/v1", default_model: "deepseek-reasoner" },
-    { display_name: "Groq", base_url: "https://api.groq.com/openai/v1", default_model: "llama-3.3-70b-versatile" },
-    { display_name: "Mistral", base_url: "https://api.mistral.ai/v1", default_model: "codestral-latest" },
-  ],
-  local: [
-    { display_name: "Ollama", base_url: "http://127.0.0.1:11434/v1", default_model: "" },
-    { display_name: "LM Studio", base_url: "http://127.0.0.1:1234/v1", default_model: "" },
-    { display_name: "llama.cpp", base_url: "http://127.0.0.1:8080/v1", default_model: "" },
-    { display_name: "vLLM", base_url: "http://127.0.0.1:8000/v1", default_model: "" },
-    { display_name: "MLX", base_url: "http://127.0.0.1:8080/v1", default_model: "" },
-  ],
-};
-
 function tierOf(p: ProviderEntry): ProviderTier {
   const saved = tiers.find(({ id }) => id === p.provider_tier);
   if (saved) return saved.id;
@@ -384,7 +363,7 @@ function tierOf(p: ProviderEntry): ProviderTier {
     return "local";
   }
   const identity = [p.id, p.display_name, url].join(" ");
-  if ((p.is_open_weight && url) || /trustedrouter|openrouter|together|fireworks|deepseek|groq|mistral|baseten|cerebras|hyperbolic|novita|huggingface|chutes|nebius|deepinfra|parasail|sambanova|perplexity/i.test(identity)) {
+  if ((p.is_open_weight && url) || /trustedrouter|openrouter|together|fireworks|deepseek|moonshot|bigmodel|z\.ai|groq|mistral|baseten|cerebras|hyperbolic|novita|huggingface|chutes|nebius|deepinfra|parasail|sambanova|perplexity/i.test(identity)) {
     return "open_router";
   }
   return p.is_open_weight ? "local" : "frontier";
@@ -481,7 +460,7 @@ export function SettingsModal({
   onSetZoom: (factor: number) => void;
   onResetLayout: () => void;
   initialSection?: SettingsSection;
-  /** The setting to jump to, as the search does. */
+  /** The setting to jump to, as the search does, or the name of a provider to add. */
   initialSetting?: string;
   /** The thread that Usage starts with. */
   usageThread?: { id: string; title: string };
@@ -752,6 +731,14 @@ export function SettingsModal({
     });
   }
 
+  // Setup already asked which one.
+  const wanted = useRef(initialSection === "providers" ? presetNamed(initialSetting) : null);
+  useEffect(() => {
+    if (!data || !wanted.current) return;
+    openEditor(wanted.current.tier, wanted.current.preset);
+    wanted.current = null;
+  }, [!data]);
+
   function closeEditor() {
     setEditing(false);
     setProvider(emptyProvider);
@@ -809,7 +796,7 @@ export function SettingsModal({
     return (
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-[11px] font-medium text-[var(--fg-subtle)]">{draft ? "Fill in for:" : "Add:"}</span>
-        {presets[id].map((pr) => (
+        {PRESETS[id].map((pr) => (
           <button key={pr.display_name} type="button" disabled={busy} onClick={() => openEditor(id, pr, target)} className={chip}>
             {pr.display_name}
           </button>
@@ -835,6 +822,7 @@ export function SettingsModal({
         provider_tier: tierOf(p),
         is_open_weight: tierOf(p) !== "frontier",
         api_key: p.api_key?.trim() || undefined,
+        admin_key: p.admin_key === null ? "" : p.admin_key?.trim() || undefined,
       }),
     });
 
@@ -844,9 +832,7 @@ export function SettingsModal({
     await run(async () => {
       if (!provider.display_name.trim()) throw new Error("Give the provider a name.");
       if (usesApi(provider.driver) && !provider.base_url?.trim()) throw new Error("Enter the base URL of the provider.");
-      const url = provider.base_url?.trim();
-      const isPublic = [...presets.frontier, ...presets.open_router].some((preset) => preset.base_url && preset.base_url === url);
-      if (isPublic && !provider.api_key?.trim() && !provider.api_key_ref) throw new Error(`Paste your API key. ${provider.display_name.trim()} doesn't work without one.`);
+      if (needsKey(provider.base_url) && !provider.api_key?.trim() && !provider.api_key_ref) throw new Error(`Paste your API key. ${provider.display_name.trim()} doesn't work without one.`);
       const typed = provider.default_model.trim();
       saved = (await postProvider({ ...provider, default_model: typed || FIRST_MODEL })).provider;
       if (filter !== "all") setFilter(tier);
@@ -904,6 +890,8 @@ export function SettingsModal({
   function providerEditor(current: ProviderTier | null) {
     const api_ = usesApi(provider.driver) || canHaveServer(provider);
     const known = modelsByProv[provider.id] ?? [];
+    const home = api_ ? homeOf(provider.base_url) : null;
+    const hasAdminKey = provider.admin_key !== null && !!data?.admin_keys?.includes(provider.id);
     return (
       <form
         ref={editor}
@@ -994,8 +982,41 @@ export function SettingsModal({
               />
             </div>
           )}
+          {isMistral(provider.base_url) && (
+            <div className="col-span-full">
+              <Field
+                label="Admin key, if you have one"
+                type="password"
+                autoComplete="off"
+                value={provider.admin_key ?? ""}
+                placeholder={hasAdminKey ? "Leave empty to keep the saved key" : "Only on Mistral's Enterprise plan"}
+                hint="Shows what this month cost against your limit. Without it you see the limits of your key, or NB Code's own count."
+                onChange={(e) => setProvider((p) => ({ ...p, admin_key: e.target.value }))}
+              />
+              {hasAdminKey && (
+                <button type="button" onClick={() => setProvider((p) => ({ ...p, admin_key: null }))} className={`${QUIET} mt-1`}>
+                  Remove the admin key when I save
+                </button>
+              )}
+              {provider.admin_key === null && <p role="status" className="mt-1 text-[10.5px] text-[var(--fg-subtle)]">It is removed when you save.</p>}
+            </div>
+          )}
         </div>
-        {canHaveServer(provider) && (
+        {home && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] leading-relaxed text-[var(--fg-subtle)]">
+            <Segmented
+              label="Where the account is"
+              value={home.region}
+              options={[["overseas", "Overseas"], ["china", "China"]]}
+              onChange={(region) => setProvider((p) => ({ ...p, base_url: home[region] }))}
+            />
+            <p className="min-w-0 flex-[1_1_260px]">
+              {home.note} A key only works where it was made.{" "}
+              <a href={home.key} target="_blank" rel="noreferrer" className="text-[var(--accent)] hover:underline">Get a key</a>
+            </p>
+          </div>
+        )}
+        {canHaveServer(provider) && !home && (
           <p className="text-[11px] leading-relaxed text-[var(--fg-subtle)]">
             {provider.driver === "claude_cli" ? "Claude Code" : "Codex"} runs through the server at this address, such as a proxy for your subscriptions. Leave
             the address empty to use another account: you sign in to it after saving, and it stays apart from the first one.
@@ -1067,7 +1088,14 @@ export function SettingsModal({
                   })}
                 />
                 <ModelIcon model={m.id} provider={p} className={`size-3.5 ${off ? "opacity-50" : ""}`} />
-                <span title={m.id} className={`min-w-0 flex-1 truncate text-[11.5px] ${off ? "text-[var(--fg-subtle)]" : "text-[var(--fg)]"}`}>{name}</span>
+                <span className="min-w-0 flex-1">
+                  <span title={m.id} className={`block truncate text-[11.5px] ${off ? "text-[var(--fg-subtle)]" : "text-[var(--fg)]"}`}>{name}</span>
+                  {m.memory && (
+                    <span data-model-memory={m.memory.fit} className={`block text-[10.5px] ${m.memory.fit === "too_large" ? "text-[var(--danger)]" : "text-[var(--fg-subtle)]"}`}>
+                      {memoryNote(m.memory)}
+                    </span>
+                  )}
+                </span>
                 {m.context_window ? (
                   <span title="How much it can read at once, in tokens" className="shrink-0 text-[10.5px] tabular-nums text-[var(--fg-subtle)]">
                     {formatWindowTokens(m.context_window)}
@@ -1181,6 +1209,7 @@ export function SettingsModal({
         {open && (
           <div className="flex basis-full flex-col gap-2 border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-muted)]">
             {modelList(p, id)}
+            {id === "local" && <OllamaDownload providerId={p.id} onDone={() => void loadModels(p.id).catch(() => {})} />}
           </div>
         )}
       </li>
@@ -1534,7 +1563,7 @@ export function SettingsModal({
           {section === "local" && (
             <div className="space-y-4">
               <p className="text-[11.5px] leading-relaxed text-[var(--fg-muted)]">
-                Run models on your own computers with Ollama, LM Studio, llama.cpp, vLLM or any server with an
+                Run models on your own computers with Ollama, LM Studio, llama.cpp, vLLM, MLX or any server with an
                 OpenAI-compatible address. Start the server, then add it here.
               </p>
               {editing ? providerEditor("local") : quickFill("local")}

@@ -4,6 +4,7 @@ import "./index.css";
 import "./desktopLinks";
 import "./link/callback";
 import App from "./App";
+import { BrowserWindow } from "./browser/BrowserWindow";
 import { CompanyGate } from "./company/CompanyGate";
 import { AnswersOnTheirWay } from "./components/AnswersOnTheirWay";
 import { LinkDeviceRequest } from "./link/LinkDeviceRequest";
@@ -34,7 +35,8 @@ window.addEventListener(
   },
   true,
 );
-listenForShortcuts();
+const browser = new URLSearchParams(location.search).get("browser");
+if (!browser) listenForShortcuts();
 if (!isHostedWebOrigin()) sendKey();
 reportErrors();
 
@@ -55,9 +57,13 @@ createRoot(document.getElementById("root")!).render(
         <KeyGate>
           <Gate>
             <CompanyGate>
-              <App />
-              <LinkDeviceRequest />
-              <AnswersOnTheirWay />
+              {browser ? <BrowserWindow sessionId={browser} /> : (
+                <>
+                  <App />
+                  <LinkDeviceRequest />
+                  <AnswersOnTheirWay />
+                </>
+              )}
             </CompanyGate>
           </Gate>
         </KeyGate>

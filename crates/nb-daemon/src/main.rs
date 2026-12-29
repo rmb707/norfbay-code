@@ -74,6 +74,7 @@ mod link_streams;
 #[cfg(test)]
 mod link_tests;
 mod local_models;
+mod local_servers;
 mod lsp;
 mod making_agents;
 mod master_tree;
@@ -95,6 +96,7 @@ mod nb_mcp_toolsets;
 mod nbrouter_api;
 mod new_threads;
 mod no_project;
+mod ollama_download;
 mod opener;
 mod orchestrator;
 mod organize;

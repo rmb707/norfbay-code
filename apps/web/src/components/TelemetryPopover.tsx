@@ -7,7 +7,7 @@ import type { SystemStatusPayload } from "../types";
 import { Tooltip } from "./Tooltip";
 import { clamp, money, percent } from "../usage/format";
 import { Meter, TONE, type Tone } from "../usage/Meter";
-import { humanReason, mainWindow, Pill, planName, RefreshButton, stateOf } from "../usage/PlanSummaryRow";
+import { backOf, humanReason, mainWindow, Pill, planName, RefreshButton, spentText, stateOf } from "../usage/PlanSummaryRow";
 import type { Plan, PlanAccount, PlanWindow } from "../usage/usage";
 import { asOf, usePlans } from "../usage/usePlans";
 
@@ -82,6 +82,11 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     ].filter(Boolean);
     return parts.length ? { text: parts.join(" · ") } : null;
   }
+  if (plan.spent) {
+    const { limit, currency, counted_here, no_limit, when } = plan.spent;
+    const more = counted_here ? ", NB Code's own count" : limit != null ? `, of ${money(limit, currency)}` : no_limit ? ", no limit set" : "";
+    return { text: when[0].toUpperCase() + when.slice(1) + more, warn: plan.balance?.low };
+  }
   if (plan.balance) {
     return plan.balance.remaining_usd == null
       ? { text: "Balance not reported" }
@@ -98,8 +103,7 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     const active = plan.subscriptions.find((one) => one.on && one.windows.length > 0);
     const best = active ? mainWindow(active.windows) : undefined;
     const soonestBack = plan.subscriptions
-      .flatMap((one) => [one.resets_at, ...one.windows.filter((w) => w.left_percent <= 0).map((w) => w.resets_at)])
-      .filter((t): t is string => Boolean(t))
+      .flatMap((one) => one.resets_at ?? backOf(one.windows) ?? [])
       .sort()[0];
     const parts: string[] = [];
     if (best?.runs_out_at && best.left_percent > 0) {
@@ -125,8 +129,10 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     .filter((w) => w !== main)
     .slice(0, 2)
     .map((w) => `${shortWindowTag(w)} ${Math.round(w.left_percent)}%`);
+  extras.push(...(plan.missing ?? []).map((name) => `${name} unknown`));
   if (main.left_percent <= 0) {
-    const parts = [main.resets_at ? `Back ${shortWhen(main.resets_at)}` : "Used up", ...extras];
+    const back = backOf(plan.windows);
+    const parts = [back ? `Back ${shortWhen(back)}` : "Used up", ...extras];
     return { text: parts.join(" · ") };
   }
   if (main.runs_out_at) {
@@ -140,12 +146,7 @@ function AccountRow({ one }: { one: PlanAccount }) {
   const main = mainWindow(one.windows);
   const secondary = one.windows.filter((w) => w !== main);
   const left = main ? Math.round(main.left_percent) : null;
-  const spentBack =
-    one.resets_at ??
-    one.windows
-      .filter((w) => w.left_percent <= 0 && w.resets_at)
-      .map((w) => w.resets_at!)
-      .sort()[0];
+  const spentBack = one.resets_at ?? backOf(one.windows);
   const tone: Tone = !one.on
     ? "quiet"
     : one.error && left == null
@@ -216,7 +217,7 @@ function AccountRow({ one }: { one: PlanAccount }) {
   );
 }
 
-function WindowGrid({ windows }: { windows: PlanWindow[] }) {
+function WindowGrid({ windows, missing }: { windows: PlanWindow[]; missing?: string[] }) {
   return (
     <div className="grid grid-cols-2 gap-2 py-2 max-sm:grid-cols-1">
       {windows.map((window) => {
@@ -258,6 +259,14 @@ function WindowGrid({ windows }: { windows: PlanWindow[] }) {
           </div>
         );
       })}
+      {missing?.map((name) => (
+        <div key={name} data-missing-window={name} className="min-w-0 rounded-lg border border-dashed border-[var(--border)] px-2 py-1.5 text-[10.5px]">
+          <div className="flex items-baseline justify-between gap-1">
+            <span className="truncate font-medium text-[var(--fg)]">{name}</span>
+            <span className="shrink-0 text-[var(--fg-muted)]">Unknown</span>
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
@@ -281,9 +290,11 @@ function CompactPlanRow({
         : (main?.left_percent ?? null);
   const tone = planTone(plan, left);
   const caption = planCaption(plan);
-  const expandable = plan.subscriptions.length > 0 || plan.windows.length > 1 || Boolean(plan.local);
+  const expandable = plan.subscriptions.length > 0 || plan.windows.length + (plan.missing?.length ?? 0) > 1 || Boolean(plan.local);
 
-  const metric = plan.balance
+  const metric = plan.spent
+    ? spentText(plan.spent)
+    : plan.balance
     ? plan.balance.remaining_usd == null
       ? "—"
       : money(plan.balance.remaining_usd, plan.balance.currency)
@@ -375,7 +386,7 @@ function CompactPlanRow({
               ))}
             </ul>
           )}
-          {plan.subscriptions.length === 0 && plan.windows.length > 0 && <WindowGrid windows={plan.windows} />}
+          {plan.subscriptions.length === 0 && (plan.windows.length > 0 || plan.missing) && <WindowGrid windows={plan.windows} missing={plan.missing} />}
           {plan.local && (
             <ul className="space-y-1.5 py-2 text-[11px]">
               {plan.local.nodes.map((node) => (

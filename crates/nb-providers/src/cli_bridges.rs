@@ -1,10 +1,11 @@
-use crate::away::Away;
+use crate::away::{Away, claude_home};
 use crate::claude_goal::{ClaudeGoal, Step};
 use crate::claude_kept::{self, BackgroundTask, CompactTake, Kept, LONGEST_QUIET, Taken};
 use crate::claude_waits;
 use crate::cli_process::{CliProcess, command_for, explain_failure, guard, guard_git, hold};
 use crate::codex_server::TooOld;
 use crate::cursor_models::wire_id;
+use crate::makers;
 use crate::mcp_shared::{self, Sharing};
 use crate::one_question::WANTED_A_TOOL;
 use crate::outside_commands::{StepsAtWork, outside_copies_run};
@@ -15,6 +16,7 @@ use crate::shell_policy::{approval_reason, more_than_reads};
 use crate::tools::{only_sent, resolve_path_to_change};
 use crate::types::*;
 use anyhow::{Context, Result, bail};
+use nb_core::makers::glm_plan_problem;
 use nb_core::prices::Tokens;
 use nb_core::usage_log::{InputTokens, normalize_token_usage};
 use nb_core::{AgentCli, ProviderDriverKind, ProviderInstanceConfig, TurnMode};
@@ -32,11 +34,14 @@ use tokio::sync::{mpsc, oneshot};
 /// `None` for a secret that can't be read, such as while the keychain is locked.
 fn listed_env(provider: &ProviderInstanceConfig) -> Vec<(String, Option<String>)> {
     let listed = provider.extra_body.as_ref().and_then(|extra| extra["env"].as_object());
-    let value = |value: &Value| match value["secret"].as_str() {
+    listed.into_iter().flatten().map(|(name, set)| (name.clone(), value_of(set))).collect()
+}
+
+fn value_of(set: &Value) -> Option<String> {
+    match set["secret"].as_str() {
         Some(place) => nb_core::keychain::read(place.strip_prefix("keychain:")?, None).ok()?,
-        None => value.as_str().map(String::from),
-    };
-    listed.into_iter().flatten().map(|(name, set)| (name.clone(), value(set))).collect()
+        None => set.as_str().map(String::from),
+    }
 }
 
 pub(crate) fn escape_toml_string(s: &str) -> String {
@@ -311,7 +316,7 @@ pub(crate) async fn failure(
     opened: bool,
     tx: &mpsc::Sender<StreamEvent>,
 ) -> anyhow::Error {
-    let (signed_out, message) = explain_failure(cli, detail);
+    let (signed_out, message) = if makers::is_explained(detail) { (false, detail.into()) } else { explain_failure(cli, detail) };
     if resuming && !opened && !signed_out {
         return SessionGone.into();
     }
@@ -328,6 +333,34 @@ pub(crate) fn count_of(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
+/// Claude Code repeats what a server refused, and the limit of a GLM plan isn't one of Claude's.
+pub(crate) fn of_its_server(provider: &ProviderInstanceConfig, detail: String) -> String {
+    makers::used_up(&claude_address(provider).unwrap_or_default(), &provider.display_name, None, &detail).unwrap_or(detail)
+}
+
+/// The server Claude Code is sent to: a variable of its own goes before the address in the form.
+pub fn claude_address(provider: &ProviderInstanceConfig) -> Option<String> {
+    if provider.driver != ProviderDriverKind::ClaudeCli || !has_own_server(provider) {
+        return None;
+    }
+    match provider.extra_body.as_ref().map(|extra| &extra["env"][CLAUDE_SERVER[0]]).filter(|set| !set.is_null()) {
+        // One that can't be read is unknown, and not what the form says.
+        Some(set) => value_of(set).map(|url| if url.trim().is_empty() { own_address(provider) } else { Some(url) })?,
+        None => own_address(provider),
+    }
+}
+
+/// Where a provider's requests really go, as far as NB Code or the agent's own settings say. Those settings are also there
+/// without a home of its own. Empty when nobody names a server. It can ask the keychain, which takes a moment.
+pub fn server_address(provider: &ProviderInstanceConfig) -> String {
+    let address = match provider.driver {
+        ProviderDriverKind::ClaudeCli => claude_address(provider).or_else(|| claude_settings_address(&claude_home(provider)?)),
+        ProviderDriverKind::CodexCli => codex_address(provider).or_else(|| codex_settings_address(provider)),
+        _ => own_address(provider),
+    };
+    address.unwrap_or_default()
+}
+
 /// Whether this provider sends an official CLI through the user's own server.
 pub fn has_own_server(provider: &ProviderInstanceConfig) -> bool {
     provider.id.contains("-hub") || own_address(provider).is_some() || home_names_server(provider)
@@ -339,8 +372,12 @@ fn home_names_server(provider: &ProviderInstanceConfig) -> bool {
     if provider.driver == ProviderDriverKind::CodexCli {
         return nb_core::leaving_t3::codex_server(Some(home)).is_some();
     }
-    let settings = std::fs::read(std::path::Path::new(home).join("settings.json")).unwrap_or_default();
-    serde_json::from_slice::<Value>(&settings).is_ok_and(|settings| settings["env"][CLAUDE_SERVER[0]].is_string())
+    claude_settings_address(Path::new(home)).is_some()
+}
+
+fn claude_settings_address(home: &Path) -> Option<String> {
+    let settings: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).ok()?).ok()?;
+    settings["env"][CLAUDE_SERVER[0]].as_str().map(String::from)
 }
 
 fn own_address(provider: &ProviderInstanceConfig) -> Option<String> {
@@ -359,6 +396,22 @@ fn codex_address(provider: &ProviderInstanceConfig) -> Option<String> {
     // Codex adds only what comes after the version.
     let bare = url.split_once("://").is_some_and(|(_, rest)| !rest.contains('/'));
     Some(if bare { format!("{url}/v1") } else { url.into() })
+}
+
+/// The server that Codex's own settings name, when NB Code sends it to none. Those are also there without a home of its own.
+fn codex_settings_address(provider: &ProviderInstanceConfig) -> Option<String> {
+    if provider.driver != ProviderDriverKind::CodexCli || codex_address(provider).is_some() {
+        return None;
+    }
+    nb_core::leaving_t3::codex_goes_to(&codex_home(provider)?)
+}
+
+/// An error when Codex's own settings send it to a GLM Coding Plan, which its maker doesn't allow.
+pub(crate) fn check_codex_settings(provider: &ProviderInstanceConfig) -> Result<()> {
+    match codex_settings_address(provider).and_then(|url| glm_plan_problem(&provider.driver, &url)) {
+        Some(problem) => bail!(problem),
+        None => Ok(()),
+    }
 }
 
 /// The options that send Codex to the user's own server.
@@ -393,6 +446,7 @@ pub(crate) fn set_account(provider: &ProviderInstanceConfig, cmd: &mut Command) 
         ProviderDriverKind::CodexCli => ("CODEX_HOME", CODEX_SERVER),
         _ => return Ok(()),
     };
+    check_codex_settings(provider)?;
     if let Some(dir) = &provider.home_path {
         cmd.env(home, dir);
     }
@@ -465,6 +519,15 @@ fn own_server_env_from(
         && !env.iter().any(|(name, _)| name == key)
     {
         env.push((key.into(), saved));
+    }
+    let goes_to = if claude {
+        env.iter().find(|(name, _)| name == address).map(|(_, url)| url.clone())
+    } else {
+        let named = || Some(nb_core::leaving_t3::codex_server(provider.home_path.as_deref())?.base_url);
+        codex_address(provider).or_else(named)
+    };
+    if let Some(problem) = goes_to.and_then(|url| glm_plan_problem(&provider.driver, &url)) {
+        bail!(problem);
     }
     Ok(env)
 }
@@ -756,6 +819,10 @@ pub(crate) async fn claude_command(
             model = if window >= 900_000 { format!("{base}[1m]") } else { base.to_string() };
         }
         cmd.args(["--model", &model]);
+        // For a model that isn't Claude's it doesn't go by the ending alone.
+        if model.ends_with("[1m]") && makers::glm_plan_host(provider).is_some() {
+            cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000");
+        }
     }
     let limits_of = format!("{} {} {program:?} {model} {:?}", provider.id, away.map_or("", |away| &away.name), req.context_window_override);
     let asked = req.effort.trim().to_lowercase();
@@ -1158,6 +1225,7 @@ async fn run_claude_cli_once(
             let setup = format!("{setup} {session}");
             claude_kept::keep(Kept { cli, tasks: claude.tasks, began: None, ended: Vec::new(), coming }, chat.clone(), setup);
             if let Some(detail) = claude.failure {
+                let detail = of_its_server(provider, detail);
                 let cli = provider.driver.cli().context("Claude Code has a command")?;
                 return Err(failure(&cli, "claude_cli_failed", &detail, resume_id.is_some(), claude.opened, tx).await);
             }
@@ -1175,6 +1243,7 @@ async fn run_claude_cli_once(
         claude.failure = Some(if ok && notes.trim().is_empty() { "it ended before its answer was done".into() } else { notes });
     }
     if let Some(detail) = claude.failure {
+        let detail = of_its_server(provider, detail);
         let opened = claude.opened;
         let cli = provider.driver.cli().context("Claude Code has a command")?;
         return Err(failure(&cli, "claude_cli_failed", &detail, resume_id.is_some(), opened, tx).await);
@@ -2971,6 +3040,111 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Still her
         assert_eq!(entered, "ANTHROPIC_BASE_URL=http://mine ANTHROPIC_AUTH_TOKEN=saved");
         let set = env(&claude, &[(URL, Some("http://set")), (KEY, Some("theirs"))], Some("saved"), None).unwrap();
         assert_eq!(set, "ANTHROPIC_BASE_URL=http://set ANTHROPIC_AUTH_TOKEN=theirs");
+    }
+
+    #[test]
+    fn a_glm_plan_runs_only_at_its_address_for_claude_code_whatever_the_settings_say() {
+        let mut claude = Fake::new(ClaudeCli, "").provider.clone();
+        let refused =
+            |provider: &ProviderInstanceConfig| own_server_env(provider).is_err_and(|e| e.to_string().contains("GLM Coding Plan"));
+        claude.base_url = Some("https://api.z.ai/api/anthropic".into());
+        assert!(!refused(&claude));
+        claude.extra_body = Some(serde_json::json!({ "env": { "ANTHROPIC_BASE_URL": "https://api.z.ai/api/coding/paas/v4" } }));
+        assert!(refused(&claude), "its own variable goes before the form");
+        claude.extra_body = None;
+        for address in ["http://api.z.ai/api/anthropic", "https://open.bigmodel.cn/api/coding/paas/v4"] {
+            claude.base_url = Some(address.into());
+            assert!(refused(&claude), "{address}");
+        }
+        let mut codex = Fake::new(CodexCli, "").provider.clone();
+        codex.base_url = Some("https://api.z.ai/api/coding/paas/v4".into());
+        assert!(refused(&codex));
+        // An account that was brought over names its server in its own settings.
+        let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("codex-glm")));
+        std::fs::create_dir_all(&*home).unwrap();
+        (codex.base_url, codex.home_path) = (None, Some(home.display().to_string()));
+        for (address, is_plan) in [("https://api.z.ai/api/coding/paas/v4", true), ("https://api.z.ai/api/paas/v4", false)] {
+            let named = format!("model_provider = \"glm\"\n[model_providers.glm]\nbase_url = \"{address}\"\n");
+            std::fs::write(home.join("config.toml"), named).unwrap();
+            assert_eq!(refused(&codex), is_plan, "{address}");
+        }
+    }
+
+    #[test]
+    fn codex_does_not_use_a_glm_plan_that_only_its_own_settings_name() {
+        const PLAN: &str = "[model_providers.glm]\nbase_url = \"https://api.z.ai/api/coding/paas/v4\"\n";
+        // Where Codex keeps its settings comes from the environment, which other tests share. So this runs in a program of its own.
+        if std::env::var_os("NB_TEST_ALONE").is_none() {
+            let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("codex-glm-home")));
+            std::fs::create_dir_all(&*home).unwrap();
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            alone.args(["--exact", "cli_bridges::tests::codex_does_not_use_a_glm_plan_that_only_its_own_settings_name", "--nocapture"]);
+            let done = alone.env("NB_TEST_ALONE", "1").env("CODEX_HOME", &*home).output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            return;
+        }
+        let settings = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap()).join("config.toml");
+        let mut codex = Fake::new(CodexCli, "").provider.clone();
+        (codex.base_url, codex.home_path) = (None, None);
+        let is_problem = |done: Result<()>| done.is_err_and(|e| e.to_string().contains("GLM Coding Plan"));
+        let refused = |codex: &ProviderInstanceConfig| {
+            let alone = is_problem(set_account(codex, &mut Command::new("codex")));
+            let folder = std::env::temp_dir();
+            let shared = is_problem(crate::codex_server::process_key(codex, &folder, false, &json!({})).map(drop));
+            assert_eq!(alone, shared, "a Codex of its own and a shared one");
+            alone
+        };
+        assert!(!refused(&codex), "without settings it goes to its maker");
+        for (chosen, is_plan) in [
+            ("model_provider = \"glm\"\n", true),
+            ("profile = \"x\"\n[profiles.x]\nmodel_provider = \"glm\"\n", true),
+            ("model_provider = \"glm\"\nprofile = \"x\"\n[profiles.x]\nmodel_provider = \"openai\"\n", false),
+            ("model_provider = \"glm\"\nprofile = \"x\"\n[profiles.x]\nmodel = \"m\"\n", true),
+            ("[profiles.x]\nmodel_provider = \"glm\"\n", false),
+        ] {
+            std::fs::write(&settings, format!("{chosen}{PLAN}")).unwrap();
+            assert_eq!(refused(&codex), is_plan, "{chosen}");
+            assert!(!has_own_server(&codex));
+        }
+        std::fs::write(&settings, format!("model_provider = \"glm\"\n{PLAN}")).unwrap();
+        codex.base_url = Some("https://mine.example/v1".into());
+        assert!(!refused(&codex), "it is sent somewhere else");
+    }
+
+    #[test]
+    fn a_price_is_for_the_server_that_is_really_asked() {
+        let home = nb_core::files::Temporary::at(std::env::temp_dir().join(nb_core::new_id("priced-home")));
+        std::fs::create_dir_all(&*home).unwrap();
+        let (deepseek, other) = ("https://api.deepseek.com/anthropic", "https://mine.example");
+        let book = nb_core::prices::price_book();
+        let is_dear = |provider: &ProviderInstanceConfig| {
+            let price = |at: &str| {
+                let at = at.parse().unwrap();
+                book.price(provider, &server_address(provider), "deepseek-v4-pro", 1000, &[at]).unwrap().0.out
+            };
+            // Early on a Monday, and later on the same day.
+            price("2026-12-28T02:00:00Z") > price("2026-12-28T12:00:00Z")
+        };
+        let mut claude = Fake::new(ClaudeCli, "").provider.clone();
+        claude.home_path = Some(home.display().to_string());
+        assert!(!is_dear(&claude));
+        for (form, variable, expected) in [(other, deepseek, true), (deepseek, other, false), (deepseek, " ", true), (other, " ", false)] {
+            claude.base_url = Some(form.into());
+            claude.extra_body = Some(json!({ "env": { "ANTHROPIC_BASE_URL": variable } }));
+            assert_eq!(is_dear(&claude), expected, "{variable} before {form}");
+        }
+        (claude.base_url, claude.extra_body) = (None, None);
+        std::fs::write(home.join("settings.json"), json!({ "env": { "ANTHROPIC_BASE_URL": deepseek } }).to_string()).unwrap();
+        assert!(is_dear(&claude), "its own settings name the server");
+
+        let mut codex = Fake::new(CodexCli, "").provider.clone();
+        (codex.base_url, codex.home_path) = (None, Some(home.display().to_string()));
+        let named = "model_provider = \"d\"\n[model_providers.d]\nbase_url = \"https://api.deepseek.com/v1\"\n";
+        std::fs::write(home.join("config.toml"), named).unwrap();
+        assert!(is_dear(&codex));
+        codex.base_url = Some(other.into());
+        assert!(!is_dear(&codex), "it is sent somewhere else");
     }
 
     #[test]

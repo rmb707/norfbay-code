@@ -6,6 +6,7 @@ use crate::tool_rounds::{ToolRounds, take_steering};
 use crate::tools::ToolContext;
 use crate::types::*;
 use anyhow::{Context, Result, anyhow, bail};
+use nb_core::makers::{Service, glm_plan_problem, service_at};
 use nb_core::prices::Tokens;
 use nb_core::usage_log::{InputTokens, normalize_token_usage};
 use nb_core::{ProviderInstanceConfig, fleet};
@@ -102,7 +103,12 @@ pub fn resolve_runtime_api_key(provider: &ProviderInstanceConfig) -> Option<Stri
 
 fn base_url(provider: &ProviderInstanceConfig) -> Result<&str> {
     let base = provider.base_url.as_deref().map(|url| url.trim().trim_end_matches('/')).filter(|url| !url.is_empty());
-    base.with_context(|| format!("Add the base URL for {} in Settings → Providers.", provider.display_name))
+    let base = base.with_context(|| format!("Add the base URL for {} in Settings → Providers.", provider.display_name))?;
+    // Settings can be older than this rule.
+    if let Some(problem) = glm_plan_problem(&provider.driver, base) {
+        bail!(problem);
+    }
+    Ok(base)
 }
 
 /// The owner's own router and cluster, which take extra headers and every effort level.
@@ -149,12 +155,16 @@ fn described_model(provider: &ProviderInstanceConfig, fleet: bool, item: &Value)
     let lists =
         |path: &str, wanted: &str| item.pointer(path).and_then(Value::as_array).is_some_and(|all| all.iter().any(|one| one == wanted));
     let short = lower.rsplit('/').next().unwrap_or_default();
+    // These makers' lists name the models and little else.
+    let spec = provider.base_url.as_deref().filter(|base| names_its_own(base)).and_then(|_| nb_core::model_spec(id));
     let recent_gpt = short.starts_with("gpt-6") || short.strip_prefix("gpt-5.").is_some_and(|v| !v.starts_with('1'));
     let said: Vec<&str> = item["reasoning_effort_levels"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let efforts: &[&str] = if fleet && !said.is_empty() {
         &said
     } else if fleet {
         &["turbo", "low", "medium", "high", "xhigh", "max", "ultra"]
+    } else if let Some(spec) = spec {
+        spec.reasoning_efforts
     } else if recent_gpt && !short.contains("chat") {
         &["low", "medium", "high", "xhigh"]
     } else if lists("/supported_parameters", "reasoning")
@@ -182,12 +192,18 @@ fn described_model(provider: &ProviderInstanceConfig, fleet: bool, item: &Value)
                 || item.pointer("/capabilities/vision") == Some(&Value::Bool(true))
                 || lists("/capabilities", "multimodal")
                 || lists("/capabilities", "vision")
+                || spec.is_some_and(|spec| spec.vision)
                 || crate::multimodal::openai_model_supports_vision(&provider.id, id)
         },
         supports_custom_max_tokens: true,
         speeds: speeds(provider.base_url.as_deref().unwrap_or_default(), id),
         ..DiscoveredModel::named(id)
     })
+}
+
+/// Whether the models at an address have the names NB Code knows from their maker.
+fn names_its_own(base: &str) -> bool {
+    service_at(base).is_some()
 }
 
 /// The faster service that OpenAI's own API sells for a model. Its list of models doesn't mention it.
@@ -336,12 +352,23 @@ pub(crate) fn apply_max_output_tokens(
     "unlimited".into()
 }
 
-fn normalize_wire_reasoning_effort(url: &str, raw: &str) -> String {
+fn normalize_wire_reasoning_effort(url: &str, model: &str, raw: &str) -> String {
     let eff = raw.trim().to_ascii_lowercase();
     let is_local_harness = nb_core::fleet::is_at_port(url, &[4100]) && (url.contains("127.0.0.1") || url.contains("localhost"));
     if is_local_harness {
         // fleet-harness :4100 natively normalizes turbo/fast -> low and max/ultra/persistent -> xhigh
         return eff;
+    }
+    // These take three levels and refuse the ones between.
+    if let Some((Service::Kimi | Service::Glm, _)) = service_at(url)
+        && !model.contains("k3.2-flash")
+    {
+        return match eff.as_str() {
+            "" | "none" => eff,
+            "turbo" | "fast" | "minimal" | "low" => "low".into(),
+            "medium" | "high" => "high".into(),
+            _ => "max".into(),
+        };
     }
     // Direct external OpenAI-compat routers (e.g. TrustedRouter / OpenRouter) expect standard OpenAI effort strings
     match eff.as_str() {
@@ -1008,7 +1035,7 @@ pub async fn run_openai_turn(
     }
     .into_iter();
     let mut accepted = Accepted {
-        effort: if provider.id.contains("gemma4") { String::new() } else { normalize_wire_reasoning_effort(&url, &req.effort) },
+        effort: if provider.id.contains("gemma4") { String::new() } else { normalize_wire_reasoning_effort(&url, &req.model, &req.effort) },
         without: Vec::new(),
     };
     let mut rounds = ToolRounds::default();
@@ -1408,6 +1435,30 @@ mod tests {
         epoch_msgs[0]["content"] = json!("z".repeat(17_000));
         assert!(compact_observations_by_epoch(&mut epoch_msgs, 4, 1200, 16_000, 48_000));
         assert!(epoch_msgs[0]["content"].as_str().unwrap().starts_with("[NB Observation Masked"));
+    }
+
+    #[tokio::test]
+    async fn a_glm_plan_from_older_settings_is_refused_before_anything_is_sent() {
+        for (driver, address) in [
+            ("open_ai_compat", "https://api.z.ai/api/coding/paas/v4"),
+            ("open_ai_compat", "http://open.bigmodel.cn/api/coding/paas/v4"),
+            ("anthropic_api", "https://api.z.ai/api/anthropic"),
+        ] {
+            let provider: ProviderInstanceConfig = serde_json::from_value(json!({
+                "id": "mine", "display_name": "Mine", "driver": driver, "enabled": true, "is_open_weight": false,
+                "base_url": address, "default_model": "glm-5.4", "allowed_models": [],
+            }))
+            .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let turn = crate::run_provider_turn(&provider, crate::http::fake::request("glm-5.4", "hello"), None, tx).await.map(|_| ());
+            let listed = match driver {
+                "anthropic_api" => crate::discover_anthropic_models(&provider).await.map(|_| ()),
+                _ => discover_openai_models(&provider).await.map(|_| ()),
+            };
+            for refused in [turn, listed] {
+                assert!(refused.unwrap_err().to_string().contains("only works through Claude Code"), "{driver} {address}");
+            }
+        }
     }
 
     fn stub_provider(id: &str, base_url: &str, tier: &str, is_open_weight: bool) -> ProviderInstanceConfig {
@@ -1838,12 +1889,24 @@ mod tests {
 
     #[test]
     fn normalizes_turbo_max_ultra_efforts_safely_for_external_routers_and_local_harness() {
-        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "turbo"), "low");
-        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "max"), "xhigh");
-        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "ultra"), "xhigh");
-        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "high"), "high");
-        assert_eq!(normalize_wire_reasoning_effort("http://127.0.0.1:4100/v1/chat/completions", "turbo"), "turbo");
-        assert_eq!(normalize_wire_reasoning_effort("http://127.0.0.1:4100/v1/chat/completions", "ultra"), "ultra");
+        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "m", "turbo"), "low");
+        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "m", "max"), "xhigh");
+        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "m", "ultra"), "xhigh");
+        assert_eq!(normalize_wire_reasoning_effort("https://confidential.trustedrouter.com/v1/chat/completions", "m", "high"), "high");
+        assert_eq!(normalize_wire_reasoning_effort("http://127.0.0.1:4100/v1/chat/completions", "m", "turbo"), "turbo");
+        assert_eq!(normalize_wire_reasoning_effort("http://127.0.0.1:4100/v1/chat/completions", "m", "ultra"), "ultra");
+        for (model, asked, sent) in [
+            ("glm-5.4", "medium", "high"),
+            ("glm-5.4", "xhigh", "max"),
+            ("glm-5.4", "persistent", "max"),
+            ("glm-5.4", "low", "low"),
+            ("glm-5.4", "", ""),
+        ] {
+            assert_eq!(normalize_wire_reasoning_effort("https://api.z.ai/api/paas/v4/chat/completions", model, asked), sent);
+        }
+        let kimi = "https://api.moonshot.ai/v1/chat/completions";
+        assert_eq!(normalize_wire_reasoning_effort(kimi, "kimi-k3.1-pro", "xhigh"), "max");
+        assert_eq!(normalize_wire_reasoning_effort(kimi, "kimi-k3.2-flash", "medium"), "medium");
     }
 
     #[tokio::test]

@@ -63,11 +63,19 @@ export interface Plan {
   /** Calm note when active without percentages yet (e.g., a fresh window with no use yet). */
   note?: string | null;
   windows: PlanWindow[];
+  /** The names of limits it has, but that could not be read. */
+  missing?: string[];
   /** Every subscription of a hub, the one with the most left first. */
   subscriptions: PlanAccount[];
   /** How many of them aren't used up. */
   with_some_left: number | null;
   balance: { remaining_usd: number | null; currency: string; low: boolean } | null;
+  /**
+   * The cost where there is no balance, in the time `when` names, such as "this month". `no_limit` is true when its maker
+   * says so, `held` is what the limit is for when it isn't the whole account, `counted_here` is NB Code's own count, and
+   * `partial` one that misses replies.
+   */
+  spent?: { amount: number; currency: string; limit: number | null; no_limit: boolean; when: string; held: string | null; resets_at: string | null; counted_here: boolean; partial: boolean };
   hours: { left: number | null; total: number | null; used_percent: number | null; active_count: number | null; resets_at: string | null } | null;
   local: { online: number; total: number; nodes: Array<{ name: string; ok: boolean; slots: number; context_window: string }> } | null;
 }
@@ -85,6 +93,8 @@ export interface PlanAccount {
 export interface PlanWindow {
   id: string;
   label: string;
+  /** The models it is for, when it is not for all of them. */
+  model?: string | null;
   left_percent: number;
   resets_at: string | null;
   /** When nothing is left at this pace. Null when it lasts until the reset, or nobody can tell. */
@@ -107,7 +117,7 @@ export interface Price {
 }
 
 export interface PriceTable {
-  rows: Array<{ provider_id: string; model: string; price: Price | null; own: boolean }>;
+  rows: Array<{ provider_id: string; model: string; price: Price | null; own: boolean; off_peak: boolean }>;
   as_of: string;
   agent_names: Record<string, string>;
 }

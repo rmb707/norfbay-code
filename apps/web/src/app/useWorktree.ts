@@ -36,7 +36,14 @@ export function useWorktree({
     setWorktreeStatusLoading(true);
     try {
       const res = await api.threadWorktreeStatus(tid);
-      setWorktreeStatusByThread((prev) => ({ ...prev, [tid]: res.status ?? null }));
+      setWorktreeStatusByThread((prev) => {
+        const next = { ...prev, [tid]: res.status ?? null };
+        const keys = Object.keys(next);
+        if (keys.length > 24) {
+          for (const old of keys.slice(0, keys.length - 24)) delete next[old];
+        }
+        return next;
+      });
     } catch {
       // ignore transient status errors
     } finally {

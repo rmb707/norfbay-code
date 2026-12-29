@@ -5,5 +5,5 @@
   "windows": ["main", "thread-*"],
   "local": false,
   "remote": { "urls": ["http://127.0.0.1:7337"] },
-  "permissions": ["allow-set-native-zoom", "allow-open-thread-window", "allow-show-in-main-window", "allow-start-file-drag"]
+  "permissions": ["allow-set-native-zoom", "allow-open-thread-window", "allow-open-browser-window", "allow-show-in-main-window", "allow-start-file-drag"]
 }

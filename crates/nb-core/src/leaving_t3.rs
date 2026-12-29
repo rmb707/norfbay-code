@@ -219,6 +219,14 @@ pub fn codex_server(home: Option<&str>) -> Option<CodexServer> {
     Some(CodexServer { base_url: text("base_url")?, key_name: text("env_key") })
 }
 
+/// The address Codex goes to by the `config.toml` in this folder. The profile chosen there goes before the rest.
+pub fn codex_goes_to(home: &Path) -> Option<String> {
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(home.join("config.toml")).ok()?).ok()?;
+    let profile = config.get("profile").and_then(|name| config.get("profiles")?.get(name.as_str()?));
+    let server = profile.and_then(|profile| profile.get("model_provider")).or_else(|| config.get("model_provider"))?;
+    Some(config.get("model_providers")?.get(server.as_str()?)?.get("base_url")?.as_str()?.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

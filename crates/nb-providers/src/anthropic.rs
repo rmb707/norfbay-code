@@ -24,6 +24,9 @@ fn normalized_base(provider: &ProviderInstanceConfig) -> String {
 }
 
 fn api_key(provider: &ProviderInstanceConfig) -> Result<String> {
+    if let Some(problem) = nb_core::makers::glm_plan_problem(&provider.driver, &normalized_base(provider)) {
+        bail!(problem);
+    }
     resolve_runtime_api_key(provider).with_context(|| {
         format!("{} has no API key. Add one in Settings → Providers. You can create it at console.anthropic.com.", provider.display_name)
     })

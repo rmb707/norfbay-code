@@ -35,6 +35,38 @@ pub fn all_memory() -> Option<u64> {
     None
 }
 
+/// Whether this computer may have a graphics card with memory of its own, where a model can be that is larger than the
+/// computer's. No is only said where it is sure.
+pub fn may_have_graphics_card() -> bool {
+    static KNOWN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        if cfg!(target_os = "linux") {
+            // Windows lends its card to a Linux inside it, without listing it.
+            return std::path::Path::new("/dev/dxg").exists() || lists_graphics_card(std::path::Path::new("/sys/bus/pci/devices"));
+        }
+        // A Mac with a chip of Apple's own has one memory for all.
+        !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    });
+    *KNOWN
+}
+
+/// `devices` has a folder for each device, as Linux lists them.
+fn lists_graphics_card(devices: &std::path::Path) -> bool {
+    let Ok(listed) = std::fs::read_dir(devices) else { return true };
+    listed.into_iter().any(|device| {
+        let Ok(device) = device else { return true };
+        let read = |name: &str| std::fs::read_to_string(device.path().join(name)).map(|text| text.trim().to_lowercase());
+        let (Ok(class), Ok(vendor)) = (read("class"), read("vendor")) else { return true };
+        // Displays, and accelerators without one.
+        if !class.starts_with("0x03") && !class.starts_with("0x12") {
+            return false;
+        }
+        // The screen of a server or of a virtual machine, and the graphics inside an Intel processor.
+        let has_no_memory = ["0x1a03", "0x102b", "0x1234", "0x1af4", "0x15ad", "0x80ee"].contains(&vendor.as_str())
+            || (vendor == "0x8086" && device.file_name() == "0000:00:02.0");
+        !has_no_memory
+    })
+}
+
 /// Names the time since the computer was started.
 #[cfg(target_os = "linux")]
 pub fn system_start() -> std::io::Result<String> {
@@ -67,5 +99,27 @@ mod tests {
     fn a_computer_knows_its_memory() {
         let all = super::all_memory().unwrap();
         assert!((256 << 20..1 << 50).contains(&all), "{all}");
+    }
+
+    #[test]
+    fn a_graphics_card_is_ruled_out_only_when_every_device_is_known() {
+        let folder = crate::files::Temporary::at(std::env::temp_dir().join(crate::new_id("nb-pci")));
+        let device = |name: &str, class: &str, vendor: &str| {
+            let device = folder.join(name);
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("class"), format!("{class}\n")).unwrap();
+            std::fs::write(device.join("vendor"), format!("{vendor}\n")).unwrap();
+        };
+        assert!(super::lists_graphics_card(&folder), "nothing can be read");
+        // Two at the bus of a network card and of a server's own screen, and the graphics inside a processor.
+        device("0000:01:00.0", "0x020000", "0x10de");
+        device("0000:03:00.0", "0x030000", "0x1a03");
+        device("0000:00:02.0", "0x030000", "0x8086");
+        assert!(!super::lists_graphics_card(&folder));
+        device("0000:04:00.0", "0x030000", "0x8086");
+        assert!(super::lists_graphics_card(&folder), "Intel also makes cards");
+        std::fs::remove_dir_all(folder.join("0000:04:00.0")).unwrap();
+        device("0000:09:00.0", "0x030200", "0x10de");
+        assert!(super::lists_graphics_card(&folder));
     }
 }

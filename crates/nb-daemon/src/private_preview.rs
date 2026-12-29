@@ -350,8 +350,7 @@ mod unix {
         let mut tunnel = Tunnel::open(ssh, service).await?;
         let (door, _serving) = Door::open(service, tunnel.socket()).await?;
         door.knock(service).await?;
-        // Not NB Browser: it doesn't say when a page opens another, so a link to a new tab would do nothing here.
-        let chrome = chrome.insert(Chrome::start(state.browser.chrome_path().context(NO_CHROME)?, &door)?);
+        let chrome = chrome.insert(Chrome::start(&state.browser, &door).await?);
         let page = chrome.page.clone();
         page.open(&door).await.with_context(|| format!("{} did not load", service.label))?;
         let open = Preview { status: Status::Open, ..preview.clone() };
@@ -737,7 +736,6 @@ rm -rf -- "$folder"
         }
     }
 
-    const NO_CHROME: &str = "Private previews need Chrome or Chromium on this computer.";
     /// Chrome listens at 3, speaks at 4 and ends when they close, so also when NB Code crashes. What it kept goes with it. Its
     /// helpers can still write something for a moment.
     const PIPES: &str = r#"
@@ -770,43 +768,19 @@ done
     }
 
     impl Chrome {
-        fn start(program: &Path, door: &Door) -> Result<Self> {
+        async fn start(browser: &nb_providers::BrowserController, door: &Door) -> Result<Self> {
             // What is still here after the computer crashed, NB Code deletes when it starts.
             let folder = nb_core::nb_home_dir().join("browser-sessions").join(nb_core::new_id("preview"));
+            let port = door.host.rsplit(':').next().context("No preview port")?.parse()?;
+            let program = browser.private_preview_command(&folder, SIZE, port).await?;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
-            let port = door.host.rsplit(':').next().unwrap_or_default();
             let mut command = Command::new("/bin/sh");
-            command.args(["-c", PIPES, "sh"]).arg(&folder).arg(program).args([
-                "--headless=new",
-                "--remote-debugging-pipe",
-                &format!("--user-data-dir={}", folder.display()),
-                &format!("--window-size={},{}", SIZE.0, SIZE.1),
-                // Everything goes through the door, also what is on this computer, and nothing goes around it.
-                &format!("--proxy-server=http://127.0.0.1:{port}"),
-                "--proxy-bypass-list=<-loopback>",
-                "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-                // It has no business with the owner's keychain, account or devices.
-                "--use-mock-keychain",
-                "--password-store=basic",
-                "--disable-sync",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--deny-permission-prompts",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-gpu",
-                "--mute-audio",
-                "about:blank",
-            ]);
+            command.args(["-c", PIPES, "sh"]).arg(&folder).arg(program.get_program()).args(program.get_args());
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
             let mut process = command.spawn().inspect_err(|_| {
                 let _ = std::fs::remove_dir(&folder);
             })?;
-            let (mut to, from) = process.stdin.take().zip(process.stdout.take()).context("Chrome has no input")?;
+            let (mut to, from) = process.stdin.take().zip(process.stdout.take()).context("The browser has no input")?;
             let (say, mut said) = mpsc::unbounded_channel::<String>();
             let page = Arc::new(Page {
                 origin: format!("http://{}", door.host),
@@ -917,9 +891,9 @@ done
                 waiting.insert(self.tell(method, params), tell);
                 answer
             };
-            let answer = timeout(ANSWERS_WITHIN, answer).await.context("Chrome takes too long")?.context("Chrome stopped")?;
+            let answer = timeout(ANSWERS_WITHIN, answer).await.context("The browser takes too long")?.context("The browser stopped")?;
             match answer["error"]["message"].as_str() {
-                Some(error) => bail!("Chrome could not do this: {error}"),
+                Some(error) => bail!("The browser could not do this: {error}"),
                 None => Ok(answer["result"].clone()),
             }
         }
@@ -941,9 +915,9 @@ done
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             };
-            let id = timeout(CONNECTS_WITHIN, started).await.context("Chrome did not start in time")??;
+            let id = timeout(CONNECTS_WITHIN, started).await.context("The browser did not start in time")??;
             let attached = self.ask("Target.attachToTarget", json!({ "targetId": id, "flatten": true })).await?;
-            let session = attached["sessionId"].as_str().context("Chrome gave no page")?.to_string();
+            let session = attached["sessionId"].as_str().context("The browser gave no page")?.to_string();
             *self.target.lock().unwrap_or_else(|e| e.into_inner()) = Target { id, session };
             self.ask("Browser.setDownloadBehavior", json!({ "behavior": "deny" })).await?;
             self.ask("Target.setDiscoverTargets", json!({ "discover": true })).await?;
@@ -955,10 +929,10 @@ done
             let entry = format!("{}{ENTRY}{}", self.origin, door.key);
             let answer = self.ask("Page.navigate", json!({ "url": entry })).await?;
             if let Some(error) = answer["errorText"].as_str().filter(|error| !error.is_empty()) {
-                bail!("Chrome says {error}");
+                bail!("The browser says {error}");
             }
             // Another proxy, such as one that a company sets for all of its computers, would lead around the door.
-            ensure!(*door.is_key_used.lock().unwrap_or_else(|e| e.into_inner()), "Chrome did not use its own way to the site");
+            ensure!(*door.is_key_used.lock().unwrap_or_else(|e| e.into_inner()), "The browser did not use its own way to the site");
             Ok(())
         }
 

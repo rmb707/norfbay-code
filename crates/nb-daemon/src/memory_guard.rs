@@ -251,6 +251,11 @@ pub(crate) fn works_for(pid: i32) -> Vec<Started> {
 }
 
 /// What this program takes, with everything it started.
+/// The memory that programs can still take, as the system counts it.
+pub(crate) fn free_memory() -> Option<u64> {
+    system::free_memory(nb_core::all_memory()?)
+}
+
 pub(crate) fn memory_of(pid: i32) -> u64 {
     Tree::new(system::programs()).task(pid).memory
 }

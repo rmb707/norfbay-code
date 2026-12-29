@@ -569,6 +569,9 @@ pub struct PersistedUserSettings {
     /// What to call the plans that program tells of and that are no provider here, by their id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_labels: BTreeMap<String, String>,
+    /// Where a second key of a provider is, by its id: one that may read the account's spending, and sends no message.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub admin_key_refs: BTreeMap<String, String>,
     #[serde(default)]
     pub show_and_tell: ShowAndTell,
 }
@@ -856,6 +859,7 @@ impl Default for PersistedUserSettings {
             own_models: None,
             usage_command: None,
             usage_labels: BTreeMap::new(),
+            admin_key_refs: BTreeMap::new(),
             show_and_tell: ShowAndTell::default(),
         }
     }
@@ -877,6 +881,8 @@ pub struct UserSettingsPayload {
     pub active_profile_id: Option<String>,
     #[serde(default = "default_thread_host_setting")]
     pub default_thread_host: String,
+    /// The providers with an admin key, by their ids.
+    pub admin_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -896,6 +902,8 @@ pub struct SaveProviderReq {
     pub provider_tier: Option<String>,
     /// Kept in `keychain` as `dev.nbcode.provider.<id>`, never in the settings file.
     pub api_key: Option<String>,
+    /// Kept beside it as `dev.nbcode.provider.<id>.admin`. An empty one forgets what is saved.
+    pub admin_key: Option<String>,
 }
 
 fn default_true() -> bool {

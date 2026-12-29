@@ -2,16 +2,20 @@ import { useEffect, useState } from "react";
 import { ArrowRight, Check, Folder, KeyRound, Loader2, RefreshCw, X } from "lucide-react";
 import { api, errorText } from "../api";
 import { agentsApi } from "../codingAgents";
+import { firstModel, memoryNote } from "../localModels";
 import { useModalDialog } from "../hooks/useModalDialog";
 import type { ComputerSetup, FsListPayload, ImportPreview, SetupAgent, SetupServer, ThemeId } from "../types";
 import { FolderList } from "./FolderList";
+import { MakerMark, makerOf } from "./MakerMark";
 import { NorfBayMonogram } from "./NBCodeLogo";
+import { FIRST_KEYS } from "./providerPresets";
 import { SandboxOffer, useSandboxOffer } from "./SandboxOffer";
 import { SetUpAgent } from "./SetUpAgent";
 
 const THEMES: [ThemeId, string][] = [
   ["system", "System"], ["obsidian", "Obsidian"], ["graphite", "Graphite"], ["t3-rose", "Rose Quartz"], ["midnight", "Midnight"], ["light", "Light"],
 ];
+const ADD = "flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--surface-hover)]";
 const NEW_FOLDER = "~/Projects/my-first-project";
 
 const ready = (agent: SetupAgent) => agent.installed && agent.signed_in !== false;
@@ -58,7 +62,8 @@ export function OnboardingWizard({
   theme: ThemeId;
   onSelectTheme: (theme: ThemeId) => void;
   onImported: () => Promise<void>;
-  onOpenProviders: () => void;
+  /** With the name of a provider, its form is open. */
+  onOpenProviders: (preset?: string) => void;
   /** Opens the project with `firstMessage` waiting in the message box. */
   onStart: (projectId: string, firstMessage: string) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -142,18 +147,19 @@ export function OnboardingWizard({
       }
       return agent ? { default_provider: agent } : {};
     }
+    const model = firstModel(server.models, server.memory);
     const id = `local-${server.name.toLowerCase().replace(/\W+/g, "-")}`;
     await api.saveProvider({
       id,
       display_name: server.name,
       driver: "openai_compat",
       base_url: server.base_url,
-      default_model: server.models[0],
+      default_model: model,
       allowed_models: server.models,
       provider_tier: "local",
       is_open_weight: true,
     });
-    return { default_provider: id, default_model: server.models[0] };
+    return { default_provider: id, default_model: model };
   };
 
   const start = async () => {
@@ -200,8 +206,11 @@ export function OnboardingWizard({
     }
   };
 
-  const serverNote = (server: SetupServer) =>
-    `Running on this computer, ${server.models.length} model${server.models.length === 1 ? "" : "s"}. Free, and works offline.`;
+  const serverNote = (server: SetupServer) => {
+    const model = firstModel(server.models, server.memory);
+    const memory = memoryNote(server.memory[model] ?? { fit: "unknown", size: null, all: null });
+    return `Running on this computer, ${server.models.length} model${server.models.length === 1 ? "" : "s"}. Free, and works offline. Starts with ${model}. ${memory[0].toUpperCase()}${memory.slice(1)}.`;
+  };
   const usable = setup?.agents.filter(ready) ?? [];
   const others = setup?.agents.filter((a) => !ready(a)) ?? [];
   // One that was chosen in an earlier setup is among the agents.
@@ -310,19 +319,25 @@ export function OnboardingWizard({
                   ))}
                   <li>
                     <span className="text-[12.5px] font-medium">An API key</span>
-                    <span className="text-[11.5px] text-[var(--fg-muted)]"> from Anthropic, OpenAI, OpenRouter and others, a second account, or a server of your own works too.</span>
-                    <button
-                      type="button"
-                      onClick={onOpenProviders}
-                      className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--surface-hover)]"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" /> Add a key or account
-                    </button>
+                    <span className="text-[11.5px] text-[var(--fg-muted)]"> from Kimi, GLM, DeepSeek, Mistral, Anthropic, OpenAI and others, a second account, or a server of your own works too.</span>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {FIRST_KEYS.map((name) => {
+                        const maker = makerOf(name);
+                        return (
+                          <button key={name} type="button" onClick={() => onOpenProviders(name)} className={ADD}>
+                            {maker && <MakerMark maker={maker} className="h-3.5 w-3.5" />} {name}
+                          </button>
+                        );
+                      })}
+                      <button type="button" onClick={() => onOpenProviders()} className={ADD}>
+                        <KeyRound className="h-3.5 w-3.5" /> Another key or account
+                      </button>
+                    </div>
                   </li>
                   {setup.servers.length === 0 && (
                     <li className="text-[11.5px] text-[var(--fg-muted)]">
-                      Models on this computer: start Ollama or LM Studio with a model, and it shows up here. This also works
-                      without the internet.
+                      Models on this computer: start Ollama, LM Studio, llama.cpp, vLLM or MLX with a model, and it shows up
+                      here. This also works without the internet.
                     </li>
                   )}
                 </ul>

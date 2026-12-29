@@ -36,6 +36,11 @@ export function moment(iso: string): string {
   return sameDay ? `today at ${time}` : `${at.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} at ${time}`;
 }
 
+/** When what is used up can be used again: once the last of these resets came. Nothing when one of them is unknown. */
+export function backAt(resets: Array<string | null | undefined>): string | undefined {
+  return resets.every(Boolean) ? [...resets].sort().at(-1) ?? undefined : undefined;
+}
+
 export function ago(iso: string): string {
   const secs = (Date.now() - new Date(iso).getTime()) / 1000;
   return secs < 60 ? "just now" : `${duration(secs)} ago`;

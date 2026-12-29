@@ -16,6 +16,7 @@ pub(crate) struct Studio {
 
 impl Studio {
     pub(crate) async fn open(bin: &Path) -> Result<Self> {
+        let engine = browser_engine::Engine::checked(bin).await?;
         let folder = nb_core::nb_home_dir().join("browser-sessions").join(nb_core::new_id("studio"));
         std::fs::create_dir_all(&folder)?;
         let html = folder.join("studio.html");
@@ -25,6 +26,10 @@ impl Studio {
         let (pipe, mut chrome) = browser_engine::start(bin, &folder, (800, 600), false, address.as_str())?;
         let page = pipe.page(&first_page(&pipe, &mut chrome).await?);
         let studio = Self { page: CdpClient::open(&page).await?, chrome, folder };
+        // NB Browser starts on a blank page, even when given a URL.
+        if engine == browser_engine::Engine::NbBrowser {
+            studio.page.call("Page.navigate", json!({ "url": address.as_str() })).await?;
+        }
         for _ in 0..200 {
             if studio.run("typeof compare === 'function'").await.is_ok_and(|ready| ready == true) {
                 return Ok(studio);

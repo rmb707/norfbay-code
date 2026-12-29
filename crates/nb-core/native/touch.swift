@@ -185,3 +185,62 @@ public func bringForward(_ pid: Int32) -> Bool {
 public func showsWindows(_ pid: Int32) -> Int32 {
     NSRunningApplication(processIdentifier: pid).map { $0.activationPolicy == .prohibited ? 0 : 1 } ?? -1
 }
+
+/// Only an HTTPS internet password for the site the owner picked. A lookup without
+/// an account returns names only. Never search other sites, ports or app secrets.
+@_cdecl("nb_site_keychain")
+public func siteKeychain(_ hostBytes: UnsafePointer<UInt8>, _ hostSize: Int,
+                         _ nameBytes: UnsafePointer<UInt8>, _ nameSize: Int,
+                         _ out: Out, _ size: Size) -> Int32 {
+    let host = String(decoding: data(hostBytes, hostSize), as: UTF8.self)
+    let account = String(decoding: data(nameBytes, nameSize), as: UTF8.self)
+    guard !host.isEmpty else { return failed }
+    var query: [CFString: Any] = [
+        kSecClass: kSecClassInternetPassword, kSecAttrServer: host,
+        kSecAttrProtocol: kSecAttrProtocolHTTPS, kSecReturnAttributes: true,
+        kSecMatchLimit: kSecMatchLimitAll
+    ]
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    query[kSecUseAuthenticationContext] = context
+    if !account.isEmpty { query[kSecAttrAccount] = account }
+    var found: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &found)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+        give(Data("Keychain could not check this site. Choose a password with AutoFill instead.".utf8), out, size)
+        return failed
+    }
+    let rows = (found as? [[CFString: Any]] ?? []).filter { item in
+        let port = (item[kSecAttrPort] as? NSNumber)?.intValue ?? 0
+        return item[kSecAttrServer] as? String == host && (port == 0 || port == 443)
+    }
+    if account.isEmpty {
+        let names = rows.compactMap { $0[kSecAttrAccount] as? String }.filter { !$0.isEmpty }
+        guard let result = try? JSONEncoder().encode(Array(Set(names)).sorted()) else { return failed }
+        give(result, out, size)
+        return done
+    }
+    // The Mac owner approved this specific account before this call. Never
+    // guess between two matching entries with different paths or realms.
+    guard rows.count == 1, let match = rows.first, match[kSecAttrAccount] as? String == account else {
+        give(Data("No unique Keychain login matches. Choose the password with AutoFill.".utf8), out, size)
+        return failed
+    }
+    query[kSecMatchLimit] = kSecMatchLimitOne
+    query[kSecReturnData] = true
+    for key in [kSecAttrPort, kSecAttrPath, kSecAttrAuthenticationType, kSecAttrSecurityDomain] {
+        query[key] = match[key]
+    }
+    context.interactionNotAllowed = false
+    var item: CFTypeRef?
+    let result = SecItemCopyMatching(query as CFDictionary, &item)
+    if result == errSecUserCanceled { return refused }
+    guard result == errSecSuccess, let kept = item as? [CFString: Any],
+          kept[kSecAttrServer] as? String == host, kept[kSecAttrAccount] as? String == account,
+          let secret = kept[kSecValueData] as? Data, !secret.isEmpty else {
+        give(Data("The Mac could not open this login. Choose it with AutoFill instead.".utf8), out, size)
+        return failed
+    }
+    give(secret, out, size)
+    return done
+}

@@ -370,6 +370,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::project_actions::routes())
         .merge(crate::hooks::routes())
         .merge(crate::setup::routes())
+        .merge(crate::ollama_download::routes())
         .merge(crate::usage_api::routes())
         .merge(crate::health::routes())
         .merge(crate::crashes::routes())

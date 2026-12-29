@@ -149,6 +149,12 @@ fn host_in(url: &str) -> Option<(String, bool)> {
         // On this computer every port is a page of its own.
         return Some((url.port().map_or(host.clone(), |port| format!("{host}:{port}")), true));
     }
+    // A grant for the public site must not follow a redirect to a different service on the same host.
+    if url.scheme() == "https"
+        && let Some(port) = url.port()
+    {
+        return Some((format!("{host}:{port}"), true));
+    }
     Some((host, url.scheme() == "https"))
 }
 
@@ -428,6 +434,109 @@ pub async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Se
     tokio::task::spawn_blocking(work).await?
 }
 
+/// Only the local owner can connect one login, for the exact HTTPS host they see.
+pub fn keychain_site(address: &str) -> Result<String> {
+    let address = address.trim();
+    let address = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
+    let url = reqwest::Url::parse(&address)
+        .ok()
+        .filter(|u| u.scheme() == "https" && u.port().is_none() && u.username().is_empty() && u.password().is_none());
+    let site = url
+        .as_ref()
+        .and_then(|u| u.domain())
+        .filter(|host| !host.ends_with('.') && !is_local(host) && host.contains('.') && !host.contains('*'))
+        .context("Choose a website with an HTTPS address and no custom port.")?;
+    Ok(site.to_string())
+}
+
+/// The test store contains only synthetic logins. Never consult the Mac during a trial.
+pub fn keychain_accounts(site: &str) -> Result<Vec<String>> {
+    let host = keychain_site(site)?;
+    if crate::is_trial() {
+        return Ok(older()?.into_iter().filter(|x| x.site == host).map(|x| x.account).collect());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let names = fingerprint::site_keychain(&host, "")?;
+        Ok(serde_json::from_slice(&names)?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    bail!("Apple Keychain is available on a Mac.")
+}
+
+/// Leave the original intact. Only the saved sign-in's public details go back to the window.
+pub async fn connect_keychain(address: String, account: String) -> Result<SignIn> {
+    let site = keychain_site(&address)?;
+    if account.trim().is_empty() || account.chars().any(char::is_control) {
+        bail!("Choose a Keychain account.");
+    }
+    if !crate::is_trial() {
+        if !fingerprint::is_available() {
+            bail!("Your Mac must be able to confirm this request.");
+        }
+        fingerprint::confirm(format!("copy the Keychain password for {site} ({account}) and let agents sign in there without asking"))
+            .await?;
+    }
+    let password = off_thread({
+        let site = site.clone();
+        let account = account.clone();
+        move || {
+            if crate::is_trial() {
+                keychain::read(&format!("{OLDER}{site}"), Some(&account))?.context("The test login is missing.")
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let bytes = fingerprint::site_keychain(&site, &account)?;
+                    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("This password is not text."))
+                }
+                #[cfg(not(target_os = "macos"))]
+                bail!("Apple Keychain is available on a Mac.")
+            }
+        }
+    })
+    .await?;
+    save_connected(site, account, password).await
+}
+
+/// The owner selected one login with their password manager. A second confirmation
+/// on the Mac keeps an agent from granting itself permission through a local request.
+pub async fn connect_autofill(address: String, account: String, password: String) -> Result<SignIn> {
+    let site = keychain_site(&address)?;
+    if account.trim().is_empty() || account.chars().any(char::is_control) || password.is_empty() {
+        bail!("Choose a login with a user name and password.");
+    }
+    if !crate::is_trial() {
+        fingerprint::confirm(hands_free_purpose(&site, &account)).await?;
+    }
+    save_connected(site, account, password).await
+}
+
+async fn save_connected(site: String, account: String, password: String) -> Result<SignIn> {
+    let (saved, original) = off_thread(move || {
+        if password.is_empty() {
+            bail!("This account has no password.");
+        }
+        let secret = Secret::Password { password, code_key: None };
+        let sign_in = change(|saved| {
+            if saved.sign_ins.iter().any(|x| {
+                x.about.kind == Kind::Password && same_site(&x.about.site, &site) && x.about.account.eq_ignore_ascii_case(&account)
+            }) {
+                bail!("This login is already saved. Choose it in Sign-ins to change its permissions.");
+            }
+            add(saved, &site, &account, &secret, None, true, false)
+        })?;
+        Ok((sign_in, secret))
+    })
+    .await?;
+    let opened = open(&saved.id, &saved.site, false).await;
+    if !matches!((opened, original), (Ok(Secret::Password { password, .. }), Secret::Password { password: was, .. }) if password == was) {
+        let id = saved.id;
+        off_thread(move || remove(&id)).await?;
+        bail!("The login could not be verified. Your password manager is unchanged.");
+    }
+    Ok(saved)
+}
+
 /// Earlier versions kept the passwords for agents in the Keychain, one for each site, where any program of the owner
 /// could read them.
 const OLDER: &str = "dev.nbcode.site.";
@@ -608,6 +717,48 @@ mod tests {
             remove(&one.id).unwrap();
         }
         alone
+    }
+
+    #[tokio::test]
+    async fn keychain_connection_is_scoped_and_leaves_the_source_alone() {
+        let _alone = start().await;
+        assert_eq!(keychain_site("https://Login.shop.example/path").unwrap(), "login.shop.example");
+        for bad in ["http://shop.example", "localhost", "https://name@shop.example", "shop.example:8443", "*.example", "about:blank"] {
+            assert!(keychain_site(bad).is_err(), "{bad}");
+        }
+        let site = "login.shop.example";
+        let service = format!("{OLDER}{site}");
+        keychain::write(&service, "ada", "dummy value").unwrap();
+        assert_eq!(keychain_accounts(site).unwrap(), ["ada"]);
+        assert!(keychain_accounts("shop.example").unwrap().is_empty());
+        assert!(connect_keychain(site.into(), "another".into()).await.is_err());
+        let one = connect_keychain(site.into(), "ada".into()).await.unwrap();
+        assert!(one.hands_free);
+        assert!(!serde_json::to_string(&one).unwrap().contains("dummy value"));
+        assert!(matches!(open(&one.id, site, false).await, Ok(Secret::Password { password, .. }) if password == "dummy value"));
+        assert!(matches!(open(&one.id, "sibling.shop.example", false).await, Err(NotOpened::NeedsClick)));
+        assert!(connect_keychain(site.into(), "ada".into()).await.is_err());
+        remove(&one.id).unwrap();
+        assert_eq!(keychain::read(&service, Some("ada")).unwrap().as_deref(), Some("dummy value"));
+        keychain::delete(&service, Some("ada")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn autofill_requires_an_exact_host_and_cannot_replace_an_existing_sign_in() {
+        let _alone = start().await;
+        let connect = |address: &str, account: &str, secret: &str| connect_autofill(address.into(), account.into(), secret.into());
+        for address in ["http://store.example", "https://store.example:8443", "*.example", "https://store.example@evil.example"] {
+            assert!(connect(address, "ada", "first").await.is_err());
+        }
+        assert!(connect("store.example", "", "first").await.is_err());
+        assert!(connect("store.example", "ada", "").await.is_err());
+        assert!(list().unwrap().is_empty());
+        let one = connect("store.example", "ada", "first").await.unwrap();
+        assert!(!opens_without_asking(&one, &site_of("https://store.example:8443").unwrap()));
+        assert!(connect("store.example", "ADA", "second").await.is_err());
+        assert_eq!(list().unwrap().len(), 1);
+        assert!(matches!(open(&one.id, &one.site, false).await, Ok(Secret::Password { password, .. }) if password == "first"));
+        remove(&one.id).unwrap();
     }
 
     #[test]

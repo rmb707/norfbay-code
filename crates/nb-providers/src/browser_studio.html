@@ -23,6 +23,10 @@ const film = {
   async start(width, height) {
     // The video's own size is even in both directions, as the codec wants it.
     this.canvas = new OffscreenCanvas(width & ~1, height & ~1);
+    if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
+      this.codec = "vp8";
+      return;
+    }
     this.encoder = new VideoEncoder({
       output: (chunk) => {
         const data = new Uint8Array(chunk.byteLength);
@@ -73,6 +77,13 @@ const film = {
 
   async encode(at) {
     this.draw(at);
+    // Without WebCodecs the daemon encodes each opaque picture as a VP8 keyframe.
+    if (!this.encoder) {
+      const image = await this.canvas.convertToBlob({ type: "image/webp" });
+      if (image.type !== "image/webp") throw new Error("The browser cannot save this picture as WebP");
+      this.chunks.push({ at, key: true, data: "data:image/webp;base64," + base64(new Uint8Array(await image.arrayBuffer())) });
+      return;
+    }
     // A still page can go seconds without a frame. Start a fresh group at each burst
     // so seeking to a step never depends on a distant frame across the gap.
     const keyFrame = at - this.keyAt >= 1000 || at - this.encodedAt > 2 * EVERY;
@@ -96,13 +107,13 @@ const film = {
   },
 
   async add({ at, image, page, pointer, presses }) {
-    if (this.encoder) await this.until(at);
+    if (this.canvas) await this.until(at);
     this.at = Math.max(this.at, at - EVERY);
     if (page) this.page = page;
     if (image) {
       this.image?.close();
       this.image = await load(image);
-      if (!this.encoder) {
+      if (!this.canvas) {
         await this.start(this.image.width, this.image.height);
         await this.encode(0); // steps count from the start, so the video does too
       }
@@ -114,10 +125,10 @@ const film = {
   },
 
   async end(at) {
-    if (!this.encoder) throw new Error("the page was never drawn");
+    if (!this.canvas) throw new Error("the page was never drawn");
     await this.until(at);
     await this.encode(Math.max(this.at + 1, at)); // the last picture stays until the end
-    await this.encoder.flush();
+    await this.encoder?.flush();
     return { codec: this.codec, width: this.canvas.width, height: this.canvas.height, chunks: this.chunks };
   },
 };

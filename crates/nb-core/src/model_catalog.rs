@@ -54,6 +54,7 @@ const LOW_TO_HIGH: &[&str] = &["low", "medium", "high"];
 const LOW_TO_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 const LOW_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const LOW_TO_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+const LOW_HIGH_MAX: &[&str] = &["low", "high", "max"];
 const MINIMAL_TO_ULTRA: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 const MILLION: u64 = 1_000_000;
@@ -62,6 +63,11 @@ const MUSE: u64 = 1_007_997;
 
 const fn claude(id: &'static str, name: &'static str, efforts: &'static [&'static str]) -> ModelSpec {
     ModelSpec::new(id, name, MILLION, efforts).sizes(UP_TO_A_MILLION).writes(128_000)
+}
+
+/// Starts with the smaller size, as in Claude Code, where the name has to end in `[1m]` for all of it.
+const fn glm(id: &'static str, name: &'static str) -> ModelSpec {
+    ModelSpec::new(id, name, 200_000, LOW_HIGH_MAX).sizes(UP_TO_A_MILLION)
 }
 
 const fn gemini(id: &'static str, name: &'static str, efforts: &'static [&'static str]) -> ModelSpec {
@@ -131,7 +137,18 @@ static MODELS: &[ModelSpec] = &[
     ModelSpec::new("composer-2.5", "Composer 2.5", 200_000, &["high"]),
     ModelSpec::new("auto", "Auto", 200_000, LOW_TO_XHIGH),
     ModelSpec::new("kimi-k3", "Kimi K3", 256_000, &["low", "high"]),
-    ModelSpec::new("glm-5.3", "GLM 5.3", 200_000, &["low", "high"]),
+    // The names the makers use themselves, from their pages on December 28, 2026.
+    ModelSpec::new("kimi-k3.1-pro", "Kimi K3.1 Pro", MILLION, LOW_HIGH_MAX),
+    ModelSpec::new("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", MILLION, LOW_HIGH_MAX),
+    ModelSpec::new("kimi-k3.2-flash", "Kimi K3.2 Flash", MILLION, LOW_TO_MAX),
+    ModelSpec::new("k3.1-pro", "Kimi K3.1 Pro", MILLION, LOW_HIGH_MAX),
+    ModelSpec::new("k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", MILLION, LOW_HIGH_MAX),
+    ModelSpec::new("k3.2-flash", "Kimi K3.2 Flash", MILLION, LOW_TO_MAX),
+    glm("glm-5.4", "GLM 5.4"),
+    glm("glm-5.3", "GLM 5.3").text_only(),
+    glm("glm-5.3-flash", "GLM 5.3 Flash"),
+    ModelSpec::new("deepseek-flash", "DeepSeek Flash", MILLION, LOW_HIGH_MAX),
+    ModelSpec::new("deepseek-v4-pro", "DeepSeek V4 Pro", MILLION, LOW_HIGH_MAX).text_only(),
     ModelSpec::new("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 131_072, LOW_TO_HIGH).text_only(),
     // The ids are the ones the service uses.
     confidential("benthecarman/deepseek-v4.1-flash-1214-uncensored", "DeepSeek V4.1 Flash · Maple (Private)"),

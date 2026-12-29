@@ -844,6 +844,9 @@ mod tests {
         assert!(computer_only(&Method::PUT, "/api/hooks"));
         assert!(computer_only(&Method::POST, "/api/hooks/hook_1/test"));
         assert!(computer_only(&Method::POST, "/api/sign-ins/import"));
+        assert!(computer_only(&Method::POST, "/api/sign-ins/autofill"));
+        assert!(computer_only(&Method::POST, "/api/sign-ins/keychain/accounts"));
+        assert!(computer_only(&Method::POST, "/api/sign-ins/keychain/connect"));
         assert!(computer_only(&Method::GET, "/api/show/ws") && computer_only(&Method::PUT, "/api/show/settings"));
         assert!(!computer_only(&Method::GET, "/api/show/status"));
         assert!(!computer_only(&Method::GET, "/api/hooks"));
@@ -1049,6 +1052,9 @@ mod tests {
             "/api/mcps/m/auth",
             "/api/sign-ins",
             "/api/sign-ins/import",
+            "/api/sign-ins/autofill",
+            "/api/sign-ins/keychain/accounts",
+            "/api/sign-ins/keychain/connect",
             "/api/browser/asks/a",
             "/api/browser/profiles/p/window",
             "/api/browser/sessions/b/act",

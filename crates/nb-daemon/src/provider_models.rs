@@ -1,5 +1,7 @@
 //! The models of each provider. The menus, the checks and agents all get the same list from here.
 
+use crate::local_servers;
+use nb_core::makers::{Service, service_at};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig, effort_description, effort_label, model_spec, sanitize_model_id};
 use nb_providers::{ClusterAndSubStatus, DiscoveredModel, PoolQuota, Speed};
 use serde_json::{Value, json};
@@ -108,6 +110,17 @@ async fn ask(p: &ProviderInstanceConfig, describe: Option<&str>) -> Listed {
         for model in models.iter_mut().filter_map(Value::as_object_mut) {
             model.entry("supports_custom_max_tokens").or_insert(json!(true));
             model.entry("default_max_tokens").or_insert(Value::Null);
+        }
+    }
+    // Whether they fit in memory can only be said of a server on this computer.
+    if p.provider_tier == "local"
+        && p.id != "fleet-local"
+        && let Some(root) = p.base_url.as_deref().and_then(local_servers::root_here)
+    {
+        let memory = local_servers::memory_at(&root).await;
+        for model in &mut models {
+            let known = model["id"].as_str().and_then(|id| memory.get(id).copied());
+            model["memory"] = json!(known.unwrap_or_else(|| local_servers::Memory::of(None, false)));
         }
     }
     Listed { models: as_run_by(&p.driver, settled(models)), live, error }
@@ -262,6 +275,10 @@ fn said_by_cli(mut known: Vec<Value>, listed: Vec<DiscoveredModel>, p: &Provider
     models
 }
 
+fn has_glm_plan(p: &ProviderInstanceConfig) -> bool {
+    nb_providers::cli_bridges::claude_address(p).and_then(|url| service_at(&url)).is_some_and(|(service, _)| service == Service::GlmPlan)
+}
+
 /// What a provider has as far as NB Code knows, before or instead of asking it.
 fn usual(p: &ProviderInstanceConfig) -> Vec<Value> {
     let all = |ids: &[&str]| ids.iter().map(|id| entry(id, None)).collect::<Vec<_>>();
@@ -288,6 +305,8 @@ fn usual(p: &ProviderInstanceConfig) -> Vec<Value> {
             models.extend(fewer(&[("claude-opus-5-5", LOW_TO_HIGH), ("claude-sonnet-5-5", LOW_TO_HIGH)]));
             models
         }
+        // "All plans support GLM-5.4, GLM-5.3 and GLM-5.3-Flash": docs.z.ai/devpack/faq, December 28, 2026.
+        ProviderDriverKind::ClaudeCli if has_glm_plan(p) => all(&["glm-5.4", "glm-5.3", "glm-5.3-flash"]),
         ProviderDriverKind::ClaudeCli | ProviderDriverKind::AnthropicApi => {
             let mut models = all(&[
                 "claude-fable-5-2",
@@ -579,6 +598,19 @@ mod tests {
         assert_eq!((count, known(&hub).len()), (listed.models.len(), listed.models.len()));
         assert_eq!(said, format!("Connected to your server · {count} models"));
         assert_eq!(nb_providers::signed_in(&hub).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_glm_plan_has_its_own_models_in_claude_code_and_none_of_claudes() {
+        let mut plan = provider(&nb_core::new_id("glm"), "claude_cli");
+        plan.base_url = Some("https://api.z.ai/api/anthropic".into());
+        let listed = list(&plan, None).await;
+        assert!(listed.error.is_none(), "{:?}", listed.error);
+        let ids: Vec<&str> = listed.models.iter().filter_map(|model| model["id"].as_str()).collect();
+        assert_eq!(ids, ["glm-5.4", "glm-5.3", "glm-5.3-flash"]);
+        let model = of(&listed.models, "glm-5.4");
+        assert_eq!((&model["context_window"], &model["context_window_options"]), (&json!(200_000), &json!([200_000, 1_000_000])));
+        assert_eq!(model["reasoning_efforts"], json!(["low", "high", "max", "persistent"]));
     }
 
     #[test]

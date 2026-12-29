@@ -1,6 +1,7 @@
 //! What the first-run screen shows: which coding agents and model servers this computer has, and folders
 //! that look like projects. Nothing here needs the internet.
 
+use crate::local_servers::Server;
 use crate::orchestrator::{AppState, discover_all_providers};
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -8,7 +9,6 @@ use axum::routing::get;
 use axum::{Json, Router};
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig, git_version};
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -31,9 +31,6 @@ const CLIS: [Cli; 4] = [
     Cli { id: "grok-cli", name: "Grok", driver: ProviderDriverKind::GrokAcp, sign_in: "grok login" },
 ];
 
-/// Model servers people run themselves, at the address they use unless told otherwise.
-const SERVERS: [(&str, &str); 2] = [("Ollama", "http://127.0.0.1:11434/v1"), ("LM Studio", "http://127.0.0.1:1234/v1")];
-
 /// Where people keep code. Documents and Desktop are left out: on a Mac, looking there asks for permission.
 const CODE_FOLDERS: [&str; 9] = ["Developer", "Projects", "projects", "Code", "code", "src", "dev", "repos", "workspace"];
 const MAX_FOLDERS: usize = 6;
@@ -52,13 +49,6 @@ struct Agent {
     sign_in: Option<&'static str>,
     /// Its program is here, but NB Code doesn't use it until the user picks it.
     to_add: bool,
-}
-
-#[derive(Serialize)]
-struct Server {
-    name: &'static str,
-    base_url: &'static str,
-    models: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -122,11 +112,10 @@ async fn setup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         sign_in: None,
         to_add: true,
     });
-    let servers = futures::future::join_all(SERVERS.iter().map(|(name, base_url)| models_at(name, base_url)));
-    let (known, servers, git_problem) = tokio::join!(known, servers, git_problem());
+    let (known, servers, git_problem) = tokio::join!(known, crate::local_servers::running(), git_problem());
     Json(Setup {
         agents: known.into_iter().chain(others).chain(found).collect(),
-        servers: servers.into_iter().flatten().collect(),
+        servers,
         folders: std::env::home_dir().map(|home| recent_repositories(&home)).unwrap_or_default(),
         git_problem,
     })
@@ -187,18 +176,6 @@ async fn output(program: &str, args: &[&str]) -> Option<std::process::Output> {
     tokio::time::timeout(Duration::from_secs(6), run).await.ok()?.ok()
 }
 
-async fn models_at(name: &'static str, base_url: &'static str) -> Option<Server> {
-    let client = reqwest::Client::builder().timeout(Duration::from_millis(800)).build().ok()?;
-    let reply: Value = client.get(format!("{base_url}/models")).send().await.ok()?.json().await.ok()?;
-    let models = chat_models(&reply);
-    (!models.is_empty()).then_some(Server { name, base_url, models })
-}
-
-fn chat_models(reply: &Value) -> Vec<String> {
-    let listed = reply["data"].as_array().into_iter().flatten();
-    listed.filter_map(|m| m["id"].as_str()).filter(|id| !id.contains("embed")).map(String::from).collect()
-}
-
 /// Git repositories in the usual places, the one used last first.
 fn recent_repositories(home: &Path) -> Vec<Folder> {
     let mut found: Vec<(SystemTime, Folder)> = Vec::new();
@@ -223,14 +200,6 @@ fn recent_repositories(home: &Path) -> Vec<Folder> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn only_models_that_can_chat_are_offered() {
-        let reply = json!({ "data": [{ "id": "qwen3:8b" }, { "id": "nomic-embed-text" }, {}] });
-        assert_eq!(chat_models(&reply), ["qwen3:8b"]);
-        assert!(chat_models(&json!({ "error": "no" })).is_empty());
-    }
 
     #[test]
     fn finds_repositories_and_nothing_else() {

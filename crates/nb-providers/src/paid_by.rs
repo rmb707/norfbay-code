@@ -2,6 +2,7 @@
 //! model on this computer is free.
 use crate::cli_bridges::has_own_server;
 use crate::cli_status::ask;
+use nb_core::makers::Service;
 use nb_core::{ProviderDriverKind, ProviderInstanceConfig};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -27,7 +28,8 @@ pub async fn paid_by(provider: &ProviderInstanceConfig) -> &'static str {
         return if has_key { "key" } else { "plan" };
     }
     if provider.driver.cli().is_none() {
-        return "key";
+        let service = provider.base_url.as_deref().and_then(nb_core::makers::service_at);
+        return if service.is_some_and(|(service, _)| service == Service::KimiCode) { "plan" } else { "key" };
     }
     // Only these two also work with a key. What the user's own server pays for them, nobody but the user knows.
     if has_own_server(provider) || !matches!(provider.driver, ProviderDriverKind::ClaudeCli | ProviderDriverKind::CodexCli) {
@@ -84,5 +86,11 @@ mod tests {
         let mut own_server = Fake::new(ProviderDriverKind::ClaudeCli, "echo '\"api_key\"'");
         own_server.provider.id = "team-hub".into();
         assert_eq!(paid_by(&own_server.provider).await, "plan");
+        let mut kimi = own_server.provider.clone();
+        (kimi.id, kimi.driver) = ("kimi".into(), ProviderDriverKind::OpenAiCompat);
+        for (address, expected) in [("https://api.kimi.ai/coding/v1", "plan"), ("https://api.moonshot.ai/v1", "key")] {
+            kimi.base_url = Some(address.into());
+            assert_eq!(paid_by(&kimi).await, expected, "{address}");
+        }
     }
 }

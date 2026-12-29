@@ -48,7 +48,7 @@ export function useWorkspaceData({
   /** For the thread that the next message starts, while none is open. */
   const [nextThread, setNextThread] = useState<typeof USUAL>(USUAL);
 
-  // 40-thread in-memory LRU cache + hover prefetch + abortable nav for 0ms unstuck chat switching!
+  // Bounded in-memory LRU cache + hover prefetch + abortable nav for fast chat switching without retaining dozens of full timelines.
   const threadStateCacheRef = useRef<Map<string, ThreadStatePayload>>(new Map());
   const [answers] = useState(() => new AnswerOrder());
   const [news] = useState(() => new LiveNews());
@@ -60,7 +60,7 @@ export function useWorkspaceData({
     const cache = threadStateCacheRef.current;
     cache.delete(st.thread.id);
     cache.set(st.thread.id, st);
-    if (cache.size > 16) {
+    if (cache.size > 6) {
       const oldest = cache.keys().next().value;
       if (oldest) cache.delete(oldest);
     }

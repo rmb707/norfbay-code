@@ -15,6 +15,7 @@ install_nb_code() {
   files="@RELEASES@/v@VERSION@"
   sha_mac="@SHA256_MACOS_TARGZ@"
   sha_linux="@SHA256_LINUX_APPIMAGE@"
+  sha_browser="@SHA256_BROWSER_LINUX@"
   # The Apple developer team that signs NB Code.
   team="D683KUBD34"
   source_help="https://github.com/rmb707/norfbay-code#build-it-yourself"
@@ -90,6 +91,22 @@ install_nb_code() {
     *) fail "there is no download for $os on $cpu. Build it from source: $source_help" ;;
   esac
 
+  checksum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum <"$1"
+    else
+      shasum -a 256 <"$1"
+    fi
+  }
+  check_browser() {
+    browser="$1/usr/bin/blood-browser"
+    if [ -n "$sha_browser" ] || [ -e "$browser" ]; then
+      [ -f "$browser" ] && [ -x "$browser" ] || fail "NB Browser is missing or cannot run."
+      got=$(checksum "$browser")
+      [ "${got%% *}" = "$sha_browser" ] || fail "NB Browser does not match the checksum of the release."
+    fi
+  }
+
   open_app() {
     [ "$start" = 1 ] || return 0
     if [ "$os" = Darwin ]; then
@@ -106,6 +123,7 @@ install_nb_code() {
       for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
       exit !(a == b || index(a, "-") == 0)
     }'; then
+    if [ "$os" = Linux ] && [ "$have" = "$version" ]; then check_browser "$target"; fi
     say "NB Code $have is installed already in $app_dir. Nothing was changed."
     open_app
     return 0
@@ -159,11 +177,7 @@ install_nb_code() {
   say "Downloading NB Code $version..."
   curl -fL --proto "$only" --proto-redir "$only" --progress-bar -o "$tmp/$file" "$files/$file" ||
     fail "the download failed. Check your connection and run this again."
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$tmp/$file")
-  else
-    got=$(shasum -a 256 "$tmp/$file")
-  fi
+  got=$(checksum "$tmp/$file")
   [ "${got%% *}" = "$want" ] || fail "the download does not match the checksum of the release. Try again later."
 
   if [ "$os" = Darwin ]; then
@@ -190,6 +204,7 @@ install_nb_code() {
     chmod +x "$staged/$file"
     (cd "$staged" && "./$file" --appimage-extract >/dev/null) || fail "the download could not be unpacked."
     ready="$staged/squashfs-root"
+    check_browser "$ready"
     if ldd "$ready/usr/bin/nbd" 2>&1 | grep -q 'not found'; then
       fail "this Linux is older than NB Code needs (Ubuntu 24.04 or as new). Build it from source: $source_help"
     fi

@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Check, Chrome, Eye, Fingerprint, KeyRound } from "lucide-react";
+import { AppWindow, Check, Eye, Fingerprint, KeyRound } from "lucide-react";
 import { api, errorText } from "../api";
+import { openBrowserWindow } from "../browser/BrowserWindow";
 import type { SignInCheckpoint } from "../types";
+import { ConnectLogin } from "./ConnectLogin";
 import { Modal } from "./Modal";
 
 const mainButton =
@@ -38,12 +40,14 @@ export function SignInSheet({
   const [save, setSave] = useState(true);
   const [handsFree, setHandsFree] = useState(false);
   const [canSave, setCanSave] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [keychain, setKeychain] = useState(false);
   const [busy, setBusy] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [error, setError] = useState("");
   const [windowId, setWindowId] = useState<string | null>(null);
 
-  useEffect(() => void api.signIns().then(({ can_save }) => setCanSave(can_save), () => {}), []);
+  useEffect(() => void api.signIns().then(({ can_save, site_keychain }) => { setCanSave(can_save); setKeychain(Boolean(site_keychain)); }, () => {}), []);
 
   const run = async (work: () => Promise<void>, working = setBusy) => {
     working(true);
@@ -88,8 +92,7 @@ export function SignInSheet({
 
   const openWindow = () =>
     run(async () => {
-      const { session_id } = await api.browserWindow(checkpoint.profile_id, checkpoint.url);
-      setWindowId(session_id);
+      setWindowId(await openBrowserWindow(checkpoint.profile_id, checkpoint.url));
     });
 
   const windowDone = () =>
@@ -100,6 +103,15 @@ export function SignInSheet({
       if (!observation.auth_gate) return finish();
       setError(`${site} still asks for a sign-in.`);
     });
+
+  if (connecting) {
+    return <ConnectLogin key={sessionId + checkpoint.url} url={checkpoint.url} keychain={keychain}
+      onClose={() => setConnecting(false)}
+      onConnected={one => {
+        setConnecting(false);
+        void signIn({ sign_in_id: one.id });
+      }} />;
+  }
 
   const canAlwaysAllow = ask?.wants === "sign_in" && !ask.saved_for && !ask.by_fingerprint && Boolean(ask.sign_in_id);
   const yesNo = (yes: string) => (
@@ -159,7 +171,7 @@ export function SignInSheet({
           </>
         ) : windowId ? (
           <>
-            <p className={text}>Sign in in the Chrome window on the computer NB Code runs on, then come back here.</p>
+            <p className={text}>Sign in using the separate window, then come back here.</p>
             <div className="flex justify-end">
               <button type="button" disabled={busy} onClick={() => void windowDone()} className={mainButton}>
                 <Check className="h-3.5 w-3.5" />
@@ -197,6 +209,11 @@ export function SignInSheet({
                 </button>
               );
             })}
+            {takesPassword && canSave && checkpoint.url.startsWith("https://") && (
+              <button type="button" disabled={busy} onClick={() => setConnecting(true)} className={quietButton}>
+                <KeyRound className="h-4 w-4" /> Use a saved login
+              </button>
+            )}
             {takesPassword && (
               <form onSubmit={submit} className="space-y-2.5">
                 <input
@@ -244,9 +261,9 @@ export function SignInSheet({
               </form>
             )}
             <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3.5">
-              <button type="button" disabled={busy} title="For Google, or a passkey you already have. Chrome opens on the computer NB Code runs on" onClick={() => void openWindow()} className={quietButton}>
-                <Chrome className="h-3.5 w-3.5" />
-                Use a Chrome window
+              <button type="button" disabled={busy} onClick={() => void openWindow()} className={quietButton}>
+                <AppWindow className="h-3.5 w-3.5" />
+                Use a separate window
               </button>
               <button
                 type="button"

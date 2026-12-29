@@ -31,7 +31,27 @@ pub(crate) struct Chunk {
 }
 
 fn from_base64<'de, D: serde::Deserializer<'de>>(text: D) -> Result<Vec<u8>, D::Error> {
-    base64::engine::general_purpose::STANDARD.decode(String::deserialize(text)?).map_err(serde::de::Error::custom)
+    let text = String::deserialize(text)?;
+    let picture = text.strip_prefix("data:image/webp;base64,");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(picture.unwrap_or(&text)).map_err(serde::de::Error::custom)?;
+    if picture.is_some() {
+        return vp8_picture(&bytes).map_err(serde::de::Error::custom);
+    }
+    Ok(bytes)
+}
+
+/// A lossy WebP of an opaque canvas contains one VP8 keyframe. The browser can give us lossless WebP instead.
+fn vp8_picture(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use anyhow::{Context, ensure};
+    let image = webp::Decoder::new(bytes).decode().context("invalid recording frame")?;
+    let encoder = webp::Encoder::new(&image, image.layout(), image.width(), image.height());
+    let mut config = webp::WebPConfig::new().map_err(|_| anyhow::anyhow!("cannot start VP8 encoder"))?;
+    config.method = 0;
+    config.quality = 75.0;
+    let encoded = encoder.encode_advanced(&config).map_err(|e| anyhow::anyhow!("cannot encode recording frame: {e:?}"))?;
+    ensure!(encoded.get(8..16) == Some(b"WEBPVP8 "), "expected an opaque VP8 frame");
+    let size = u32::from_le_bytes(encoded[16..20].try_into()?) as usize;
+    Ok(encoded.get(20..20 + size).context("incomplete VP8 frame")?.to_vec())
 }
 
 /// An element of the format: its name, its length, what it holds.
@@ -126,6 +146,16 @@ mod tests {
             bytes = &bytes[long + 8 + length..];
         }
         found
+    }
+
+    #[test]
+    fn a_canvas_without_webcodecs_gives_a_vp8_keyframe() {
+        let picture = webp::Encoder::from_rgb(&[128; 12 * 14 * 3], 12, 14).encode_lossless();
+        let data = format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(&picture[..]));
+        let chunk: Chunk = serde_json::from_value(serde_json::json!({"at":80, "key":true, "data":data})).unwrap();
+        assert_eq!(chunk.data[0] & 1, 0);
+        assert_eq!(&chunk.data[3..10], &[0x9d, 0x01, 0x2a, 12, 0, 14, 0]);
+        assert!(vp8_picture(b"broken").is_err());
     }
 
     #[test]

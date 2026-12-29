@@ -19,6 +19,9 @@ pub struct TurnFailure {
 /// The user's own limit, as `metering` words it.
 const OWN_LIMIT: &str = "our spending limit of $";
 
+/// What `nb_providers::makers` says of a limit at one of the makers it knows, with its name and when it is back.
+const USED_UP: &str = " stopped here: ";
+
 impl TurnFailure {
     /// `code` is the provider's own error code when it sent one, `error` the text it failed with.
     pub fn from_error(provider: &str, code: Option<&str>, error: &str) -> Self {
@@ -37,6 +40,7 @@ impl TurnFailure {
             " doesn't answer: ",
             "models can't be reached",
             OWN_LIMIT,
+            USED_UP,
         ]
         .iter()
         .any(|said| error.contains(said))
@@ -66,11 +70,12 @@ impl TurnFailure {
         Self { cause, reason, detail: error.to_string() }
     }
 
-    /// Whether it solves itself with time. Of a used-up plan that is so, of credit it isn't.
+    /// Whether trying again after a while makes sense without knowing more. Of a used-up plan that is so, of credit it
+    /// isn't. A maker whose limit has a name here can mean a month or nothing but a payment: `retries::opens` asks when.
     pub fn passes(&self) -> bool {
         match self.cause {
             "overloaded" | "rate_limit" | "network" | "no_machine" => true,
-            "usage_limit" => !says_credit(&self.detail),
+            "usage_limit" => !says_credit(&self.detail) && !self.detail.contains(USED_UP),
             _ => false,
         }
     }
@@ -146,9 +151,11 @@ fn first_sentence(text: &str) -> &str {
 }
 
 /// Whether an account pays for what it uses, so that waiting alone may not help.
-fn says_credit(error: &str) -> bool {
+pub fn says_credit(error: &str) -> bool {
     let text = error.to_lowercase();
-    ["credit", "billing", "insufficient", "http 402", "spend limit", "extra usage"].iter().any(|word| text.contains(word))
+    ["credit", "billing", "insufficient", "http 402", "spend limit", "extra usage", "plan has expired"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 fn first_line(error: &str) -> String {
@@ -170,6 +177,9 @@ fn cause_of(code: &str, error: &str) -> &'static str {
     }
     if error.contains(OWN_LIMIT) {
         return "spending_limit";
+    }
+    if error.contains(USED_UP) {
+        return "usage_limit";
     }
     if has(&["active vms already"]) {
         return "no_machine";
@@ -329,6 +339,20 @@ mod tests {
         ] {
             let failure = TurnFailure::in_its_place(error);
             assert_eq!((failure.cause, failure.passes()), (cause, cause != "place"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_is_named_stays_named() {
+        for (error, passes) in [
+            ("Mistral stopped here: the workspace spending limit of 50 EUR is used up and resets Jan 1 at 1:00 AM.", false),
+            ("GLM stopped here: the weekly or monthly limit is used up.", false),
+            ("Mistral stopped here: a limit of your account is used up.", false),
+            ("Kimi stopped here: the credit on your account is used up.", false),
+            ("GLM stopped here: your plan has expired.", false),
+        ] {
+            let failure = TurnFailure::from_error("Mine", None, error);
+            assert_eq!((failure.cause, failure.reason.as_str(), failure.passes()), ("usage_limit", error, passes));
         }
     }
 
