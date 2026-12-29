@@ -77,7 +77,11 @@ export default async function ({ sandbox, chrome, check }) {
 
   const napping = `4343.${sandbox.port}`;
   const naps = () => execFileSync("ps", ["-A", "-o", "args="], { encoding: "utf8", maxBuffer: 64 << 20 }).split("\n").filter((line) => line.trim() === `sleep ${napping}`).length;
-  await send(`fact: maple [[sleep ${napping}]]`);
+  // Start from the keyboard so Stop is a distinct click, even on a fast runner.
+  // steer.check covers the double click on Send that must not stop a turn.
+  await page.click(".nb-composer-input");
+  await page.type(`fact: maple [[sleep ${napping}]]`);
+  await page.key("Enter");
   check("its command is running", await poll(() => naps() === 1, 10_000));
   const says = (place) => page.until(`document.querySelector('${place}')?.innerText.includes('Running a command')`);
   check("the sidebar and the header say so in plain words", (await says(`[data-thread-id="${thread.id}"]`)) && (await says("[data-header-live-working]")));

@@ -50,8 +50,9 @@ export default async function ({ sandbox, check }) {
       answer.setHeader("set-cookie", "session=ada; HttpOnly").setHeader("content-type", isWorker ? "text/javascript" : "text/html").end(isWorker ? WORKER : PAGE);
     });
     webs.push(web);
-    const port = sandbox.port + 10 + number;
-    await new Promise((resolve) => web.listen(port, resolve));
+    // The rounds can outnumber the ports between two concurrent sandboxes.
+    await new Promise((resolve, reject) => web.once("error", reject).listen(0, resolve));
+    const { port } = web.address();
     const site = onlyCloses ? `https://localhost:${port}` : sites(port)[0].replace("http:", "https:"), thread = sandbox.projects[0].threads[number];
     const agent = theirs ? byHand : asking(sandbox, chat(thread));
     const opens = async (who, path) => {
