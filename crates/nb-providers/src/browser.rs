@@ -2476,6 +2476,14 @@ impl BrowserController {
             return Ok(None);
         }
         if shown && self.nb_browser.is_some() && chrome.engine != Engine::NbBrowser {
+            // The last hidden tab may have closed without its process exiting. Save the profile before changing engines.
+            if !in_window
+                && self.sessions_on(profile_id).is_empty()
+                && chrome.targets().await.is_ok_and(|tabs| !tabs.iter().any(|t| t["type"] == "page"))
+            {
+                self.terminate_profile_daemon(profile_id).await;
+                return Ok(None);
+            }
             bail!("This account is still open in Chrome. Close its pages before opening a separate window.");
         }
         let shown = shown && in_window;
@@ -5882,6 +5890,39 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), own.wait()).await.expect("its own browser must end").unwrap();
         assert!(matches!(foreign.try_wait(), Ok(None)), "a browser on another folder must survive");
         assert!(matches!(other.try_wait(), Ok(None)), "an unrelated process must survive");
+    }
+
+    #[tokio::test]
+    async fn a_window_can_switch_engines_only_after_the_last_hidden_page_has_gone() {
+        let controller = BrowserController { nb_browser: Some("blood-browser".into()), ..BrowserController::new() };
+        for (headed, has_page) in [(true, false), (false, true), (false, false)] {
+            let page = test_page_that(move |request| {
+                let targets = if has_page { json!([{ "type": "page", "targetId": "open" }]) } else { json!([]) };
+                match request["method"].as_str() {
+                    Some("Target.getTargets") => json!({ "result": { "targetInfos": targets } }),
+                    _ => json!({ "result": {} }),
+                }
+            })
+            .await;
+            let page = Arc::into_inner(page.cdp).unwrap();
+            let process = Arc::new(Mutex::new(BrowserProcess(a_program_that_waits().spawn().unwrap())));
+            let daemon = ProfileDaemon {
+                profile_dir: std::env::temp_dir().join(new_id("nb-window")),
+                chrome: page.place.chrome.clone(),
+                headed,
+                process: process.clone(),
+                cookies: Cookies::test(page),
+                draws_hidden: Arc::default(),
+            };
+            controller.profile_daemons.write().await.insert("p".into(), daemon);
+            let result = controller.new_page("p", true).await;
+            if headed || has_page {
+                assert!(result.is_err() && process.lock().await.is_running());
+            } else {
+                assert!(result.unwrap().is_none());
+                assert!(!process.lock().await.is_running());
+            }
+        }
     }
 
     #[tokio::test]
