@@ -308,11 +308,13 @@ pub(crate) fn run_child(arguments: &[String]) -> i32 {
 const RATE: usize = 16_000;
 const FRAME: usize = 480;
 
-/// Whether the sixth loudest 30 ms stands out from the quietest tenth. The model writes words
-/// into steady noise, so a recording without that rise is silence. Too short to tell counts
-/// as speech.
+/// Whether the recording contains real speech rather than silence or flat steady noise.
+/// Accepts either a clear dynamic rise (>= 8 dB between peak and quiet frames) or continuous
+/// speech with real syllable modulation (>= 2.5 dB spread above -34 dB) when the speaker starts
+/// and stops talking with no silent padding. Too short to tell counts as speech.
 fn has_speech(samples: &[f32]) -> bool {
-    if samples.iter().all(|sample| sample.abs() < 0.0001) {
+    let peak = samples.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+    if peak < 0.001 {
         return false;
     }
     let mut levels: Vec<f64> = samples
@@ -330,7 +332,12 @@ fn has_speech(samples: &[f32]) -> bool {
         return true;
     }
     levels.sort_by(f64::total_cmp);
-    levels[count - 6] - levels[count / 10] >= 8.0
+    let high = levels[count - 6];
+    let low = levels[count / 10];
+    if high - low >= 8.0 {
+        return true;
+    }
+    high >= -34.0 && (high - low) >= 2.5
 }
 
 /// Splits long audio at its quietest 30 ms in the last five seconds of each 25.
@@ -446,11 +453,22 @@ mod tests {
     #[test]
     fn silence_and_steady_noise_are_not_speech() {
         let noise: Vec<f32> = (0..RATE * 3).map(|i| if i % 2 == 0 { 0.01 } else { -0.01 }).collect();
+        let loud_hum: Vec<f32> = (0..RATE * 3).map(|i| if i % 2 == 0 { 0.2 } else { -0.2 }).collect();
         assert!(!has_speech(&vec![0.0; RATE]));
         assert!(!has_speech(&noise));
+        assert!(!has_speech(&loud_hum));
         let mut speech = noise.clone();
         speech[RATE..RATE + FRAME * 10].iter_mut().for_each(|s| *s *= 20.0);
         assert!(has_speech(&speech));
+        // Continuous speech filling the whole clip (no silent lead-in/out) still modulates across syllables.
+        let continuous: Vec<f32> = (0..RATE * 2)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let envelope = 0.06 + 0.07 * (t * 8.0 * std::f32::consts::TAU).sin().abs();
+                envelope * (t * 240.0 * std::f32::consts::TAU).sin()
+            })
+            .collect();
+        assert!(has_speech(&continuous));
     }
 
     #[test]
