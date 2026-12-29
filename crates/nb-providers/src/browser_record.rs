@@ -319,9 +319,13 @@ async fn film(studio: &Studio, mut moments: mpsc::UnboundedReceiver<Value>, wait
         waiting.fetch_sub(1, Ordering::SeqCst);
         end = moment["at"].clone();
         let made = studio.run(&format!("film.add({moment})")).await?;
-        chunks.extend(serde_json::from_value::<Vec<_>>(made)?);
+        // Reading a frame can also mean encoding it when the browser has no WebCodecs.
+        if made != json!([]) {
+            chunks.extend(nb_core::sign_ins::off_thread(move || Ok(serde_json::from_value::<Vec<_>>(made)?)).await?);
+        }
     }
-    let mut film: Film = serde_json::from_value(studio.run(&format!("film.end({end})")).await?)?;
+    let done = studio.run(&format!("film.end({end})")).await?;
+    let mut film: Film = nb_core::sign_ins::off_thread(move || Ok(serde_json::from_value(done)?)).await?;
     chunks.append(&mut film.chunks);
     film.chunks = chunks;
     Ok(film)

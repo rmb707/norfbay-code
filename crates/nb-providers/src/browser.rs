@@ -2348,10 +2348,11 @@ impl BrowserController {
         opened
     }
 
-    /// Renders one page in a throwaway headless Chrome and returns a JPEG. `ready` is a JavaScript
+    /// Renders one page in a throwaway browser and returns a JPEG. `ready` is a JavaScript
     /// expression polled until it is truthy; the picture is taken either way and the flag says which.
     pub async fn render_page(&self, url: &str, (width, height): (u32, u32), ready: &str, wait: Duration) -> Result<(Vec<u8>, bool)> {
-        let bin = self.executable.as_ref().context(NO_BROWSER)?;
+        let bin = self.executable_path().context(NO_BROWSER)?;
+        Engine::checked(bin).await?;
         let dir = nb_core::nb_home_dir().join("browser-sessions").join(new_id("render"));
         std::fs::create_dir_all(&dir)?;
         let result = async {
@@ -3605,7 +3606,7 @@ impl BrowserController {
                 result = Some(describe(&s.cdp, &clicked(&req), req.project.as_deref()).await?);
             }
             "record_start" => {
-                let bin = self.executable.clone().context(NO_BROWSER)?;
+                let bin = self.executable_path().context(NO_BROWSER)?.clone();
                 let title = s.cdp.evaluate_isolated("document.title").await?.as_str().unwrap_or_default().to_string();
                 let url = page_url(&s.cdp).await?;
                 s.desk.start_recording(bin, s.look.clone(), title, &url)?;
@@ -3616,7 +3617,7 @@ impl BrowserController {
                 *s.desk.kept.lock().expect("kept lock") = Some(Arc::new(kept));
             }
             "compare_picture" => {
-                let bin = self.executable.as_ref().context(NO_BROWSER)?;
+                let bin = self.executable_path().context(NO_BROWSER)?;
                 let before = s.desk.kept.lock().expect("kept lock").clone();
                 let before = before.context("There is no picture to compare with. Keep one with keep_picture before the change")?;
                 let now = Kept::now(&s.cdp, page_url(&s.cdp).await?, s.look.viewport()).await?;
