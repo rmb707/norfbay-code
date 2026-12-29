@@ -97,7 +97,12 @@ def render(folder, version, releases):
         if said != sums[MAC_APP]:
             sys.exit(f"ERROR: feed.json does not have the checksum of {MAC_APP}.")
 
+    # The installers check the unpacked engine against the same list as the daemon.
+    engine = (ROOT / "crates/nb-providers/src/browser_engine.rs").read_text(encoding="utf-8")
+    browsers = dict(re.findall(r'^ +\("(linux|windows)", "([a-f0-9]{64})"\),', engine, re.M))
     values = {
+        "SHA256_BROWSER_LINUX": browsers.get("linux", ""),
+        "SHA256_BROWSER_WINDOWS": browsers.get("windows", ""),
         "VERSION": version,
         "RELEASES": releases,
         "RELEASE_DATE": entry["released_at"],

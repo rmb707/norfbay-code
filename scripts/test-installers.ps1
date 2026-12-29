@@ -37,6 +37,7 @@ class Setup {
     Directory.CreateDirectory(dir);
     File.Copy(me, Path.Combine(dir, "nb-code-desktop.exe"), true);
     File.Copy(me, Path.Combine(dir, "nbd.exe"), true);
+    File.Copy(me, Path.Combine(dir, "blood-browser.exe"), true);
     return 0;
   }
 }
@@ -134,6 +135,9 @@ header = f"{'control.tar.gz':<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\
   $script_ = "$release\install.ps1"
   $filled = [IO.File]::ReadAllText($script_)
   $good = "$work\good.exe"
+  $browserSum = (Get-FileHash $good).Hash
+  $filled = $filled -replace '(?m)^  \$browserHash = .*', "  `$browserHash = '$browserSum'"
+  [IO.File]::WriteAllText($script_, $filled)
   $served = "$release\NB-Code-windows-x64-setup.exe"
 
   $shells = @('powershell', 'pwsh' | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue })
@@ -148,6 +152,17 @@ header = f"{'control.tar.gz':<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\
       if (!(Test-Path "$script:home_\profile\started")) { Failed 'NB_CODE_START did not start the app' }
       No-Leftovers
       Write-Host 'ok   fresh install into a folder with a space, and started'
+
+      New-Home 'wrong-browser'
+      $wrong = (Get-FileHash "$work\old.exe").Hash
+      [IO.File]::WriteAllText($script_, $filled.Replace($browserSum, $wrong))
+      Install @{ NB_CODE_START = '1' }
+      if ($script:status -eq 0 -or !(Said 'NB Browser does not match')) { Failed 'a different NB Browser' }
+      if (Test-Path "$script:home_\profile\started") { Failed 'started with a different NB Browser' }
+      [IO.File]::WriteAllText($script_, $filled)
+      Remove-Item "$script:apps\blood-browser.exe"
+      Refuses 'NB Browser is missing' @{ NB_CODE_START = '1' }
+      Write-Host 'ok   a different or missing NB Browser is refused'
 
       New-Home 'default'
       Install @{ NB_CODE_APP_DIR = $null }

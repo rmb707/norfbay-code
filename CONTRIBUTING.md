@@ -63,7 +63,7 @@ Report security problems as [SECURITY.md](SECURITY.md) says, not in a pull reque
 On a Mac with an Apple chip, with the version described in `releases/manifest.json`:
 
 1. `scripts/release.sh <version> --prepare`, then commit, tag `v<version>` and push both.
-2. Get the Windows and Linux installers into one folder: run `node scripts/build-installer.mjs` on each system. They are in `bundle/release` under the names they are downloaded by.
+2. Run `node scripts/build-installer.mjs` on Windows and Linux. Set `NB_BROWSER_PROGRAM` to the checked `blood-browser.exe` or `blood-browser` for that system. The Installers workflow takes an HTTPS URL for each file. Once the engine passes NB Code's checks, record its SHA-256 beside its system name in `PASSED` in `crates/nb-providers/src/browser_engine.rs`. The build then requires that exact file. Collect the installers from both `bundle/release` folders into one folder.
 3. `NB_OTHER_FILES=<folder> scripts/release.sh <version> --publish`, with the certificate settings named at the top of that script. It builds, signs and uploads everything, with `SHA256SUMS`, `install.sh` and `install.ps1`. A beta is never the latest release, so the one-line installers don't offer it.
 
 What it wrote in `dist-releases/v<version>/packages` goes out next:

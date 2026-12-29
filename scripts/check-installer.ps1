@@ -28,6 +28,10 @@ function Wait-For($what, $seconds, $done) {
 }
 function App-Window { [Nb.Window]::FindWindow('Tauri Window', "NB Code $([char]0x2014) NorfBay Code") }
 function Start-App {
+  if ($env:NB_BROWSER_PROGRAM) {
+    $expected = (Get-FileHash -LiteralPath $env:NB_BROWSER_PROGRAM).Hash
+    if ((Get-FileHash -LiteralPath "$app\blood-browser.exe").Hash -ne $expected) { throw 'NB Browser differs from the checked program.' }
+  }
   $env:NB_CODE_HOME = "$try\home"; $env:NB_CODE_PORT = '7431'
   # Whoever sets this for all programs would steer the window, and it holds the access key.
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=7433'

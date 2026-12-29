@@ -86,6 +86,7 @@ stand_in_appimage() {
 [ "$1" = --appimage-extract ] || exit 1
 mkdir -p squashfs-root/usr/bin
 cp /bin/true squashfs-root/usr/bin/nbd
+cp /bin/true squashfs-root/usr/bin/blood-browser
 printf '#!/bin/sh\n. "$(readlink -f "$(dirname "$0")")/hook"\necho started >>"$HOME/started"\n' >squashfs-root/AppRun
 : >squashfs-root/hook
 chmod +x squashfs-root/AppRun
@@ -112,6 +113,12 @@ BASE="http://127.0.0.1:$(cat "$WORK/port")"
 
 fill() { python3 -I "$ROOT/scripts/package-release.py" "$VERSION" "$RELEASE" --releases "$BASE/download" "$@"; }
 fill >/dev/null
+if [ "$OS" = Linux ] && [ -z "$GIVEN" ]; then
+  # Pin the stand-in instead of a release engine. A real AppImage always uses the release's checksum.
+  browser_sum=$(sha256sum </bin/true)
+  sed "s/^  sha_browser=.*/  sha_browser=\"${browser_sum%% *}\"/" "$RELEASE/install.sh" >"$WORK/fixture.sh"
+  mv "$WORK/fixture.sh" "$RELEASE/install.sh"
+fi
 cp "$RELEASE/install.sh" "$WORK/install.sh"
 cp "$RELEASE/NB-Code-macos-arm64.tar.gz" "$WORK/good.tar.gz"
 cp "$RELEASE/NB-Code-linux-x64.AppImage" "$WORK/good.AppImage"
@@ -230,6 +237,7 @@ for SHELL_UNDER_TEST in "${SHELLS[@]}"; do
   else
     [ -x "$H/user/.local/bin/nb-code" ] || failed "there is no nb-code command"
     if [ -z "$GIVEN" ]; then
+      cmp /bin/true "$APPS/app/usr/bin/blood-browser" || failed "NB Browser is not beside nbd"
       sleep 1
       rm -f "$H/user/started"
       env HOME="$H/user" "$H/user/.local/bin/nb-code" >"$WORK/output" 2>&1 && [ -s "$H/user/started" ] || failed "nb-code does not start the app"
@@ -245,6 +253,11 @@ for SHELL_UNDER_TEST in "${SHELLS[@]}"; do
   [ "$STATUS" = 0 ] && grep -qF "installed already" "$WORK/output" && [ "$(snapshot)" = "$before" ] || failed "running it again"
   [ "$(wc -l <"$WORK/requests")" = "$asked" ] || failed "it downloaded what it had"
   echo "ok   again: nothing downloaded, nothing changed"
+  if [ "$OS" = Linux ] && [ -z "$GIVEN" ]; then
+    rm "$APPS/app/usr/bin/blood-browser"
+    refuses "NB Browser is missing" --app-dir "$APPS" --start
+    echo "ok   an incomplete installation is not started"
+  fi
 
   new_home update
   older_install
@@ -355,6 +368,15 @@ for SHELL_UNDER_TEST in "${SHELLS[@]}"; do
   echo "ok   unknown systems and Intel Macs are told what to do"
 
   if [ "$OS" = Linux ]; then
+    if [ -z "$GIVEN" ]; then
+      new_home wrong-browser
+      older_install
+      wrong=$(sha256sum </bin/false)
+      sed "s/^  sha_browser=.*/  sha_browser=\"${wrong%% *}\"/" "$RELEASE/install.sh" >"$WORK/install.sh"
+      refuses "NB Browser does not match" --app-dir "$APPS"
+      cp "$RELEASE/install.sh" "$WORK/install.sh"
+      echo "ok   a different NB Browser leaves the old app in place"
+    fi
     mkdir -p "$WORK/deb"
     printf '#!/bin/sh\necho "install ok installed"\n' >"$WORK/deb/dpkg-query"
     chmod +x "$WORK/deb/dpkg-query"
