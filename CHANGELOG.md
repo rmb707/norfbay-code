@@ -1,6 +1,12 @@
+<p align="center">
+  <a href="README.md">Overview</a> · <a href="docs/FEATURES.md">Features</a> · <a href="docs/UPDATES.md">Updates</a> · <strong>Changelog</strong> · <a href="docs/REFERENCE.md">Reference</a> · <a href="SECURITY.md">Security</a>
+</p>
+
 # NB Code changelog
 
 ## 0.16.7
+
+[Installers](https://github.com/rmb707/norfbay-code/releases/tag/v0.16.7) · [Update instructions](docs/UPDATES.md) · [Release checks and limitations](docs/UPDATES.md#verification-and-known-gaps)
 
 December 29, 2026 · [Compare with 0.16.6](https://github.com/rmb707/norfbay-code/compare/9875f41...v0.16.7)
 
@@ -27,3 +33,45 @@ December 28, 2026 · [Source](https://github.com/rmb707/norfbay-code/commit/9875
 
 - Bundled NB Browser on Apple silicon Macs.
 - Kept passwords rejected by a site as untested, preserving the previous working login.
+
+## Earlier versions
+
+The [in-app history](releases/manifest.json) also lists intermediate builds. Only some have [public installers](https://github.com/rmb707/norfbay-code/releases).
+
+<details>
+<summary>Browse earlier builds and their main changes</summary>
+
+| Version | Date | Main change |
+| --- | --- | --- |
+| 0.16.5 | 2026-12-28 | NB Browser on the Mac, and uploads that arrive |
+| 0.16.4 | 2026-12-27 | Installs in one line, and safer on Windows and phones |
+| 0.16.3 | 2026-12-27 | Safer commands, and answers that arrive once |
+| 0.16.2 | 2026-12-27 | NB Code notices when something goes wrong |
+| 0.16.1 | 2026-12-26 | More of what you know from Chrome |
+| 0.16.0 | 2026-12-26 | Many more helpers at once, and pages you share with your agent |
+| 0.15.8 | 2026-12-25 | Agents see how busy each of your computers is |
+| 0.15.7 | 2026-12-25 | Agents spread their work over your computers |
+| 0.15.6 | 2026-12-25 | Long chats make room by themselves |
+| 0.15.5 | 2026-12-25 | Open to everyone |
+| 0.15.0 | 2026-12-24 | Faster, and it plans first |
+| 0.13.0 | 2026-12-24 | One chat leads the work |
+| 0.12.0 | 2026-12-23 | Works on one bar, and nothing you write is lost |
+| 0.11.0 | 2026-12-23 | Answers you can see, agents with a name |
+| 0.10.0 | 2026-12-22 | Give it a goal, let it work |
+| 0.9.0 | 2026-12-22 | Say it, steer it, watch it work |
+| 0.8.0 | 2026-12-21 | NB Code for every agent on every machine |
+| 0.7.2 | 2026-12-21 | Recovers when macOS restarts its display |
+| 0.7.1 | 2026-12-21 | Keys without pasting them into a chat |
+| 0.7.0 | 2026-12-21 | Browser profiles, screen control and one side panel |
+| 0.6.0 | 2026-12-20 | Rewind, search everywhere and more terminals |
+| 0.5.2 | 2026-12-20 | Drop files anywhere |
+| 0.5.1 | 2026-12-20 | Choose how much an agent may do alone |
+| 0.5.0 | 2026-12-20 | Work with Git in the app |
+| 0.4.0 | 2026-12-20 | Find what needs you |
+| 0.3.1 | 2026-12-20 | A centered message box |
+| 0.3.0 | 2026-12-20 | Update without losing work |
+| 0.2.1 | 2026-12-20 | Usage and safer updates |
+| 0.2.0 | 2026-12-19 | Tools and models stay up to date |
+| 0.1.0 | 2026-12-18 | The first version |
+
+</details>

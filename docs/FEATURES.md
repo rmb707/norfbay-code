@@ -1,0 +1,111 @@
+<p align="center">
+  <a href="../README.md">Overview</a> · <strong>Features</strong> · <a href="../docs/UPDATES.md">Updates</a> · <a href="../CHANGELOG.md">Changelog</a> · <a href="../docs/REFERENCE.md">Reference</a> · <a href="../SECURITY.md">Security</a>
+</p>
+
+# What you can do in NB Code
+
+A thread holds the conversation, tools, and changes for one task. Start with one agent. Give a second agent its own copy when you want another approach without disturbing the first.
+
+[Models](#choose-a-model) · [Composer](#steer-a-thread) · [Compare](#compare-solutions) · [Helpers](#delegate-work) · [Review](#review-the-work) · [Browser](#use-the-browser) · [Sign-ins](#connect-a-login) · [Automations](#automate-recurring-work) · [Mobile](#work-from-a-phone-or-tablet)
+
+**[Download the walkthrough](https://github.com/rmb707/norfbay-code/releases/download/v0.16.7/NB-Code-0.16.7-tour.mp4)** · 01:06 · MP4 · No audio
+
+00:00 Review a diff · 00:09 Compare models · 00:16 Automations · 00:23 Updates · 00:31 Physical iPad
+
+## Choose a model
+
+| What you already have | Where to start | What to check |
+| --- | --- | --- |
+| Claude Code, Codex, Cursor, Copilot, Grok, or an ACP agent | **Settings → Providers** | Install or sign in to the relevant tool. Each exposes different models, commands, and permissions. |
+| A provider account or API key | Add a provider, including Kimi, GLM, Mistral, DeepSeek, or an OpenAI-compatible endpoint | Choose the right plan and region. A subscription to a chat product may not include API access. |
+| A local model | **Settings → Local models** | Discover Ollama, LM Studio, llama.cpp, vLLM, or MLX servers. Check the estimated memory requirement before downloading. A model that fits can still be slow. |
+| Multiple accounts | Choose the provider and model below the composer | Check the selected account before sending. Usage and reset times depend on what the provider reports. |
+
+**Usage and plans** shows reported limits and estimates. Model prices can change, and a missing figure does not imply free usage. If a limit is reached, the thread can wait for a reset. Check **Settings → Behavior** for retry preferences.
+
+## Steer a thread
+
+- **Give context.** Type `@` for a file or thread, `#` for an issue or pull request, and `/` for available commands. Attach files and images or paste a long document.
+- **Change direction.** Press Return while the agent works to steer it. On Mac, ⌘Return queues a message for later. Use `/btw` for a read-only side question, or start a new thread from an earlier message to explore a different approach.
+- **Speak.** Click the microphone or use ⇧⌘D on Mac. Check the activity meter and switch microphones if the input is silent. English dictation uses a local Riku download. Other languages need an additional speech engine. Read-aloud support varies by platform.
+- **Find your place.** Search with ⌘K or Ctrl+K. Pin, snooze, or settle threads and filter for work that needs you. Stop a task to end its active helpers and commands. Inspect changes separately, as stopping does not undo edits.
+- **Reduce context.** `/compact` summarizes earlier work. `/clear` starts fresh. Check important decisions after a summary because details can be lost.
+
+## Compare solutions
+
+![Typing /compare opens the job, optional check, and model selectors in a real NB Code thread.](media/compare.gif)
+
+*Recorded in 0.16.7 with sample models. The clip ends before dispatch. It shows setup, not a benchmark.*
+
+Try `/compare` with “Keep the map usable when the network drops.” Choose up to four candidates and provide a check such as `npm test` if the project defines it. Each model works in its own Git worktree. Read each diff, check what ran, then merge the candidate you want and archive the others.
+
+Worktrees isolate files. They can still compete for ports, databases, disk space, and provider quota. Use separate services or a container when those resources also need isolation.
+
+## Delegate work
+
+| Command | When to use it |
+| --- | --- |
+| `/plan` | Ask for steps first, then edit the plan and verification commands before implementation. |
+| `/goal` | Define a finish condition. The agent checks progress between turns until it finishes, hits a limit, or gets blocked. |
+| `/spawn` · `/swarm` | Hand off one bounded job or split independent work across helpers. Give each a way to check the result. |
+| `/agents` | Inspect or customize the seven built-in roles. Scout finds evidence, Bugs diagnoses failures, Build implements, Design handles UI, Speed measures performance, Tester operates the app, and Review checks the diff. |
+| `/remember` · `/refine` | Save a preference or review lessons from recent work. Inspect project rules and accepted memories in Insights. |
+| `/skills` · `/mcp` | Manage reusable instructions and connect external tools. Check their permissions before sharing a project. |
+
+A [master thread](masters.md) coordinates other threads and receives their results. A [helper](agents.md) works on one assignment and reports back to the calling chat. A passing command establishes only what it checked. Look at the evidence before merging.
+
+For a different runtime, choose a dev container or an SSH computer above the composer. The remote account and container configuration determine what commands can access. The local sandbox does not travel with the thread. See the [platform matrix](REFERENCE.md#which-systems) and [host setup](../ARCHITECTURE.md#your-own-servers-and-computers).
+
+## Review the work
+
+![Trail Maps with the conversation, pending approval and a nine-line Git diff open side by side.](media/changes.jpg)
+
+*Still from the sample workspace. The test count in the conversation belongs to the example.*
+
+Open **Changes** to keep, stage, undo, or comment on individual parts. Select code and use the command palette for inline edits. Open a file at a line in your editor or keep it docked next to the thread. View GitHub pull requests, GitLab merge requests, reviews, and CI checks before merging.
+
+Answers can include tables, charts, Mermaid diagrams, images, video, 3D models, and interactive HTML. Zoom a large answer, inspect values, or comment on a preview. A rendered chart or preview reflects its inputs. Check the underlying data and test the running product.
+
+## Use the browser
+
+Ask an agent to open a page, switch to the **Browser** panel, and take over when you need to interact. You can annotate an element, compare screenshots, test mobile layouts, or record steps for a Playwright test. [Live sessions](live-sessions.md) also cover private previews and remote screens. Desktop control requires OS permission and is available only on supported hosts.
+
+NB Browser is bundled with all three desktop packages. Some pages or profiles still fall back to Chrome. Existing tabs, scripts, and shared workers can affect other pages in the same profile. Keep sensitive accounts separate and read the [browser guard limits](../SECURITY.md#what-agents-send-in-your-name).
+
+## Connect a login
+
+On Mac, open **Sign-ins → Connect login** in the browser panel. Enter the website, choose the account, and confirm the site before granting unattended use. You can also start from **Use a saved login** on a supported sign-in page.
+
+- Mac Keychain lookup is limited to eligible HTTPS internet passwords. Password manager AutoFill depends on what the browser and OS offer.
+- Choosing a Google or Apple CSV here filters it locally and connects just the selected account. **Import** is a separate bulk action. Keep password files private.
+- NB Code keeps a protected copy locally. It does not continuously sync Google or Apple passwords. To restore prompts, click **Without asking** in the list. Sandboxed agents still need approval.
+- Supported sites can use passkeys or authenticator codes. Expired sessions, passkeys, device checks, and MFA can still require your participation. See [password security](../SECURITY.md#passwords-in-the-built-in-browser).
+
+## Automate recurring work
+
+![Opening the Fix failed checks template and inspecting its trigger, worktree and model options.](media/automations.gif)
+
+*The recording opens a template without creating a live automation.*
+
+Open **Automations** and start with a template. Choose a schedule, issue or PR event, failing check, file change, webhook, or completion of another automation. Decide whether to reuse a thread or start a separate copy. Test with an example before enabling it. **NB Code must be running.**
+
+Use [project actions](REFERENCE.md#projects-that-set-themselves-up-nbjson) for repeatable setup, run, test, and cleanup commands. Review scripts before approval, particularly when a PR comes from outside your team.
+
+## Work from a phone or tablet
+
+![Physical iPad recording of the offline demo opening a sample project and handling an approval.](media/ipad.gif)
+
+*Physical iPad Pro, companion build 0.16.6. The offline demo uses sample projects and runs no real commands.*
+
+On the computer, open **Settings → Phone and tablet**. Scan its QR code on your own device. Use your local network or Tailscale for remote access. A paired device can follow replies, answer questions, approve or decline actions, and send text, files, and photos. Revoke unused devices in Settings.
+
+[Android on Google Play](https://play.google.com/store/apps/details?id=com.norfbay.nbcode) · [Browser setup and notifications](REFERENCE.md#use-it-from-your-other-devices) · [iOS app](../apps/ios/README.md)
+
+At the 0.16.7 desktop release, the iOS companion was in App Review. **Try the Demo** needs no account or computer. Its Changes panel requires a live connection. Native notifications require the app to be open. For background notifications, use the supported browser setup.
+
+## Connect a team or pipeline
+
+- **Issues and messaging.** Link GitHub, GitLab, Linear, Jira, or Slack. Start from an issue, follow its PR, or route a bot message to the right project. [Integration setup](REFERENCE.md#gitlab-linear-jira-and-slack)
+- **CI and editors.** `nb run` can read a prompt from stdin, stream structured output, and signal when it needs help. `nb doctor` checks the environment. Use the editor extension to send a selection. [Commands and exit codes](REFERENCE.md#from-scripts-ci-and-your-editor)
+- **Administration.** Configure company sign-in through OpenID Connect and review the [audit log and exclusions](company.md). Manage notifications, keyboard shortcuts, appearance, model preferences, and health reports in Settings.
+- **Recovery.** Use **Settings → Privacy** for backups. The memory guard can stop runaway child processes on supported systems. [Storage and removal](REFERENCE.md#where-your-data-is) · [How the harness works](../HARNESS.md)
