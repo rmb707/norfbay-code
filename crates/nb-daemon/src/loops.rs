@@ -619,7 +619,7 @@ struct Handoff {
 fn prepare_handoffs(state: &AppState, proposals: Vec<Handoff>) -> Result<(Vec<Board>, String)> {
     ensure!((1..=4).contains(&proposals.len()), "Choose one to four plans.");
     let mut question = String::from(
-        "Link these master chats to read-only project loops? Existing chats, alerts and schedules stay in place. Starting uses provider quota. Each loop runs at most two workers at once, including a final review.\n",
+        "Link these chats to read-only project loops? Existing chats, alerts and schedules stay in place. Starting uses provider quota. Each loop runs at most two workers at once, including a final review.\n",
     );
     let mut seen = std::collections::HashSet::new();
     let mut boards = vec![];
@@ -631,9 +631,12 @@ fn prepare_handoffs(state: &AppState, proposals: Vec<Handoff>) -> Result<(Vec<Bo
         for id in proposal.thread_ids {
             ensure!(seen.insert(id.clone()), "A source was included twice.");
             let t = state.store.get_thread(&id)?.context("No such source.")?;
+            // Imported coordinators and their original project plans can predate lead mode.
+            // A subordinate worker is not an independent source.
             ensure!(
-                t.status != "archived" && (t.kind == nb_core::ThreadKind::Master || t.mode == nb_core::TurnMode::Lead),
-                "Choose an active master or lead."
+                t.status != "archived"
+                    && (t.kind == nb_core::ThreadKind::Master || t.mode == nb_core::TurnMode::Lead || t.led_by.is_none()),
+                "Choose a master, a lead or a top-level project chat."
             );
             ensure!(project_id.get_or_insert(t.project_id.clone()) == &t.project_id, "Each plan must contain leads of a single project.");
             sources.push(Source { id, title: t.title });

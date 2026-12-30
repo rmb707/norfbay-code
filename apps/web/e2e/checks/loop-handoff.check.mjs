@@ -30,7 +30,10 @@ export default async function ({ sandbox, chrome, check }) {
     for (const p of [a,b]) for (const t of p.threads.slice(0,2)) {
       await api("PATCH", "/api/threads/" + t.id, {title:"Lead " + t.title, mode:"lead"});
     }
-    const plans=[plan(a,[0,1]),plan(b,[0])];
+    const plans=[plan(a,[0,1]),plan(b,[0,2])];
+    const {thread: child} = await api("POST", `/api/projects/${a.project.id}/threads`, {title:"Existing worker",mode:"build",led_by:a.threads[0].id});
+    const nested = await ask({...plans[0],thread_ids:[child.id]});
+    check("a subordinate worker cannot be adopted as a top-level plan",nested.failed && nested.text.includes("top-level"),nested.text);
     const edit = await ask({...plans[0],tasks:[{title:"Write",command:"echo no"}]});
     check("a proposed loop cannot contain a command", edit.failed, edit.text);
     const mixed = await ask({...plans[0],thread_ids:[a.threads[0].id,b.threads[0].id]});
@@ -41,7 +44,7 @@ export default async function ({ sandbox, chrome, check }) {
     check("approval links only those source threads", !saved.failed && saved.data?.loops.length===2, saved.text);
     await sandbox.restart("SIGTERM");
     const [first]=await boards(a), [second]=await boards(b);
-    check("linked boards survive restart without a launch", first?.sources.length === 2 && second?.sources.length === 1 && [first,second].every(x=>!x.used && x.status==="paused"));
+    check("linked boards survive restart without a launch", first?.sources.length === 2 && second?.sources.length === 2 && second.sources[1].id === b.threads[2].id && [first,second].every(x=>!x.used && x.status==="paused"));
     const repeated=await decide(ask(plan(b,[1]),plans[0]),"Start read-only loops");
     check("a duplicate in the second project rolls back the entire batch",repeated.failed && (await boards(b)).length===1 && !(await boards(a))[0].used);
     const page=await chrome.page(base);

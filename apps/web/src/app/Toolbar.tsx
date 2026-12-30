@@ -234,7 +234,7 @@ export function Toolbar({
                 ) : (
                   titleMenu(activeThread.title)
                 )}
-                {(isMasterView || activeThread.mode === "lead") && activeThread.project_id !== NO_PROJECT && (
+                {(isMasterView || activeThread.mode === "lead" || (!activeThread.led_by && activeThread.id.startsWith("t3_"))) && activeThread.project_id !== NO_PROJECT && (
                   <Tooltip label="Project loops" hint="Open the board for this lead" side="bottom">
                     <button type="button" data-lead-loops aria-label="Project loops" onClick={() => openLoops(activeThread.project_id)}
                       className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[12px] text-[var(--accent)] hover:bg-[var(--surface-hover)]">

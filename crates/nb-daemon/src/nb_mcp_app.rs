@@ -133,7 +133,7 @@ pub fn definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["rename", "archive", "restore", "fork", "compact", "settle", "snooze", "wake", "pin", "unpin", "move", "mute", "unmute", "lead", "release", "propose_loops"], "description": "What to do with it. propose_loops asks the owner to review read-only handoffs from master chats" },
                     "loop_plans": {"type":"array","description":"For propose_loops. Each plan links master chats in one project. The owner can decline, save paused or start. Existing work and schedules stay in place.","items":{
                         "type":"object","required":["thread_ids","goal","tasks","interval_minutes","budget"],"properties":{
-                            "thread_ids":{"type":"array","items":{"type":"string"},"description":"One to four active master or lead thread IDs from the same project"},
+                            "thread_ids":{"type":"array","items":{"type":"string"},"description":"One to four master, lead or top-level thread IDs from the same project"},
                             "goal":{"type":"string","description":"The goal and what would prove it complete"},
                             "tasks":{"type":"array","description":"Ordered read-only assignments, without commands","items":{"type":"object","required":["title"],"properties":{"title":{"type":"string","description":"The task and evidence expected from its worker"},"depends_on":{"type":"array","items":{"type":"integer"},"description":"Earlier tasks, numbered from zero"}}}},
                             "interval_minutes":{"type":"integer","description":"0 once, or 15 to 10080 for recurring reviews"},
