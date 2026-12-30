@@ -14,7 +14,7 @@ import { ConfirmButton, Segmented } from "./SettingsRows";
 type Step = { title: string; command: string; depends_on: number[] };
 type Draft = { goal: string; parallel: number; budget: number; interval_minutes: number; tasks: Step[] };
 type Task = Step & {
-  status: "waiting" | "running" | "approval" | "review" | "blocked" | "done";
+  status: "waiting" | "queued" | "running" | "approval" | "review" | "blocked" | "done";
   lane_id?: string | null;
   final_check: boolean;
   attempts: number;
@@ -40,7 +40,7 @@ const BUTTON = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-
 const SUBTLE = "text-[11px] leading-relaxed text-[var(--fg-subtle)]";
 const STATUSES = {
   paused: "Paused", running: "Running", blocked: "Blocked", scheduled: "Scheduled", completed: "Complete",
-  stopped: "Stopped", budget: "Limit reached", waiting: "Waiting", approval: "Needs approval", review: "Ready to apply", done: "Done",
+  stopped: "Stopped", budget: "Limit reached", waiting: "Waiting", queued: "Waiting for provider", approval: "Needs approval", review: "Ready to apply", done: "Done",
 };
 
 function step(title = "", depends_on: number[] = []): Step {
@@ -279,7 +279,9 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
   const [tab, setTab] = useState<"tasks" | "activity">("tasks");
   const { status, tasks, interval_minutes: minutes } = loop;
   const finished = tasks.filter((task) => task.status === "done").length;
-  const active = tasks.filter((task) => task.status === "running" || task.status === "approval").length;
+  const active = tasks.filter((task) => task.status === "running").length;
+  const queued = tasks.filter((task) => task.status === "queued").length;
+  const assigned = tasks.some((task) => ["running", "queued", "approval"].includes(task.status));
   const ended = status === "stopped" || status === "completed";
   const progress = tasks.length ? finished / tasks.length : 0;
   return (
@@ -307,10 +309,11 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums text-[var(--fg-muted)]">
           <span>{active} of {loop.parallel} agents active</span>
+          {queued > 0 && <span className="text-[var(--warning)]">{queued} waiting for provider</span>}
           <span>{loop.used} of {loop.budget} launches used</span>
           {loop.next_at && <span className="inline-flex items-center gap-1"><Clock3 size={12} /> Next {formatMoment(loop.next_at)}</span>}
         </div>
-        {status === "paused" && <p className={`${SUBTLE} mt-2`}>{active ? "Active agents will finish. No new work will start." : "Starting uses your provider quota. You can close this board while agents work."}</p>}
+        {status === "paused" && <p className={`${SUBTLE} mt-2`}>{assigned ? "Assigned agents can finish. No new work will start." : "Starting uses your provider quota. You can close this board while agents work."}</p>}
         {status === "budget" && <p className={`${SUBTLE} mt-2`}>Renew to allow another {loop.budget} launches, including retries and reviews.</p>}
         {tasks.some((task) => task.status === "review") && !ended && <p className={`${SUBTLE} mt-2`}>Expand a task marked “Ready to apply” to review the files and apply changes.</p>}
         <div className="mt-3 flex flex-wrap items-center gap-1">
@@ -320,14 +323,14 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
           {!ended && (loop.used > 0 || status !== "paused") && <ConfirmButton label="Stop loop" question="Cancel active work and stop this loop?" confirm="Stop loop" className={BUTTON}
             disabled={busy} onConfirm={() => act("stop")}><Square size={12} /> Stop</ConfirmButton>}
           <button type="button" disabled={busy} className={BUTTON} onClick={duplicate}>Copy as draft</button>
-          {(ended || (status === "paused" && !active)) && <ConfirmButton label="Delete loop" question="Delete this loop and its history?" confirm="Delete" className={`${BUTTON} ml-auto`}
+          {(ended || (status === "paused" && !assigned)) && <ConfirmButton label="Delete loop" question="Delete this loop and its history?" confirm="Delete" className={`${BUTTON} ml-auto`}
             disabled={busy} onConfirm={() => act("delete")}><Trash2 size={14} /></ConfirmButton>}
         </div>
       </div>
-      {active > 0 && (
+      {assigned && (
         <section aria-label="Active agents" className="rounded-xl border border-[var(--border)] p-2">
-          <h4 className="px-2 py-1 font-medium text-[var(--fg-muted)]">Active agents</h4>
-          {tasks.map((task, i) => task.lane_id && (task.status === "running" || task.status === "approval") && (
+          <h4 className="px-2 py-1 font-medium text-[var(--fg-muted)]">{queued ? "Assigned agents" : "Active agents"}</h4>
+          {tasks.map((task, i) => task.lane_id && ["running", "queued", "approval"].includes(task.status) && (
             <button key={task.lane_id} type="button" data-open-loop-agent={task.lane_id} disabled={busy}
               className="flex w-full items-center gap-2 rounded-lg p-2 text-left hover:bg-[var(--surface-hover)]"
               onClick={() => inspect(task.lane_id!)}>

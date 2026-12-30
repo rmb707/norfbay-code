@@ -24,7 +24,7 @@ impl Store {
         let mut query = conn.prepare_cached(
             "SELECT b.id,b.project_id,substr(b.body ->> 'goal',1,120), b.body ->> 'status', b.body ->> 'next_at',
                     count(*),sum(t.value ->> 'status' = 'done'),sum(t.value ->> 'status' = 'running'),
-                    sum(t.value ->> 'status' IN ('blocked','review','approval'))
+                    sum(t.value ->> 'status' IN ('blocked','review','approval')),sum(t.value ->> 'status' = 'queued')
              FROM project_loops b JOIN json_each(b.body,'$.tasks') t
              GROUP BY b.id ORDER BY b.rowid DESC",
         )?;
@@ -32,10 +32,23 @@ impl Store {
             Ok(serde_json::json!({
                 "id":r.get::<_,String>(0)?, "project_id":r.get::<_,String>(1)?,
                 "goal":r.get::<_,String>(2)?, "status":r.get::<_,String>(3)?, "next_at":r.get::<_,Option<String>>(4)?,
-                "total":r.get::<_,i64>(5)?, "done":r.get::<_,i64>(6)?, "running":r.get::<_,i64>(7)?, "attention":r.get::<_,i64>(8)?
+                "total":r.get::<_,i64>(5)?, "done":r.get::<_,i64>(6)?, "running":r.get::<_,i64>(7)?, "attention":r.get::<_,i64>(8)?, "queued":r.get::<_,i64>(9)?
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Find unfinished boards with a newer worker receipt, including ones waiting for a decision.
+    pub fn loops_with_followups(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.read_conn();
+        let mut query = conn.prepare_cached(
+            "SELECT DISTINCT b.project_id,b.id FROM project_loops b JOIN json_each(b.body,'$.tasks') t
+             JOIN subagent_lanes l ON l.id = t.value ->> 'lane_id' AND l.project_id = b.project_id
+             WHERE b.body ->> 'status' IN ('running','blocked','paused','budget','scheduled')
+             AND t.value ->> 'status' = 'done' AND t.value ->> 'command' = '' AND l.status = 'completed'
+             AND (l.updated_at != (t.value ->> 'checked_at') OR instr(t.value ->> 'evidence','stopped here, because this step was not allowed or did not work.') > 0)",
+        )?;
+        Ok(query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn active_loops(&self) -> Result<Vec<(String, String)>> {

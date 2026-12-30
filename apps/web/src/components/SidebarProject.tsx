@@ -130,7 +130,7 @@ function LoopRow({ loop }: { loop: LoopSummary }) {
   const waiting = needsOwner(loop);
   const active = runningLoop(loop);
   const color = waiting ? "var(--warning)" : active ? "var(--accent)" : loop.status === "completed" ? "var(--success)" : "var(--fg-muted)";
-  const status = loop.status === "budget" ? "Limit reached" : waiting ? "Needs you" :
+  const status = loop.status === "budget" ? "Limit reached" : loop.queued > 0 ? "Waiting for provider" : waiting ? "Needs you" :
     loop.status === "scheduled" && loop.next_at ? "Next " + formatMoment(loop.next_at) :
     loop.status === "running" && !loop.running ? "Queued" : loop.status[0].toUpperCase() + loop.status.slice(1);
   const label = loop.running ? [loop.status === "paused" ? "Paused" : waiting ? status : "", loop.running + (loop.running === 1 ? " agent working" : " agents working")].filter(Boolean).join(" · ") : status;

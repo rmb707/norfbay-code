@@ -418,6 +418,7 @@ async fn status(base_url: &str, args: &Value) -> Result<Value> {
         let proj_filter = project.as_deref();
         let mut working = Vec::new();
         let mut waiting = Vec::new();
+        let mut queued = Vec::new();
         if proj_filter != Some("") {
             let live_threads = state.live_threads.read().expect("live_threads lock").clone();
             let active_lanes = if running_lanes > 0 { state.store.list_active_lanes_all().unwrap_or_default() } else { Vec::new() };
@@ -442,6 +443,7 @@ async fn status(base_url: &str, args: &Value) -> Result<Value> {
                         strip_queries(&mut row);
                         match st.as_str() {
                             "working" | "running" => working.push(row),
+                            "queued" => queued.push(row),
                             "input" | "needs_input" | "approval" => waiting.push(row),
                             _ => {}
                         }
@@ -459,6 +461,7 @@ async fn status(base_url: &str, args: &Value) -> Result<Value> {
                     });
                     strip_queries(&mut row);
                     match l.status.as_str() {
+                        "queued" => queued.push(row),
                         "working" | "running" => working.push(row),
                         "input" | "needs_input" | "approval" | "awaiting_approval" => waiting.push(row),
                         _ => {}
@@ -475,6 +478,7 @@ async fn status(base_url: &str, args: &Value) -> Result<Value> {
             "running_subagents": running_lanes,
             "working": working,
             "waiting_for_a_person": waiting,
+            "queued": queued,
         }));
     }
 
@@ -502,6 +506,7 @@ async fn status(base_url: &str, args: &Value) -> Result<Value> {
 fn snapshot(health: &Value, live: &Value, project: Option<&str>) -> Value {
     let mut working = Vec::new();
     let mut waiting = Vec::new();
+    let mut queued = Vec::new();
     for item in live["items"].as_array().into_iter().flatten() {
         if project.is_some_and(|project| item["project_id"] != project) {
             continue;
@@ -514,6 +519,7 @@ fn snapshot(health: &Value, live: &Value, project: Option<&str>) -> Value {
         strip_queries(&mut row);
         match item["status"].as_str() {
             Some("working" | "running") => working.push(row),
+            Some("queued") => queued.push(row),
             Some("input" | "needs_input" | "approval") => waiting.push(row),
             _ => {}
         }
@@ -527,6 +533,7 @@ fn snapshot(health: &Value, live: &Value, project: Option<&str>) -> Value {
         "running_subagents": health["running_lanes"],
         "working": working,
         "waiting_for_a_person": waiting,
+        "queued": queued,
     })
 }
 
@@ -1058,6 +1065,18 @@ mod tests {
             });
             assert_eq!(thread_progress(&updating).0, status, "{minutes}");
         }
+    }
+
+    #[test]
+    fn queued_workers_are_not_reported_as_working() {
+        let live = json!({"items":[
+            {"kind":"subagent","status":"queued","project_id":"p1","id":"waiting"},
+            {"kind":"subagent","status":"queued","project_id":"p2","id":"elsewhere"}
+        ]});
+        let result = snapshot(&json!({}), &live, Some("p1"));
+        assert_eq!(result["working"], json!([]));
+        assert_eq!(result["queued"].as_array().unwrap().len(), 1);
+        assert_eq!(result["queued"][0]["id"], "waiting");
     }
 
     #[test]

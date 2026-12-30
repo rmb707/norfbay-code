@@ -90,7 +90,7 @@ impl Task {
         }
     }
     fn live(&self) -> bool {
-        matches!(self.status.as_str(), "running" | "approval")
+        matches!(self.status.as_str(), "running" | "approval" | "queued")
     }
     fn reset(&mut self) {
         self.lane_id = None;
@@ -410,7 +410,12 @@ impl Task {
     fn observe(&mut self, lane: &SubagentLane, stopped: bool) {
         self.worker = format!("{} · {}", lane.provider_id, lane.model);
         if lane.is_at_work() {
-            self.status = if lane.status == "awaiting_approval" { "approval" } else { "running" }.into();
+            self.status = match lane.status.as_str() {
+                "awaiting_approval" => "approval",
+                "queued" => "queued",
+                _ => "running",
+            }
+            .into();
             self.evidence = lane.activity_detail.clone().unwrap_or_default();
             return;
         }
@@ -428,6 +433,7 @@ impl Task {
         let verified = lane.status == "completed"
             && receipt.status == "completed"
             && !receipt.summary.trim().is_empty()
+            && !interrupted_report(&receipt.summary)
             && lane.gates.iter().all(|g| g.passed == Some(true))
             && (!self.final_check || lane.gates.iter().any(|g| g.kind == "loop_acceptance"))
             && (self.step.command.is_empty()
@@ -549,7 +555,9 @@ async fn tick(state: &Arc<AppState>, project: &str, id: &str) -> Result<()> {
             role,
             title,
             prompt,
-            board.provider_id.clone(),
+            // Read-only handoffs use the same quota-aware routing as an automatic chat.
+            // A provider explicitly selected by the owner always wins.
+            board.provider_id.clone().or_else(|| (!board.sources.is_empty()).then(|| "auto".into())),
             None,
             None,
             gates,
@@ -591,8 +599,86 @@ async fn tick(state: &Arc<AppState>, project: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Older versions saved an ACP stop notice as the entire report. A refusal or limit
+/// appended to partial output cannot count as evidence either.
+pub(crate) fn interrupted_report(report: &str) -> bool {
+    let last = report.trim().lines().next_back().unwrap_or_default().trim_matches('_');
+    [
+        " stopped here, because this step was not allowed or did not work.",
+        " declined to go on with this.",
+        " reached the longest reply it can give. Send “continue” to go on.",
+        " stopped at its own limit of steps. Send “continue” to go on.",
+    ]
+    .iter()
+    .any(|suffix| last.ends_with(suffix))
+}
+
+/// If a worker was resumed outside the board, import its corrected receipt at startup.
+/// Only a previously blocked reviewer that read a failed placeholder is eligible to recheck.
+/// Do not repeat a command, reactivate a pause, or extend a launch budget.
+fn refresh_reports(state: &AppState, project: &str, id: &str) -> Result<()> {
+    let Some((mut version, mut board)) = state.store.project_loop::<Board>(project, id)? else { return Ok(()) };
+    if matches!(board.status.as_str(), "stopped" | "completed") {
+        return Ok(());
+    }
+    let mut changed = false;
+    let mut replaced = false;
+    for t in &mut board.tasks {
+        if t.status != "done" || !t.step.command.is_empty() || t.final_check {
+            continue;
+        }
+        let Some(id) = t.lane_id.as_deref() else { continue };
+        let Some(lane) = state.store.get_lane(id)? else { continue };
+        if !owns(&lane) || lane.project_id != project || lane.status != "completed" {
+            continue;
+        }
+        let bad = interrupted_report(&t.evidence);
+        if !bad && t.checked_at.is_none_or(|time| time >= lane.updated_at) {
+            continue;
+        }
+        t.observe(&lane, false);
+        changed = true;
+        replaced |= bad && t.status == "done";
+    }
+    if !changed {
+        return Ok(());
+    }
+    board.note("Refreshed task evidence from the workers’ latest reports.");
+    if replaced
+        && board.status == "blocked"
+        && !board.sources.is_empty()
+        && board.tasks.iter().all(|t| t.step.command.is_empty() && (t.final_check || t.status == "done"))
+        && let Some(last) = board.tasks.last_mut()
+        && last.final_check
+        && last.status == "blocked"
+        && last.attempts == 1
+        && last.lane_id.as_deref().is_some_and(|id| {
+            state.store.get_lane(id).ok().flatten().is_some_and(|l| {
+                l.status == "needs_verification" && l.gates.iter().any(|g| g.kind == "loop_acceptance" && g.passed == Some(false))
+            })
+        })
+    {
+        last.reset();
+        board.status = "running".into();
+        board.note("A failed worker notice was replaced with evidence. Requesting a fresh verdict.");
+        board.advance(Utc::now());
+    }
+    board.save(state, &mut version)
+}
+
 pub fn spawn_ticker(state: Arc<AppState>) {
     tokio::spawn(async move {
+        match state.store.loops_with_followups() {
+            Ok(ids) => {
+                for (project, id) in ids {
+                    let _held = lock(&id).lock().await;
+                    if let Err(e) = refresh_reports(&state, &project, &id) {
+                        tracing::warn!("Could not refresh loop {id}: {e:#}");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("Could not load loop follow-ups: {e:#}"),
+        }
         loop {
             let mut busy = false;
             match state.store.active_loops() {
@@ -723,6 +809,13 @@ async fn propose(State(state): State<Arc<AppState>>, headers: axum::http::Header
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_notice_is_not_an_answer() {
+        assert!(interrupted_report("_Agent stopped here, because this step was not allowed or did not work._"));
+        assert!(interrupted_report("Partial progress.\n\n_Agent declined to go on with this._"));
+        assert!(!interrupted_report("Observed 3 missing checks and a real failure."));
+    }
 
     fn draft() -> Draft {
         serde_json::from_value(json!({

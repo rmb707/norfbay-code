@@ -3351,6 +3351,16 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
                 outcome,
             };
             let mut proof = work.prove().await;
+            if crate::loops::owns(&lane)
+                && (crate::loops::interrupted_report(&work.outcome.assistant_text)
+                    || matches!(
+                        work.outcome.finish_reason.as_str(),
+                        "refusal" | "max_tokens" | "max_turn_requests" | "cancelled" | "length"
+                    ))
+            {
+                proof.passed = false;
+                proof.checked.push(helper_work::Checked::note("The agent stopped before finishing its report.".into()));
+            }
             let learned = member.as_ref().and_then(|member| crate::crew::learn(&state, member, &work, &proof));
             let Work { request: req, mut outcome, .. } = work;
             outcome.assistant_text = helper_work::for_people(&outcome.assistant_text);

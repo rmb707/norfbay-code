@@ -14,13 +14,14 @@ export interface LoopSummary {
   done: number;
   total: number;
   running: number;
+  queued: number;
   attention: number;
   next_at: string | null;
 }
 
-export const runningLoop = (row: LoopSummary) => row.running > 0 || row.status === "running";
+export const runningLoop = (row: LoopSummary) => row.running > 0 || (row.status === "running" && !row.queued);
 export const needsOwner = (row: LoopSummary) =>
-  row.status !== "stopped" && (row.attention > 0 || row.status === "budget" || row.status === "blocked");
+  row.status !== "stopped" && (row.queued > 0 || row.attention > 0 || row.status === "budget" || row.status === "blocked");
 
 export const refreshLoops = () => window.dispatchEvent(new Event("nb-loops-changed"));
 
