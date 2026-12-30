@@ -4,6 +4,14 @@
 
 # NB Code changelog
 
+## 0.16.9 beta
+
+December 29, 2026 · Desktop preview
+
+- [Project Loops](docs/FEATURES.md#project-loops) keep the goal, task order, evidence and activity together across chats and restarts.
+- Dispatch independent tasks in parallel. Apply checked edits from isolated copies before dependent tasks run. A separate reviewer checks the goal.
+- Schedule recurring read-only checks with a launch limit. The included templates start paused and need access to evidence in your project.
+
 ## 0.16.8
 
 December 29, 2026 · [Installers](https://github.com/rmb707/norfbay-code/releases/tag/v0.16.8) · [Compare with 0.16.7](https://github.com/rmb707/norfbay-code/compare/v0.16.7...v0.16.8)

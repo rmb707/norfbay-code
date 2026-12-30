@@ -4,9 +4,28 @@
   "repo": "rmb707/norfbay-code",
   "latest": {
     "stable": "0.16.8",
-    "beta": "0.16.8"
+    "beta": "0.16.9"
   },
   "releases": [
+    {
+      "version": "0.16.9",
+      "released_at": "2026-12-29",
+      "channel": "beta",
+      "headline": "Keep project goals moving with Loops",
+      "summary": "Open Loops in the sidebar to give a project a goal and a task board. Start once or schedule read-only checks. The desktop daemon can dispatch work while the board is closed.",
+      "highlights": [
+        {
+          "badge": "NEW",
+          "title": "A board that belongs to your project",
+          "summary": "Choose task dependencies, parallel workers and a launch limit. Saving a loop leaves it paused until you start it."
+        },
+        {
+          "badge": "NEW",
+          "title": "Check work before it lands",
+          "summary": "Build tasks use isolated Git copies. Apply checked changes yourself, then let a separate reviewer verify the goal. Review earlier agents from Activity."
+        }
+      ]
+    },
     {
       "version": "0.16.8",
       "channel": "stable",
