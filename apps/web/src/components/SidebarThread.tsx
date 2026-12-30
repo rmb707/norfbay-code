@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Infinity as LoopIcon,
   AlarmClock,
   AlarmClockOff,
   AppWindow,
@@ -179,6 +180,7 @@ const action =
 
 export const ThreadRow = memo(function ThreadRow({
   tn,
+  loopId,
   projectTitle,
   openFindings = 0,
   note,
@@ -190,6 +192,7 @@ export const ThreadRow = memo(function ThreadRow({
   on,
 }: {
   tn: ThreadTreeNode;
+  loopId?: string;
   projectTitle: string;
   openFindings?: number;
   /** Said under the title when nothing is going on in the thread. */
@@ -242,7 +245,7 @@ export const ThreadRow = memo(function ThreadRow({
   const age = relTime(t.updated_at, now);
   useModelNames();
   const details = [formatModelLabel(t.model), t.branch, host, added || deleted ? `+${added} −${deleted}` : null].filter(Boolean);
-  const Icon = picked ? SquareCheck : (status === "update" && tn.goes_on ? Hourglass : state?.Icon) ?? (waitsFor || (tn.goes_on && !line) ? Hourglass : leads(t) ? Compass : settled ? Check : MessageSquare);
+  const Icon = picked ? SquareCheck : loopId ? LoopIcon : (status === "update" && tn.goes_on ? Hourglass : state?.Icon) ?? (waitsFor || (tn.goes_on && !line) ? Hourglass : leads(t) ? Compass : settled ? Check : MessageSquare);
   const canRename = !isMaster;
   const organize = (change: ThreadChange) => on.onOrganize([t.id], change);
   const settle = () => organize({ action: settled ? "reopen" : "settle" });
@@ -302,6 +305,7 @@ export const ThreadRow = memo(function ThreadRow({
           <Tooltip label={named ? t.title : `${projectTitle} master`} hint={[...details, age].join(" · ")} side="right" delay={360}>
             <button
               type="button"
+              data-loop-row={loopId}
               data-nav-row={nested ? "3" : "2"}
               tabIndex={-1}
               aria-current={active ? "true" : undefined}
@@ -336,7 +340,8 @@ export const ThreadRow = memo(function ThreadRow({
                 ) : (
                   activity && <span className={`block truncate text-[10.5px] leading-snug touch:text-[12px] ${active ? "text-[color-mix(in_srgb,var(--tone)_80%,var(--fg))]" : "text-[var(--tone)]"}`}>{activity}</span>
                 )}
-                {!activity && !line && (waitsFor ?? note) && <span className="block truncate text-[10.5px] leading-snug text-[var(--fg-subtle)] touch:text-[12px]">{waitsFor ?? note}</span>}
+                {loopId && note && <span className="block truncate text-[11px] text-[var(--accent)]">{note}</span>}
+                {!loopId && !activity && !line && (waitsFor ?? note) && <span className="block truncate text-[10.5px] leading-snug text-[var(--fg-subtle)] touch:text-[12px]">{waitsFor ?? note}</span>}
                 {!activity && !line && !waitsFor && !note && <span className="hidden truncate text-[12px] leading-snug text-[var(--fg-subtle)] touch:block">{[age, ...details].join(" · ")}</span>}
               </span>
             </button>

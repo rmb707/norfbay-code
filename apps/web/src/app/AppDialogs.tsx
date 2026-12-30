@@ -1,6 +1,5 @@
-import type { LoopTarget } from "../openLoops";
 import { DeviceRequest } from "../notices/Devices";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Suspense } from "react";
 import { api, errorText } from "../api";
 import { RewindDialog } from "../components/CheckpointRewindBar";
 import { LoseAnyway, orLose } from "../components/LoseAnyway";
@@ -64,8 +63,6 @@ import type { useSidebarHandlers } from "./useSidebarHandlers";
 import type { useRowHandlers } from "./useRowHandlers";
 
 /** Search, sheets and the windows that open over the app. */
-const LoopsPanel = lazy(() => import("../components/LoopsPanel").then(({ LoopsPanel }) => ({ default: LoopsPanel })));
-
 export function AppDialogs({
   notify, activeSignIn, setActiveSignIn, activeSecretPrompt, showTelemetry, setShowTelemetry, showOrganizer, setShowOrganizer,
   setShowShortcuts, showShortcuts, setShowAutomations, showAutomations, compareRequest, setCompareRequest, activeArenaId,
@@ -78,7 +75,7 @@ export function AppDialogs({
   threadStateCacheRef, answers, editProject, select, crewForm, resetLayout, insertIntoComposer, openPanel, shownAgent,
   activeState, activeThread, providerId, model, effort, speed, rewindCheckpoint, editFromHere, bringBack,
   handleSelectGlobalSearchHit, chooseAgent, handleRouteChange, theme, setTheme, zoom, setZoomLevel, adjustBrowserZoom,
-  handleSelectLane, modelsAskedAt, refreshAll, refreshNow, signInPage, openProject, openById, arenaMatrix, arenaLoading, loadArena, handleCompare,
+  modelsAskedAt, refreshAll, refreshNow, signInPage, openProject, openById, arenaMatrix, arenaLoading, loadArena, handleCompare,
   runDirectMessage, askAgent, syncingDrive, handleSyncDrive, projectChoices, modelCatalog, leaveNav, promptOf,
 }: Pick<ReturnType<typeof useNotify>, "notify"> &
   Pick<
@@ -113,7 +110,7 @@ export function AppDialogs({
   Pick<ReturnType<typeof useModels>, "modelsAskedAt"> &
   Pick<ReturnType<typeof useRefresh>, "refreshAll" | "refreshNow"> &
   Pick<ReturnType<typeof useLiveWork>, "signInPage"> &
-  Pick<ReturnType<typeof useNavigation>, "openProject" | "openById" | "handleSelectLane"> &
+  Pick<ReturnType<typeof useNavigation>, "openProject" | "openById"> &
   Pick<ReturnType<typeof useArena>, "arenaMatrix" | "arenaLoading" | "loadArena" | "handleCompare"> &
   Pick<ReturnType<typeof useSend>, "runDirectMessage" | "askAgent"> &
   Pick<ReturnType<typeof useProjectWork>, "syncingDrive" | "handleSyncDrive"> &
@@ -124,13 +121,6 @@ export function AppDialogs({
   crewForm: import("../crew/crew").CrewFormStart | null;
   shownAgent: string | null;
 }) {
-  const [loopProject, setLoopProject] = useState<LoopTarget | null>(null);
-  useEffect(() => {
-    const open = (event: Event) => setLoopProject((event as CustomEvent<LoopTarget>).detail);
-    window.addEventListener("nb-open-loops", open);
-    return () => window.removeEventListener("nb-open-loops", open);
-  }, []);
-  const board = projectChoices.find((p) => p.id === loopProject?.projectId);
   return (
     <>
       <ErrorBoundary scope="modal" label="Search" resetKey={globalSearch ?? "closed"} onDismiss={() => setGlobalSearch(null)}>
@@ -376,14 +366,6 @@ export function AppDialogs({
         />
       )}
 
-      {board && (
-        <Suspense fallback={PANEL_LOADING}>
-          <LoopsPanel key={loopProject?.loopId ?? board.id} initialId={loopProject?.loopId} projectId={board.id} projectName={board.title} sourceThreadId={activeThread?.id} onOpenSource={(id) => {
-            setLoopProject(null);
-            openById(id);
-          }} onOpenLane={handleSelectLane} onClose={() => setLoopProject(null)} />
-        </Suspense>
-      )}
       {showAutomations && (
         <AutomationsPanel
           projects={projectChoices}

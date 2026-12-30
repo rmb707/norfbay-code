@@ -536,6 +536,9 @@ async fn run_daemon() -> anyhow::Result<()> {
     skills::tidy();
     keep_awake::spawn(state.clone());
     memory_guard::spawn(state.clone());
+    if let Err(e) = state.store.restore_loop_threads() {
+        tracing::warn!("Could not restore project loop threads: {e:#}");
+    }
     project_actions::recover(&state).await;
 
     // Resume any active chat threads or subagent lanes checkpointed right before an in-app update restart!

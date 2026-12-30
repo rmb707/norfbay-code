@@ -1,7 +1,7 @@
 //! A project owns its loops. A chat can disappear without taking the work with it.
 use crate::store::Store;
-use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(crate) const SCHEMA: &str = "
@@ -16,7 +16,97 @@ pub(crate) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS project_loops_active ON project_loops(active) WHERE active = 1;
 ";
 
+/// Loop chats use normal thread IDs with a reversible namespace. The link is
+/// stable across restarts, and two concurrent opens cannot create two chats.
+fn sync_thread(conn: &Connection, project: &str, id: &str, board: &serde_json::Value, blobs: &crate::blobs::Blobs) -> Result<()> {
+    let tid = format!("thr_{id}");
+    let now = chrono::Utc::now();
+    let title = board["goal"].as_str().unwrap_or("Project loop").split_whitespace().collect::<Vec<_>>().join(" ");
+    let heading: String = title.chars().take(90).collect();
+    let epoch: Option<String> = conn
+        .query_row("SELECT id FROM epochs WHERE project_id=?1 AND status='active' ORDER BY epoch_number DESC LIMIT 1", [project], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let made = conn.execute(
+        "INSERT INTO threads (id, project_id, kind, title, status, provider_id, model, effort, active_epoch_id, created_at, updated_at, mode)
+         VALUES (?1, ?2, 'task', ?3, 'active', 'frontier-orchestrator', 'auto', 'high', ?4, ?5, ?5, 'ask')
+         ON CONFLICT(id) DO NOTHING",
+        params![tid, project, format!("Loop · {heading}"), epoch, now.to_rfc3339()],
+    )?;
+    let Some(epoch_id) = epoch else { return Ok(()) };
+    let owner: String = conn.query_row("SELECT project_id FROM threads WHERE id=?1", [&tid], |r| r.get(0))?;
+    ensure!(owner == project, "Loop thread belongs to another project.");
+    let Some(event) = board["events"].as_array().and_then(|v| v.last()) else { return Ok(()) };
+    let Some(at) = event["at"].as_str() else { return Ok(()) };
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(metadata_json,'$.loop_event') FROM timeline_items
+         WHERE thread_id=?1 AND role='assistant' AND json_valid(metadata_json)
+         AND json_extract(metadata_json,'$.kind')='loop_update' ORDER BY rowid DESC LIMIT 1",
+            [&tid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if last.as_deref() == Some(at) {
+        return Ok(());
+    }
+    let status = board["status"].as_str().unwrap_or("paused");
+    let tasks = board["tasks"].as_array().context("Missing loop tasks")?;
+    let done = tasks.iter().filter(|task| task["status"] == "done").count();
+    let message = if status == "blocked" && tasks.iter().any(|t| t["status"] == "review") {
+        "Changes passed their checks. Review them in this thread before applying them."
+    } else if status == "blocked" {
+        "A task could not finish. See the blocker in this thread."
+    } else {
+        event["message"].as_str().unwrap_or("")
+    };
+    let intro = if made > 0 { format!("**Project loop** · {title}\n\n") } else { String::new() };
+    let item = crate::TimelineItem {
+        id: crate::new_id("msg"),
+        project_id: project.to_owned(),
+        epoch_id,
+        thread_id: Some(tid),
+        lane_id: None,
+        role: "assistant".into(),
+        content: format!("{intro}{message}\n\n{done}/{} tasks complete · {status}", tasks.len()),
+        metadata_json: serde_json::json!({"kind":"loop_update","loop_event":at}).to_string(),
+        tokens_in: 0,
+        tokens_out: 0,
+        cached_tokens: 0,
+        provider_id: None,
+        model: None,
+        node: None,
+        latency_ms: None,
+        created_at: now,
+    };
+    crate::store::insert_timeline(conn, &item, blobs)
+}
+
 impl Store {
+    pub fn is_loop_thread(&self, thread: &str) -> Result<bool> {
+        let Some(id) = thread.strip_prefix("thr_").filter(|s| s.starts_with("loop_")) else { return Ok(false) };
+        Ok(self.read_conn().query_row("SELECT EXISTS(SELECT 1 FROM project_loops WHERE id=?1)", [id], |r| r.get(0))?)
+    }
+
+    /// Backfill once for projects that already used the board-only preview.
+    pub fn restore_loop_threads(&self) -> Result<()> {
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        let pending = {
+            let mut q = tx.prepare(
+                "SELECT project_id,id,body FROM project_loops b WHERE NOT EXISTS(SELECT 1 FROM threads t WHERE t.id='thr_'||b.id)",
+            )?;
+            q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (project, id, body) in pending {
+            sync_thread(&tx, &project, &id, &serde_json::from_str(&body)?, &self.blobs)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// One query for the sidebar, regardless of how many projects are open.
     /// Keep task reports, commands and chat history out of navigation.
     pub fn loop_summaries(&self) -> Result<Vec<serde_json::Value>> {
@@ -74,29 +164,41 @@ impl Store {
     }
 
     pub fn insert_loop(&self, project: &str, id: &str, body: &impl Serialize) -> Result<()> {
-        self.connection().execute(
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO project_loops(id,project_id,active,body) VALUES(?1,?2,0,?3)",
             params![id, project, serde_json::to_string(body)?],
         )?;
+        sync_thread(&tx, project, id, &serde_json::to_value(body)?, &self.blobs)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Persist a worker reservation before launching it. A stale tick cannot undo a pause or a deletion.
     pub fn update_loop(&self, project: &str, id: &str, revision: i64, active: bool, body: &impl Serialize) -> Result<()> {
-        let n = self.connection().execute(
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE project_loops SET revision=revision+1,active=?4,body=?5 WHERE project_id=?1 AND id=?2 AND revision=?3",
             params![project, id, revision, active, serde_json::to_string(body)?],
         )?;
         ensure!(n == 1, "The loop changed. Refresh and try again.");
+        sync_thread(&tx, project, id, &serde_json::to_value(body)?, &self.blobs)?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_loop(&self, project: &str, id: &str, revision: i64) -> Result<()> {
-        let n = self.connection().execute(
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "DELETE FROM project_loops WHERE project_id=?1 AND id=?2 AND revision=?3 AND active=0",
             params![project, id, revision],
         )?;
         ensure!(n == 1, "Stop the loop before deleting it.");
+        tx.execute("UPDATE threads SET status='archived' WHERE project_id=?1 AND id=?2", params![project, format!("thr_{id}")])?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -131,6 +233,7 @@ impl Store {
                 "INSERT INTO project_loops(id,project_id,active,body) VALUES(?1,?2,?3,?4)",
                 params![id, project, plan["status"] == "running", serde_json::to_string(plan)?],
             )?;
+            sync_thread(&tx, project, id, plan, &self.blobs)?;
         }
         tx.commit()?;
         Ok(())
@@ -149,6 +252,7 @@ impl Store {
                 params![project, id, revision, serde_json::to_string(board)?],
             )?;
             ensure!(changed == 1, "The plan changed before approval. No repairs started.");
+            sync_thread(&tx, project, id, &serde_json::to_value(board)?, &self.blobs)?;
         }
         tx.commit()?;
         Ok(())

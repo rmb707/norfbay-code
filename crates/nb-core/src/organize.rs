@@ -224,6 +224,9 @@ impl Store {
 
     /// Takes a thread and its messages to another project. Its subagents stay: they work in the folder of the old one.
     fn move_thread(&self, thread: &Before, project_id: &str, folder: Option<&str>) -> Result<()> {
+        if self.is_loop_thread(&thread.id)? {
+            bail!("A Loop belongs to its project. Keep its thread here or copy the plan to the other project.");
+        }
         if thread.project_id == project_id {
             bail!("The thread is already in this project.");
         }

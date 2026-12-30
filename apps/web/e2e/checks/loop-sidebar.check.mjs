@@ -36,6 +36,8 @@ export default async function ({ sandbox, chrome, check }) {
   check("active work appears under its project from another chat", await page.until(`${shown}?.innerText.includes("2 agents working")`));
   await page.click('[data-triage-filter="running"]');
   check("Running shows the loop but excludes paused plans", await page.until(`${shown} && !document.querySelector('${otherRow}')`));
+  check("one loop with two workers counts as one running thread", await page.until(
+    `document.querySelector('[data-triage-filter="running"]').getAttribute("aria-label")==="Running, 1"`));
   if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "loop-running.jpg"));
   await page.click(row);
   check("the selected loop opens even when another plan is newer", await page.until("document.querySelector('[data-loops-panel]')?.innerText.includes('Map and combat review')"));
@@ -57,6 +59,20 @@ export default async function ({ sandbox, chrome, check }) {
   await page.click(`[data-loop-row="${needs.id}"]`);
   check("blocked work opens with a retry action", await page.until(
     "document.querySelector('[data-loops-panel]')?.innerText.includes('Retry')"));
+  await page.click("[data-loop-decision]");
+  check("a blocker opens inline without a second window",await page.until(
+    `document.querySelector('[data-loop-status="blocked"] details[open]') && !document.querySelector('[role="dialog"]')`));
+  const guidance = "Use the receipt in README.md";
+  await page.click('[aria-label="Retry guidance"]');
+  await page.type(guidance);
+  await page.click("[data-retry-guidance]");
+  check("a reply to the blocker goes to the retry without editing the plan", await poll(async () => {
+    const retry = (await api("GET", endpoint)).loops.find(row=>row.id===needs.id);
+    if (retry.used !== 3 || !retry.tasks[1].lane_id) return false;
+    const {lane} = await api("GET", `/api/projects/${other.project.id}/lanes/${retry.tasks[1].lane_id}/timeline`);
+    return lane?.prompt.includes(guidance) && lane.agent_role==="reviewer" &&
+      retry.tasks[0].status === "done" && !retry.tasks[1].command;
+  }, 15000));
   check("the page has no uncaught errors", !page.errors.length, page.errors);
   await page.close();
 }

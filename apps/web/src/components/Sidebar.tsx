@@ -393,12 +393,14 @@ export const Sidebar = memo(function Sidebar({
 
   const counts = useMemo(() => {
     const threads = scoped.flatMap((node) => node.threads);
-    const count = (id: Triage) => threads.filter((tn) => !isSettled(tn) && !isSnoozed(tn.thread) && inTriage(tn, id)).length;
+    const count = (id: Triage) => threads.filter((tn) => !isSettled(tn) && !isSnoozed(tn.thread) && inTriage(tn, id));
     const projects = new Set(scoped.map((node) => node.project.id));
     const loops = loopRows.filter((row) => projects.has(row.project_id));
+    const unique = (chats: typeof threads, accepts: (row: LoopSummary) => boolean) =>
+      new Set([...chats.map(t => t.thread.id), ...loops.filter(accepts).map(row => "thr_" + row.id)]).size;
     return {
-      all: 0, needs_me: count("needs_me") + loops.filter(needsOwner).length,
-      running: runningThreads(scoped, sys?.active_thread_ids).length + loops.filter(runningLoop).length, pinned: count("pinned"),
+      all: 0, needs_me: unique(count("needs_me"), needsOwner),
+      running: unique(runningThreads(scoped, sys?.active_thread_ids), runningLoop), pinned: count("pinned").length,
     };
   }, [scoped, sys?.active_thread_ids, loopRows]);
 

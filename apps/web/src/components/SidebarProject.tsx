@@ -126,7 +126,7 @@ export interface ProjectRowHandlers extends ThreadRowHandlers {
 const action =
   "rounded-md p-1 text-[var(--fg-muted)] transition hover:bg-[var(--surface-active)] hover:text-[var(--fg)] active:scale-95 aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]";
 
-function LoopRow({ loop }: { loop: LoopSummary }) {
+function LoopRow({ loop, children }: { loop: LoopSummary; children: (note:string) => React.ReactNode }) {
   const waiting = needsOwner(loop);
   const active = runningLoop(loop);
   const color = waiting ? "var(--warning)" : active ? "var(--accent)" : loop.status === "completed" ? "var(--success)" : "var(--fg-muted)";
@@ -134,6 +134,8 @@ function LoopRow({ loop }: { loop: LoopSummary }) {
     loop.status === "scheduled" && loop.next_at ? "Next " + formatMoment(loop.next_at) :
     loop.status === "running" && !loop.running ? "Queued" : loop.status[0].toUpperCase() + loop.status.slice(1);
   const label = loop.running ? [loop.status === "paused" ? "Paused" : waiting ? status : "", loop.running + (loop.running === 1 ? " agent working" : " agents working")].filter(Boolean).join(" · ") : status;
+  const native = children(`${label} · ${loop.done}/${loop.total}`);
+  if (native) return native;
   return (
     <button type="button" data-loop-row={loop.id} onClick={() => openLoops(loop.project_id, loop.id)}
       title={loop.goal} className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)]">
@@ -197,7 +199,12 @@ export const ProjectItem = memo(function ProjectItem({
   const p = node.project;
   const title = projectName(p.title);
   const without = p.id === NO_PROJECT;
-  const latest = useMemo(() => projectThreads(node, filter), [node, filter]);
+  const latest = useMemo(() => {
+    const rows = projectThreads(node, filter);
+    if (!loops?.length) return rows;
+    const listed = new Set(loops.map(loop => "thr_" + loop.id));
+    return rows.filter(tn => !listed.has(tn.thread.id));
+  }, [node, filter, loops]);
   // Only the person changes these and their order, so that shows at once.
   const pins = latest.filter((tn) => tn.thread.pinned != null).sort((a, b) => a.thread.pinned! - b.thread.pinned!).map((tn) => tn.thread.id).join();
   const shown = useRef<{ pins: string; ids: string[] }>({ pins, ids: [] });
@@ -475,7 +482,11 @@ export const ProjectItem = memo(function ProjectItem({
       {!!loops?.length && (
         <div aria-label="Project loops" role="group" className="ml-[17px] mt-0.5 border-l border-[var(--border)] pl-2 touch:ml-3 touch:pl-1.5">
           {loops.filter((loop) => open || filter.words.length || runningLoop(loop) || needsOwner(loop) || loop.status === "scheduled").map((loop) => (
-            <LoopRow key={loop.id} loop={loop} />
+            <LoopRow key={loop.id} loop={loop}>{(note) => {
+              const tn = node.threads.find(t => t.thread.id === "thr_" + loop.id);
+              return tn && <ThreadRow tn={tn} loopId={loop.id} projectTitle={title} note={note}
+                active={selectedThreadId === tn.thread.id} selectedLaneId={selectedLaneId} now={now} on={on} />;
+            }}</LoopRow>
           ))}
         </div>
       )}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { jsonFetch } from "./api";
+import { errorText, jsonFetch } from "./api";
 
 export type LoopTarget = { projectId: string; loopId?: string };
 export const openLoops = (projectId: string, loopId?: string) => {
@@ -19,9 +19,9 @@ export interface LoopSummary {
   next_at: string | null;
 }
 
-export const runningLoop = (row: LoopSummary) => row.running > 0 || (row.status === "running" && !row.queued);
+export const runningLoop = (row: LoopSummary) => row.running > 0 || row.status === "running";
 export const needsOwner = (row: LoopSummary) =>
-  row.status !== "stopped" && (row.queued > 0 || row.attention > 0 || row.status === "budget" || row.status === "blocked");
+  row.status !== "stopped" && ((row.attention > 0 && row.status !== "scheduled") || row.status === "budget" || row.status === "blocked");
 
 export const refreshLoops = () => window.dispatchEvent(new Event("nb-loops-changed"));
 
@@ -59,4 +59,64 @@ export function useLoopSummaries() {
     };
   }, []);
   return rows;
+}
+
+export function loopOf(threadId: string | null) {
+  return threadId?.startsWith("thr_loop_") ? threadId.slice(4) : undefined;
+}
+
+type Navigation = {
+  selectedProjectId: string | null;
+  selectedThreadId: string | null;
+  openStartPage: (id: string) => void;
+  select: (projectId: string | null, threadId: string | null) => void;
+  setNavOpen: (open: boolean) => void;
+  setSelectedLaneId: (id: string | null) => void;
+  refreshAllSoon: () => void;
+  notify: (message: string) => void;
+};
+
+/** A saved Loop uses the same selection, address and history as any other thread.
+ * Only the unsaved editor has no thread ID. */
+export function useLoopNavigation({ selectedProjectId, selectedThreadId, openStartPage, select, setNavOpen, setSelectedLaneId, refreshAllSoon, notify }: Navigation) {
+  const [creating, setCreating] = useState<string | null>(null);
+  const loopId = loopOf(selectedThreadId);
+  const open = (projectId: string, id?: string) => {
+    setNavOpen(false);
+    setSelectedLaneId(null);
+    setCreating(id ? null : projectId);
+    if (id) {
+      select(projectId, "thr_" + id);
+      refreshAllSoon();
+      window.dispatchEvent(new Event("nb-expand-loop"));
+    } else openStartPage(projectId);
+  };
+  useEffect(() => {
+    if (selectedThreadId || creating !== selectedProjectId) setCreating(null);
+  }, [creating, selectedThreadId, selectedProjectId]);
+  useEffect(() => {
+    let stale = false;
+    const choose = async (event: Event) => {
+      const {projectId, loopId: target} = (event as CustomEvent<LoopTarget>).detail;
+      if (target) return open(projectId, target);
+      if (projectId === selectedProjectId && loopId) return open(projectId, loopId);
+      try {
+        const data = await jsonFetch<{loops: {id:string; status:string; sources?: {id:string}[]}[]}>(`/api/loops/${encodeURIComponent(projectId)}`, {cache:"no-store"});
+        if (stale) return;
+        const linked = data.loops.filter(row => row.sources?.some(s => s.id === selectedThreadId));
+        const row = linked.find(r => !["stopped","completed"].includes(r.status)) ?? linked[0] ?? data.loops[0];
+        open(projectId, row?.id);
+      } catch (error) {
+        if (!stale) notify(errorText(error));
+      }
+    };
+    window.addEventListener("nb-open-loops", choose);
+    return () => { stale = true; window.removeEventListener("nb-open-loops", choose); };
+  }, [selectedProjectId, selectedThreadId]);
+  if (!selectedProjectId || (!loopId && creating !== selectedProjectId)) return null;
+  return {
+    projectId: selectedProjectId, loopId,
+    open: (id: string) => open(selectedProjectId,id),
+    close: () => { setCreating(null); openStartPage(selectedProjectId); },
+  };
 }

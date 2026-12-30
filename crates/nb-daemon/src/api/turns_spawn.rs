@@ -148,6 +148,9 @@ pub(crate) fn spawn_thread_turn_with(
             }
             (p, m, gov.resolve_effort(&raw_effort))
         };
+        if thread.id.starts_with("thr_loop_") && !crate::orchestrator::loop_provider_allowed(&provider, &model) {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Loop conversations require a frontier model."}))));
+        }
         let persisted_provider_id = if is_persistent_orch {
             "persistent-orchestrator".to_string()
         } else if is_frontier_orch {
@@ -549,6 +552,9 @@ pub(super) async fn prepare_thread_turn(
         own_folder,
     )
     .await;
+    if let Some(context) = crate::loops::thread_context(state, thread) {
+        system_prompt.push_str(&context);
+    }
     if !guidance.always.is_empty() {
         system_prompt.push_str(&format!("\n\n{}", guidance.always));
     }

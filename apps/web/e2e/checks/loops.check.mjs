@@ -113,6 +113,26 @@ export default async function ({ sandbox, chrome, check }) {
   const after = await read(revisit.id);
   check("a reviewer can request a fresh worker once, then needs the owner", settled && after.used === 4 &&
     after.tasks.every(t => t.attempts === 2) && new Set(after.events.filter(e=>e.lane_id).map(e=>e.lane_id)).size === 4, [after.used, after.status]);
+  const { loop: monitor } = await api("POST",path,{
+    ...draft,goal:"Flag any unverified outcomes. [[say Still missing.\nVERDICT: FIX]]",
+    interval_minutes:60,tasks:[task("Report exceptions")],
+  });
+  await control(monitor.id,"start");
+  const scheduledAgain = await poll(async () => (await read(monitor.id)).status==="scheduled",30000);
+  const outcome=await read(monitor.id);
+  check("a routine finding keeps the schedule without claiming success",scheduledAgain &&
+    outcome.tasks.at(-1).status==="blocked" && outcome.next_at && outcome.used===2, [outcome.status,outcome.next_at]);
+  await control(monitor.id,"stop");
+  const { loop: decision } = await api("POST", path, {
+    ...draft, goal: "Review the decision. [[say Permission needed.\nRECHECK: 1\nOWNER REQUIRED\nVERDICT: FIX]]",
+    interval_minutes: 60, tasks: [task("Inspect the report")],
+  });
+  await control(decision.id, "start");
+  const decisionHeld = await poll(async () => (await read(decision.id)).status === "blocked", 30_000);
+  const pending = await read(decision.id);
+  check("an owner decision overrides both recheck and scheduling", decisionHeld && pending.used === 2 && !pending.next_at,
+    [pending.status, pending.used, pending.next_at]);
+  await control(decision.id, "stop");
   const { loop: daily } = await api("POST", path, { ...draft, tasks: [task("Check today")], interval_minutes: 1440 });
   await control(daily.id, "start");
   check("a recurring loop waits for its next cycle", await poll(async () => (await read(daily.id)).status === "scheduled", 30_000));

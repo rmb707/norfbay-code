@@ -370,6 +370,9 @@ pub(super) async fn stop_thread_api(
     if by_person {
         // Before anything ends, because the end of one wakes others.
         for id in &all {
+            if let Err(e) = crate::loops::pause_from_chat(&state, id).await {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
             if let Err(e) = state.store.set_stopped_by_person(id, true) {
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
             }

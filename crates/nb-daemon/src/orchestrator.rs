@@ -1617,7 +1617,7 @@ pub async fn spawn_lane(
     let gov = &user_cfg.model_governance;
     let is_auto = leaves_the_choice(provider_override.as_deref(), model_override.as_deref());
     let chat = resolved_parent_thread.as_deref();
-    let (provider, model) = if loop_reservation.is_some() {
+    let (provider, model) = if loop_reservation.is_some() || chat.is_some_and(|id| id.starts_with("thr_loop_")) {
         loop_route(&state, gov, provider_override.as_deref(), model_override.as_deref()).await?
     } else {
         route_for(&state, &project, &profile, gov, chat, provider_override, model_override, member).await?
@@ -1841,7 +1841,7 @@ fn is_own_work(state: &AppState, lane: &SubagentLane) -> bool {
 
 // Project loops have no parent chat to inherit a route from. They must not
 // inherit the general helper preference for local models, even during recovery.
-fn loop_provider_allowed(provider: &ProviderInstanceConfig, model: &str) -> bool {
+pub(crate) fn loop_provider_allowed(provider: &ProviderInstanceConfig, model: &str) -> bool {
     provider.enabled
         && provider.provider_tier == "frontier"
         && !provider.is_open_weight

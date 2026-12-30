@@ -1,3 +1,5 @@
+import { lazy, Suspense } from "react";
+import { useLoopNavigation } from "./openLoops";
 import { ActionsHost } from "./actions/ActionsHost";
 import { api } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -79,6 +81,8 @@ import { AppDialogs } from "./app/AppDialogs";
 import { ProjectDialogs } from "./app/ProjectDialogs";
 import { AppCommandPalette } from "./app/AppCommandPalette";
 import { FileOverlays } from "./app/FileOverlays";
+
+const LoopThread = lazy(() => import("./components/LoopThread"));
 
 export default function App() {
   const { setToast, toast, announcement, readOut, notify, copyText } = useNotify();
@@ -257,6 +261,9 @@ export default function App() {
     notify, setShowOrganizer, selectedProjectId, setSelectedLaneId, selectedThreadIdRef, selectedThreadId, treeRef, editThread,
     answers, editTreeThread, select, alone, splitPanes, setSplitPanes, openPanel, setNavOpen, activeThread, refreshAllSoon,
     threadIsOpen, visitedRef,
+  });
+  const loopView = useLoopNavigation({
+    selectedProjectId, selectedThreadId, select, openStartPage, setNavOpen, setSelectedLaneId, refreshAllSoon, notify,
   });
   const {
     startThread, handleNewThread, handleChangeThreadHost, handleSetDefaultThreadHost,
@@ -488,7 +495,15 @@ export default function App() {
             {splitShown.length > 0 && worktreeBar}
           <div className="nb-stage-cq relative flex min-h-0 min-w-0 flex-1 flex-col">
             <ErrorBoundary scope="panel" label="This view" resetKey={activeStageKey}>
-            {activeState ? <Conversation
+            {loopView && activeState?.project.id === loopView.projectId && (
+              <Suspense fallback={<div className="p-3 text-xs">Opening loop…</div>}>
+                <LoopThread key={loopView.loopId ?? loopView.projectId}
+                  initialId={loopView.loopId} projectId={loopView.projectId}
+                  projectName={activeState.project.title} onOpenSource={openById} onOpenLane={handleSelectLane}
+                  onSelect={loopView.open} onClose={loopView.close} onRefresh={refreshAllSoon} />
+              </Suspense>
+            )}
+            {loopView && !loopView.loopId ? null : activeState ? <Conversation
               notify={notify} activeArenaId={activeArenaId} setActiveArenaId={setActiveArenaId}
               openSettingsTab={openSettingsTab} selectedThreadId={selectedThreadId} sys={sys} threadState={threadState}
               modelsByProvider={modelsByProvider} setPanelOpen={setPanelOpen} setPanelTab={setPanelTab}
@@ -555,7 +570,6 @@ export default function App() {
 
       {/* GLOBAL CROSS-PROJECT FTS5 SEARCH SPOTLIGHT (⌘⇧F) */}
       <AppDialogs
-        handleSelectLane={handleSelectLane}
         notify={notify} activeSignIn={activeSignIn} setActiveSignIn={setActiveSignIn} activeSecretPrompt={activeSecretPrompt}
         showTelemetry={showTelemetry} setShowTelemetry={setShowTelemetry} showOrganizer={showOrganizer}
         setShowOrganizer={setShowOrganizer} setShowShortcuts={setShowShortcuts} showShortcuts={showShortcuts}

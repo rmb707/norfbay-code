@@ -184,6 +184,9 @@ pub(super) async fn delete_thread_api(
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "thread not found" }))).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     };
+    if state.store.is_loop_thread(&id).unwrap_or(true) {
+        return refused("Stop and delete the Loop first. You can then delete its archived conversation.");
+    }
     if thread.kind == ThreadKind::Master {
         return refused("The project's master thread cannot be deleted. Turn it off instead.");
     }
