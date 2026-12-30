@@ -34,6 +34,7 @@ pub(crate) fn owns(lane: &SubagentLane) -> bool {
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/loops/proposals/masters/review", post(propose))
+        .route("/api/loops/sidebar/summary", get(summary))
         .route("/api/loops/{project}", get(list).post(create))
         .route("/api/loops/{project}/{id}", post(control))
 }
@@ -268,6 +269,16 @@ impl Board {
 }
 fn short(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
+}
+
+async fn summary(State(state): State<Arc<AppState>>, ByAgent(agent): ByAgent) -> Response {
+    if agent {
+        return forbidden();
+    }
+    match state.store.loop_summaries() {
+        Ok(loops) => Json(json!({"loops":loops})).into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn list(State(state): State<Arc<AppState>>, Path(project): Path<String>, ByAgent(agent): ByAgent) -> Response {

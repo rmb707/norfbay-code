@@ -1,5 +1,6 @@
 import { Infinity as LoopIcon } from "lucide-react";
-import { openLoops } from "../openLoops";
+import { formatMoment } from "../automationSchedule";
+import { needsOwner, runningLoop, openLoops, type LoopSummary } from "../openLoops";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
@@ -125,8 +126,32 @@ export interface ProjectRowHandlers extends ThreadRowHandlers {
 const action =
   "rounded-md p-1 text-[var(--fg-muted)] transition hover:bg-[var(--surface-active)] hover:text-[var(--fg)] active:scale-95 aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]";
 
+function LoopRow({ loop }: { loop: LoopSummary }) {
+  const waiting = needsOwner(loop);
+  const active = runningLoop(loop);
+  const color = waiting ? "var(--warning)" : active ? "var(--accent)" : loop.status === "completed" ? "var(--success)" : "var(--fg-muted)";
+  const status = loop.status === "budget" ? "Limit reached" : waiting ? "Needs you" :
+    loop.status === "scheduled" && loop.next_at ? "Next " + formatMoment(loop.next_at) :
+    loop.status === "running" && !loop.running ? "Queued" : loop.status[0].toUpperCase() + loop.status.slice(1);
+  const label = loop.running ? [loop.status === "paused" ? "Paused" : waiting ? status : "", loop.running + (loop.running === 1 ? " agent working" : " agents working")].filter(Boolean).join(" · ") : status;
+  return (
+    <button type="button" data-loop-row={loop.id} onClick={() => openLoops(loop.project_id, loop.id)}
+      title={loop.goal} className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)]">
+      <LoopIcon aria-hidden size={15} className="mt-0.5 shrink-0" style={{ color }} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[12px] font-medium">{loop.goal}</span>
+        <span className="flex items-center gap-1.5 text-[11px] tabular-nums">
+          <span style={{ color }} className="min-w-0 flex-1 truncate">{label}</span>
+          <span className="shrink-0 text-[var(--fg-muted)]">{loop.done}/{loop.total}</span>
+        </span>
+      </span>
+    </button>
+  );
+}
+
 export const ProjectItem = memo(function ProjectItem({
   node,
+  loops,
   place,
   profiles,
   machines,
@@ -143,6 +168,7 @@ export const ProjectItem = memo(function ProjectItem({
   on,
 }: {
   node: ProjectTreeNode;
+  loops?: LoopSummary[];
   /** The folder this project is in, given when another project has the same name. */
   place?: string;
   profiles: WorkspaceProfile[];
@@ -446,6 +472,13 @@ export const ProjectItem = memo(function ProjectItem({
       )}
       {deleting && <DeleteProjectDialog project={p} onDelete={(fromDisk) => on.onDeleteProject(p, fromDisk)} onClose={() => setDeleting(false)} />}
 
+      {!!loops?.length && (
+        <div aria-label="Project loops" role="group" className="ml-[17px] mt-0.5 border-l border-[var(--border)] pl-2 touch:ml-3 touch:pl-1.5">
+          {loops.filter((loop) => open || filter.words.length || runningLoop(loop) || needsOwner(loop) || loop.status === "scheduled").map((loop) => (
+            <LoopRow key={loop.id} loop={loop} />
+          ))}
+        </div>
+      )}
       <div className="nb-collapse" data-open={open}>
         <div className="nb-collapse-inner">
           {open && (

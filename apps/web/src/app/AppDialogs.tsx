@@ -1,3 +1,4 @@
+import type { LoopTarget } from "../openLoops";
 import { DeviceRequest } from "../notices/Devices";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, errorText } from "../api";
@@ -123,13 +124,13 @@ export function AppDialogs({
   crewForm: import("../crew/crew").CrewFormStart | null;
   shownAgent: string | null;
 }) {
-  const [loopProject, setLoopProject] = useState<string | null>(null);
+  const [loopProject, setLoopProject] = useState<LoopTarget | null>(null);
   useEffect(() => {
-    const open = (event: Event) => setLoopProject((event as CustomEvent<string>).detail);
+    const open = (event: Event) => setLoopProject((event as CustomEvent<LoopTarget>).detail);
     window.addEventListener("nb-open-loops", open);
     return () => window.removeEventListener("nb-open-loops", open);
   }, []);
-  const board = projectChoices.find((p) => p.id === loopProject);
+  const board = projectChoices.find((p) => p.id === loopProject?.projectId);
   return (
     <>
       <ErrorBoundary scope="modal" label="Search" resetKey={globalSearch ?? "closed"} onDismiss={() => setGlobalSearch(null)}>
@@ -377,7 +378,7 @@ export function AppDialogs({
 
       {board && (
         <Suspense fallback={PANEL_LOADING}>
-          <LoopsPanel key={board.id} projectId={board.id} projectName={board.title} sourceThreadId={activeThread?.id} onOpenSource={(id) => {
+          <LoopsPanel key={loopProject?.loopId ?? board.id} initialId={loopProject?.loopId} projectId={board.id} projectName={board.title} sourceThreadId={activeThread?.id} onOpenSource={(id) => {
             setLoopProject(null);
             openById(id);
           }} onOpenLane={handleSelectLane} onClose={() => setLoopProject(null)} />

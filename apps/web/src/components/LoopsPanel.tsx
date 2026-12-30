@@ -5,6 +5,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import type { SubagentLane } from "../types";
 import { api, errorText, jsonFetch } from "../api";
+import { refreshLoops } from "../openLoops";
 import { formatMoment } from "../automationSchedule";
 import { FIELD, LABEL, PRIMARY } from "./formStyles";
 import { Modal } from "./Modal";
@@ -33,7 +34,7 @@ type Loop = Omit<Draft, "tasks"> & {
   events: { at: string; message: string; lane_id?: string | null }[];
 };
 type Action = "start" | "pause" | "stop" | "retry" | "apply" | "delete" | "renew";
-type Props = { sourceThreadId?: string; onOpenSource: (id: string) => void; projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
+type Props = { initialId?: string; sourceThreadId?: string; onOpenSource: (id: string) => void; projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
 
 const BUTTON = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-50 touch:min-h-11";
 const SUBTLE = "text-[11px] leading-relaxed text-[var(--fg-subtle)]";
@@ -323,6 +324,23 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
             disabled={busy} onConfirm={() => act("delete")}><Trash2 size={14} /></ConfirmButton>}
         </div>
       </div>
+      {active > 0 && (
+        <section aria-label="Active agents" className="rounded-xl border border-[var(--border)] p-2">
+          <h4 className="px-2 py-1 font-medium text-[var(--fg-muted)]">Active agents</h4>
+          {tasks.map((task, i) => task.lane_id && (task.status === "running" || task.status === "approval") && (
+            <button key={task.lane_id} type="button" data-open-loop-agent={task.lane_id} disabled={busy}
+              className="flex w-full items-center gap-2 rounded-lg p-2 text-left hover:bg-[var(--surface-hover)]"
+              onClick={() => inspect(task.lane_id!)}>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium">{i + 1}. {task.title}</span>
+                <span className={`${SUBTLE} block truncate`}>{[task.worker, task.evidence].filter(Boolean).join(" · ")}</span>
+              </span>
+              <span className="shrink-0 text-[var(--accent)]">{task.status === "approval" ? "Review request" : "Open agent"}</span>
+              <ChevronRight size={13} />
+            </button>
+          ))}
+        </section>
+      )}
       <Segmented label="Loop details" value={tab} onChange={setTab} options={[["tasks", "Tasks"], ["activity", "Activity"]]} />
       {tab === "tasks" ? (
         <ol className="divide-y divide-[var(--border)]">
@@ -344,9 +362,9 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
   );
 }
 
-export function LoopsPanel({ projectId, projectName, onClose, onOpenLane, sourceThreadId, onOpenSource }: Props) {
+export function LoopsPanel({ initialId, projectId, projectName, onClose, onOpenLane, sourceThreadId, onOpenSource }: Props) {
   const [loops, setLoops] = useState<Loop[] | null>(null);
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(initialId ?? "");
   const [editor, setEditor] = useState<Draft | null>(null);
   const [problem, setProblem] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -405,6 +423,7 @@ export function LoopsPanel({ projectId, projectName, onClose, onOpenLane, source
       const reply = await jsonFetch<{ loop: Loop } | { ok: true }>(id ? `${path}/${encodeURIComponent(id)}` : path, {
         method: "POST", body: JSON.stringify(body),
       });
+      refreshLoops();
       if ("loop" in reply) {
         setLoops((before) => [reply.loop, ...(before ?? []).filter((item) => item.id !== reply.loop.id)]);
         setSelected(reply.loop.id);

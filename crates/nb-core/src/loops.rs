@@ -17,6 +17,27 @@ pub(crate) const SCHEMA: &str = "
 ";
 
 impl Store {
+    /// One query for the sidebar, regardless of how many projects are open.
+    /// Keep task reports, commands and chat history out of navigation.
+    pub fn loop_summaries(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.read_conn();
+        let mut query = conn.prepare_cached(
+            "SELECT b.id,b.project_id,substr(b.body ->> 'goal',1,120), b.body ->> 'status', b.body ->> 'next_at',
+                    count(*),sum(t.value ->> 'status' = 'done'),sum(t.value ->> 'status' = 'running'),
+                    sum(t.value ->> 'status' IN ('blocked','review','approval'))
+             FROM project_loops b JOIN json_each(b.body,'$.tasks') t
+             GROUP BY b.id ORDER BY b.rowid DESC",
+        )?;
+        let rows = query.query_map([], |r| {
+            Ok(serde_json::json!({
+                "id":r.get::<_,String>(0)?, "project_id":r.get::<_,String>(1)?,
+                "goal":r.get::<_,String>(2)?, "status":r.get::<_,String>(3)?, "next_at":r.get::<_,Option<String>>(4)?,
+                "total":r.get::<_,i64>(5)?, "done":r.get::<_,i64>(6)?, "running":r.get::<_,i64>(7)?, "attention":r.get::<_,i64>(8)?
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn active_loops(&self) -> Result<Vec<(String, String)>> {
         let conn = self.read_conn();
         let mut query = conn.prepare_cached("SELECT project_id,id FROM project_loops WHERE active=1 ORDER BY rowid")?;

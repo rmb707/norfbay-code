@@ -58,7 +58,7 @@ For a different runtime, choose a dev container or an SSH computer above the com
 
 ### Project Loops
 
-Open **Loops** beside New thread, from a project’s menu, or in the command palette. A loop belongs to the project. Closing its board or archiving a chat does not end the work. The desktop daemon must be running to dispatch tasks.
+Open **Loops** beside New thread, from a project’s menu, or in the command palette. Each project lists its loops above the chats, with completed tasks and the number of agents working. **Running** includes active loops even if all their chats are idle. **Needs you** includes blocked checks, approvals, edits awaiting review and spent launch budgets. Select a row, then **Open agent** to inspect a worker. Use **Activity** for earlier workers. A loop belongs to the project. Closing its board or archiving a chat does not end the work. The desktop daemon must be running to dispatch tasks.
 
 1. State a checkable goal and list the tasks. Select the earlier tasks each one needs. **First hour** and **Channel health** are editable examples. Point them at evidence in the project. They do not connect a game or social account.
 2. Leave the check command empty for a read-only assignment. A command makes the task a build in an isolated Git copy. Review the command before starting. Normal project permission checks still apply. **Repeat** allows read-only tasks only.

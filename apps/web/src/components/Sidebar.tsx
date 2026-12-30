@@ -1,5 +1,5 @@
 import { Infinity as LoopIcon } from "lucide-react";
-import { openLoops } from "../openLoops";
+import { openLoops, useLoopSummaries, runningLoop, needsOwner, type LoopSummary } from "../openLoops";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlarmClock,
@@ -64,7 +64,7 @@ type ProjectSort = keyof typeof SORTS;
 const TRIAGE: Array<{ id: Triage; label: string; hint: string; empty: string }> = [
   { id: "all", label: "All", hint: "Every thread", empty: "" },
   { id: "needs_me", label: "Needs you", hint: "Questions, approvals, errors and new replies", empty: "Nothing is waiting for you." },
-  { id: "running", label: "Running", hint: "Threads in the middle of a turn", empty: "No agents are running." },
+  { id: "running", label: "Running", hint: "Active threads and project loops", empty: "No agents are running." },
   { id: "pinned", label: "Pinned", hint: "Threads you pinned", empty: "No pinned threads. Pin one from its menu to keep it here." },
 ];
 
@@ -344,19 +344,36 @@ export const Sidebar = memo(function Sidebar({
     [inOrder, activeProfile],
   );
 
+  const loopRows = useLoopSummaries();
+  const byProject = useMemo(() => {
+    const grouped = new Map<string, LoopSummary[]>();
+    const byId = new Map(scoped.map((node) => [node.project.id, node]));
+    for (const row of loopRows) {
+      const node = byId.get(row.project_id);
+      if (!node || triage === "pinned") continue;
+      if (triage === "running" && !runningLoop(row)) continue;
+      if (triage === "needs_me" && !needsOwner(row)) continue;
+      if (!projectMatches(node, filter.words) && !filter.words.every((word) => row.goal.toLowerCase().includes(word))) continue;
+      const group = grouped.get(row.project_id) ?? [];
+      group.push(row);
+      grouped.set(row.project_id, group);
+    }
+    return grouped;
+  }, [loopRows, scoped, triage, filter.words]);
+
   const { listed, empty } = useMemo(() => {
     if (filtering) {
       return {
         listed: ordered.filter(
-          (node) => projectThreads(node, filter).length > 0 || (triage === "all" && projectMatches(node, filter.words)),
+          (node) => byProject.has(node.project.id) || projectThreads(node, filter).length > 0 || (triage === "all" && projectMatches(node, filter.words)),
         ),
         empty: [],
       };
     }
     const isEmpty = ({ threads, project: { id, pinned } }: ProjectTreeNode) =>
-      threads.length === 0 && id !== selectedProjectId && (id === NO_PROJECT || (!activeProfile && !pinned));
+      threads.length === 0 && !byProject.has(id) && id !== selectedProjectId && (id === NO_PROJECT || (!activeProfile && !pinned));
     return { listed: ordered.filter((node) => !isEmpty(node)), empty: ordered.filter((node) => isEmpty(node) && node.project.id !== NO_PROJECT) };
-  }, [ordered, filtering, filter, triage, activeProfile, selectedProjectId]);
+  }, [ordered, filtering, filter, triage, activeProfile, selectedProjectId, byProject]);
 
   /** Settled threads by project, the latest first. A filter by state leaves them out. */
   const settled = useMemo(() => {
@@ -377,8 +394,13 @@ export const Sidebar = memo(function Sidebar({
   const counts = useMemo(() => {
     const threads = scoped.flatMap((node) => node.threads);
     const count = (id: Triage) => threads.filter((tn) => !isSettled(tn) && !isSnoozed(tn.thread) && inTriage(tn, id)).length;
-    return { all: 0, needs_me: count("needs_me"), running: runningThreads(scoped, sys?.active_thread_ids).length, pinned: count("pinned") };
-  }, [scoped, sys?.active_thread_ids]);
+    const projects = new Set(scoped.map((node) => node.project.id));
+    const loops = loopRows.filter((row) => projects.has(row.project_id));
+    return {
+      all: 0, needs_me: count("needs_me") + loops.filter(needsOwner).length,
+      running: runningThreads(scoped, sys?.active_thread_ids).length + loops.filter(runningLoop).length, pinned: count("pinned"),
+    };
+  }, [scoped, sys?.active_thread_ids, loopRows]);
 
   /** Snoozed threads of every project, the first to come back first. */
   const snoozed = useMemo(
@@ -456,6 +478,7 @@ export const Sidebar = memo(function Sidebar({
       <ProjectItem
         key={id}
         node={node}
+        loops={byProject.get(id)}
         place={places.get(id)}
         profiles={profiles}
         machines={clusterDevices}
