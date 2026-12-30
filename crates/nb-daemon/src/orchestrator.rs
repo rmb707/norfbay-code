@@ -1617,7 +1617,11 @@ pub async fn spawn_lane(
     let gov = &user_cfg.model_governance;
     let is_auto = leaves_the_choice(provider_override.as_deref(), model_override.as_deref());
     let chat = resolved_parent_thread.as_deref();
-    let (provider, model) = route_for(&state, &project, &profile, gov, chat, provider_override, model_override, member).await?;
+    let (provider, model) = if loop_reservation.is_some() {
+        loop_route(&state, gov, provider_override.as_deref(), model_override.as_deref()).await?
+    } else {
+        route_for(&state, &project, &profile, gov, chat, provider_override, model_override, member).await?
+    };
     let effort = gov.resolve_effort(effort_override.as_deref().unwrap_or(&profile.default_effort));
 
     // Atomic per-project admission & reservation: holds a per-project mutex across the single indexed
@@ -1835,6 +1839,32 @@ fn is_own_work(state: &AppState, lane: &SubagentLane) -> bool {
     memory_api::whose_work(state, lane.parent_thread_id.as_deref(), folder) == memory_api::Work::Own
 }
 
+// Project loops have no parent chat to inherit a route from. They must not
+// inherit the general helper preference for local models, even during recovery.
+fn loop_provider_allowed(provider: &ProviderInstanceConfig, model: &str) -> bool {
+    provider.enabled
+        && provider.provider_tier == "frontier"
+        && !provider.is_open_weight
+        && !matches!(
+            canonical_provider(&provider.id),
+            "fleet-local" | "fleet-trustedrouter" | "persistent-orchestrator" | "frontier-orchestrator"
+        )
+        && !model.starts_with("local-")
+        && !nb_core::fleet().is_local_alias(model)
+}
+
+async fn loop_route(
+    state: &AppState,
+    gov: &nb_core::ModelGovernanceConfig,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> anyhow::Result<(ProviderInstanceConfig, String)> {
+    let requested = provider.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(AUTO);
+    let (chosen, model) = asked_route(state, gov, None, canonical_provider(requested), model).await?;
+    anyhow::ensure!(loop_provider_allowed(&chosen, &model), "Loops require a frontier model. Choose an available frontier subscription.");
+    Ok((chosen, model))
+}
+
 /// The provider and the model for new work. What was named is used or refused, and only what nobody named is chosen here.
 async fn route_for(
     state: &AppState,
@@ -1948,6 +1978,12 @@ fn launch_lane_task(
     provider: ProviderInstanceConfig,
     is_fresh_lane: bool,
 ) {
+    if crate::loops::owns(&lane) && !loop_provider_allowed(&provider, &lane.model) {
+        tokio::spawn(async move {
+            did_not_begin(&state, &lane, "Loops require a frontier model. Choose an available frontier subscription.").await
+        });
+        return;
+    }
     let lane_id = lane.id.clone();
     let key = lane.id.clone();
     let thread_id = lane.parent_thread_id.clone().unwrap_or_default();
@@ -2486,6 +2522,17 @@ async fn send_lane_message_with_activity(
     let profile = state.profile_for(lane.agent_role);
     let gov = nb_core::load_user_settings().model_governance;
     let (provider, usual_model) = match explicit_provider.as_deref().map(canonical_provider) {
+        requested if crate::loops::owns(&lane) => {
+            let reroute = requested.is_none()
+                && state.store.lane_is_auto_routed(lane_id)?
+                && state.find_provider(&lane.provider_id).is_none_or(|provider| !loop_provider_allowed(&provider, &lane.model));
+            if reroute && !is_own_work(&state, &lane) {
+                anyhow::bail!("Select a frontier provider for this assignment before continuing.");
+            }
+            let target = requested.unwrap_or(if reroute { AUTO } else { &lane.provider_id });
+            let (next, model) = loop_route(&state, &gov, Some(target), explicit_model.as_deref()).await?;
+            (next, Some(model))
+        }
         Some(id) if lane.crew_id.is_none() || id == AUTO => {
             asked_route(&state, &gov, lane.parent_thread_id.as_deref(), id, explicit_model.as_deref())
                 .await
@@ -3265,6 +3312,9 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
             route.and_then(|(id, model)| Some((state.find_provider(&id)?, model)))
         };
         let Some((next_provider, next_model)) = next else { break };
+        if crate::loops::owns(&lane) && !loop_provider_allowed(&next_provider, &next_model) {
+            break;
+        }
         let label = if from_cluster {
             format!("Local busy — retrying on {}…", next_provider.id)
         } else {
@@ -4651,6 +4701,20 @@ pub mod tests {
             task
         };
         task.await.unwrap();
+    }
+
+    #[test]
+    fn loops_refuse_local_routes_at_every_entry() {
+        let mut p = make_mock_provider("fleet-local", "local-coder", None, true);
+        assert!(!loop_provider_allowed(&p, "local-coder"));
+        p.provider_tier = "frontier".into();
+        p.is_open_weight = false;
+        assert!(!loop_provider_allowed(&p, "any"));
+        p.id = "subscription".into();
+        assert!(!loop_provider_allowed(&p, "local-coder"));
+        assert!(loop_provider_allowed(&p, "frontier-model"));
+        p.provider_tier = "local".into();
+        assert!(!loop_provider_allowed(&p, "frontier-model"));
     }
 
     pub fn make_mock_provider(id: &str, model: &str, base_url: Option<&str>, enabled: bool) -> ProviderInstanceConfig {

@@ -2,7 +2,7 @@
 import { join } from "node:path";
 import { poll } from "../helpers.mjs";
 
-export const options = { projects: 2, threads: 1, messages: 0, opensPages: false };
+export const options = { frontierFixture: true, projects: 2, threads: 1, messages: 0, opensPages: false };
 
 export default async function ({ sandbox, chrome, check }) {
   const { api, base } = sandbox;

@@ -555,9 +555,7 @@ async fn tick(state: &Arc<AppState>, project: &str, id: &str) -> Result<()> {
             role,
             title,
             prompt,
-            // Read-only handoffs use the same quota-aware routing as an automatic chat.
-            // A provider explicitly selected by the owner always wins.
-            board.provider_id.clone().or_else(|| (!board.sources.is_empty()).then(|| "auto".into())),
+            board.provider_id.clone(),
             None,
             None,
             gates,

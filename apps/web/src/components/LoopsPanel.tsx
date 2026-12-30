@@ -193,7 +193,7 @@ function Editor({ initial, busy, onSave, onBack, onEdit }: {
             </label>
           )}
         </div>
-        <p className={SUBTLE}>Reviews and retries count toward the limit. Agents use your provider quota. Saving leaves the loop paused.</p>
+        <p className={SUBTLE}>Reviews and retries count toward the limit. Agents use your frontier subscriptions only. Saving leaves the loop paused.</p>
         {repeats && hasCommands && <p role="alert" className="text-[var(--warning)]">Clear the check commands to run this loop read-only on a schedule.</p>}
         {budget > 0 && budget <= tasks.length && <p className="text-[var(--warning)]">A full run needs at least {tasks.length + 1} launches. You’ll need to renew this limit to finish.</p>}
         <div className="flex items-center justify-end gap-2">
@@ -313,7 +313,7 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
           <span>{loop.used} of {loop.budget} launches used</span>
           {loop.next_at && <span className="inline-flex items-center gap-1"><Clock3 size={12} /> Next {formatMoment(loop.next_at)}</span>}
         </div>
-        {status === "paused" && <p className={`${SUBTLE} mt-2`}>{assigned ? "Assigned agents can finish. No new work will start." : "Starting uses your provider quota. You can close this board while agents work."}</p>}
+        {status === "paused" && <p className={`${SUBTLE} mt-2`}>{assigned ? "Assigned agents can finish. No new work will start." : "Starting uses your frontier subscriptions only. You can close this board while agents work."}</p>}
         {status === "budget" && <p className={`${SUBTLE} mt-2`}>Renew to allow another {loop.budget} launches, including retries and reviews.</p>}
         {tasks.some((task) => task.status === "review") && !ended && <p className={`${SUBTLE} mt-2`}>Expand a task marked “Ready to apply” to review the files and apply changes.</p>}
         <div className="mt-3 flex flex-wrap items-center gap-1">

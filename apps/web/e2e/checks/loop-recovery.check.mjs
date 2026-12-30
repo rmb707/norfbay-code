@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { poll } from "../helpers.mjs";
 
-export const options = { projects: 1, threads: 1, messages: 0, opensPages: false };
+export const options = { frontierFixture: true, projects: 1, threads: 1, messages: 0, opensPages: false };
 
 export default async function ({ sandbox, check }) {
   const { api, home } = sandbox;

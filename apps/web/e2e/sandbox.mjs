@@ -44,7 +44,7 @@ export function bundledBrowser() {
 }
 
 /** Starts a sandbox. `projects`, `threads` and `messages` size the made-up data; `onboarded: false` keeps the first-run screens, `router` is the address of the owner's own model router, or true for the scripted model, and `env`, or what it returns for the port, adds to what the daemon inherits. */
-export async function startSandbox({ port = 7401, projects = 6, threads = 5, messages = 24, onboarded = true, router = false, apart = false, env = {} } = {}) {
+export async function startSandbox({ port = 7401, projects = 6, threads = 5, messages = 24, onboarded = true, router = false, apart = false, frontierFixture = false, env = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), "nb-e2e-"));
   const home = join(root, "home");
   // On a person's computer NB Code's folder lies in theirs. `apart` keeps the two apart: on a Mac what runs a stranger's
@@ -109,7 +109,7 @@ export async function startSandbox({ port = 7401, projects = 6, threads = 5, mes
     await ready();
     if (onboarded) await api("POST", "/api/settings/onboarding", { completed: true });
     await api("POST", "/api/settings/providers", {
-      id: "mock", display_name: "Mock model", driver: "open_ai_compat", enabled: true, base_url: `${base.replace(String(port), String(port + 1))}/v1`, default_model: "mock-1", allowed_models: ["mock-1"],
+      id: "mock", display_name: "Mock model", ...(frontierFixture ? {provider_tier: "frontier"} : {}), driver: "open_ai_compat", enabled: true, base_url: `${base.replace(String(port), String(port + 1))}/v1`, default_model: "mock-1", allowed_models: ["mock-1"],
     });
     const made = [];
     for (let p = 0; p < projects; p++) {

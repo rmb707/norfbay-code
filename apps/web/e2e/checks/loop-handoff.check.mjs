@@ -2,7 +2,7 @@
 import { connect, poll } from "../helpers.mjs";
 import { daemon } from "../sandbox.mjs";
 
-export const options = { projects: 2, threads: 3, messages: 0, opensPages: false };
+export const options = { frontierFixture: true, projects: 2, threads: 3, messages: 0, opensPages: false };
 
 export default async function ({ sandbox, chrome, check }) {
   const { projects, home, base, api } = sandbox;
