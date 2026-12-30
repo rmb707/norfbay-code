@@ -682,7 +682,8 @@ async fn evaluate(gate: &AcceptanceGate, folder: &Path, sandbox: &SandboxPolicy,
         // What version 0.10 wrote down for a review.
         "loop_acceptance" => match answer.trim().lines().next_back().map(str::trim) {
             Some("VERDICT: PASS") if !for_people(answer).is_empty() => (true, "Goal verified".into()),
-            Some("VERDICT: FIX") => (false, "The reviewer found work left to do".into()),
+            Some("VERDICT: FIX") if answer.lines().any(|line| line.trim() == "OWNER REQUIRED") => (false, "Owner action required".into()),
+            Some("VERDICT: FIX") if !for_people(answer).is_empty() => (false, "The reviewer found work left to do".into()),
             _ => (false, "The reviewer did not supply evidence and a final verdict".into()),
         },
         VERDICT | "review_verdict_pass" => match verdict(answer) {

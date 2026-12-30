@@ -17,6 +17,7 @@ type Task = Step & {
   status: "waiting" | "queued" | "running" | "approval" | "review" | "blocked" | "done";
   lane_id?: string | null;
   final_check: boolean;
+  repair?: boolean;
   attempts: number;
   evidence: string;
   files: string[];
@@ -27,13 +28,14 @@ type Loop = Omit<Draft, "tasks"> & {
   project_id: string;
   status: "paused" | "running" | "blocked" | "scheduled" | "completed" | "stopped" | "budget";
   cycle: number;
+  repair_mode?: "off" | "read" | "copy";
   used: number;
   next_at?: string | null;
   tasks: Task[];
   sources?: { id: string; title: string }[];
   events: { at: string; message: string; lane_id?: string | null }[];
 };
-type Action = "start" | "pause" | "stop" | "retry" | "apply" | "delete" | "renew";
+type Action = "repair_copy" | "repair_read" | "repair_off" | "start" | "pause" | "stop" | "retry" | "apply" | "delete" | "renew";
 type Props = { initialId?: string; sourceThreadId?: string; onOpenSource: (id: string) => void; projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
 
 const BUTTON = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-50 touch:min-h-11";
@@ -239,7 +241,7 @@ function TaskRow({ index, task, act, busy, stopped, inspect }: {
                 {task.title}
               </span>
               <span className={`${SUBTLE} block [overflow-wrap:anywhere]`}>
-                {final ? "Final review" : task.command ? "Isolated copy" : "Read only"}
+                {task.repair && "Repair · "}{final ? "Final review" : task.command ? "Isolated copy" : "Read only"}
                 {!!task.depends_on.length && !final && ` · After ${task.depends_on.map((i) => i + 1).join(", ")}`}
                 {task.worker && ` · ${task.worker}`}
                 {task.attempts > 1 && ` · Attempt ${task.attempts}`}
@@ -283,6 +285,10 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
   const queued = tasks.filter((task) => task.status === "queued").length;
   const assigned = tasks.some((task) => ["running", "queued", "approval"].includes(task.status));
   const ended = status === "stopped" || status === "completed";
+  const repaired = tasks.some(t => t.repair);
+  const canRepair = !assigned && (status === "paused" || (status === "blocked" && tasks.at(-1)?.status === "blocked"
+    && tasks.slice(0, -1).every(t => t.status === "done") && !repaired));
+  const mode = loop.repair_mode ?? "off";
   const progress = tasks.length ? finished / tasks.length : 0;
   return (
     <div className="space-y-3">
@@ -327,6 +333,24 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
             disabled={busy} onConfirm={() => act("delete")}><Trash2 size={14} /></ConfirmButton>}
         </div>
       </div>
+      {!ended && (canRepair || mode !== "off") && (
+        <section data-loop-repairs className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <h4 className="font-semibold">After a failed review</h4>
+            {mode !== "off" && <button type="button" className={BUTTON} disabled={busy} onClick={() => act("repair_off")}>Turn off repairs</button>}
+          </div>
+          <p className={SUBTLE}>{repaired ? "Repair used this cycle. A second failure needs your decision." :
+            mode === "copy" ? "One repair in a Git copy, then a fresh review. You decide whether to apply changes." :
+            mode === "read" ? "One read-only investigation, then a fresh review." :
+            "Allow one repair per cycle. A fresh review follows. Both count toward the launch limit."}</p>
+          {canRepair && !repaired && (loop.budget - loop.used < 2 ?
+            <p className="text-[var(--warning)]">Two launches are needed. Copy as draft to set a new limit.</p> :
+            <div className="flex flex-wrap gap-1">
+              <ConfirmButton disabled={busy} className={BUTTON} label="Investigate evidence" question="Allow one read-only investigation and review per cycle?" confirm="Allow investigation" onConfirm={() => act("repair_read")}>Investigate evidence</ConfirmButton>
+              <ConfirmButton disabled={busy} className={BUTTON} label="Fix in a copy" question="Allow one repair per cycle in a Git copy with git diff --check? You approve applying edits." confirm="Allow repair" onConfirm={() => act("repair_copy")}>Fix in a copy</ConfirmButton>
+            </div>)}
+        </section>
+      )}
       {assigned && (
         <section aria-label="Active agents" className="rounded-xl border border-[var(--border)] p-2">
           <h4 className="px-2 py-1 font-medium text-[var(--fg-muted)]">{queued ? "Assigned agents" : "Active agents"}</h4>
@@ -462,7 +486,7 @@ export function LoopsPanel({ initialId, projectId, projectName, onClose, onOpenL
     setProblem("");
     setEditor(from ? {
       goal: from.goal, budget: from.budget, parallel: from.parallel, interval_minutes: from.interval_minutes,
-      tasks: from.tasks.filter((task) => !task.final_check).map(({ title, command, depends_on }) => ({ title, command, depends_on })),
+      tasks: from.tasks.filter((task) => !task.final_check && !task.repair).map(({ title, command, depends_on }) => ({ title, command, depends_on })),
     } : BLANK);
   }
 

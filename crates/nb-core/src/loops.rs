@@ -136,3 +136,21 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    /// The owner approved this exact group of revisions. A competing pause, retry,
+    /// change of project or deletion invalidates the entire proposal.
+    pub fn apply_loop_repairs<T: Serialize>(&self, updates: &[(String, String, i64, T)]) -> Result<()> {
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        for (project, id, revision, board) in updates {
+            let changed = tx.execute(
+                "UPDATE project_loops SET body=?4,active=1,revision=revision+1 WHERE project_id=?1 AND id=?2 AND revision=?3 AND active=0",
+                params![project, id, revision, serde_json::to_string(board)?],
+            )?;
+            ensure!(changed == 1, "The plan changed before approval. No repairs started.");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
