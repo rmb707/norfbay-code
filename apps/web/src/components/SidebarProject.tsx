@@ -1,3 +1,5 @@
+import { Infinity as LoopIcon } from "lucide-react";
+import { openLoops } from "../openLoops";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
@@ -377,6 +379,7 @@ export const ProjectItem = memo(function ProjectItem({
       {menu?.kind === "actions" && (
         <RowMenu key="actions" anchor={menu.anchor} label={`Options for ${title}`} className="w-60" onClose={() => setMenu(null)} data-project-menu={p.id}>
           <MenuItem icon={SquarePen} onSelect={() => on.onNewThread(p.id, defaultHost)}>New thread</MenuItem>
+          {!without && <MenuItem icon={LoopIcon} onSelect={() => openLoops(p.id)}>Loops</MenuItem>}
           {!without && <MenuItem icon={GitPullRequest} data-project-pulls={p.id} onSelect={() => openPullRequest({ projectId: p.id })}>Pull requests and issues</MenuItem>}
           {!without && <MenuItem icon={Wrench} data-project-actions-of={p.id} onSelect={() => openActions({ projectId: p.id, threadId: null })}>Actions…</MenuItem>}
           {!without && <MenuItem icon={Pencil} data-rename-project={p.id} onSelect={() => setRenaming(true)}>Rename</MenuItem>}

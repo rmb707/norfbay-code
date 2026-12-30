@@ -1,0 +1,479 @@
+import {
+  ArrowLeft, Check, ChevronRight, CircleCheck, Clock3, Eye, GitMerge, ListChecks,
+  Loader2, Pause, Play, Plus, Repeat2, RotateCcw, ShieldCheck, Square, Trash2, X,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { SubagentLane } from "../types";
+import { api, errorText, jsonFetch } from "../api";
+import { formatMoment } from "../automationSchedule";
+import { FIELD, LABEL, PRIMARY } from "./formStyles";
+import { Modal } from "./Modal";
+import { ConfirmButton, Segmented } from "./SettingsRows";
+
+type Step = { title: string; command: string; depends_on: number[] };
+type Draft = { goal: string; parallel: number; budget: number; interval_minutes: number; tasks: Step[] };
+type Task = Step & {
+  status: "waiting" | "running" | "approval" | "review" | "blocked" | "done";
+  lane_id?: string | null;
+  final_check: boolean;
+  attempts: number;
+  evidence: string;
+  files: string[];
+  worker: string;
+};
+type Loop = Omit<Draft, "tasks"> & {
+  id: string;
+  project_id: string;
+  status: "paused" | "running" | "blocked" | "scheduled" | "completed" | "stopped" | "budget";
+  cycle: number;
+  used: number;
+  next_at?: string | null;
+  tasks: Task[];
+  events: { at: string; message: string; lane_id?: string | null }[];
+};
+type Action = "start" | "pause" | "stop" | "retry" | "apply" | "delete" | "renew";
+type Props = { projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
+
+const BUTTON = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-50 touch:min-h-11";
+const SUBTLE = "text-[11px] leading-relaxed text-[var(--fg-subtle)]";
+const STATUSES = {
+  paused: "Paused", running: "Running", blocked: "Blocked", scheduled: "Scheduled", completed: "Complete",
+  stopped: "Stopped", budget: "Limit reached", waiting: "Waiting", approval: "Needs approval", review: "Ready to apply", done: "Done",
+};
+
+function step(title = "", depends_on: number[] = []): Step {
+  return { title, depends_on, command: "" };
+}
+
+const BLANK: Draft = { goal: "", parallel: 2, budget: 10, interval_minutes: 0, tasks: [step()] };
+const EXAMPLES: Record<string, Draft> = {
+  "First hour": {
+    ...BLANK,
+    goal: "Determine if a new player can finish the first hour on the current build. Report missing proof and the next integration steps.",
+    tasks: [
+      step("Compare accepted work with the playable build. Separate missing, conflicting and integrated changes."),
+      step("Check the first-hour milestones against existing playtest evidence. Flag missing or stale results."),
+      step("List blockers in dependency order with the evidence needed to clear each one.", [0, 1]),
+    ],
+  },
+  "Channel health": {
+    ...BLANK,
+    interval_minutes: 1440,
+    budget: 28,
+    goal: "Check tomorrow’s publishing schedule and account health. Report gaps and owner decisions without publishing, retrying posts or changing accounts.",
+    tasks: [
+      step("Find missing or duplicate slots in the latest available schedule. Include its date and flag stale data."),
+      step("Identify failed posts and expired sign-ins from available reports. Separate owner actions from automated fixes."),
+      step("Summarize the highest priority gaps and give a safe next step for each.", [0, 1]),
+    ],
+  },
+};
+
+function Editor({ initial, busy, onSave, onBack, onEdit }: {
+  initial: Draft; busy: boolean; onSave: (draft: Draft) => void; onBack?: () => void; onEdit: () => void;
+}) {
+  const [draft, setDraft] = useState(initial);
+  const { goal, tasks, parallel, budget, interval_minutes: minutes } = draft;
+  const repeats = minutes !== 0;
+  const [editing, setEditing] = useState(false);
+  function update(change: Partial<Draft>) {
+    onEdit();
+    setEditing(true);
+    setDraft({ ...draft, ...change });
+  }
+  function changeStep(index: number, change: Partial<Step>) {
+    update({ tasks: tasks.map((task, i) => i === index ? { ...task, ...change } : task) });
+  }
+  function remove(index: number) {
+    update({
+      tasks: tasks.filter((_, i) => i !== index).map((task) => ({
+        ...task, depends_on: task.depends_on.filter((i) => i !== index).map((i) => i > index ? i - 1 : i),
+      })),
+    });
+  }
+  const hasCommands = tasks.some((task) => task.command.trim());
+  const invalid = !goal.trim() || tasks.some((task) => !task.title.trim()) || (repeats && hasCommands);
+
+  return (
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      if (!busy && !invalid) onSave({
+        ...draft, goal: goal.trim(),
+        tasks: tasks.map((task) => ({ ...task, title: task.title.trim(), command: task.command.trim() })),
+      });
+    }}>
+      <fieldset disabled={busy} className="min-w-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Segmented label="Frequency" value={repeats ? "repeat" : "once"} options={[["once", "Run once"], ["repeat", "Repeat"]]}
+            onChange={(value) => update({ interval_minutes: value === "repeat" ? 1440 : 0 })} />
+          {!editing && initial === BLANK && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className={SUBTLE}>Try a draft</span>
+              {Object.entries(EXAMPLES).map(([name, example]) => (
+                <button key={name} type="button" className={BUTTON} onClick={() => { onEdit(); setDraft(example); }}>
+                  {name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <label className="block">
+          <span className={LABEL}>Goal and finish condition</span>
+          <textarea data-loop-goal required maxLength={2000} value={goal} onChange={(e) => update({ goal: e.target.value })}
+            className={`${FIELD} mt-1.5 block w-full resize-y py-2.5 text-[13px] leading-relaxed`} rows={3}
+            placeholder="What should be true when the work is done? Include where agents can find the evidence." />
+        </label>
+        <div>
+          <div className="mb-2 flex items-center justify-between">
+            <span className="font-semibold">Tasks</span>
+            <span className={SUBTLE}>{repeats ? "Read-only tasks" : "One agent per task"}</span>
+          </div>
+          <div className="space-y-2">
+            {tasks.map((task, index) => (
+              <div key={index} className="space-y-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] p-2.5">
+                <div className="flex items-center gap-2">
+                  <span className="w-4 text-center font-mono text-[11px] text-[var(--fg-subtle)]">{index + 1}</span>
+                  <input data-loop-task className={`${FIELD} h-9 flex-1`} aria-label={`Task ${index + 1}`} required maxLength={500}
+                    placeholder="Describe one assignment" value={task.title} onChange={(e) => changeStep(index, { title: e.target.value })} />
+                  {tasks.length > 1 && (
+                    <button type="button" className={`${BUTTON} px-1`} onClick={() => remove(index)} aria-label={`Remove task ${index + 1}`}>
+                      <X size={15} />
+                    </button>
+                  )}
+                </div>
+                {index > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 pl-6">
+                    <span className={SUBTLE}>Wait for</span>
+                    {tasks.slice(0, index).map((earlier, i) => {
+                      const selected = task.depends_on.includes(i);
+                      return (
+                        <button type="button" key={i} aria-pressed={selected} title={earlier.title}
+                          aria-label={`Task ${index + 1} waits for task ${i + 1}`}
+                          onClick={() => changeStep(index, { depends_on: selected ? task.depends_on.filter((n) => n !== i) : [...task.depends_on, i] })}
+                          className={`size-6 rounded-md text-[11px] font-medium touch:size-8 ${selected ? "bg-[var(--accent)] text-[var(--accent-fg)]" : "border border-[var(--border-strong)] text-[var(--fg-muted)] hover:bg-[var(--surface-hover)]"}`}>
+                          {i + 1}
+                        </button>
+                      );
+                    })}
+                    {!task.depends_on.length && <span className={SUBTLE}>· No dependencies</span>}
+                  </div>
+                )}
+                {(!repeats || task.command) && (
+                  <details className="pl-6" open={task.command ? true : undefined}>
+                    <summary className={`${SUBTLE} cursor-pointer hover:text-[var(--fg)]`}>Allow file changes with a check</summary>
+                    <input className={`${FIELD} my-1.5 h-8 w-full font-mono`} aria-label={`Check command for task ${index + 1}`}
+                      maxLength={300} value={task.command} placeholder="e.g. npm test" onChange={(e) => changeStep(index, { command: e.target.value })} />
+                    <p className={SUBTLE}>A command lets the agent edit an isolated copy. Only enter a command you trust. You approve applying the changes.</p>
+                  </details>
+                )}
+              </div>
+            ))}
+          </div>
+          <button type="button" data-loop-add className={`${BUTTON} mt-1`} disabled={tasks.length >= 16} onClick={() => update({ tasks: [...tasks, step()] })}>
+            <Plus size={14} /> Add task
+          </button>
+          <p className={`${SUBTLE} mt-1 flex items-center gap-1.5`}><ShieldCheck size={14} className="shrink-0" /> A separate reviewer checks the goal after all tasks finish.</p>
+        </div>
+        <div className="flex flex-wrap gap-3 border-t border-[var(--border)] pt-3">
+          <label className={`${LABEL} flex-1`}>Parallel agents
+            <select className={`${FIELD} mt-1.5 block h-9 w-full`} value={parallel} onChange={(e) => update({ parallel: Number(e.target.value) })}>
+              {[1, 2, 3, 4].map((value) => <option key={value}>{value}</option>)}
+            </select>
+          </label>
+          <label className={`${LABEL} flex-1`}>Launch limit
+            <input type="number" min={1} max={100} required className={`${FIELD} mt-1.5 block h-9 w-full`}
+              value={budget || ""} onChange={(e) => update({ budget: Number(e.target.value) })} />
+          </label>
+          {repeats && (
+            <label className={`${LABEL} min-w-28 flex-1`}>Every (minutes)
+              <input type="number" min={15} max={10080} required className={`${FIELD} mt-1.5 block h-9 w-full`}
+                value={minutes > 0 ? minutes : ""} onChange={(e) => update({ interval_minutes: Number(e.target.value) || -1 })} />
+            </label>
+          )}
+        </div>
+        <p className={SUBTLE}>Reviews and retries count toward the limit. Agents use your provider quota. Saving leaves the loop paused.</p>
+        {repeats && hasCommands && <p role="alert" className="text-[var(--warning)]">Clear the check commands to run this loop read-only on a schedule.</p>}
+        {budget > 0 && budget <= tasks.length && <p className="text-[var(--warning)]">A full run needs at least {tasks.length + 1} launches. You’ll need to renew this limit to finish.</p>}
+        <div className="flex items-center justify-end gap-2">
+          {onBack && <button type="button" className={BUTTON} onClick={onBack}><ArrowLeft size={14} /> Back</button>}
+          <button type="submit" data-loop-save className={PRIMARY} disabled={busy || invalid}>
+            {busy ? <Loader2 className="animate-spin" size={14} /> : <Check size={14} />} Save loop
+          </button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+function Status({ value }: { value: keyof typeof STATUSES }) {
+  const color = value === "done" || value === "completed" ? "var(--success)"
+    : value === "running" || value === "scheduled" ? "var(--accent)"
+    : value === "blocked" ? "var(--danger)"
+    : value === "review" || value === "approval" || value === "budget" ? "var(--warning)" : "var(--fg-subtle)";
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium" style={{ color }}>
+      <span aria-hidden className="size-1.5 rounded-full bg-current" />{STATUSES[value]}
+    </span>
+  );
+}
+
+type Act = (action: Action, task?: number) => void;
+
+function TaskRow({ index, task, act, busy, stopped, inspect }: {
+  inspect: (id: string) => void;
+  index: number; task: Task; act: Act; busy: boolean; stopped: boolean;
+}) {
+  const { status, final_check: final } = task;
+  const Icon = status === "done" ? CircleCheck : status === "running" ? Loader2 : final ? ShieldCheck : task.command ? GitMerge : Eye;
+  return (
+    <li data-loop-status={status} className="min-w-0 py-1">
+      <details className="group">
+        <summary className="flex cursor-pointer list-none items-start gap-2.5 rounded-xl px-2 py-2.5 hover:bg-[var(--surface-hover)] [&::-webkit-details-marker]:hidden">
+          <Icon aria-hidden size={16} className={`mt-0.5 shrink-0 ${status === "done" ? "text-[var(--success)]" : status === "running" ? "animate-spin text-[var(--accent)]" : "text-[var(--fg-subtle)]"}`} />
+          <span className="flex min-w-0 flex-1 flex-wrap items-start gap-x-3 gap-y-1">
+            <span className="min-w-[min(100%,12rem)] flex-1">
+              <span className="block font-medium leading-relaxed [overflow-wrap:anywhere]">
+                {!final && <span className="mr-1.5 font-mono text-[11px] text-[var(--fg-subtle)]">{index + 1}.</span>}
+                {task.title}
+              </span>
+              <span className={`${SUBTLE} block [overflow-wrap:anywhere]`}>
+                {final ? "Final review" : task.command ? "Isolated copy" : "Read only"}
+                {!!task.depends_on.length && !final && ` · After ${task.depends_on.map((i) => i + 1).join(", ")}`}
+                {task.worker && ` · ${task.worker}`}
+                {task.attempts > 1 && ` · Attempt ${task.attempts}`}
+              </span>
+            </span>
+            <Status value={status} />
+          </span>
+          <ChevronRight aria-hidden size={14} className="mt-0.5 shrink-0 text-[var(--fg-subtle)] transition-transform group-open:rotate-90" />
+        </summary>
+        <div className="mx-1 mb-2 space-y-2 rounded-xl bg-[var(--bg)] p-3 leading-relaxed text-[var(--fg-muted)] [overflow-wrap:anywhere]">
+          {task.command && <div><span className={LABEL}>Check</span><code className="block whitespace-pre-wrap">{task.command}</code></div>}
+          {!!task.files.length && <div><span className={LABEL}>Changed files</span>{task.files.map((file) => <code className="block" key={file}>{file}</code>)}</div>}
+          <div>
+            <span className={LABEL}>Evidence</span>
+            <p className="max-h-56 overflow-y-auto whitespace-pre-wrap select-text">{task.evidence || "No evidence yet."}</p>
+          </div>
+          {task.lane_id && <button type="button" className={BUTTON} disabled={busy} onClick={() => inspect(task.lane_id!)}>
+            {status === "approval" ? "Review request" : "Open agent"} <ChevronRight size={13} />
+          </button>}
+          {!stopped && status === "review" && (
+            <ConfirmButton key={task.lane_id} label="Apply changes" question="Apply these changes to the project?" confirm="Apply" disabled={busy}
+              onConfirm={() => act("apply", index)} className={PRIMARY}><GitMerge size={14} /> Apply changes</ConfirmButton>
+          )}
+        </div>
+      </details>
+      {!stopped && status === "blocked" && (
+        <div className="flex flex-wrap items-center gap-x-3 pl-8 pb-1">
+          <p className={`${SUBTLE} line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere]`}>{task.evidence}</p>
+          <button type="button" className={BUTTON} disabled={busy} onClick={() => act("retry", index)}><RotateCcw size={13} /> Retry</button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) => void; loop: Loop; busy: boolean; act: Act; duplicate: () => void }) {
+  const [tab, setTab] = useState<"tasks" | "activity">("tasks");
+  const { status, tasks, interval_minutes: minutes } = loop;
+  const finished = tasks.filter((task) => task.status === "done").length;
+  const active = tasks.filter((task) => task.status === "running" || task.status === "approval").length;
+  const ended = status === "stopped" || status === "completed";
+  const progress = tasks.length ? finished / tasks.length : 0;
+  return (
+    <div className="space-y-3">
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-4">
+        <div className="flex items-start gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-3">
+              <Status value={status} />
+              <span className={`${SUBTLE} inline-flex items-center gap-1`}>
+                {minutes ? <><Repeat2 size={13} /> Every {minutes} min · Cycle {loop.cycle}</> : <><ListChecks size={13} /> Run once</>}
+              </span>
+            </div>
+            <h3 className="mt-2 max-h-32 overflow-y-auto text-[15px] font-semibold leading-snug tracking-[-0.01em] whitespace-pre-wrap select-text [overflow-wrap:anywhere]">{loop.goal}</h3>
+          </div>
+          <div role="progressbar" aria-label="Tasks complete" aria-valuemin={0} aria-valuemax={tasks.length} aria-valuenow={finished}
+            className="relative grid size-[64px] shrink-0 place-items-center">
+            <svg viewBox="0 0 64 64" aria-hidden className="absolute inset-0 -rotate-90" fill="none" strokeWidth="5">
+              <circle cx="32" cy="32" r="28" stroke="var(--border-strong)" />
+              <circle cx="32" cy="32" r="28" pathLength="1" stroke={progress === 1 ? "var(--success)" : "var(--accent)"}
+                strokeDasharray={`${progress} 1`} strokeLinecap={finished ? "round" : "butt"} />
+            </svg>
+            <span className="font-semibold tabular-nums">{finished} / {tasks.length}</span>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums text-[var(--fg-muted)]">
+          <span>{active} of {loop.parallel} agents active</span>
+          <span>{loop.used} of {loop.budget} launches used</span>
+          {loop.next_at && <span className="inline-flex items-center gap-1"><Clock3 size={12} /> Next {formatMoment(loop.next_at)}</span>}
+        </div>
+        {status === "paused" && <p className={`${SUBTLE} mt-2`}>{active ? "Active agents will finish. No new work will start." : "Starting uses your provider quota. You can close this board while agents work."}</p>}
+        {status === "budget" && <p className={`${SUBTLE} mt-2`}>Renew to allow another {loop.budget} launches, including retries and reviews.</p>}
+        {tasks.some((task) => task.status === "review") && !ended && <p className={`${SUBTLE} mt-2`}>Expand a task marked “Ready to apply” to review the files and apply changes.</p>}
+        <div className="mt-3 flex flex-wrap items-center gap-1">
+          {status === "paused" && <button type="button" className={PRIMARY} data-loop-start disabled={busy} onClick={() => act("start")}><Play size={13} /> {loop.used ? "Resume" : "Start loop"}</button>}
+          {(status === "running" || status === "scheduled") && <button type="button" className={BUTTON} data-loop-pause disabled={busy} onClick={() => act("pause")}><Pause size={13} /> Pause</button>}
+          {status === "budget" && <button type="button" className={PRIMARY} disabled={busy} onClick={() => act("renew")}><RotateCcw size={13} /> Renew and resume</button>}
+          {!ended && (loop.used > 0 || status !== "paused") && <ConfirmButton label="Stop loop" question="Cancel active work and stop this loop?" confirm="Stop loop" className={BUTTON}
+            disabled={busy} onConfirm={() => act("stop")}><Square size={12} /> Stop</ConfirmButton>}
+          <button type="button" disabled={busy} className={BUTTON} onClick={duplicate}>Copy as draft</button>
+          {(ended || (status === "paused" && !active)) && <ConfirmButton label="Delete loop" question="Delete this loop and its history?" confirm="Delete" className={`${BUTTON} ml-auto`}
+            disabled={busy} onConfirm={() => act("delete")}><Trash2 size={14} /></ConfirmButton>}
+        </div>
+      </div>
+      <Segmented label="Loop details" value={tab} onChange={setTab} options={[["tasks", "Tasks"], ["activity", "Activity"]]} />
+      {tab === "tasks" ? (
+        <ol className="divide-y divide-[var(--border)]">
+          {tasks.map((task, i) => <TaskRow inspect={inspect} key={i} index={i} task={task} act={act} busy={busy} stopped={ended} />)}
+        </ol>
+      ) : (
+        <ol className="divide-y divide-[var(--border)]">
+          {!loop.events.length && <li className={SUBTLE}>No activity yet.</li>}
+          {[...loop.events].reverse().map((event, i) => (
+            <li key={i} className="flex flex-wrap gap-x-4 py-2.5">
+              <time dateTime={event.at} className={`${SUBTLE} w-32 shrink-0 tabular-nums`}>{formatMoment(event.at)}</time>
+              <span className="min-w-[min(100%,14rem)] flex-1 select-text [overflow-wrap:anywhere]">{event.message}</span>
+              {event.lane_id && <button type="button" className={BUTTON} disabled={busy} onClick={() => inspect(event.lane_id!)}>Open agent</button>}
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+export function LoopsPanel({ projectId, projectName, onClose, onOpenLane }: Props) {
+  const [loops, setLoops] = useState<Loop[] | null>(null);
+  const [selected, setSelected] = useState("");
+  const [editor, setEditor] = useState<Draft | null>(null);
+  const [problem, setProblem] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [discard, setDiscard] = useState<"back" | "close" | null>(null);
+  const edited = useRef(false);
+  function leave(to: "back" | "close") {
+    if (edited.current) {
+      setDiscard(to);
+      return;
+    }
+    if (to === "close") onClose();
+    else {
+      setEditor(null);
+      setProblem("");
+    }
+  }
+  const path = `/api/loops/${encodeURIComponent(projectId)}`;
+  const loop = loops?.find((item) => item.id === selected) ?? loops?.[0];
+  const writing = useRef(false);
+
+  useEffect(() => {
+    if (busy) return;
+    const controller = new AbortController();
+    let pending = false;
+    async function load() {
+      if (pending || writing.current) return;
+      pending = true;
+      try {
+        const data = await jsonFetch<{ loops: Loop[] }>(path, { signal: controller.signal, cache: "no-store" });
+        if (controller.signal.aborted || writing.current) return;
+        setLoops(data.loops);
+        // Keep the form mounted if another window saves a loop in the meantime.
+        if (!data.loops.length) setEditor((draft) => draft ?? BLANK);
+        setLoadError("");
+      } catch (e) {
+        if (!controller.signal.aborted) setLoadError(errorText(e));
+      } finally {
+        pending = false;
+      }
+    }
+    void load();
+    const timer = window.setInterval(load, 3500);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [path, busy]);
+
+  async function write(id: string, body: Draft | { action: Action; task?: number; lane_id?: string | null }) {
+    if (writing.current) return;
+    writing.current = true;
+    setBusy(true);
+    setProblem("");
+    try {
+      const reply = await jsonFetch<{ loop: Loop } | { ok: true }>(id ? `${path}/${encodeURIComponent(id)}` : path, {
+        method: "POST", body: JSON.stringify(body),
+      });
+      if ("loop" in reply) {
+        setLoops((before) => [reply.loop, ...(before ?? []).filter((item) => item.id !== reply.loop.id)]);
+        setSelected(reply.loop.id);
+      } else {
+        setLoops((before) => before?.filter((item) => item.id !== id) ?? []);
+        setSelected("");
+      }
+      edited.current = false;
+      setDiscard(null);
+      setEditor(null);
+    } catch (e) {
+      setProblem(errorText(e));
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function inspect(id: string) {
+    setBusy(true);
+    try {
+      const { lane } = await api.laneTimeline(projectId, id);
+      onClose();
+      onOpenLane(lane);
+    } catch (e) {
+      setProblem(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function draft(from?: Loop) {
+    setProblem("");
+    setEditor(from ? {
+      goal: from.goal, budget: from.budget, parallel: from.parallel, interval_minutes: from.interval_minutes,
+      tasks: from.tasks.filter((task) => !task.final_check).map(({ title, command, depends_on }) => ({ title, command, depends_on })),
+    } : BLANK);
+  }
+
+  return (
+    <Modal wide title="Loops" onClose={() => leave("close")}>
+      <div data-loops-panel className="space-y-3 text-xs text-[var(--fg)]">
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] pb-3">
+          <span className="min-w-0 flex-1 truncate font-medium text-[var(--fg-muted)]" title={projectName}>{projectName}</span>
+          {loop && !editor && (
+            <>
+              {loops && loops.length > 1 && <select className={`${FIELD} h-8 max-w-[48%]`} aria-label="Select loop" value={loop.id} disabled={busy}
+                onChange={(e) => { setProblem(""); setSelected(e.target.value); }}>
+                {loops.map((item) => <option key={item.id} value={item.id}>{STATUSES[item.status]} · {item.goal.slice(0, 80)}</option>)}
+              </select>}
+              <button type="button" className={BUTTON} data-loop-new onClick={() => draft()} disabled={busy}><Plus size={14} /> New loop</button>
+            </>
+          )}
+        </div>
+        {loadError && <p role="alert" className="text-[var(--danger)]">Couldn’t refresh loops. {loadError}</p>}
+        {!loops && !loadError && <p role="status" className={SUBTLE}>Loading loops…</p>}
+        {loops && (editor || !loop ? (
+          <Editor initial={editor ?? BLANK} busy={busy} onSave={(value) => void write("", value)}
+            onEdit={() => { edited.current = true; setDiscard(null); }} onBack={loop ? () => leave("back") : undefined} />
+        ) : (
+          <Board inspect={inspect} key={loop.id} loop={loop} busy={busy} duplicate={() => draft(loop)} act={(action, task) => {
+            void write(loop.id, { action, task, lane_id: task === undefined ? undefined : loop.tasks[task]?.lane_id });
+          }} />
+        ))}
+        {discard && (
+          <div role="group" aria-label="Discard draft?" className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-modal)] p-2">
+            <span className="mr-auto pl-1 font-medium">Discard this draft?</span>
+            <button type="button" className={BUTTON} onClick={() => { edited.current = false; setDiscard(null); leave(discard); }}>Discard</button>
+            <button type="button" className={PRIMARY} data-escape autoFocus onClick={() => setDiscard(null)}>Keep editing</button>
+          </div>
+        )}
+        {problem && !discard && <p role="alert" className="sticky bottom-0 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-modal)] p-3 text-[var(--danger)] [overflow-wrap:anywhere]">{problem}</p>}
+      </div>
+    </Modal>
+  );
+}

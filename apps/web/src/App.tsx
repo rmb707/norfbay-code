@@ -555,6 +555,7 @@ export default function App() {
 
       {/* GLOBAL CROSS-PROJECT FTS5 SEARCH SPOTLIGHT (⌘⇧F) */}
       <AppDialogs
+        handleSelectLane={handleSelectLane}
         notify={notify} activeSignIn={activeSignIn} setActiveSignIn={setActiveSignIn} activeSecretPrompt={activeSecretPrompt}
         showTelemetry={showTelemetry} setShowTelemetry={setShowTelemetry} showOrganizer={showOrganizer}
         setShowOrganizer={setShowOrganizer} setShowShortcuts={setShowShortcuts} showShortcuts={showShortcuts}

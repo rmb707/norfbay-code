@@ -346,6 +346,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::thread_rules::routes())
         .merge(crate::memory_api::routes())
         .merge(crate::goals::routes())
+        .merge(crate::loops::routes())
         .merge(crate::plan_mode::routes())
         .merge(crate::arena::routes())
         .merge(crate::webhooks::routes())

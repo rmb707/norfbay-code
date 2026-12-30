@@ -1006,6 +1006,7 @@ impl Store {
         conn.execute_batch(crate::automation_events::SCHEMA)?;
         conn.execute_batch(crate::turns::SCHEMA)?;
         conn.execute_batch(crate::goals::SCHEMA)?;
+        conn.execute_batch(crate::loops::SCHEMA)?;
         conn.execute_batch(crate::retries::SCHEMA)?;
         conn.execute_batch(crate::plans::SCHEMA)?;
         conn.execute_batch(crate::arenas::SCHEMA)?;
@@ -1810,6 +1811,10 @@ impl Store {
                 params![primary_id, dup_id],
             )?;
 
+            tx.execute(
+                "UPDATE project_loops SET project_id = ?1, revision = revision + 1, body = json_set(body, '$.project_id', ?1) WHERE project_id = ?2",
+                params![primary_id, dup_id],
+            )?;
             // Record dup_root as a linked checkout on primary so future T3 imports auto-dedup it!
             let dup_host = crate::organizer::extract_host_tag(&dup_title, &dup_root);
             let (is_sprawl, _) = crate::organizer::is_sprawl_or_worktree_path(&dup_root);

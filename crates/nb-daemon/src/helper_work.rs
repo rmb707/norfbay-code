@@ -243,7 +243,11 @@ impl Work {
         if self.lane.agent_role == AgentRole::Builder && settings.auto_verify_rollback && proof.gates.is_empty() {
             (proof.gates, needs_a_yes) = usual_checks(&self.state, &self.project, &self.lane, &self.folder());
         }
-        let mut repairs_left = if settings.ephemeral_subagent_self_repair { MOST_REPAIRS } else { 0 };
+        let mut repairs_left = if settings.ephemeral_subagent_self_repair && !proof.gates.iter().any(|g| g.kind == "loop_acceptance") {
+            MOST_REPAIRS
+        } else {
+            0
+        };
         let (mut was_read, mut asked, mut failed_with) = (None, false, String::new());
         loop {
             proof.checked.clear();
@@ -676,6 +680,11 @@ async fn evaluate(gate: &AcceptanceGate, folder: &Path, sandbox: &SandboxPolicy,
             None => (false, "it has no command".into()),
         },
         // What version 0.10 wrote down for a review.
+        "loop_acceptance" => match answer.trim().lines().next_back().map(str::trim) {
+            Some("VERDICT: PASS") if !for_people(answer).is_empty() => (true, "Goal verified".into()),
+            Some("VERDICT: FIX") => (false, "The reviewer found work left to do".into()),
+            _ => (false, "The reviewer did not supply evidence and a final verdict".into()),
+        },
         VERDICT | "review_verdict_pass" => match verdict(answer) {
             Some(true) => (true, "nothing to fix".into()),
             Some(false) => (true, "something to fix".into()),

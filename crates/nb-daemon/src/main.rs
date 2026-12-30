@@ -75,6 +75,7 @@ mod link_streams;
 mod link_tests;
 mod local_models;
 mod local_servers;
+mod loops;
 mod lsp;
 mod making_agents;
 mod master_tree;
@@ -545,7 +546,8 @@ async fn run_daemon() -> anyhow::Result<()> {
     let resumed = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         api::go_on_with_those_that_wait(&resume_state).await;
-        api::resume_interrupted_update_runs(resume_state).await;
+        api::resume_interrupted_update_runs(resume_state.clone()).await;
+        crate::loops::spawn_ticker(resume_state);
         let _ = went_on.send(());
     });
     automations::spawn_ticker(state.clone(), resumed);

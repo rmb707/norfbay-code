@@ -67,6 +67,7 @@ Try `/compare` when you want competing solutions. Each candidate uses its own Gi
 | I want to… | Start here |
 | --- | --- |
 | Run one job with up to four models | [Compare changes](docs/FEATURES.md#compare-solutions) |
+| Run a project goal across independent tasks (preview) | [Project Loops](docs/FEATURES.md#project-loops) |
 | Give a lead agent a goal and a team | [Plans, helpers, and goals](docs/FEATURES.md#delegate-work) |
 | Inspect a page, annotate a problem, or record a test | [Browser and live sessions](docs/FEATURES.md#use-the-browser) |
 | Reuse an approved website login on Mac | [Connect a login](docs/FEATURES.md#connect-a-login) |

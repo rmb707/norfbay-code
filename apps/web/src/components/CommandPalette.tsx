@@ -1,3 +1,5 @@
+import { Infinity as LoopIcon } from "lucide-react";
+import { openLoops } from "../openLoops";
 import { flushSync } from "react-dom";
 import { Fragment, useMemo, useRef, useState } from "react";
 import {
@@ -274,6 +276,7 @@ export function CommandPalette({
           act("Point at something on a page", "Write notes about it for your agent", Crosshair, () => onBrowserTask("point")),
           act("Record what I do on a page", "As a video, a list of steps or a Playwright test", CircleDot, () => onBrowserTask("record")),
           act("Changes", "Files changed in this project", FileDiff, onOpenDiff, KEYS.diff),
+          act("Loops", "Run a project goal with a persistent task board", LoopIcon, () => openLoops(projectId)),
           act("Actions", "The commands of this project", Wrench, () => openActions({ projectId, threadId: thread?.id ?? null })),
           ...projectRows,
           act("Pull requests and issues", "The open ones of this project", GitPullRequest, () => openPullRequest({ projectId })),

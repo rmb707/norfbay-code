@@ -401,7 +401,7 @@ impl WebPairingStore {
 /// secrets, or decide which passwords are saved and which websites and devices get in.
 pub fn computer_only(method: &Method, path: &str) -> bool {
     // The clipboard is that of whoever sits at the computer, and so is the browser that is opened there.
-    matches!(path, "/api/secrets/run" | "/api/fs/copy" | "/api/key/open" | crate::company::CALLBACK | crate::account::CALLBACK)
+    path.starts_with("/api/loops/") || matches!(path, "/api/secrets/run" | "/api/fs/copy" | "/api/key/open" | crate::company::CALLBACK | crate::account::CALLBACK)
         || (method != Method::GET && (path.starts_with("/api/company") || path.starts_with("/api/account")))
         || (method != Method::GET && (path.starts_with("/api/hooks") || path.starts_with("/api/sign-ins")))
         // What is on this computer's screen, and the chat over it.
@@ -947,6 +947,8 @@ mod tests {
             (Method::POST, "/api/tailscale/apply"),
             (Method::PUT, "/api/tailscale/config"),
             (Method::POST, "/api/secrets/run"),
+            (Method::GET, "/api/loops/p1"),
+            (Method::POST, "/api/loops/p1/l1"),
             (Method::PUT, "/api/hooks"),
             (Method::POST, "/api/hooks/h1/test"),
             (Method::GET, "/api/show/ws"),

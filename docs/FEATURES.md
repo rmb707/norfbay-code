@@ -56,6 +56,18 @@ A [master thread](masters.md) coordinates other threads and receives their resul
 
 For a different runtime, choose a dev container or an SSH computer above the composer. The remote account and container configuration determine what commands can access. The local sandbox does not travel with the thread. See the [platform matrix](REFERENCE.md#which-systems) and [host setup](../ARCHITECTURE.md#your-own-servers-and-computers).
 
+### Project Loops
+
+Open **Loops** beside New thread, from a project’s menu, or in the command palette. A loop belongs to the project. Closing its board or archiving a chat does not end the work. The desktop daemon must be running to dispatch tasks.
+
+1. State a checkable goal and list the tasks. Select the earlier tasks each one needs. **First hour** and **Channel health** are editable examples. Point them at evidence in the project. They do not connect a game or social account.
+2. Leave the check command empty for a read-only assignment. A command makes the task a build in an isolated Git copy. Review the command before starting. Normal project permission checks still apply. **Repeat** allows read-only tasks only.
+3. Choose a parallel limit and launch budget. **Save loop** leaves it paused. **Start loop** lets NB Code spend provider quota. Each new worker, replacement, and final review consumes a launch. This is not a spending limit on tokens or provider retries.
+4. Expand a task to see its evidence or open the agent. Checked edits wait for **Apply changes**. A failed check leaves the task blocked and prevents dependents from running. Inspect it before retrying.
+5. A separate reviewer checks the goal after all tasks finish. It can ask for one more read-only pass. A missing verdict or unresolved finding blocks completion. A recurring loop waits until the next interval after a successful review and does not replay missed cycles.
+
+**Pause** lets active workers finish and holds new launches. **Stop** cancels active workers and ends the loop. It cannot undo changes you already applied. Use **Copy as draft** to revise a plan. The Activity tab keeps the most recent 120 events and links to worker records. After a restart, interrupted work without a recorded result may require your review.
+
 ## Review the work
 
 ![Trail Maps with the conversation, pending approval and a nine-line Git diff open side by side.](media/changes.jpg)

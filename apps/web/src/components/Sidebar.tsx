@@ -1,3 +1,5 @@
+import { Infinity as LoopIcon } from "lucide-react";
+import { openLoops } from "../openLoops";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlarmClock,
@@ -572,6 +574,14 @@ export const Sidebar = memo(function Sidebar({
             <span className="text-[10.5px] font-normal text-[var(--fg-subtle)] touch:hidden">{KEYS.newThread}</span>
           </button>
         </Tooltip>
+        {here && here.project.id !== NO_PROJECT && (
+          <Tooltip label="Loops" hint={`Goals and tasks in ${projectName(here.project.title)}`} side="bottom">
+            <button type="button" data-open-loops aria-label="Loops" onClick={() => openLoops(here.project.id)}
+              className="nb-side-action shrink-0 justify-center gap-1.5 px-2 font-medium text-[var(--fg-muted)]">
+              <LoopIcon className="h-4 w-4" /> Loops
+            </button>
+          </Tooltip>
+        )}
         <Tooltip label="Search and commands" hint="Jump to any project, thread or action" shortcut={KEYS.palette} side="bottom">
           <button type="button" data-open-cmdk-btn="true" onClick={onOpenCommandPalette} className="nb-side-action w-8 shrink-0 justify-center text-[var(--fg-muted)] touch:w-11">
             <Search className="h-3.5 w-3.5 touch:h-4 touch:w-4" />

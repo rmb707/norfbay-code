@@ -32,6 +32,7 @@ pub mod inside;
 pub mod keychain;
 pub mod leaving_t3;
 pub mod lessons;
+pub mod loops;
 mod machine;
 pub mod makers;
 pub mod memory;

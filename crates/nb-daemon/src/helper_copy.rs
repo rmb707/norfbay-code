@@ -28,7 +28,8 @@ fn asked_by(state: &AppState, lane: &SubagentLane) -> Option<SubagentLane> {
 
 /// Whether nothing it does may stay: a named agent that changes no files, and whoever helps it.
 pub fn only_looks(state: &AppState, lane: &SubagentLane) -> bool {
-    !writes(lane) && (lane.crew_id.is_some() || asked_by(state, lane).is_some_and(|asker| only_looks(state, &asker)))
+    !writes(lane)
+        && (crate::loops::owns(lane) || lane.crew_id.is_some() || asked_by(state, lane).is_some_and(|asker| only_looks(state, &asker)))
 }
 
 /// The folder a helper works for: that of its thread when it works there, else the project's. One that only reads for
@@ -50,7 +51,7 @@ pub async fn home(state: &Arc<AppState>, project: &Project, lane: &SubagentLane)
 /// again when the helper runs another time. Nothing is copied without git, or before the first commit.
 pub async fn prepare(state: &Arc<AppState>, project: &Project, lane: &mut SubagentLane) -> Result<()> {
     let home = home(state, project, lane).await?;
-    if !writes(lane) && lane.crew_id.is_none() {
+    if !writes(lane) && lane.crew_id.is_none() && !crate::loops::owns(lane) {
         return Ok(());
     }
     let _git_permit = crate::governor::acquire_git_op().await;
@@ -63,6 +64,9 @@ pub async fn prepare(state: &Arc<AppState>, project: &Project, lane: &mut Subage
     }
     (lane.worktree_path, lane.branch, lane.start_commit, lane.start_tree) = (None, None, None, None);
     if !thread_worktrees::has_commits(&home).await? {
+        if crate::loops::owns(lane) && writes(lane) {
+            anyhow::bail!("A build task needs a Git project with a commit for its isolated copy.");
+        }
         return if writes(lane) { nobody_else_writes_in(state, project, lane, &home).await } else { Ok(()) };
     }
     let copy = async {

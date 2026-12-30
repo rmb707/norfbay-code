@@ -1545,6 +1545,7 @@ pub async fn spawn_subagent_lane(
         gates,
         None,
         true,
+        None,
     )
     .await
 }
@@ -1565,6 +1566,7 @@ pub async fn spawn_lane(
     mut gates: Vec<AcceptanceGate>,
     member: Option<&nb_core::CrewMember>,
     by_agent: bool,
+    loop_reservation: Option<String>,
 ) -> anyhow::Result<SubagentLane> {
     let project = state.store.get_project(project_id)?.ok_or_else(|| anyhow::anyhow!("project not found"))?;
     let epoch = state.store.get_active_epoch(&project.id)?;
@@ -1595,6 +1597,10 @@ pub async fn spawn_lane(
     };
 
     let resolved_parent_thread = inherited_thread_id.or_else(|| {
+        // A loop lives independently of any master, even when the project has one.
+        if loop_reservation.is_some() {
+            return None;
+        }
         state
             .store
             .list_threads(&project.id, false)
@@ -1644,7 +1650,7 @@ pub async fn spawn_lane(
     let trimmed_title = title.trim().to_string();
     let title_lower = trimmed_title.to_lowercase();
     let crew_id = member.map(|member| member.id.clone());
-    let lane_id = new_id("lane");
+    let lane_id = loop_reservation.unwrap_or_else(|| new_id("lane"));
 
     let project_bucket = {
         let mut map = PROJECT_INFLIGHT_SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2233,6 +2239,16 @@ pub fn cancel_subagent_lane_cascade(state: &Arc<AppState>, lane_id: &str) -> any
 pub async fn merge_subagent_lane_worktree(state: &Arc<AppState>, project_id: &str, lane_id: &str) -> anyhow::Result<serde_json::Value> {
     let (state, project_id, lane_id) = (state.clone(), project_id.to_string(), lane_id.to_string());
     tokio::spawn(async move { merge_lane(&state, its_turn(&state, &project_id, &lane_id, None).await?).await }).await?
+}
+
+/// Recheck the reviewed copy after acquiring both merge locks. A later agent turn or
+/// an edit made outside NB Code needs another review.
+pub async fn apply_loop_copy(state: &Arc<AppState>, lane: &SubagentLane, tree: &str) -> anyhow::Result<serde_json::Value> {
+    let turn = its_turn(state, &lane.project_id, &lane.id, Some(lane.updated_at)).await?;
+    let copy = turn.lane.worktree_path.as_deref().context("The reviewed copy is gone.")?;
+    let actual = crate::checkpoints::quick_tree(Path::new(copy), false).await?;
+    anyhow::ensure!(actual == tree, "The copy changed after verification. Open the agent to inspect it before starting again.");
+    nb_core::git::without_hooks(merge_lane(state, turn)).await
 }
 
 /// A helper whose work can be added now, and what keeps everyone else from it until that is done.
