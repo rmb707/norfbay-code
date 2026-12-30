@@ -32,7 +32,10 @@ pub(crate) fn owns(lane: &SubagentLane) -> bool {
 }
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/loops/{project}", get(list).post(create)).route("/api/loops/{project}/{id}", post(control))
+    Router::new()
+        .route("/api/loops/proposals/masters/review", post(propose))
+        .route("/api/loops/{project}", get(list).post(create))
+        .route("/api/loops/{project}/{id}", post(control))
 }
 
 #[derive(Deserialize)]
@@ -119,6 +122,8 @@ struct Board {
     next_at: Option<DateTime<Utc>>,
     provider_id: Option<String>,
     events: Vec<Event>,
+    #[serde(default)]
+    sources: Vec<Source>,
 }
 impl Board {
     fn new(project_id: String, draft: Draft) -> Result<Self> {
@@ -160,6 +165,7 @@ impl Board {
             next_at: None,
             provider_id,
             events: vec![],
+            sources: vec![],
         };
         board.note("Plan saved. No agents started.");
         Ok(board)
@@ -592,6 +598,112 @@ pub fn spawn_ticker(state: Arc<AppState>) {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(if busy { 2 } else { 60 }), WAKE.notified()).await;
         }
     });
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Source {
+    id: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Handoff {
+    thread_ids: Vec<String>,
+    goal: String,
+    tasks: Vec<Step>,
+    interval_minutes: u32,
+    budget: u32,
+}
+
+fn prepare_handoffs(state: &AppState, proposals: Vec<Handoff>) -> Result<(Vec<Board>, String)> {
+    ensure!((1..=4).contains(&proposals.len()), "Choose one to four plans.");
+    let mut question = String::from(
+        "Link these master chats to read-only project loops? Existing chats, alerts and schedules stay in place. Starting uses provider quota. Each loop runs at most two workers at once, including a final review.\n",
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut boards = vec![];
+    for proposal in proposals {
+        ensure!((1..=4).contains(&proposal.thread_ids.len()), "Choose one to four source chats.");
+        ensure!(proposal.tasks.iter().all(|t| t.command.is_empty()), "Handoff proposals can only request read-only checks.");
+        let mut sources = vec![];
+        let mut project_id = None;
+        for id in proposal.thread_ids {
+            ensure!(seen.insert(id.clone()), "A source was included twice.");
+            let t = state.store.get_thread(&id)?.context("No such source.")?;
+            ensure!(
+                t.status != "archived" && (t.kind == nb_core::ThreadKind::Master || t.mode == nb_core::TurnMode::Lead),
+                "Choose an active master or lead."
+            );
+            ensure!(project_id.get_or_insert(t.project_id.clone()) == &t.project_id, "Each plan must contain leads of a single project.");
+            sources.push(Source { id, title: t.title });
+        }
+        let project = state.store.get_project(&project_id.context("No project.")?)?.context("Missing project.")?;
+        let cadence =
+            if proposal.interval_minutes == 0 { "once".to_owned() } else { format!("every {} minutes", proposal.interval_minutes) };
+        let mut board = Board::new(
+            project.id,
+            Draft {
+                goal: proposal.goal,
+                tasks: proposal.tasks,
+                parallel: 2,
+                budget: proposal.budget,
+                interval_minutes: proposal.interval_minutes,
+                provider_id: None,
+            },
+        )?;
+        let names = sources.iter().map(|s| s.title.as_str()).collect::<Vec<_>>().join(", ");
+        question.push_str(&format!("\n{} · {names} · {cadence} · {} launches maximum\n{}\n", project.title, board.budget, board.goal));
+        for (i, task) in board.tasks.iter().enumerate() {
+            question.push_str(&format!("{}. {}\n", i + 1, task.step.title));
+        }
+        board.sources = sources;
+        board.note(format!("Linked to {names}. Existing work stays with its original agents."));
+        boards.push(board);
+    }
+    ensure!(question.chars().count() <= 4000, "Shorten the plans so the owner can review them in one question.");
+    Ok((boards, question))
+}
+
+// Even an agent in full-access mode can only propose. The ordinary loop routes stay owner-only.
+// Nothing is queued before the person chooses an exact action in the originating chat.
+async fn propose(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(proposals): Json<Vec<Handoff>>) -> Response {
+    use crate::nb_mcp::{ASKER_HEADER, HELPER_HEADER};
+    let Some(caller) = headers.get(ASKER_HEADER).and_then(|v| v.to_str().ok()) else { return forbidden() };
+    if headers.contains_key(HELPER_HEADER) || !state.store.get_thread(caller).is_ok_and(|t| t.is_some_and(|t| t.status == "active")) {
+        return forbidden();
+    }
+    let (mut boards, question) = match prepare_handoffs(&state, proposals) {
+        Ok(pair) => pair,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+    };
+    const SAVE: &str = "Save paused";
+    const START: &str = "Start read-only loops";
+    let (_, answer) = crate::api::ask_in_chat(
+        &state,
+        caller,
+        question,
+        vec![SAVE.into(), START.into(), "Cancel".into()],
+        None,
+        std::time::Duration::from_secs(600),
+    )
+    .await;
+    match answer.ok().flatten().as_deref() {
+        Some(START) => {
+            for b in &mut boards {
+                b.status = "running".into();
+                b.note("Dispatch approved by the owner.");
+            }
+        }
+        Some(SAVE) => {}
+        _ => return fail(StatusCode::FORBIDDEN, "The owner did not approve this handoff."),
+    }
+    let records = boards.iter().map(|b| json!(b)).collect::<Vec<_>>();
+    if let Err(e) = state.store.accept_loop_handoffs(&records) {
+        return fail(StatusCode::CONFLICT, e);
+    }
+    WAKE.notify_one();
+    Json(json!({"loops":boards.iter().map(|b|json!({"id":b.id,"project_id":b.project_id,"status":b.status,"tasks":b.tasks.len()})).collect::<Vec<_>>()})).into_response()
 }
 
 #[cfg(test)]

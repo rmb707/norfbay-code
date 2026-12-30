@@ -29,10 +29,11 @@ type Loop = Omit<Draft, "tasks"> & {
   used: number;
   next_at?: string | null;
   tasks: Task[];
+  sources?: { id: string; title: string }[];
   events: { at: string; message: string; lane_id?: string | null }[];
 };
 type Action = "start" | "pause" | "stop" | "retry" | "apply" | "delete" | "renew";
-type Props = { projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
+type Props = { sourceThreadId?: string; onOpenSource: (id: string) => void; projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
 
 const BUTTON = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-50 touch:min-h-11";
 const SUBTLE = "text-[11px] leading-relaxed text-[var(--fg-subtle)]";
@@ -343,7 +344,7 @@ function Board({ loop, busy, act, duplicate, inspect }: { inspect: (id: string) 
   );
 }
 
-export function LoopsPanel({ projectId, projectName, onClose, onOpenLane }: Props) {
+export function LoopsPanel({ projectId, projectName, onClose, onOpenLane, sourceThreadId, onOpenSource }: Props) {
   const [loops, setLoops] = useState<Loop[] | null>(null);
   const [selected, setSelected] = useState("");
   const [editor, setEditor] = useState<Draft | null>(null);
@@ -364,7 +365,10 @@ export function LoopsPanel({ projectId, projectName, onClose, onOpenLane }: Prop
     }
   }
   const path = `/api/loops/${encodeURIComponent(projectId)}`;
-  const loop = loops?.find((item) => item.id === selected) ?? loops?.[0];
+  const loop = loops?.find((item) => item.id === selected)
+    ?? loops?.find((item) => item.sources?.some((s) => s.id === sourceThreadId) && !["stopped", "completed"].includes(item.status))
+    ?? loops?.find((item) => item.sources?.some((s) => s.id === sourceThreadId))
+    ?? loops?.[0];
   const writing = useRef(false);
 
   useEffect(() => {
@@ -455,6 +459,15 @@ export function LoopsPanel({ projectId, projectName, onClose, onOpenLane }: Prop
             </>
           )}
         </div>
+        {!editor && !!loop?.sources?.length && (
+          <div className="flex flex-wrap items-center gap-1">
+            <span className={SUBTLE}>Source chats</span>
+            {loop.sources.map((source) => (
+              <button type="button" key={source.id} data-loop-source={source.id} className={`${BUTTON} max-w-full`}
+                onClick={() => onOpenSource(source.id)}><span className="truncate">{source.title}</span><ChevronRight size={13} /></button>
+            ))}
+          </div>
+        )}
         {loadError && <p role="alert" className="text-[var(--danger)]">Couldn’t refresh loops. {loadError}</p>}
         {!loops && !loadError && <p role="status" className={SUBTLE}>Loading loops…</p>}
         {loops && (editor || !loop ? (

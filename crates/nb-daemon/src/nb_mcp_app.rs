@@ -130,7 +130,16 @@ pub fn definitions() -> Vec<Value> {
                 "properties": {
                     "thread_id": { "type": "string", "description": "Thread ID" },
                     "thread_ids": { "type": "array", "items": { "type": "string" }, "description": "Several threads at once instead of thread_id, for settle, snooze, wake, pin, unpin and move" },
-                    "action": { "type": "string", "enum": ["rename", "archive", "restore", "fork", "compact", "settle", "snooze", "wake", "pin", "unpin", "move", "mute", "unmute", "lead", "release"], "description": "What to do with it" },
+                    "action": { "type": "string", "enum": ["rename", "archive", "restore", "fork", "compact", "settle", "snooze", "wake", "pin", "unpin", "move", "mute", "unmute", "lead", "release", "propose_loops"], "description": "What to do with it. propose_loops asks the owner to review read-only handoffs from master chats" },
+                    "loop_plans": {"type":"array","description":"For propose_loops. Each plan links master chats in one project. The owner can decline, save paused or start. Existing work and schedules stay in place.","items":{
+                        "type":"object","required":["thread_ids","goal","tasks","interval_minutes","budget"],"properties":{
+                            "thread_ids":{"type":"array","items":{"type":"string"}},
+                            "goal":{"type":"string"},
+                            "tasks":{"type":"array","items":{"type":"object","required":["title"],"properties":{"title":{"type":"string"},"depends_on":{"type":"array","items":{"type":"integer"},"description":"Earlier tasks, numbered from zero"}}}},
+                            "interval_minutes":{"type":"integer","description":"0 once, or 15 to 10080 for recurring reviews"},
+                            "budget":{"type":"integer","description":"Maximum helper launches including reviews and retries, 1 to 100"}
+                        }
+                    }},
                     "title": { "type": "string", "description": "New title, for rename and fork" },
                     "until": { "type": "string", "description": "For snooze: a time with its zone such as 2030-05-04T09:00:00Z, or finished to wait for the thread's agent" },
                     "project_id": { "type": "string", "description": "For move: project ID or name" }
@@ -821,6 +830,20 @@ async fn broadcast(base_url: &str, args: &Value) -> Result<Value> {
 
 async fn manage_thread(base_url: &str, args: &Value) -> Result<Value> {
     let action = req_str(args, "action")?;
+    if action == "propose_loops" {
+        if calling_thread_id().is_none() || calling_lane_id().is_some() {
+            bail!("A project loop proposal must come from a local chat.");
+        }
+        let plans = args["loop_plans"].as_array().context("Supply loop_plans for the owner to review.")?;
+        return api_json_ok_with_timeout(
+            base_url,
+            Method::POST,
+            "/api/loops/proposals/masters/review",
+            Some(json!(plans)),
+            Some(Duration::from_secs(620)),
+        )
+        .await;
+    }
     if matches!(action.as_str(), "settle" | "snooze" | "wake" | "pin" | "unpin" | "move") {
         return organize_threads(base_url, &action, args).await;
     }

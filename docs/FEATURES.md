@@ -66,6 +66,8 @@ Open **Loops** beside New thread, from a project’s menu, or in the command pal
 4. Expand a task to see its evidence or open the agent. Checked edits wait for **Apply changes**. A failed check leaves the task blocked and prevents dependents from running. Inspect it before retrying.
 5. A separate reviewer checks the goal after all tasks finish. It can ask for one more read-only pass. A missing verdict or unresolved finding blocks completion. A recurring loop waits until the next interval after a successful review and does not replay missed cycles.
 
+**Hand off a master.** Ask a lead to propose a read-only plan with `nb_thread_manage` and `propose_loops`. Review the named sources, goals, tasks, frequency and limit. Choose **Save paused**, **Start read-only loops**, or **Cancel**. Each project gets its own board with links to the original chats. Existing tasks, alerts and schedules keep their current owners. A proposal cannot add shell commands or duplicate an unfinished handoff. Open **Loops** in the lead’s header to return to its board.
+
 **Pause** lets active workers finish and holds new launches. **Stop** cancels active workers and ends the loop. It cannot undo changes you already applied. Use **Copy as draft** to revise a plan. The Activity tab keeps the most recent 120 events and links to worker records. After a restart, interrupted work without a recorded result may require your review.
 
 ## Review the work

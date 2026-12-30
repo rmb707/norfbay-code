@@ -377,7 +377,10 @@ export function AppDialogs({
 
       {board && (
         <Suspense fallback={PANEL_LOADING}>
-          <LoopsPanel key={board.id} projectId={board.id} projectName={board.title} onOpenLane={handleSelectLane} onClose={() => setLoopProject(null)} />
+          <LoopsPanel key={board.id} projectId={board.id} projectName={board.title} sourceThreadId={activeThread?.id} onOpenSource={(id) => {
+            setLoopProject(null);
+            openById(id);
+          }} onOpenLane={handleSelectLane} onClose={() => setLoopProject(null)} />
         </Suspense>
       )}
       {showAutomations && (

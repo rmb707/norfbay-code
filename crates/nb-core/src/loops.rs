@@ -66,3 +66,39 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    /// Link all approved leads or none. The same master must not drive two live copies of a plan.
+    pub fn accept_loop_handoffs(&self, plans: &[serde_json::Value]) -> Result<()> {
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        for plan in plans {
+            let project = plan["project_id"].as_str().ok_or_else(|| anyhow::anyhow!("Missing project"))?;
+            let id = plan["id"].as_str().ok_or_else(|| anyhow::anyhow!("Missing loop"))?;
+            let sources = plan["sources"].as_array().ok_or_else(|| anyhow::anyhow!("Missing leads"))?;
+            ensure!(!sources.is_empty(), "Choose a project lead.");
+            for source in sources {
+                let thread = source["id"].as_str().ok_or_else(|| anyhow::anyhow!("Missing thread"))?;
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND project_id=?2 AND status!='archived' AND title=?3)",
+                    params![thread, project, source["title"].as_str()],
+                    |r| r.get(0),
+                )?;
+                ensure!(present, "A source thread changed during review. Check it again.");
+                let linked: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_loops b, json_each(b.body,'$.sources') s
+                    WHERE json_extract(s.value,'$.id')=?1 AND json_extract(b.body,'$.status') NOT IN ('stopped','completed'))",
+                    [thread],
+                    |r| r.get(0),
+                )?;
+                ensure!(!linked, "A source already has an unfinished loop. Open it from the project.");
+            }
+            tx.execute(
+                "INSERT INTO project_loops(id,project_id,active,body) VALUES(?1,?2,?3,?4)",
+                params![id, project, plan["status"] == "running", serde_json::to_string(plan)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}

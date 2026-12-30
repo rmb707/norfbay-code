@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { Compass, GitBranch, KeyRound, Lock, PanelLeft, PanelRight, ShieldAlert, Users } from "lucide-react";
+import { openLoops } from "../openLoops";
+import { Infinity as LoopIcon, Compass, GitBranch, KeyRound, Lock, PanelLeft, PanelRight, ShieldAlert, Users } from "lucide-react";
 import { api, errorText } from "../api";
 import { KEYS } from "../shortcuts";
 import { LiveActivityPill } from "../components/LiveActivityPill";
@@ -232,6 +233,14 @@ export function Toolbar({
                   />
                 ) : (
                   titleMenu(activeThread.title)
+                )}
+                {(isMasterView || activeThread.mode === "lead") && activeThread.project_id !== NO_PROJECT && (
+                  <Tooltip label="Project loops" hint="Open the board for this lead" side="bottom">
+                    <button type="button" data-lead-loops aria-label="Project loops" onClick={() => openLoops(activeThread.project_id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[12px] text-[var(--accent)] hover:bg-[var(--surface-hover)]">
+                      <LoopIcon className="size-4" />{!tightHeader && "Loops"}
+                    </button>
+                  </Tooltip>
                 )}
                 {activeStreaming && turnRunning && <TurnStatus turn={activeStreaming} dotOnly={tightHeader} />}
                 {threadPulls[0] && (
