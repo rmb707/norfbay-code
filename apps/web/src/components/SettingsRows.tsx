@@ -115,17 +115,38 @@ export function Segmented<T extends string | number>({
   disabled?: boolean;
   onChange: (value: T) => void;
 }) {
+  const selected = Math.max(0, options.findIndex(([id]) => value === id));
   return (
     <div role="radiogroup" aria-label={label} className="nb-segmented-glass inline-flex items-center gap-0.5 rounded-[9px] p-0.5">
-      {options.map(([id, text]) => (
+      {options.map(([id, text], index) => (
         <button
           key={id}
           type="button"
           role="radio"
           aria-checked={value === id}
+          tabIndex={index === selected ? 0 : -1}
+          onKeyDown={(event) => {
+            if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+            const count = options.length;
+            let next: number;
+            switch (event.key) {
+              case "Home": next = 0; break;
+              case "End": next = count - 1; break;
+              case "ArrowLeft":
+              case "ArrowUp": next = (index + count - 1) % count; break;
+              case "ArrowRight":
+              case "ArrowDown": next = (index + 1) % count; break;
+              default: return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            const button = event.currentTarget.parentElement?.querySelectorAll("button")[next];
+            button?.focus();
+            if (next !== selected) button?.click();
+          }}
           disabled={disabled}
           onClick={() => onChange(id)}
-          className={`rounded-[7px] px-2.5 py-1 text-[11px] font-medium tabular-nums transition ${
+          className={`rounded-[7px] px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] touch:min-h-11 ${
             value === id ? "nb-segmented-pill-active text-[var(--fg)]" : "text-[var(--fg-subtle)] hover:text-[var(--fg)]"
           }`}
         >

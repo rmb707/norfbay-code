@@ -79,6 +79,8 @@ export default async function ({ sandbox, chrome, check }) {
   await next.key("Escape");
   await next.click("[data-open-loops]");
   await next.click("[data-loop-new]");
+  check("a draft focuses the goal and hides the previous composer", await next.until(
+    `document.activeElement?.matches('[data-loop-goal]') && !document.querySelector('.nb-composer-input')?.getClientRects().length`));
   await next.ev(`${button("Channel health", board)}.click()`);
   check("the recurring preset starts as a draft", await next.until("document.querySelector('[data-loop-goal]').value.includes('publishing schedule')"));
   if (process.env.E2E_SHOTS) await next.shot(join(process.env.E2E_SHOTS, "loop-editor.jpg"));
@@ -93,6 +95,11 @@ export default async function ({ sandbox, chrome, check }) {
   await phone.until("document.querySelector('[data-loop-start]')");
   check("the saved goal fits on a phone", await phone.ev(`!!${board} && ${board}.scrollWidth <= ${board}.clientWidth + 1`));
   if (process.env.E2E_SHOTS) await phone.shot(join(process.env.E2E_SHOTS, "loop-phone.jpg"));
+  await phone.click("[data-toggle-loop]");
+  check("the phone keeps progress and the composer with tasks hidden", await phone.until(
+    `${board}.querySelector('[role="progressbar"]').getBoundingClientRect().height > 0 &&
+      ${board}.querySelector('[data-toggle-loop]').getAttribute("aria-expanded") === "false" &&
+      document.querySelector('.nb-composer-input')?.getBoundingClientRect().height > 0`));
   await phone.close();
   const { loop: pair } = await api("POST", path, {
     ...draft, tasks: [task("Header [[wait 2]]"), task("Footer [[wait 2]]")], budget: 2,

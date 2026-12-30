@@ -181,6 +181,7 @@ const action =
 export const ThreadRow = memo(function ThreadRow({
   tn,
   loopId,
+  loopColor,
   projectTitle,
   openFindings = 0,
   note,
@@ -193,6 +194,7 @@ export const ThreadRow = memo(function ThreadRow({
 }: {
   tn: ThreadTreeNode;
   loopId?: string;
+  loopColor?: string;
   projectTitle: string;
   openFindings?: number;
   /** Said under the title when nothing is going on in the thread. */
@@ -227,7 +229,7 @@ export const ThreadRow = memo(function ThreadRow({
   const status = threadStatus(tn);
   const state = status === "idle" ? (t.woke_at ? WOKE : null) : STATUS[status];
   const named = !isMaster || !unnamed(t.title);
-  const title = named ? t.title : "Master";
+  const title = loopId ? t.title.replace(/^Loop · /, "") : named ? t.title : "Master";
   const master = masterOf(t.project_id);
   const lanes = visibleLanes(tn.lanes, selectedLaneId);
   const { unfolded, threads: rowsUnder, lanes: lanesShown } = underRow(own, lanes, chosen, within, selectedLaneId);
@@ -309,7 +311,7 @@ export const ThreadRow = memo(function ThreadRow({
               data-nav-row={nested ? "3" : "2"}
               tabIndex={-1}
               aria-current={active ? "true" : undefined}
-              aria-label={[picked ? "Selected" : null, named ? t.title : `${projectTitle} master`, isMaster && named ? "Master" : null, activity, line?.words, settled ? "Settled" : null].filter(Boolean).join(", ")}
+              aria-label={[picked ? "Selected" : null, named ? t.title : `${projectTitle} master`, isMaster && named ? "Master" : null, activity, loopId && note, line?.words, settled ? "Settled" : null].filter(Boolean).join(", ")}
               onClick={() => on.onSelectThread(t)}
               onDoubleClick={() => canRename && setRenaming(true)}
               onKeyDown={(e) => {
@@ -319,7 +321,7 @@ export const ThreadRow = memo(function ThreadRow({
                 setRenaming(true);
               }}
               onMouseEnter={() => on.onPrefetchThread?.(t.id)}
-              className="flex min-w-0 flex-1 items-start gap-1.5 text-left touch:self-stretch touch:items-center"
+              className="flex min-w-0 flex-1 items-start gap-1.5 rounded-md text-left focus-visible:outline-2 focus-visible:outline-[var(--accent)] touch:self-stretch touch:items-center"
             >
               <Icon
                 className={`mt-[3px] h-3 w-3 shrink-0 touch:mt-0 touch:h-3.5 touch:w-3.5 ${status === "working" && !picked ? "motion-safe:animate-spin" : ""} ${
@@ -340,7 +342,7 @@ export const ThreadRow = memo(function ThreadRow({
                 ) : (
                   activity && <span className={`block truncate text-[10.5px] leading-snug touch:text-[12px] ${active ? "text-[color-mix(in_srgb,var(--tone)_80%,var(--fg))]" : "text-[var(--tone)]"}`}>{activity}</span>
                 )}
-                {loopId && note && <span className="block truncate text-[11px] text-[var(--accent)]">{note}</span>}
+                {loopId && note && <span className="block truncate text-[11px] font-medium tabular-nums touch:text-xs" style={{ color: loopColor }}>{note}</span>}
                 {!loopId && !activity && !line && (waitsFor ?? note) && <span className="block truncate text-[10.5px] leading-snug text-[var(--fg-subtle)] touch:text-[12px]">{waitsFor ?? note}</span>}
                 {!activity && !line && !waitsFor && !note && <span className="hidden truncate text-[12px] leading-snug text-[var(--fg-subtle)] touch:block">{[age, ...details].join(" · ")}</span>}
               </span>

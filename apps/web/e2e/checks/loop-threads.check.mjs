@@ -42,6 +42,8 @@ export default async function ({ sandbox, chrome, check }) {
   if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS,"native-loop.jpg"));
   await page.click("[data-toggle-loop]");
   check("the timeline remains usable with tasks collapsed",await page.until("document.querySelector('[data-toggle-loop]').getAttribute('aria-expanded')==='false' && document.querySelector('[data-timeline-scroll]').innerText.includes('Plan saved')"));
+  check("progress remains visible while chatting", await page.ev(
+    `document.querySelector('[data-loop-thread] [role="progressbar"]').getBoundingClientRect().height > 0`));
   await api("PATCH", `/api/threads/${id}`, {provider_id:"mock", model:"mock-1"});
   await page.goto(address);
   check("a direct link restores the native conversation",await page.until(isOpen));

@@ -59,12 +59,25 @@ export default async function ({ sandbox, chrome, check }) {
   await page.click(`[data-loop-row="${needs.id}"]`);
   check("blocked work opens with a retry action", await page.until(
     "document.querySelector('[data-loops-panel]')?.innerText.includes('Retry')"));
+  const tabs = '[aria-label="Loop details"]';
+  await page.click(tabs + " button:first-child");
+  await page.key("ArrowRight");
+  check("keyboard navigation selects Activity", await page.until(
+    `document.activeElement?.textContent === 'Activity' && document.activeElement.getAttribute("aria-checked") === 'true'`));
+  await page.click("[data-toggle-loop]");
   await page.click("[data-loop-decision]");
+  check("See blocker restores Tasks and focuses the decision from collapsed Activity", await page.until(
+    `document.activeElement?.matches('[data-loop-status="blocked"] summary') && document.activeElement.getBoundingClientRect().height > 0`));
   check("a blocker opens inline without a second window",await page.until(
     `document.querySelector('[data-loop-status="blocked"] details[open]') && !document.querySelector('[role="dialog"]')`));
   const guidance = "Use the receipt in README.md";
   await page.click('[aria-label="Retry guidance"]');
   await page.type(guidance);
+  await page.click(tabs + " button:last-child");
+  await page.click("[data-loop-decision]");
+  check("reviewing Activity keeps the unsent retry guidance", await page.until(
+    `document.querySelector('[aria-label="Retry guidance"]')?.value === ${JSON.stringify(guidance)}`));
+  if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "loop-decision.jpg"));
   await page.click("[data-retry-guidance]");
   check("a reply to the blocker goes to the retry without editing the plan", await poll(async () => {
     const retry = (await api("GET", endpoint)).loops.find(row=>row.id===needs.id);

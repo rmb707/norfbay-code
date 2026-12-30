@@ -503,7 +503,9 @@ export default function App() {
                   onSelect={loopView.open} onClose={loopView.close} onRefresh={refreshAllSoon} />
               </Suspense>
             )}
-            {loopView && !loopView.loopId ? null : activeState ? <Conversation
+            {loopView && !loopView.loopId ? null : activeState ? (
+            <div className="contents peer-data-[editing]/loop:hidden">
+            <Conversation
               notify={notify} activeArenaId={activeArenaId} setActiveArenaId={setActiveArenaId}
               openSettingsTab={openSettingsTab} selectedThreadId={selectedThreadId} sys={sys} threadState={threadState}
               modelsByProvider={modelsByProvider} setPanelOpen={setPanelOpen} setPanelTab={setPanelTab}
@@ -529,7 +531,9 @@ export default function App() {
               contextStats={contextStats} diffStats={diffStats} rowOn={rowOn} waiting={waiting} composerOn={composerOn}
               closedQuestion={closedQuestion} lastReply={lastReply} questionFor={questionFor} planReady={planReady}
               suggestion={suggestion} ledOn={ledOn} ledCatalog={ledCatalog} goalLine={goalLine}
-            /> : loadError || selectedThreadId || selectedProjectId || !workspaceLoaded ? (
+            />
+            </div>
+            ) : loadError || selectedThreadId || selectedProjectId || !workspaceLoaded ? (
               <OpeningStage loadError={loadError} openingName={openingName} loadAgain={loadAgain} />
             ) : (
               <NoProjectStage first={tree.length === 0} onAddProject={setAddProject} onSearch={() => setShowCmdK(true)} onSetUp={() => setShowOnboarding(true)} onAsk={() => void handleNewThread(NO_PROJECT)} />
