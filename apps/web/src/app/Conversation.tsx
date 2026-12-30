@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Repeat2 } from "lucide-react";
 import { readTurnMeta } from "../turnFailure";
 import { formatMoment } from "../automationSchedule";
@@ -109,6 +110,16 @@ export function Conversation({
   const isEmptyHeroStage = timeline.length === 0 && unsentHere.length === 0 && !activeStreaming;
   const unread = activeStreaming ? timeline.filter((item) => activeStreaming.unread.includes(item.id)) : NONE;
   const openQuestion = questionFor(activeThread);
+  // The general preview ranks providers by quota. Loop routes also depend
+  // on the worker role, so don't advertise a different model in this chat.
+  const composerSystem = useMemo(() => {
+    if (!loopReplyRef || !sys) return sys;
+    return {
+      ...sys, orchestrator_preview: null,
+      providers: sys.providers.filter(p => p.id === "frontier-orchestrator" ||
+        (p.provider_tier === "frontier" && !p.is_open_weight && !["fleet-local", "fleet-trustedrouter", "persistent-orchestrator"].includes(p.id))),
+    };
+  }, [sys, loopReplyRef]);
   const renderComposer = (centeredMode: boolean) => (
     <ErrorBoundary scope="panel" label="The message box" resetKey={selectedThreadId}>
     <ComposerDock
@@ -126,9 +137,9 @@ export function Conversation({
           closedQuestion !== `reply:${lastReply()?.id}`,
       )}
       queuedThoughts={queuedThoughts}
-      providers={sys?.providers ?? NONE}
+      providers={composerSystem?.providers ?? NONE}
       modelsByProvider={modelsByProvider}
-      sys={sys}
+      sys={composerSystem}
       providerId={providerId}
       model={model}
       effort={effort}

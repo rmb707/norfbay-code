@@ -16,6 +16,7 @@ type Step = { title: string; command: string; depends_on: number[] };
 type Draft = { goal: string; parallel: number; budget: number; interval_minutes: number; tasks: Step[] };
 type Task = Step & {
   status: "waiting" | "queued" | "running" | "approval" | "review" | "blocked" | "done";
+  retry_at?: string | null;
   lane_id?: string | null;
   final_check: boolean;
   finding?: boolean;
@@ -288,7 +289,7 @@ function TaskRow({ index, task, act, busy, stopped, inspect }: {
                 {task.attempts > 1 && ` · Attempt ${task.attempts}`}
               </span>
             </span>
-            <Status value={status} />
+            <Status value={task.retry_at && status === "waiting" ? "queued" : status} />
           </span>
           <ChevronRight aria-hidden size={14} className="mt-0.5 shrink-0 text-[var(--fg-subtle)] transition-transform group-open:rotate-90" />
         </summary>
@@ -340,7 +341,7 @@ function Board({ loop, busy, act, duplicate, inspect, tab, setTab }: {
   inspect: (id: string) => void; loop: Loop; busy: boolean; act: Act; duplicate: () => void }) {
   const { status, tasks, interval_minutes: minutes } = loop;
   const active = tasks.filter((task) => task.status === "running").length;
-  const queued = tasks.filter((task) => task.status === "queued").length;
+  const queued = tasks.filter((task) => task.status === "queued" || (task.status === "waiting" && task.retry_at)).length;
   const assigned = tasks.some((task) => ["running", "queued", "approval"].includes(task.status));
   const ended = status === "stopped" || status === "completed";
   const repaired = tasks.some(t => t.repair);
@@ -624,12 +625,17 @@ export default function LoopThread({ replyHost, initiallyExpanded, initialId, pr
             </button>
           )}
           {loop.tasks.map((task, i) => task.lane_id && ["queued", "running", "approval"].includes(task.status) && (
-            <button type="button" key={task.lane_id} data-agent-shortcut title={task.title}
+            <button type="button" key={task.lane_id} data-agent-shortcut title={[task.title, task.worker].filter(Boolean).join(" · ")}
               className={`${BUTTON} min-w-24 max-w-56 bg-[var(--accent-soft)]`} disabled={busy}
               onClick={() => inspect(task.lane_id!)}>
-              <span className="truncate">{i + 1}. {task.title}</span><ChevronRight className="shrink-0" size={12} />
+              <span className="min-w-0 text-left">
+                <span className="block truncate">{i + 1}. {task.title}</span>
+                {task.worker && <span className="block truncate text-[11px] text-[var(--fg-muted)]">{task.worker}</span>}
+              </span><ChevronRight className="shrink-0" size={12} />
             </button>
           ))}
+          {loop.status === "running" && loop.tasks.some(t => t.status === "waiting" && t.retry_at) &&
+            <span className="text-[var(--fg-muted)]">Waiting for a frontier subscription · Retrying automatically</span>}
           {loop.next_at && <span className="text-[var(--fg-muted)]">Next check {formatMoment(loop.next_at)}</span>}
         </div>
       )}

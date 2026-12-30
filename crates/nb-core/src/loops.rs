@@ -114,7 +114,8 @@ impl Store {
         let mut query = conn.prepare_cached(
             "SELECT b.id,b.project_id,substr(b.body ->> 'goal',1,120), b.body ->> 'status', b.body ->> 'next_at',
                     count(*),sum(t.value ->> 'status' = 'done'),sum(t.value ->> 'status' = 'running'),
-                    sum(t.value ->> 'status' IN ('blocked','review','approval')),sum(t.value ->> 'status' = 'queued')
+                    sum(t.value ->> 'status' IN ('blocked','review','approval')),sum(t.value ->> 'status' = 'queued'
+                        OR (t.value ->> 'status' = 'waiting' AND t.value ->> 'retry_at' IS NOT NULL AND b.body ->> 'status' = 'running'))
              FROM project_loops b JOIN json_each(b.body,'$.tasks') t
              GROUP BY b.id ORDER BY b.rowid DESC",
         )?;

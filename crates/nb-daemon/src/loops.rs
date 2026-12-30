@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Duration, Utc};
+use futures::StreamExt;
 use nb_core::{AgentRole, SubagentLane, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 
 mod repair;
+pub(crate) mod routing;
 
 static WAKE: Notify = Notify::const_new();
 // Serialize controls with reservations, not the work itself. Unrelated projects can still progress.
@@ -108,6 +110,8 @@ struct Task {
     finding: bool,
     #[serde(default)]
     guidance: String,
+    #[serde(default)]
+    retry_at: Option<DateTime<Utc>>,
 }
 impl Task {
     fn new(step: Step, final_check: bool) -> Self {
@@ -125,6 +129,7 @@ impl Task {
             reviewed_tree: None,
             finding: false,
             guidance: String::new(),
+            retry_at: None,
         }
     }
     fn live(&self) -> bool {
@@ -137,6 +142,7 @@ impl Task {
         self.checked_at = None;
         self.reviewed_tree = None;
         self.finding = false;
+        self.retry_at = None;
         self.files.clear();
     }
 }
@@ -227,8 +233,16 @@ impl Board {
         *version += 1;
         Ok(())
     }
+    // Waiting for quota does not block independent tasks, and is not an owner decision.
+    fn ready_at(&self, now: Option<DateTime<Utc>>) -> Option<usize> {
+        self.tasks.iter().position(|t| {
+            t.status == "waiting"
+                && now.is_none_or(|now| t.retry_at.is_none_or(|at| at <= now))
+                && t.step.depends_on.iter().all(|d| self.tasks[*d].status == "done")
+        })
+    }
     fn ready(&self) -> Option<usize> {
-        self.tasks.iter().position(|t| t.status == "waiting" && t.step.depends_on.iter().all(|d| self.tasks[*d].status == "done"))
+        self.ready_at(None)
     }
     /// A completed read-only monitoring pass can report a problem without
     /// needing a person to restart the schedule. Never retry a refused action.
@@ -646,7 +660,7 @@ async fn tick(state: &Arc<AppState>, project: &str, id: &str) -> Result<()> {
         board.save(state, &mut version)?;
     }
     while board.status == "running" && board.used < board.budget && board.tasks.iter().filter(|t| t.live()).count() < board.parallel {
-        let Some(i) = board.ready() else { break };
+        let Some(i) = board.ready_at(Some(Utc::now())) else { break };
         let prompt = board.prompt(i);
         let lane_id = new_id("lane_loop");
         let task = &mut board.tasks[i];
@@ -687,6 +701,7 @@ async fn tick(state: &Arc<AppState>, project: &str, id: &str) -> Result<()> {
         match result {
             Ok(lane) => {
                 board.tasks[i].guidance.clear();
+                board.tasks[i].retry_at = None;
                 board.tasks[i].worker = format!("{} · {}", lane.provider_id, lane.model);
                 board.note(format!("Started {} · {}", board.tasks[i].step.title, board.tasks[i].worker));
                 if let Some(event) = board.events.last_mut() {
@@ -699,9 +714,19 @@ async fn tick(state: &Arc<AppState>, project: &str, id: &str) -> Result<()> {
                 }
                 let reason = problem.to_string();
                 let task = &mut board.tasks[i];
+                let was_waiting = task.retry_at.is_some();
                 task.reset();
                 task.attempts -= 1;
                 board.used -= 1;
+                if problem.is::<routing::Waiting>() {
+                    task.retry_at = Some(Utc::now() + Duration::minutes(1));
+                    task.evidence = reason.clone();
+                    if !was_waiting {
+                        board.note(format!("Task {}: {reason} Checking again in a minute.", i + 1));
+                    }
+                    board.save(state, &mut version)?;
+                    continue;
+                }
                 if reason.contains("cap reached") || reason.contains("already running") {
                     task.evidence = "Waiting for a free worker.".into();
                     board.save(state, &mut version)?;
@@ -803,11 +828,15 @@ pub fn spawn_ticker(state: Arc<AppState>) {
             match state.store.active_loops() {
                 Ok(ids) => {
                     busy = !ids.is_empty();
-                    for (project, id) in ids {
-                        if let Err(e) = tick(&state, &project, &id).await {
-                            tracing::warn!("loop {id}: {e:#}");
-                        }
-                    }
+                    // One slow subscription check must not serialize every project.
+                    let state = &state;
+                    futures::stream::iter(ids)
+                        .for_each_concurrent(4, |(project, id)| async move {
+                            if let Err(e) = tick(state, &project, &id).await {
+                                tracing::warn!("loop {id}: {e:#}");
+                            }
+                        })
+                        .await;
                 }
                 Err(e) => tracing::warn!("Cannot read active loops: {e:#}"),
             }
@@ -942,6 +971,25 @@ mod tests {
             "tasks":[{"title":"Check assets"},{"title":"Inspect build","depends_on":[0]}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_subscription_wait_survives_restart_and_skips_only_the_affected_task() {
+        let mut plan = draft();
+        plan.tasks[1].depends_on.clear();
+        let mut board = Board::new("p".into(), plan).unwrap();
+        let now = Utc::now();
+        board.status = "running".into();
+        board.tasks[0].retry_at = Some(now + Duration::minutes(1));
+        assert_eq!(board.ready_at(Some(now)), Some(1));
+        board.tasks[1].status = "done".into();
+        let mut board: Board = serde_json::from_value(serde_json::to_value(board).unwrap()).unwrap();
+        board.advance(now);
+        assert_eq!(board.status, "running");
+        assert_eq!(board.ready_at(Some(now)), None);
+        assert_eq!(board.used, 0);
+        assert_eq!(board.ready_at(Some(now + Duration::minutes(1))), Some(0));
+        assert!(board.tasks[0].lane_id.is_none());
     }
 
     #[test]

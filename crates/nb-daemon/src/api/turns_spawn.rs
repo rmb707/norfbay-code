@@ -102,7 +102,15 @@ pub(crate) fn spawn_thread_turn_with(
         let is_persistent_orch = raw_provider_id == "persistent-orchestrator";
 
         let requested_frontier_pick = req.model.clone().unwrap_or_else(|| thread.model.clone());
-        let (provider, model, effort) = if is_persistent_orch {
+        let loop_chat = thread.id.starts_with("thr_loop_");
+        let (provider, model, effort) = if loop_chat && is_frontier_orch && matches!(requested_frontier_pick.trim(), "" | "auto") {
+            let (p, model) = crate::loops::routing::route(&state, gov, &project.id, nb_core::AgentRole::Steward, false, (None, None), &[])
+                .await
+                .map_err(|err| (StatusCode::BAD_REQUEST, Json(json!({"error":err.to_string()}))))?;
+            (p, model, gov.resolve_effort(&raw_effort))
+        } else if loop_chat && is_persistent_orch {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Loop conversations require a frontier model."}))));
+        } else if is_persistent_orch {
             let resolved = resolve_live_persistent_orchestrator(&state, gov, &raw_effort, Some(&req.content))
                 .await
                 .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))?;

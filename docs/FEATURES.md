@@ -62,6 +62,19 @@ Each saved Loop is a project thread. Select its sidebar thread to chat. The head
 
 **Running** counts a Loop once, even when several workers are active. **Waiting for provider** means the worker is queued and will retry automatically. **Needs you** brings up blocked work and decisions. Use **See blocker**, **Review request** or **Review changes** to jump to the task inline. Expand the agent to see its evidence. **Retry with guidance** switches the message box to that task. **Back to chat** or Escape returns to your original draft. **Send and retry** passes directions to the blocked task for one retry. The task keeps its existing permissions and the launch counts toward the same limit. Older boards acquire a thread on startup without launching another copy of the plan. Their earlier evidence stays in Tasks and Activity.
 
+**Loop models.** Automatic routing uses frontier subscriptions. The dispatcher checks the provider and the model together, skips exhausted or disabled choices and never substitutes a local worker. If the eligible subscriptions are out of quota, the task waits and checks again in a minute without spending a launch. Other ready tasks can continue. If a board explicitly names a provider, the board keeps that choice.
+
+To set a preferred order for automatic routing, save a private `~/.config/nb-code/loop-models.json` on the computer running the daemon. Each entry in `routes` names a provider, a model for scouts and builders, and a model for coordination and review. Replace these example IDs with enabled subscription and model IDs. Only listed pairs are tried. Optional project IDs in `use_standard_routing` keep the usual frontier ranking. The file is read at dispatch time and needs no credentials.
+
+```json
+{
+  "routes": [
+    { "provider": "team-plan", "work": "worker-model", "review": "review-model" }
+  ],
+  "use_standard_routing": []
+}
+```
+
 1. State a checkable goal and list the tasks. Select the earlier tasks each one needs. **First hour** and **Channel health** are editable examples. Point them at evidence in the project. They do not connect a game or social account.
 2. Leave the check command empty for a read-only assignment. A command makes the task a build in an isolated Git copy. Review the command before starting. Normal project permission checks still apply. **Repeat** allows read-only tasks only.
 3. Choose a parallel limit and launch budget. **Save loop** leaves it paused. **Start loop** lets NB Code spend provider quota. Each new worker, replacement, and final review consumes a launch. This is not a spending limit on tokens or provider retries.
