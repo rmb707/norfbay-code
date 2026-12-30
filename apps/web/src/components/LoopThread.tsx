@@ -3,6 +3,8 @@ import {
   Loader2, Pause, Play, Plus, Repeat2, RotateCcw, ShieldCheck, Square, Trash2, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { loadDraft, saveDraft } from "../composer/drafts";
 import type { SubagentLane } from "../types";
 import { api, errorText, jsonFetch } from "../api";
 import { refreshLoops } from "../openLoops";
@@ -36,7 +38,7 @@ type Loop = Omit<Draft, "tasks"> & {
   events: { at: string; message: string; lane_id?: string | null }[];
 };
 type Action = "repair_copy" | "repair_read" | "repair_off" | "start" | "pause" | "stop" | "retry" | "apply" | "delete" | "renew";
-type Props = { initialId?: string; onSelect: (id: string) => void; onRefresh: () => void; onOpenSource: (id: string) => void; projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
+type Props = { replyHost: HTMLDivElement | null; initiallyExpanded: boolean; initialId?: string; onSelect: (id: string) => void; onRefresh: () => void; onOpenSource: (id: string) => void; projectId: string; projectName: string; onOpenLane: (lane: SubagentLane) => void; onClose: () => void };
 
 const BUTTON = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-50 touch:min-h-11";
 const SUBTLE = "text-xs leading-relaxed text-[var(--fg-muted)]";
@@ -221,14 +223,51 @@ function Status({ value }: { value: keyof typeof STATUSES }) {
   );
 }
 
-type Act = (action: Action, task?: number, guidance?: string) => void;
+type Act = (action: Action | "guide", task?: number) => void;
+
+// Keep a worker reply separate from an unsent message to the thread.
+function RetryReply({ draftKey, title, busy, onCancel, onSend }: {
+  draftKey: string; title: string; busy: boolean; onCancel: () => void; onSend: (text: string) => void;
+}) {
+  const [text, setText] = useState(() => loadDraft(draftKey).text);
+  return (
+    <form className="nb-composer-shell rounded-[24px] p-3" data-loop-reply
+      onSubmit={event => { event.preventDefault(); if (!busy && text.trim()) onSend(text.trim()); }}>
+      <div className="mb-2 flex items-center gap-2 text-xs">
+        <RotateCcw size={14} className="shrink-0 text-[var(--accent)]" />
+        <span className="truncate font-medium">Retry · {title}</span>
+        <button type="button" className={`${BUTTON} ml-auto`} disabled={busy} onClick={onCancel}>Back to chat</button>
+      </div>
+      <textarea autoFocus aria-label="Retry guidance" maxLength={1200} disabled={busy}
+        className="nb-composer-input min-h-14 w-full resize-none bg-transparent px-1 text-sm outline-none"
+        placeholder="What should the agent check or change this time?" value={text}
+        onChange={event => {
+          const text = event.target.value;
+          setText(text);
+          saveDraft(draftKey, { ...loadDraft(draftKey), text });
+        }}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onCancel(); }
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }} />
+      <div className="flex items-center justify-between gap-2">
+        <span className={SUBTLE}>One retry · Same permissions</span>
+        <button type="submit" data-retry-guidance className={PRIMARY} disabled={busy || !text.trim()}>Send and retry</button>
+      </div>
+    </form>
+  );
+}
 
 function TaskRow({ index, task, act, busy, stopped, inspect }: {
   inspect: (id: string) => void;
   index: number; task: Task; act: Act; busy: boolean; stopped: boolean;
 }) {
   const { status, final_check: final } = task;
-  const [guidance, setGuidance] = useState("");
   const assigned = task.lane_id && ["running", "queued", "approval"].includes(status);
   const Icon = status === "done" ? CircleCheck : status === "running" ? Loader2 : final ? ShieldCheck : task.command ? GitMerge : Eye;
   return (
@@ -261,13 +300,11 @@ function TaskRow({ index, task, act, busy, stopped, inspect }: {
             <p className="max-h-56 overflow-y-auto whitespace-pre-wrap select-text">{task.evidence || "No evidence yet."}</p>
           </div>
           {!stopped && status === "blocked" && (
-            <form className="flex flex-wrap items-center gap-2" onSubmit={e => { e.preventDefault(); if (!busy && guidance.trim()) act("retry", index, guidance.trim()); }}>
-              <input aria-label="Retry guidance" maxLength={1200} placeholder="Add evidence or directions for this retry" value={guidance}
-                onChange={e => setGuidance(e.target.value)} className={`${FIELD} h-9 flex-[1_1_15rem] touch:h-11`} />
-              <button type="submit" data-retry-guidance className={PRIMARY} disabled={busy || !guidance.trim()}>Send and retry</button>
-            </form>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" data-guide-retry className={PRIMARY} disabled={busy} onClick={() => act("guide", index)}>Retry with guidance</button>
+              <button type="button" className={BUTTON} disabled={busy} onClick={() => act("retry", index)}>Retry without guidance</button>
+            </div>
           )}
-          {!stopped && status === "blocked" && <button type="button" className={BUTTON} disabled={busy || !!guidance.trim()} onClick={() => act("retry", index)}><RotateCcw size={13} /> Retry without guidance</button>}
           {task.lane_id && <button type="button" className={BUTTON} disabled={busy} onClick={() => inspect(task.lane_id!)}>
             {status === "approval" ? "Review request" : "Open agent"} <ChevronRight size={13} />
           </button>}
@@ -334,8 +371,6 @@ function Board({ loop, busy, act, duplicate, inspect, tab, setTab }: {
         {status === "budget" && <p className={`${SUBTLE} mt-2`}>Renew to allow another {loop.budget} launches, including retries and reviews.</p>}
         {tasks.some((task) => task.status === "review") && !ended && <p className={`${SUBTLE} mt-2`}>Expand a task marked “Ready to apply” to review the files and apply changes.</p>}
         <div className="mt-3 flex flex-wrap items-center gap-1">
-          {status === "paused" && <button type="button" className={PRIMARY} data-loop-start disabled={busy} onClick={() => act("start")}><Play size={13} /> {loop.used ? "Resume" : "Start loop"}</button>}
-          {(status === "running" || status === "scheduled") && <button type="button" className={BUTTON} data-loop-pause disabled={busy} onClick={() => act("pause")}><Pause size={13} /> Pause</button>}
           {status === "budget" && <button type="button" className={PRIMARY} disabled={busy} onClick={() => act("renew")}><RotateCcw size={13} /> Renew and resume</button>}
           {!ended && (loop.used > 0 || status !== "paused") && <ConfirmButton label="Stop loop" question="Cancel active work and stop this loop?" confirm="Stop loop" className={BUTTON}
             disabled={busy} onConfirm={() => act("stop")}><Square size={12} /> Stop</ConfirmButton>}
@@ -386,14 +421,15 @@ function Board({ loop, busy, act, duplicate, inspect, tab, setTab }: {
   );
 }
 
-export default function LoopThread({ initialId, projectId, projectName, onClose, onOpenLane, onSelect, onRefresh, onOpenSource }: Props) {
+export default function LoopThread({ replyHost, initiallyExpanded, initialId, projectId, projectName, onClose, onOpenLane, onSelect, onRefresh, onOpenSource }: Props) {
   const [loops, setLoops] = useState<Loop[] | null>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<LoopTab>("tasks");
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(initiallyExpanded);
+  const [reply, setReply] = useState<{ index: number; lane: Task["lane_id"] } | null>(null);
   const lastUpdate = useRef<string | null>(null);
   useEffect(() => {
-    const expand = () => setExpanded(true);
+    const expand = () => { setExpanded(true); setTab("tasks"); scrollArea.current?.scrollTo(0, 0); };
     window.addEventListener("nb-expand-loop", expand);
     return () => window.removeEventListener("nb-expand-loop", expand);
   }, []);
@@ -422,6 +458,12 @@ export default function LoopThread({ initialId, projectId, projectName, onClose,
   }
   const path = `/api/loops/${encodeURIComponent(projectId)}`;
   const loop = loops?.find((item) => item.id === initialId);
+  const target = reply && loop?.tasks[reply.index];
+  const draftKey = reply && loop ? `${loop.id}:retry:${reply.index}:${reply.lane ?? loop.cycle}` : "";
+  const currentReply = reply && target?.status === "blocked" && target.lane_id === reply.lane && loop?.status !== "stopped";
+  useEffect(() => {
+    if (reply && !currentReply) setReply(null);
+  }, [currentReply, reply]);
   const finished = loop?.tasks.filter(task => task.status === "done").length ?? 0;
   const update = loop?.events.at(-1)?.at;
   const attention = loop?.tasks.find(t => t.status === "approval" || t.status === "review") ??
@@ -478,6 +520,11 @@ export default function LoopThread({ initialId, projectId, projectName, onClose,
       const reply = await jsonFetch<{ loop: Loop } | { ok: true }>(id ? `${path}/${encodeURIComponent(id)}` : path, {
         method: "POST", body: JSON.stringify(body),
       });
+      if ("guidance" in body && body.guidance && draftKey) {
+        saveDraft(draftKey, { ...loadDraft(draftKey), text: "" });
+        setReply(null);
+        setExpanded(false);
+      }
       refreshLoops();
       if ("loop" in reply) {
         setLoops((before) => [reply.loop, ...(before ?? []).filter((item) => item.id !== reply.loop.id)]);
@@ -523,7 +570,12 @@ export default function LoopThread({ initialId, projectId, projectName, onClose,
 
   return (
     <section data-loops-panel data-editing={editor ? "" : undefined} data-loop-thread={initialId ?? "new"} aria-label="Project loop"
-      className={`peer/loop flex min-h-0 flex-col border-b border-[var(--border)] ${!initialId || editor ? "flex-1" : "max-h-[52%] shrink-0"}`}>
+      className={`flex min-h-0 flex-col border-b border-[var(--border)] ${!initialId || editor ? "flex-1" : "max-h-[52%] shrink-0"}`}>
+      {currentReply && replyHost && !editor && loop && createPortal(
+        <RetryReply key={draftKey} draftKey={draftKey} title={target.title} busy={busy}
+          onCancel={() => setReply(null)}
+          onSend={guidance => void write(loop.id, { action: "retry", task: reply.index, lane_id: reply.lane, guidance })} />,
+        replyHost)}
       <div className="@container mx-auto flex w-full max-w-4xl shrink-0 flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
         <Repeat2 size={16} className="hidden shrink-0 text-[var(--accent)] @md:block" />
         {loop && !editor ? (
@@ -542,14 +594,49 @@ export default function LoopThread({ initialId, projectId, projectName, onClose,
             </div>
           </>
         ) : <span className="truncate font-semibold">{editor || !initialId ? `New loop · ${projectName}` : "Loop"}</span>}
+        {loop && !editor && (
+          <>
+            <button type="button" onClick={() => setExpanded(v => !v)} title={loop.goal}
+              aria-expanded={expanded}
+              className={`min-w-0 truncate rounded-md py-1 text-left font-medium hover:text-[var(--accent)] @md:order-none @md:block @md:flex-1 ${expanded ? "hidden" : "order-last basis-full"}`}>
+              {loop.goal}
+            </button>
+            {loop.status === "paused" && <button type="button" className={PRIMARY} data-loop-start disabled={busy} onClick={() => void write(loop.id, { action: "start" })}><Play size={13} /> {loop.used ? "Resume" : "Start loop"}</button>}
+            {(loop.status === "running" || loop.status === "scheduled") && <button type="button" className={BUTTON} data-loop-pause disabled={busy} onClick={() => void write(loop.id, { action: "pause" })}><Pause size={13} /> Pause</button>}
+          </>
+        )}
         {attention && !editor && <button type="button" data-loop-decision onClick={showDecision} className="min-h-8 rounded-lg bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-2 font-semibold text-[var(--warning)] touch:min-h-11 hover:bg-[var(--surface-hover)]">
           {attention.status === "review" ? "Review changes" : attention.status === "approval" ? "Review request" : "See blocker"}
         </button>}
         {loop && !editor ? <button type="button" data-toggle-loop className={`${BUTTON} ml-auto`} aria-expanded={expanded}
-          onClick={() => setExpanded(v => !v)}>{expanded ? "Hide tasks" : "Show tasks"}<ChevronRight size={14} className={expanded ? "rotate-90" : ""} /></button> :
+          onClick={() => setExpanded(v => !v)}>{expanded ? "Hide tasks" : "Tasks"}<ChevronRight size={14} className={expanded ? "rotate-90" : ""} /></button> :
           <button type="button" className={`${BUTTON} ml-auto`} onClick={() => leave(initialId ? "back" : "close")}>Cancel</button>}
       </div>
-      <div ref={scrollArea} hidden={!expanded && !editor} className="min-h-0 overflow-y-auto overscroll-contain">
+      {loop && !editor && !expanded && (
+        <div className="mx-auto flex w-full max-w-4xl items-center gap-2 overflow-x-auto px-3 pb-1.5 text-xs empty:hidden">
+          {attention && <span className="min-w-0 flex-1 truncate text-[var(--fg-muted)]">
+            {STATUSES[attention.status]} · {attention.title}{attention.evidence && ` · ${attention.evidence}`}
+          </span>}
+          {attention?.status === "blocked" && !reply && (
+            <button type="button" disabled={busy} data-quick-guide className={`${BUTTON} shrink-0 bg-[var(--accent-soft)]`}
+              onClick={() => setReply({ index: loop.tasks.indexOf(attention), lane: attention.lane_id })}>
+              <RotateCcw size={13} /> Retry with guidance
+            </button>
+          )}
+          {loop.tasks.map((task, i) => task.lane_id && ["queued", "running", "approval"].includes(task.status) && (
+            <button type="button" key={task.lane_id} data-agent-shortcut title={task.title}
+              className={`${BUTTON} min-w-24 max-w-56 bg-[var(--accent-soft)]`} disabled={busy}
+              onClick={() => inspect(task.lane_id!)}>
+              <span className="truncate">{i + 1}. {task.title}</span><ChevronRight className="shrink-0" size={12} />
+            </button>
+          ))}
+          {loop.next_at && <span className="text-[var(--fg-muted)]">Next check {formatMoment(loop.next_at)}</span>}
+        </div>
+      )}
+      {loop && !expanded && !editor && (loadError || problem) && (
+        <p role="alert" className="mx-auto w-full max-w-4xl px-3 pb-2 text-xs text-[var(--danger)]">{problem || loadError}</p>
+      )}
+      <div ref={scrollArea} hidden={!expanded && !editor && !!loop} className="min-h-0 overflow-y-auto overscroll-contain">
       <div className="mx-auto max-w-4xl space-y-2 px-3 pb-4 text-[13px] text-[var(--fg)]">
         {loadError && <p role="alert" className="text-[var(--danger)]">Couldn’t refresh loops. {loadError}</p>}
         {!loops && !loadError && <p role="status" className={SUBTLE}>Loading loops…</p>}
@@ -558,8 +645,12 @@ export default function LoopThread({ initialId, projectId, projectName, onClose,
           <Editor initial={editor ?? BLANK} busy={busy} onSave={(value) => void write("", value)}
             onEdit={() => { edited.current = true; setDiscard(null); }} onBack={loop ? () => leave("back") : undefined} />
         ) : (
-          <Board tab={tab} setTab={setTab} inspect={inspect} key={loop.id} loop={loop} busy={busy} duplicate={() => draft(loop)} act={(action, task, guidance) => {
-            void write(loop.id, { action, task, guidance, lane_id: task === undefined ? undefined : loop.tasks[task]?.lane_id });
+          <Board tab={tab} setTab={setTab} inspect={inspect} key={loop.id} loop={loop} busy={busy} duplicate={() => draft(loop)} act={(action, task) => {
+            if (action === "guide") {
+              if (task !== undefined) setReply({ index: task, lane: loop.tasks[task].lane_id });
+              return;
+            }
+            void write(loop.id, { action, task, lane_id: task === undefined ? undefined : loop.tasks[task]?.lane_id });
           }} />
         ))}
         {!editor && <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2">

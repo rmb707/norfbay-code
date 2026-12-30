@@ -74,12 +74,14 @@ export function inTriage(tn: ThreadTreeNode, triage: Triage, openTurns?: string[
 }
 
 /** The threads a project shows under the current filter: the master, then pinned ones, then the rest. */
-export function projectThreads(node: ProjectTreeNode, { triage, words, openTurns, staying }: SidebarFilter): ThreadTreeNode[] {
+export function projectThreads(node: ProjectTreeNode, { triage, words, openTurns, staying }: SidebarFilter, loops?: ReadonlyMap<string, LoopSummary>): ThreadTreeNode[] {
   const whole = projectMatches(node, words);
   const rank = ({ thread }: ThreadTreeNode) => (thread.kind === "master" ? -Infinity : thread.pinned ?? Infinity);
   const listed = node.threads
     // Also one that was put off until its agent is done.
-    .filter((tn) => (triage === "running" || !isPutAway(tn)) && (staying?.has(tn.thread.id) || inTriage(tn, triage, openTurns)) && (whole || threadMatches(node, tn, words)));
+    .filter((tn) => (triage === "running" || !isPutAway(tn)) && (
+      loops?.has(tn.thread.id) || ((staying?.has(tn.thread.id) || inTriage(tn, triage, openTurns)) && (whole || threadMatches(node, tn, words)))
+    ));
   // Whoever searches or asks what needs them wants the thread itself.
   const under = triage === "all" && !words.length ? underTheirLeader(node, listed) : null;
   return listed.filter((tn) => !under?.has(tn)).sort((a, b) => (rank(a) === rank(b) ? 0 : rank(a) - rank(b)));
@@ -126,7 +128,7 @@ export interface ProjectRowHandlers extends ThreadRowHandlers {
 const action =
   "rounded-md p-1 text-[var(--fg-muted)] transition hover:bg-[var(--surface-active)] hover:text-[var(--fg)] active:scale-95 aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]";
 
-function LoopRow({ loop, children }: { loop: LoopSummary; children: (note: string, color: string) => React.ReactNode }) {
+function loopLabel(loop: LoopSummary) {
   const waiting = needsOwner(loop);
   const active = runningLoop(loop);
   const color = waiting ? "var(--warning)" : active ? "var(--accent)" : loop.status === "completed" ? "var(--success)" : "var(--fg-muted)";
@@ -134,8 +136,11 @@ function LoopRow({ loop, children }: { loop: LoopSummary; children: (note: strin
     loop.status === "scheduled" && loop.next_at ? "Next " + formatMoment(loop.next_at) :
     loop.status === "running" && !loop.running ? "Queued" : loop.status[0].toUpperCase() + loop.status.slice(1);
   const label = loop.running ? [loop.status === "paused" ? "Paused" : waiting ? status : "", loop.running + (loop.running === 1 ? " agent working" : " agents working")].filter(Boolean).join(" · ") : status;
-  const native = children(`${label} · ${loop.done}/${loop.total}`, color);
-  if (native) return native;
+  return { label, color, note: `${label} · ${loop.done}/${loop.total}` };
+}
+
+function LoopRow({ loop }: { loop: LoopSummary }) {
+  const { label, color } = loopLabel(loop);
   return (
     <button type="button" data-loop-row={loop.id} onClick={() => openLoops(loop.project_id, loop.id)}
       title={loop.goal} className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)]">
@@ -199,12 +204,10 @@ export const ProjectItem = memo(function ProjectItem({
   const p = node.project;
   const title = projectName(p.title);
   const without = p.id === NO_PROJECT;
-  const latest = useMemo(() => {
-    const rows = projectThreads(node, filter);
-    if (!loops?.length) return rows;
-    const listed = new Set(loops.map(loop => "thr_" + loop.id));
-    return rows.filter(tn => !listed.has(tn.thread.id));
-  }, [node, filter, loops]);
+  // Use native pinning, ordering and keyboard navigation. The summary may arrive
+  // before the thread tree, or mark a worker running while its chat is idle.
+  const loopByThread = useMemo(() => new Map(loops?.map(loop => ["thr_" + loop.id, loop])), [loops]);
+  const latest = useMemo(() => projectThreads(node, filter, loopByThread), [node, filter, loopByThread]);
   // Only the person changes these and their order, so that shows at once.
   const pins = latest.filter((tn) => tn.thread.pinned != null).sort((a, b) => a.thread.pinned! - b.thread.pinned!).map((tn) => tn.thread.id).join();
   const shown = useRef<{ pins: string; ids: string[] }>({ pins, ids: [] });
@@ -221,7 +224,7 @@ export const ProjectItem = memo(function ProjectItem({
   }, [node, selectedThreadId]);
   const threads = isHeld ? keepOrder(latest, shown.current.ids, (tn) => tn.thread.id) : latest;
   const visible = threads.filter(
-    (tn, i) => i < limit || (isHeld && shown.current.ids.includes(tn.thread.id)) || tn.thread.pinned != null || tn.thread.woke_at || above.has(tn.thread.id) || threadStatus(tn) !== "idle",
+    (tn, i) => i < limit || loopByThread.has(tn.thread.id) || (isHeld && shown.current.ids.includes(tn.thread.id)) || tn.thread.pinned != null || tn.thread.woke_at || above.has(tn.thread.id) || threadStatus(tn) !== "idle",
   );
   const hidden = threads.length - visible.length;
   useEffect(() => void (shown.current = { pins, ids: visible.map((tn) => tn.thread.id) }));
@@ -479,24 +482,24 @@ export const ProjectItem = memo(function ProjectItem({
       )}
       {deleting && <DeleteProjectDialog project={p} onDelete={(fromDisk) => on.onDeleteProject(p, fromDisk)} onClose={() => setDeleting(false)} />}
 
-      {!!loops?.length && (
-        <div aria-label="Project loops" role="group" className="ml-[17px] mt-0.5 border-l border-[var(--border)] pl-2 touch:ml-3 touch:pl-1.5">
-          {loops.filter((loop) => open || filter.words.length || runningLoop(loop) || needsOwner(loop) || loop.status === "scheduled").map((loop) => (
-            <LoopRow key={loop.id} loop={loop}>{(note, color) => {
-              const tn = node.threads.find(t => t.thread.id === "thr_" + loop.id);
-              return tn && <ThreadRow tn={tn} loopId={loop.id} loopColor={color} projectTitle={title} note={note}
-                active={selectedThreadId === tn.thread.id} selectedLaneId={selectedLaneId} now={now} on={on} />;
-            }}</LoopRow>
-          ))}
-        </div>
-      )}
+      {loops?.map(loop => {
+        const id = "thr_" + loop.id;
+        if (open && node.threads.some(t => t.thread.id === id)) return null;
+        if (!open && !filter.words.length && !runningLoop(loop) && !needsOwner(loop) && loop.status !== "scheduled") return null;
+        return <div key={id} className="ml-[17px] border-l border-[var(--border)] pl-2"><LoopRow loop={loop} /></div>;
+      })}
       <div className="nb-collapse" data-open={open}>
         <div className="nb-collapse-inner">
           {open && (
             <div className="ml-[17px] mt-0.5 space-y-0.5 border-l border-[var(--border)] pb-1 pl-2 touch:ml-3 touch:pl-1.5">
-              {visible.map((tn) => (
-                <ThreadRow
+              {visible.map((tn) => {
+                const loop = loopByThread.get(tn.thread.id);
+                const badge = loop && loopLabel(loop);
+                return <ThreadRow
                   key={tn.thread.id}
+                  loopId={loop?.id}
+                  loopColor={badge?.color}
+                  note={badge?.note}
                   tn={tn}
                   projectTitle={title}
                   openFindings={node.open_findings}
@@ -505,8 +508,8 @@ export const ProjectItem = memo(function ProjectItem({
                   selectedLaneId={selectedLaneId}
                   now={now}
                   on={on}
-                />
-              ))}
+                />;
+              })}
               {(hidden > 0 || limit > FIRST) && (
                 <MoreButton hidden={hidden} step={MORE} noun="thread" onClick={() => setLimit(hidden > 0 ? limit + MORE : FIRST)} />
               )}

@@ -100,6 +100,8 @@ export default async function ({ sandbox, chrome, check }) {
     `${board}.querySelector('[role="progressbar"]').getBoundingClientRect().height > 0 &&
       ${board}.querySelector('[data-toggle-loop]').getAttribute("aria-expanded") === "false" &&
       document.querySelector('.nb-composer-input')?.getBoundingClientRect().height > 0`));
+  check("the compact goal fits on a phone", await phone.ev(`${board}.scrollWidth <= ${board}.clientWidth + 1`));
+  if (process.env.E2E_SHOTS) await phone.shot(join(process.env.E2E_SHOTS, "compact-phone.jpg"));
   await phone.close();
   const { loop: pair } = await api("POST", path, {
     ...draft, tasks: [task("Header [[wait 2]]"), task("Footer [[wait 2]]")], budget: 2,

@@ -1,3 +1,6 @@
+import { Repeat2 } from "lucide-react";
+import { readTurnMeta } from "../turnFailure";
+import { formatMoment } from "../automationSchedule";
 import { ShieldAlert } from "lucide-react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { hasOlderMessages } from "../threadTimeline";
@@ -48,6 +51,7 @@ import type { useLedAndGoal } from "./useLedAndGoal";
 
 /** The messages of the open thread and the message box. */
 export function Conversation({
+  loopReplyRef,
   notify, activeArenaId, setActiveArenaId, openSettingsTab, selectedThreadId, sys, threadState, modelsByProvider, setPanelOpen,
   setPanelTab, setWsSubTab, composerKey, activeState, activeThread, activeEnvironment, loadingOlderMessages, loadOlder,
   handleLoadEarlier, viewportItemId, scroll, isMasterView, led, feed, isQuiet, activeStreaming, turnRunning, between,
@@ -99,6 +103,7 @@ export function Conversation({
   Pick<ReturnType<typeof useQuestions>, "closedQuestion" | "lastReply" | "questionFor"> &
   Pick<ReturnType<typeof useLedAndGoal>, "planReady" | "suggestion" | "ledOn" | "ledCatalog" | "goalLine"> &
   {
+  loopReplyRef?: (node: HTMLDivElement | null) => void;
   activeState: import("../types").ProjectStatePayload;
 }) {
   const isEmptyHeroStage = timeline.length === 0 && unsentHere.length === 0 && !activeStreaming;
@@ -158,7 +163,10 @@ export function Conversation({
       compactPending={Boolean(threadState?.compact_pending)}
       between={between !== null}
       threadUsage={threadState?.usage}
-      above={goalLine}
+      above={loopReplyRef ? <>
+        {goalLine}
+        <div ref={loopReplyRef} className="peer/retry empty:hidden" />
+      </> : goalLine}
       worksIn={activeThread?.runs_on || undefined}
       {...composerOn}
     />
@@ -272,7 +280,17 @@ export function Conversation({
                     {feed === "compact" && isTold(item) && (
                       <div data-told-by={item.thread_id ?? ""} className="mb-1 text-[11px] font-medium text-[var(--fg-subtle)]">{chatName} › you</div>
                     )}
-                    {feed === "compact" && isNews(item) ? <FlowLines content={item.content} leader={chatName} led={led} onOpen={openById} /> : <TimelineRow
+                    {loopReplyRef && item.role === "assistant" && readTurnMeta(item.metadata_json).kind === "loop_update" ? (
+                      <button type="button" data-loop-event title="Show tasks"
+                        className="flex w-full items-start gap-2 rounded-lg px-2 py-2 text-left text-xs leading-relaxed text-[var(--fg-muted)] hover:bg-[var(--surface-hover)]"
+                        onClick={() => window.dispatchEvent(new Event("nb-expand-loop"))}>
+                        <Repeat2 size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+                        <span className="min-w-0 flex-1 whitespace-pre-line [overflow-wrap:anywhere]">
+                          {item.content.replace(/^\*\*Project loop\*\* · /, "").replaceAll("\n\n", "\n")}
+                        </span>
+                        <time dateTime={item.created_at} className="text-[11px] tabular-nums">{formatMoment(item.created_at)}</time>
+                      </button>
+                    ) : feed === "compact" && isNews(item) ? <FlowLines content={item.content} leader={chatName} led={led} onOpen={openById} /> : <TimelineRow
                       item={item}
                       lazy={i < rows.length - 80}
                       latest={i === rows.length - 1}

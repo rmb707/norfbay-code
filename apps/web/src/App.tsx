@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useLoopNavigation } from "./openLoops";
 import { ActionsHost } from "./actions/ActionsHost";
 import { api } from "./api";
@@ -262,6 +262,7 @@ export default function App() {
     answers, editTreeThread, select, alone, splitPanes, setSplitPanes, openPanel, setNavOpen, activeThread, refreshAllSoon,
     threadIsOpen, visitedRef,
   });
+  const [replyHost, setReplyHost] = useState<HTMLDivElement | null>(null);
   const loopView = useLoopNavigation({
     selectedProjectId, selectedThreadId, select, openStartPage, setNavOpen, setSelectedLaneId, refreshAllSoon, notify,
   });
@@ -498,14 +499,13 @@ export default function App() {
             {loopView && activeState?.project.id === loopView.projectId && (
               <Suspense fallback={<div className="p-3 text-xs">Opening loop…</div>}>
                 <LoopThread key={loopView.loopId ?? loopView.projectId}
-                  initialId={loopView.loopId} projectId={loopView.projectId}
+                  replyHost={replyHost} initiallyExpanded={loopView.showBoard} initialId={loopView.loopId} projectId={loopView.projectId}
                   projectName={activeState.project.title} onOpenSource={openById} onOpenLane={handleSelectLane}
                   onSelect={loopView.open} onClose={loopView.close} onRefresh={refreshAllSoon} />
               </Suspense>
             )}
-            {loopView && !loopView.loopId ? null : activeState ? (
-            <div className="contents peer-data-[editing]/loop:hidden">
-            <Conversation
+            {loopView && !loopView.loopId ? null : activeState ? <Conversation
+              loopReplyRef={loopView?.loopId ? setReplyHost : undefined}
               notify={notify} activeArenaId={activeArenaId} setActiveArenaId={setActiveArenaId}
               openSettingsTab={openSettingsTab} selectedThreadId={selectedThreadId} sys={sys} threadState={threadState}
               modelsByProvider={modelsByProvider} setPanelOpen={setPanelOpen} setPanelTab={setPanelTab}
@@ -531,9 +531,7 @@ export default function App() {
               contextStats={contextStats} diffStats={diffStats} rowOn={rowOn} waiting={waiting} composerOn={composerOn}
               closedQuestion={closedQuestion} lastReply={lastReply} questionFor={questionFor} planReady={planReady}
               suggestion={suggestion} ledOn={ledOn} ledCatalog={ledCatalog} goalLine={goalLine}
-            />
-            </div>
-            ) : loadError || selectedThreadId || selectedProjectId || !workspaceLoaded ? (
+            /> : loadError || selectedThreadId || selectedProjectId || !workspaceLoaded ? (
               <OpeningStage loadError={loadError} openingName={openingName} loadAgain={loadAgain} />
             ) : (
               <NoProjectStage first={tree.length === 0} onAddProject={setAddProject} onSearch={() => setShowCmdK(true)} onSetUp={() => setShowOnboarding(true)} onAsk={() => void handleNewThread(NO_PROJECT)} />

@@ -41,6 +41,9 @@ export default async function ({ sandbox, chrome, check }) {
   if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "loop-running.jpg"));
   await page.click(row);
   check("the selected loop opens even when another plan is newer", await page.until("document.querySelector('[data-loops-panel]')?.innerText.includes('Map and combat review')"));
+  check("the thread has direct worker shortcuts without expanding tasks", await page.until(
+    "document.querySelectorAll('[data-agent-shortcut]').length === 2 && document.querySelector('[data-toggle-loop]').getAttribute('aria-expanded') === 'false'"));
+  await page.click("[data-toggle-loop]");
   check("each active worker has a direct link", await page.until("document.querySelectorAll('[data-open-loop-agent]').length === 2"));
   if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "loop-agents.jpg"));
   await page.click("[data-open-loop-agent]");
@@ -59,6 +62,18 @@ export default async function ({ sandbox, chrome, check }) {
   await page.click(`[data-loop-row="${needs.id}"]`);
   check("blocked work opens with a retry action", await page.until(
     "document.querySelector('[data-loops-panel]')?.innerText.includes('Retry')"));
+  await page.click(".nb-composer-input");
+  await page.type("Unsent question");
+  await page.click("[data-quick-guide]");
+  check("retry uses the dock without taking the chat draft",await page.until(
+    `document.activeElement.matches('[aria-label="Retry guidance"]') && !document.activeElement.value &&
+      !document.querySelector('[data-composer-shell]').getClientRects().length`));
+  await page.type("Draft only");
+  await page.key("Escape");
+  check("Escape returns to the untouched chat without launching",await page.until(
+    `!document.querySelector('[data-loop-reply]') && document.querySelector('.nb-composer-input').value === "Unsent question"`) &&
+    (await api("GET", endpoint)).loops.find(row=>row.id===needs.id).used===2);
+  await page.click("[data-toggle-loop]");
   const tabs = '[aria-label="Loop details"]';
   await page.click(tabs + " button:first-child");
   await page.key("ArrowRight");
@@ -71,7 +86,11 @@ export default async function ({ sandbox, chrome, check }) {
   check("a blocker opens inline without a second window",await page.until(
     `document.querySelector('[data-loop-status="blocked"] details[open]') && !document.querySelector('[role="dialog"]')`));
   const guidance = "Use the receipt in README.md";
+  await page.click("[data-guide-retry]");
+  check("the guidance draft belongs to this worker",await page.until(
+    `document.activeElement.matches('[aria-label="Retry guidance"]') && document.activeElement.value === "Draft only"`));
   await page.click('[aria-label="Retry guidance"]');
+  await page.ev(`document.activeElement.select()`);
   await page.type(guidance);
   await page.click(tabs + " button:last-child");
   await page.click("[data-loop-decision]");

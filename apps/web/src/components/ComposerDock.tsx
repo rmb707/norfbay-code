@@ -1047,7 +1047,7 @@ export const ComposerDock = memo(function ComposerDock({
                 ? { borderColor: "color-mix(in srgb, var(--status-input) 48%, transparent)" }
                 : undefined
           }
-          className="nb-composer-shell rounded-[24px]"
+          className="nb-composer-shell rounded-[24px] peer-[:not(:empty)]/retry:hidden"
         >
           <div aria-hidden="true" data-composer-glass-bg="true" className="nb-composer-glass-bg" />
           {dragging > 0 && (
@@ -1407,6 +1407,8 @@ export const ComposerDock = memo(function ComposerDock({
                     : "Steer this turn"
                   : needsInput
                     ? "Type your answer"
+                    : threadKey?.startsWith("thr_loop_")
+                      ? "Ask about the goal, progress or blockers"
                     : isMasterView
                       ? `Ask ${projectTitle} Master`
                       : planReady

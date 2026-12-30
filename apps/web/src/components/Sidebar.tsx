@@ -350,10 +350,13 @@ export const Sidebar = memo(function Sidebar({
     const byId = new Map(scoped.map((node) => [node.project.id, node]));
     for (const row of loopRows) {
       const node = byId.get(row.project_id);
-      if (!node || triage === "pinned") continue;
+      if (!node) continue;
+      const chat = node.threads.find(t => t.thread.id === "thr_" + row.id);
+      if (triage === "pinned" && chat?.thread.pinned == null) continue;
+      if (triage !== "running" && chat && (isSettled(chat) || isSnoozed(chat.thread))) continue;
       if (triage === "running" && !runningLoop(row)) continue;
       if (triage === "needs_me" && !needsOwner(row)) continue;
-      if (!projectMatches(node, filter.words) && !filter.words.every((word) => row.goal.toLowerCase().includes(word))) continue;
+      if (!projectMatches(node, filter.words) && !(chat && threadMatches(node, chat, filter.words)) && !filter.words.every((word) => row.goal.toLowerCase().includes(word))) continue;
       const group = grouped.get(row.project_id) ?? [];
       group.push(row);
       grouped.set(row.project_id, group);
@@ -396,10 +399,11 @@ export const Sidebar = memo(function Sidebar({
     const count = (id: Triage) => threads.filter((tn) => !isSettled(tn) && !isSnoozed(tn.thread) && inTriage(tn, id));
     const projects = new Set(scoped.map((node) => node.project.id));
     const loops = loopRows.filter((row) => projects.has(row.project_id));
+    const putAway = new Set(threads.filter(t => isSettled(t) || isSnoozed(t.thread)).map(t => t.thread.id));
     const unique = (chats: typeof threads, accepts: (row: LoopSummary) => boolean) =>
       new Set([...chats.map(t => t.thread.id), ...loops.filter(accepts).map(row => "thr_" + row.id)]).size;
     return {
-      all: 0, needs_me: unique(count("needs_me"), needsOwner),
+      all: 0, needs_me: unique(count("needs_me"), row => !putAway.has("thr_" + row.id) && needsOwner(row)),
       running: unique(runningThreads(scoped, sys?.active_thread_ids), runningLoop), pinned: count("pinned").length,
     };
   }, [scoped, sys?.active_thread_ids, loopRows]);

@@ -621,6 +621,12 @@ html[data-theme="light"] .nb-glass-chip {
   .nb-h-hide-780 { display: none !important; }
 }
 
+/* Keep the chat draft mounted while editing a Loop. The Master panel and
+   timeline measure the stage directly, so keep them as its children. */
+.nb-stage-cq > [data-loop-thread][data-editing] ~ * {
+  display: none;
+}
+
 .nb-stage-cq {
   container-type: inline-size;
   container-name: nb-stage;

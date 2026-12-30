@@ -81,11 +81,17 @@ type Navigation = {
 export function useLoopNavigation({ selectedProjectId, selectedThreadId, openStartPage, select, setNavOpen, setSelectedLaneId, refreshAllSoon, notify }: Navigation) {
   const [creating, setCreating] = useState<string | null>(null);
   const loopId = loopOf(selectedThreadId);
+  // The Loops command opens the board. Selecting a thread opens the conversation.
+  const [board, setBoard] = useState<string | undefined>();
+  useEffect(() => {
+    if (board && loopId !== board) setBoard(undefined);
+  }, [loopId]);
   const open = (projectId: string, id?: string) => {
     setNavOpen(false);
     setSelectedLaneId(null);
     setCreating(id ? null : projectId);
     if (id) {
+      setBoard(id);
       select(projectId, "thr_" + id);
       refreshAllSoon();
       window.dispatchEvent(new Event("nb-expand-loop"));
@@ -115,7 +121,7 @@ export function useLoopNavigation({ selectedProjectId, selectedThreadId, openSta
   }, [selectedProjectId, selectedThreadId]);
   if (!selectedProjectId || (!loopId && creating !== selectedProjectId)) return null;
   return {
-    projectId: selectedProjectId, loopId,
+    projectId: selectedProjectId, loopId, showBoard: board === loopId,
     open: (id: string) => open(selectedProjectId,id),
     close: () => { setCreating(null); openStartPage(selectedProjectId); },
   };

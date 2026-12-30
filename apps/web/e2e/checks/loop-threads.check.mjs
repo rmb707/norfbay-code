@@ -40,6 +40,12 @@ export default async function ({ sandbox, chrome, check }) {
   check("selecting a loop uses the conversation with no dialog",await page.until(isOpen));
   check("one sidebar entry per Loop",await page.until(`document.querySelectorAll('[data-thread-id="${id}"]').length === 1 && document.querySelectorAll('[data-loop-row="${loop.id}"]').length === 1`));
   if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS,"native-loop.jpg"));
+  check("the conversation opens first with a compact event", await page.until(
+    `document.querySelector('[data-toggle-loop]')?.getAttribute('aria-expanded') === 'false' &&
+      document.querySelector('[data-loop-event]')?.innerText.includes('Plan saved')`));
+  await page.click("[data-loop-event]");
+  check("a timeline update opens its board", await page.until(
+    `document.querySelector('[data-toggle-loop]').getAttribute('aria-expanded') === 'true'`));
   await page.click("[data-toggle-loop]");
   check("the timeline remains usable with tasks collapsed",await page.until("document.querySelector('[data-toggle-loop]').getAttribute('aria-expanded')==='false' && document.querySelector('[data-timeline-scroll]').innerText.includes('Plan saved')"));
   check("progress remains visible while chatting", await page.ev(
@@ -52,6 +58,7 @@ export default async function ({ sandbox, chrome, check }) {
   await page.key("Enter");
   const reply = await poll(async () => (await state()).timeline.some(m=>m.role==="assistant" && m.content.includes("The loop is paused.")),20000);
   check("chat works independently without dispatching the paused plan",reply && (await read()).used===0);
+  if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "chat.jpg"));
   const denied = await fetch(base + "/api/threads/" + id, {
     method:"DELETE", headers:{"x-nb-key":sandbox.key},
   });
