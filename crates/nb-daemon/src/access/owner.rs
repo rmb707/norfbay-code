@@ -80,7 +80,7 @@ pub(crate) async fn check(node: &Node) -> Identity {
     {
         return result;
     }
-    let lookup = async {
+    let lookup = || async {
         let task = tokio::process::Command::new(nb_core::tailscale_program())
             .args(["whois", "--json", &node.address.to_string()])
             .kill_on_drop(true)
@@ -92,7 +92,14 @@ pub(crate) async fn check(node: &Node) -> Identity {
         }
         Some(identity(&status?, &serde_json::from_slice(&output.stdout).ok()?, node))
     };
-    let result = tokio::time::timeout(Duration::from_secs(3), lookup).await.ok().flatten().unwrap_or(Identity::Unknown);
+    // One bounded retry for transient CLI failures. Never reuse a stale positive.
+    let mut result = Identity::Unknown;
+    for _ in 0..2 {
+        if let Ok(Some(answer)) = tokio::time::timeout(Duration::from_secs(3), lookup()).await {
+            result = answer;
+            break;
+        }
+    }
     *recent = Some((Instant::now(), result));
     result
 }

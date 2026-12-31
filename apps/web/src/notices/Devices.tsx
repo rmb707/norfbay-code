@@ -168,8 +168,9 @@ export function DeviceRequest() {
         )}
         {device.number && (
           <p>
-            It shows <strong data-device-number="true" className="my-2 block text-center font-mono text-3xl tracking-widest text-[var(--fg)]">{device.number}</strong>.
-            Allow it only if you see the same number there.
+            Compare this number with the other device.
+            <strong data-device-number="true" className="my-2 block text-center font-mono text-3xl tracking-widest text-[var(--fg)]">{device.number}</strong>
+            Only allow access if the numbers match.
           </p>
         )}
         {error && <p role="alert" className="text-[var(--danger)]">{error}</p>}

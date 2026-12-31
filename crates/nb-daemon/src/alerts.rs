@@ -722,6 +722,10 @@ fn carry_out(state: &AppState, acts: Vec<Act>) {
 
 impl Alerts {
     /// For a device that may no longer use this computer.
+    pub fn forget_owner_access(&self, node: &str) -> Result<()> {
+        self.change(|settings| settings.forget_owner_access(node))
+    }
+
     pub fn forget_node(&self, node: &str) -> Result<()> {
         self.change(|settings| settings.forget_node(node))
     }
@@ -1035,6 +1039,7 @@ async fn device_api(
     let device = AlertDevice {
         id,
         name: crate::app_view::clip(&req.name, 60),
+        owner_only: from.as_ref().is_some_and(|d| d.owner_only()),
         node: from.map(|Extension(device)| device.id).or(linked.map(|Extension(device)| device.id)),
         website: website.map(|Extension(website)| website.token_id),
         push: req.push,
@@ -1069,6 +1074,7 @@ async fn renew_api(
         for device in &mut settings.devices {
             if device.push.as_ref().is_some_and(|push| push.endpoint == req.old_endpoint) {
                 device.push = Some(req.push.clone());
+                device.owner_only = from.as_ref().is_some_and(|d| d.owner_only());
                 device.node = from
                     .as_ref()
                     .map(|Extension(device)| device.id.clone())
@@ -1286,7 +1292,17 @@ mod tests {
 
     fn device(id: &str, endpoint: Option<&str>) -> AlertDevice {
         let push = endpoint.map(|endpoint| Copy::new().address(endpoint));
-        AlertDevice { id: id.into(), name: id.into(), node: None, website: None, push, sound: true, added_at: Utc::now(), problem: None }
+        AlertDevice {
+            id: id.into(),
+            name: id.into(),
+            node: None,
+            owner_only: false,
+            website: None,
+            push,
+            sound: true,
+            added_at: Utc::now(),
+            problem: None,
+        }
     }
 
     fn notice(thread: &str, kind: AlertKind, since: Instant) -> Notice {

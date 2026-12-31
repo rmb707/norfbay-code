@@ -126,6 +126,9 @@ pub struct AlertDevice {
     /// The ID of the device in the tailnet, so that notices end when it is removed. `None` on this computer.
     #[serde(default)]
     pub node: Option<String>,
+    /// This subscription relies on automatic access, not a separate approval.
+    #[serde(default)]
+    pub owner_only: bool,
     /// The pairing of the website that asked for them, so that they end with it.
     #[serde(default)]
     pub website: Option<String>,
@@ -183,6 +186,10 @@ impl AlertSettings {
         self.devices.push(device);
     }
 
+    pub fn forget_owner_access(&mut self, node: &str) {
+        self.devices.retain(|d| !d.owner_only || d.node.as_deref() != Some(node));
+    }
+
     /// Ends the notices to a device that was removed. Older versions didn't save which one an address belongs to, so
     /// other devices from that time turn them on again.
     pub fn forget_node(&mut self, node: &str) {
@@ -233,6 +240,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             node: node.map(Into::into),
+            owner_only: false,
             website: None,
             push: origin.map(|origin| PushAddress {
                 origin: origin.into(),
@@ -253,6 +261,10 @@ mod tests {
             device("app here", None, None),
         ];
         let mut settings = AlertSettings { devices, ..Default::default() };
+        settings.devices.push(AlertDevice { owner_only: true, ..device("automatic", Some("n1"), far) });
+        settings.forget_owner_access("n1");
+        assert!(!settings.devices.iter().any(|d| d.id == "automatic"));
+        assert!(settings.devices.iter().any(|d| d.id == "removed"));
         settings.forget_node("n1");
         assert_eq!(settings.devices.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["other", "browser here", "app here"]);
     }
@@ -263,6 +275,7 @@ mod tests {
             id: id.into(),
             name: "Phone".into(),
             node: None,
+            owner_only: false,
             website: None,
             push: endpoint.map(|endpoint| PushAddress {
                 origin: String::new(),

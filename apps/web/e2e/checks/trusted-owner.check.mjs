@@ -1,7 +1,7 @@
 // A disposable Tailscale CLI and Serve proxy. No calls against the real tailnet.
 import { DatabaseSync } from "node:sqlite";
 import { poll } from "../helpers.mjs";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { tailscaleProxy } from "./devices.check.mjs";
 export const options = {projects:1, threads:2, messages:0, opensPages:false, env:{NB_CODE_ALLOWED_LOGINS:"second@example.com"}};
@@ -99,6 +99,23 @@ esac
       db.close();
       await page.close();
     }
+    const cli=join(bin,"tailscale");
+    renameSync(cli,cli+".ok");
+    try {
+      writeFileSync(cli,`#!/bin/sh
+if [ "$1" = whois ]; then exit 1; fi
+exec "$0.ok" "$@"
+`,{mode:0o755});
+      await sandbox.restart("SIGTERM");
+      check("a failed lookup denies the existing automatic grant",(await from("/api/projects",null,key)).status===401);
+      const retry=await from(ask,{key},key);
+      check("retry keeps the key without asking for manual approval",retry.status===503 &&
+        !(await sandbox.api("GET","/api/devices")).waiting.length,retry.status);
+    } finally {
+      renameSync(cli+".ok",cli);
+      await sandbox.restart("SIGTERM");
+    }
+    check("after recovery the original browser works again",(await from("/api/projects",null,key)).status===200);
     for(const n of [4,5,6]) check("account, tag or share refused "+n,(await (await source(n))(ask,{})).status===403);
     const extra=await source(4,"second@example.com");
     const asked=await extra(ask,{});

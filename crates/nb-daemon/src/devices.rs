@@ -254,28 +254,41 @@ impl Devices {
     pub fn pass(self: &Arc<Self>, node: &Node, by: By) -> Option<AllowedDevice> {
         let now = Utc::now();
         let mut saved = lock(&self.saved);
-        let device = saved.devices.iter_mut().find(|device| device.id == node.id && device.lets_in(&by))?;
-        if device.last_seen.is_none_or(|seen| now - seen >= LAST_SEEN_STEP) {
-            (device.last_seen, device.name, device.address) = (Some(now), node.name.clone(), node.address);
-            if let Some(at) = device.browser(&by) {
-                let used = device.browsers.remove(at);
-                device.browsers.push(used);
-            }
-            if let Err(e) = self.save(&saved) {
-                tracing::warn!("{e:#}");
-            }
-        }
+        saved.devices.iter().find(|device| device.id == node.id && device.lets_in(&by))?;
+        self.mark_seen(&mut saved, node, &by, now);
         Some(AllowedDevice { id: node.id.clone(), by, devices: self.clone(), owner: None })
     }
 
+    fn mark_seen(&self, saved: &mut Saved, node: &Node, by: &By, now: DateTime<Utc>) {
+        let Some(device) = saved.devices.iter_mut().find(|device| device.id == node.id) else { return };
+        if device.last_seen.is_none_or(|seen| now - seen >= LAST_SEEN_STEP) {
+            (device.last_seen, device.name, device.address) = (Some(now), node.name.clone(), node.address);
+            if let Some(at) = device.browser(by) {
+                let used = device.browsers.remove(at);
+                device.browsers.push(used);
+            }
+            if let Err(e) = self.save(saved) {
+                tracing::warn!("{e:#}");
+            }
+        }
+    }
+
     pub(crate) fn pass_owner(self: &Arc<Self>, node: &Node, by: By) -> Option<AllowedDevice> {
-        let saved = lock(&self.saved);
+        let mut saved = lock(&self.saved);
         if saved.damaged || saved.excluded.contains_key(&node.id) {
             return None;
         }
         let device = saved.devices.iter().find(|d| d.id == node.id)?;
         Device::matching(&device.owner_browsers, &by)?;
+        self.mark_seen(&mut saved, node, &by, Utc::now());
         Some(AllowedDevice { id: node.id.clone(), by, devices: self.clone(), owner: Some(node.clone()) })
+    }
+
+    fn known_owner_browser(&self, node: &Node, by: &By) -> bool {
+        let saved = lock(&self.saved);
+        !saved.damaged
+            && !saved.excluded.contains_key(&node.id)
+            && saved.devices.iter().any(|d| d.id == node.id && Device::matching(&d.owner_browsers, by).is_some())
     }
 
     fn owner_enabled(&self, id: &str) -> bool {
@@ -657,6 +670,12 @@ async fn ask_api(
     {
         return Json(json!({ "state": "allowed" })).into_response();
     }
+    // Keep the original key while ownership is unavailable. No new grant or pairing.
+    if let Some((by, _)) = &known
+        && state.devices.known_owner_browser(&node, by)
+    {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Could not confirm device ownership. Retrying Tailscale…");
+    }
     let known = known.filter(|(by, _)| state.devices.is_waiting(&node, by) || state.devices.is_refused(&node, by));
     let (by, key) = match known.map_or_else(|| access_key::random().map(|key| (By::browser(&key), key)), Ok) {
         Ok(asks) => asks,
@@ -753,7 +772,7 @@ async fn recover_owner_api(State(state): State<Arc<AppState>>) -> Response {
 
 async fn owner_api(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Json(req): Json<ProgramsReq>) -> Response {
     let changed = state.devices.owner_setting(&id, req.allowed);
-    let forgotten = if !req.allowed && changed.is_ok() { state.alerts.forget_node(&id) } else { Ok(()) };
+    let forgotten = if !req.allowed && changed.is_ok() { state.alerts.forget_owner_access(&id) } else { Ok(()) };
     answer(&state, changed.and(forgotten))
 }
 
@@ -793,6 +812,7 @@ mod tests {
         assert!(d.pass_owner(&client, By::Program).is_none());
         let session = d.pass_owner(&client, browser.clone()).unwrap();
         assert!(session.owner_only());
+        assert!(d.list()["devices"][0]["last_seen"].is_string());
         assert_eq!(d.list()["devices"][0]["trusted_by_owner"], true);
         d.owner_setting("owned", false).unwrap();
         assert!(d.pass_owner(&client, browser.clone()).is_none());
