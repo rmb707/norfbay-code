@@ -5,6 +5,7 @@ import WebKit
 @MainActor
 final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     let server: Server
+    var chooseServer: (() -> Void)?
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1320, height: 850),
                           styleMask: [.titled, .resizable, .closable, .miniaturizable],
                           backing: .buffered, defer: false)
@@ -35,6 +36,9 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
             edit.addItem(withTitle: label, action: Selector(action), keyEquivalent: key)
         }
         let view = menu("View")
+        if chooseServer != nil {
+            view.addItem(withTitle: "Choose Server…", action: #selector(choose), keyEquivalent: "K").target = self
+        }
         view.addItem(withTitle: "Reconnect to \(server.name)", action: #selector(connect), keyEquivalent: "r").target = self
         view.addItem(withTitle: "Back", action: #selector(back), keyEquivalent: "[").target = self
         view.addItem(withTitle: "Forward", action: #selector(forward), keyEquivalent: "]").target = self
@@ -70,6 +74,9 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         status.spacing = 14
         status.translatesAutoresizingMaskIntoConstraints = false
         for child in [message, detail, retry] { status.addArrangedSubview(child) }
+        if chooseServer != nil {
+            status.addArrangedSubview(NSButton(title: "Choose another server…", target: self, action: #selector(choose)))
+        }
         content.addSubview(status)
         NSLayoutConstraint.activate([
             status.centerXAnchor.constraint(equalTo: content.centerXAnchor),
@@ -84,6 +91,7 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         connect()
     }
 
+    @objc func choose() { chooseServer?() }
     @objc func back() { if !failed && page.canGoBack { page.goBack() } }
     @objc func forward() { if !failed && page.canGoForward { page.goForward() } }
 
@@ -178,6 +186,10 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
 @main
 struct RemoteApp {
     @MainActor static func main() {
+        #if CHOOSER
+        let app = NSApplication.shared
+        let client = Startup()
+        #else
         guard let server = Server(Bundle.main.object(forInfoDictionaryKey: "NBServerOrigin") as? String ?? "") else {
             fputs("NB Code Remote requires a valid HTTPS server.\n", stderr)
             exit(78)
@@ -188,6 +200,7 @@ struct RemoteApp {
         }
         let app = NSApplication.shared
         let client = Remote(server: server)
+        #endif
         app.setActivationPolicy(.regular)
         app.delegate = client
         withExtendedLifetime(client) { app.run() }

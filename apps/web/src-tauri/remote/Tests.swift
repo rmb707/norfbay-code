@@ -17,6 +17,14 @@ struct Tests {
             precondition(!server.allows(URL(string:address)!))
         }
         print("Origin and URL validation passed")
+        let local = LocalWorkspace.command(bundle: URL(fileURLWithPath: "/Example.app"),
+            support: URL(fileURLWithPath: "/ExampleSupport"),
+            inherited: ["NB_CODE_HOME":"/old", "NB_CODE_PORT":"7337", "NB_CODE_REPO_ROOT":"/old", "PATH":"/bin"])
+        precondition(local.environment?["NB_CODE_HOME"] == "/ExampleSupport/NB Code Connect/Local")
+        precondition(local.environment?["NB_CODE_PORT"] == "7348")
+        precondition(local.environment?["NB_CODE_REPO_ROOT"] == nil)
+        precondition(local.environment?["PATH"] == "/bin" && !local.isRunning)
+        print("Local mode is isolated and requires a launch")
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let remote = Remote(server: Server("https://offline.invalid:7337")!)
