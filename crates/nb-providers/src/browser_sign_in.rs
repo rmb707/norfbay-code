@@ -279,12 +279,22 @@ impl BrowserController {
     }
 
     async fn use_passkey_in(&self, page: &CdpClient, ask: &SignInAsk) -> Result<Value> {
-        wait_until_loaded(page).await;
         let run = async |script: String| -> Result<Value> {
             let done = page.call("Runtime.evaluate", json!({ "expression": script, "returnByValue": true, "userGesture": true })).await?;
             Ok(done["result"]["value"].clone())
         };
-        if run("location.origin".into()).await?.as_str() != Some(&ask.url) {
+        // A window that has only just opened shows an empty page first, which is loaded and belongs to no site.
+        let opens_until = Instant::now() + Duration::from_secs(15);
+        let origin = loop {
+            wait_until_loaded(page).await;
+            let origin = run("location.origin".into()).await;
+            let is_empty = origin.as_ref().map_or(true, |origin| origin == "null");
+            if !is_empty || Instant::now() > opens_until {
+                break origin?;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if origin.as_str() != Some(&ask.url) {
             bail!("{} sent the window to another site. Sign in with Chrome instead", ask.site);
         }
         let options = &ask.passkey_options;

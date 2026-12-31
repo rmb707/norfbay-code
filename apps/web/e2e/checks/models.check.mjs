@@ -68,7 +68,8 @@ async function press(page, across, down, dx = 0) {
 async function picture(page, clip) {
   await page.ev(`document.head.insertAdjacentHTML("beforeend", "<style id=wordless>${CARD} canvas ~ [role=status]{visibility:hidden}</style>")`);
   let last, data;
-  for (let i = 0; i < 10 && (!data || data !== last); i++) {
+  // Without a graphics card a single frame of the model can take longer than several pictures of the page.
+  for (const end = Date.now() + patient(20_000); Date.now() < end && (!data || data !== last); ) {
     last = data;
     await page.settled();
     ({ data } = await page.send("Page.captureScreenshot", { format: "png", clip }));

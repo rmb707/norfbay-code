@@ -48,7 +48,8 @@ export async function launch({ models = false } = {}) {
     rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   };
   let port = 0;
-  const deadline = Date.now() + patient(10_000);
+  // The first one on a computer that has just built everything reads all of Chrome from the disk, for tens of seconds.
+  const deadline = Date.now() + patient(60_000);
   while (!stopped && !port && Date.now() < deadline) {
     await sleep(100);
     try { port = Number(readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]); } catch { /* still starting */ }
