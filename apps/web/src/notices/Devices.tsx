@@ -35,6 +35,7 @@ interface Request {
 interface Known {
   damaged?: boolean;
   own_programs?: boolean | null;
+  program_request?: string | null;
   enrolled?: boolean;
   excluded?: {id:string;name:string}[];
   devices?: Device[];
@@ -117,7 +118,10 @@ function useDevices() {
 /** Asks about a device that opened NB Code and wasn't allowed yet. Whatever asks on this computer itself is only listed
  *  in Settings: it could be any program, and nobody should say yes to one because a question got in the way. */
 export function DeviceRequest() {
-  const { known, error, allow, remove, remote, busy } = useDevices();
+  const { known, error, allow, remove, remote, busy, ownPrograms } = useDevices();
+  const [dismissed, setDismissed] = useState(false);
+  const program = remote && known?.own_programs === false && known.program_request;
+  useEffect(() => { if (!program) setDismissed(false); }, [program]);
   const notices = useThisDevice();
   const rules = useAlerts()?.rules;
   const shown = useRef(new Set<string>());
@@ -156,7 +160,28 @@ export function DeviceRequest() {
       ? before.filter(id => known.waiting.some(d => d.id === id)) : before);
   }, [known]);
   useEffect(() => (id ? inAPause(() => setAsked(id)) : undefined), [id]);
-  if (!device || asked !== id) return null;
+  if (!device || asked !== id) {
+    if (!program || dismissed) return null;
+    return (
+      <section data-program-request role="region" aria-label="Program access request"
+        className="shrink-0 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-3 text-xs">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-[1_1_21rem]" aria-live="polite">
+            <p className="break-words font-medium text-[var(--fg)]">A program on {program} wants to connect</p>
+            <p className="mt-1 leading-relaxed text-[var(--fg-muted)]">
+              Allow all programs on this device, including MCP clients, to read projects and run commands on the server.
+            </p>
+            {error && <p role="alert" className="mt-1 text-[var(--danger)]">{error}</p>}
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <button type="button" disabled={busy} onClick={() => setDismissed(true)} className={SECONDARY}>Not now</button>
+            <button type="button" data-allow-programs disabled={busy}
+              onClick={() => void ownPrograms(true)} className={PRIMARY}>Allow programs</button>
+          </div>
+        </div>
+      </section>
+    );
+  }
   return (
     <Modal title={device.is_program ? `Allow programs on “${device.name}” to use this computer?` : `Let “${device.name}” use this computer?`} onClose={() => setLater([...later, device.id])}>
       <div data-device-request={device.id} className="space-y-4 text-[12.5px] leading-relaxed text-[var(--fg-muted)]">

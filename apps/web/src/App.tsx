@@ -8,6 +8,7 @@ import { hostWindow, openInMainWindow } from "./deepLinks";
 import { PaneHeader } from "./components/PaneHeader";
 import { SplitView } from "./components/SplitView";
 import { NoProjectStage } from "./components/NoProjectStage";
+import { DeviceRequest } from "./notices/Devices";
 import { Notices } from "./components/Notices";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { useCrewForm } from "./crew/crew";
@@ -462,6 +463,8 @@ export default function App() {
           pendingApprovals={pendingApprovals} activeLanes={activeLanes}
         />
         )}
+
+        {!EMBEDDED && <DeviceRequest />}
 
         {/* Show compact workspace breadcrumb + Master Focus strip ONLY on Master view (saves 32px vertical height on every task chat!) */}
         <MasterHeader

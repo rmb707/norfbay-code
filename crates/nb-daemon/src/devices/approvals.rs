@@ -97,7 +97,17 @@ impl Devices {
             waiting.sort_by_key(|w| w["id"].to_string());
         }
         let programs = lock(&self.saved).devices.iter().find(|d| d.explicit_browser(client)).map(|d| d.programs);
-        json!({"enrolled":enrolled, "waiting":waiting, "own_programs":programs})
+        // A client such as an MCP app may only try once. Use the same lifetime
+        // as the host's Programs request, and never expose other nodes here.
+        let program_request = (programs == Some(false))
+            .then(|| {
+                lock(&self.waiting)
+                    .values()
+                    .find(|w| w.node.id == client.id && w.by == By::Program && w.asked.elapsed() < ASKED_LATELY)
+                    .map(|w| w.node.name.clone())
+            })
+            .flatten();
+        json!({"enrolled":enrolled, "waiting":waiting, "own_programs":programs, "program_request":program_request})
     }
 
     fn decide_remote(&self, client: &AllowedDevice, id: &str, decision: Decision) -> Result<()> {
@@ -216,6 +226,29 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
         assert_eq!(app.oneshot(request().body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn pending_program_is_visible_only_to_an_explicit_browser_on_the_requesting_node() {
+        let devices = Arc::new(Devices::default());
+        let approve = |id: &str, address: &str| {
+            let node = Node { id: id.into(), name: id.into(), address: address.parse().unwrap() };
+            devices.allow(node.clone(), By::browser(id)).unwrap();
+            let browser = devices.pass(&node, By::browser(id)).unwrap();
+            (node, browser)
+        };
+        let (pc, local) = approve("pc", "100.64.0.3");
+        let (_, phone) = approve("phone", "100.64.0.4");
+        devices.save_grant(pc.clone(), By::browser("automatic"), true).unwrap();
+        let automatic = devices.pass_owner(&pc, By::browser("automatic")).unwrap();
+        assert!(devices.ask(pc, By::Program));
+        assert_eq!(devices.review_list(&local)["program_request"], "pc");
+        let elsewhere = devices.review_list(&phone);
+        assert_eq!(elsewhere["own_programs"], false);
+        assert_eq!(elsewhere.get("program_request"), Some(&Value::Null));
+        assert_eq!(devices.review_list(&automatic).get("program_request"), Some(&Value::Null));
+        assert!(devices.change_programs("pc", true, Some(&automatic)).is_err());
+        assert!(devices.change_programs("pc", true, Some(&phone)).is_err());
     }
 
     #[test]

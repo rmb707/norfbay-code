@@ -106,6 +106,22 @@ export default async function ({sandbox, chrome, check}) {
     check("a program on the other device did not get in",await programGet(other.base+"/api/projects")===403);
     check("the phone still cannot administer devices",await app.ev('fetch("/api/devices").then(r=>r.status)')===403);
     check("MCP is off before the person enables programs",(await listTools(other.base)).status===403);
+    const inline = "document.querySelector('[data-allow-programs]')";
+    check("an approved browser offers access in the workspace",await requester.until(inline,12000));
+    // This phone has its own explicit approval. Switch Programs off and wait
+    // for the response to that change before checking the other node's request.
+    await app.send("Page.bringToFront");
+    await settings(app);
+    const phoneSwitch = "[data-own-programs] [role=switch]";
+    await app.until(`document.querySelector('${phoneSwitch}[aria-checked=true]')`);
+    await app.click(phoneSwitch);
+    check("the other approved device has Programs off",await app.until(
+      `document.querySelector('${phoneSwitch}[aria-checked=false]:enabled')`));
+    await app.key("Escape");
+    check("the other device does not see this program request",await app.ev("!document.querySelector('[data-program-request]')"));
+    await requester.send("Page.bringToFront");
+    await requester.click("[data-program-request] button:first-child");
+    check("Not now leaves MCP off",await requester.until("!"+inline) && (await listTools(other.base)).status===403);
     await settings(requester);
     const selector='[data-own-programs] [role=switch]';
     const at=on=>requester.until(`document.querySelector('${selector}[aria-checked="${on}"]:enabled')`);
@@ -117,7 +133,13 @@ export default async function ({sandbox, chrome, check}) {
     if(process.env.E2E_SHOTS) await requester.shot(join(process.env.E2E_SHOTS,"own-programs.jpg"));
     await requester.click(selector);
     check("turning it back off refuses MCP again",await at(false) && (await listTools(other.base)).status===403);
-    check("no page errors",app.errors.length===0,app.errors);
+    await requester.key("Escape");
+    check("after disabling Programs a new request appears inline",await requester.until(inline,12000));
+    if(process.env.E2E_SHOTS) await requester.shot(join(process.env.E2E_SHOTS,"inline-programs.jpg"));
+    await requester.click("[data-allow-programs]");
+    check("the inline decision enables MCP without opening Settings",await requester.until("!"+inline)
+      && (await listTools(other.base)).tools?.length>0);
+    check("no page errors",app.errors.length===0 && requester.errors.length===0,[...app.errors,...requester.errors]);
   } finally {
     await Promise.all([app.close(),requester.close(),owner.close()]);
     await Promise.all([phone.close(),other.close()]);

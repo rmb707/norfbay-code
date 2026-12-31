@@ -1,4 +1,3 @@
-import { DeviceRequest } from "../notices/Devices";
 import { Suspense } from "react";
 import { api, errorText } from "../api";
 import { RewindDialog } from "../components/CheckpointRewindBar";
@@ -14,7 +13,6 @@ import { ShortcutSheet } from "../components/ShortcutSheet";
 import { showCrewForm } from "../crew/crew";
 import { projectName } from "../modelLabels";
 import { NO_PROJECT } from "../noProject";
-import { EMBEDDED } from "./shell";
 import {
   PANEL_LOADING,
   AutomationsPanel,
@@ -202,7 +200,6 @@ export function AppDialogs({
         />
       )}
 
-      {!EMBEDDED && <DeviceRequest />}
       {activeSecretPrompt && (
         <KeychainPromptSheet
           key={activeSecretPrompt.id}
