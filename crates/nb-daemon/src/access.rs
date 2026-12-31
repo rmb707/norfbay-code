@@ -741,6 +741,8 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             return Err(refuse("this can only be done on the computer that runs NB Code"));
         }
         let node = device_node(address).await;
+        // Manually configured extra accounts still need an explicit grant.
+        // A header alone can never establish same-owner trust.
         if via_tailscale
             && website.is_none()
             && !by_agent
@@ -748,6 +750,11 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             && !headers.contains_key(crate::nb_mcp::ASKER_HEADER)
             && !headers.contains_key("tailscale-funnel-request")
             && (shown.is_some() || path == "/api/key/ask")
+            && !matches!(&shown, Some(Shown::Key(key)) if gate.devices.pass(&node, By::browser(key)).is_some())
+            && {
+                let status = tailnet_status().await;
+                login_of(&status, &status["Self"]).as_deref() == Some(login.as_str())
+            }
         {
             match owner::check(&node).await {
                 owner::Identity::Owner => verified_owner = true,
@@ -797,7 +804,10 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
         match device {
             Some(device) => {
                 if device.owner_only() && owner::requires_explicit_grant(req.method(), &path) {
-                    return Err(refuse("This action requires an explicitly approved device."));
+                    return Err((StatusCode::FORBIDDEN,Json(json!({
+                        "code":"explicit_grant_required",
+                        "error":"This action needs an explicit approval. Use a fresh one-time link from nb open on the server, or use the server’s own window."
+                    }))).into_response());
                 }
                 req.extensions_mut().insert(device);
             }

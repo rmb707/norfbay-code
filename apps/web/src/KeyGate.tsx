@@ -55,8 +55,8 @@ const takeCode = () =>
     const code = CODE.exec(window.location.hash)?.[1];
     if (!code) return false;
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
-    const known = key() && (await jsonFetch<{ allowed?: boolean }>("/api/health")).allowed;
-    if (!known) keepKey((await post<{ key: string }>("/api/key/redeem", { code })).key);
+    const health = key() ? await jsonFetch<{ allowed?: boolean; trusted_by_owner?: boolean }>("/api/health") : null;
+    if (!health?.allowed || health.trusted_by_owner) keepKey((await post<{ key: string }>("/api/key/redeem", { code })).key);
     return true;
   })());
 

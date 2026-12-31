@@ -6,7 +6,11 @@ use super::*;
 pub(super) const HEALTH_FOR_ALL: [&str; 9] =
     ["ok", "allowed", "name", "version", "build_sha", "role", "web_dist_sha", "frontend_backend_matched", "pid"];
 
-pub(super) async fn health(State(state): State<Arc<AppState>>, stranger: Option<axum::Extension<Stranger>>) -> Json<Value> {
+pub(super) async fn health(
+    State(state): State<Arc<AppState>>,
+    stranger: Option<axum::Extension<Stranger>>,
+    device: Option<axum::Extension<crate::devices::AllowedDevice>>,
+) -> Json<Value> {
     let active_thread_ids = state.active_run_thread_ids();
     let active_runs = active_thread_ids.len();
     let running_lanes = state.store.count_running_lanes();
@@ -20,6 +24,7 @@ pub(super) async fn health(State(state): State<Arc<AppState>>, stranger: Option<
     let mut health = json!({
         "ok": true,
         "allowed": stranger.is_none(),
+        "trusted_by_owner":device.is_some_and(|d|d.owner_only()),
         "name": "NB Code (NorfBay Code)",
         "version": env!("CARGO_PKG_VERSION"),
         "build_sha": build_sha,

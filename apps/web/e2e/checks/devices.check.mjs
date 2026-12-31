@@ -8,11 +8,11 @@ import { join } from "node:path";
 export const options = { projects: 1, threads: 1, messages: 0, env: { NB_CODE_ALLOWED_LOGINS: "owner@example.com" } };
 
 /** A local proxy that acts like `tailscale serve` for one remote device IP, prepending `/{wayIn}`. */
-export async function tailscaleProxy(sandbox, address, useWayIn = true) {
+export async function tailscaleProxy(sandbox, address, useWayIn = true, login = "owner@example.com") {
   const prefix = useWayIn ? `/${sandbox.wayIn}` : "";
   const extra = {
     host: "laptop.tail1234.ts.net",
-    "tailscale-user-login": "owner@example.com",
+    "tailscale-user-login": login,
     "x-forwarded-for": address,
   };
   const pass = (req) => {

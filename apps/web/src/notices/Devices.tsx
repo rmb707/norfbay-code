@@ -33,6 +33,7 @@ interface Request {
   number?: string | null;
 }
 interface Known {
+  damaged?: boolean;
   enrolled?: boolean;
   excluded?: {id:string;name:string}[];
   devices?: Device[];
@@ -105,6 +106,7 @@ function useDevices() {
     error,
     allow: (request: Request) => decide(request, true),
     remove: (request: Request) => decide(request, false),
+    recover: () => change("POST", "recover-owner", {}),
     trust: (id: string, allowed: boolean) => change("PUT", `${encodeURIComponent(id)}/owner`, {allowed}),
     allowPrograms: ({ id }: { id: string }, allowed: boolean) => change("PUT", `${encodeURIComponent(id)}/programs`, { allowed }),
   };
@@ -181,7 +183,7 @@ export function DeviceRequest() {
 }
 
 export function DeviceList() {
-  const { known, error, allow, remove, allowPrograms, remote, busy, enroll, revoke, trust } = useDevices();
+  const { known, error, allow, remove, allowPrograms, remote, busy, enroll, revoke, trust, recover } = useDevices();
   const [code, setCode] = useState("");
   const [problem, setProblem] = useState("");
   useEffect(() => {
@@ -199,6 +201,11 @@ export function DeviceList() {
   if (!known) return null;
   return (
     <SettingsGroup title={remote ? "Device approvals" : "Devices that can use this computer"}>
+      {remote && <p className="px-3 pt-3 text-xs leading-relaxed text-[var(--fg-muted)]">
+        Owner trust lets apps and programs on your computer use terminals and answer supervised questions.
+        To use restricted features, open a fresh one-time link from the server’s <code>nb open</code> command in this app.
+        Device management stays on the server.
+      </p>}
       {remote ? (
         known.enrolled ? <p data-phone-enrolled className="p-3 text-xs">This device can review new browser requests. {known.waiting.length === 0 && "No requests waiting."}</p> :
         <form className="space-y-2 p-3 text-sm" onSubmit={event => {
@@ -215,8 +222,13 @@ export function DeviceList() {
       ) : (
         <div className="space-y-2 p-3 text-xs">
           <p className="font-medium">Trusted by owner</p>
-          <p>Browsers and apps on machines that Tailscale verifies belong to this server’s owner can connect automatically. Programs on those machines can make the same browser requests. This does not enable the separate Programs switch or device approvals.</p>
+          <p>Browsers and apps on machines that Tailscale verifies belong to this server’s owner can connect automatically. Programs on those machines can do the same, including answering questions, approving supervised work and running terminal commands. This does not enable the separate Programs switch or device approvals.</p>
           <p>Turn off automatic access to require manual approval. Removing a device also keeps automatic access off.</p>
+          <p>Direct requests for secrets and MCP require a one-time link from <code>nb open</code>. Device settings require local access. The terminal runs as the server user and can reach private files, create links and change device access. Only trust machines you would give a shell on this server.</p>
+          {known.damaged && <div role="alert" className="space-y-2">
+            <p>Automatic access is off because the device list could not be read. Restore a known good list first if you need to keep previous exclusions.</p>
+            <ConfirmButton label="Reset automatic access" question="Previously excluded machines may reconnect if their exclusions were lost. Reset automatic access?" confirm="Reset" onConfirm={() => void recover()} className={SECONDARY}>Reset automatic access</ConfirmButton>
+          </div> }
           <p>Enable one signed-in app to review matching requests from other devices. It cannot grant program access.</p>
           {code ? <>
             <p>Enter this once on your device within three minutes.</p>
@@ -246,7 +258,7 @@ export function DeviceList() {
         </div>
       ))}
       {known.devices?.length === 0 && known.waiting.length === 0 && <p className="px-3.5 py-3 text-[11.5px] text-[var(--fg-muted)]">None yet. Each one is allowed once, here on this computer.</p>}
-      {known.excluded?.map(d => (
+      {!known.damaged && known.excluded?.map(d => (
         <div key={d.id} className="flex items-center gap-3 p-3 text-xs">
           <span className="min-w-0 flex-1 break-words">{d.name} · Automatic access off</span>
           <ConfirmButton label="Restore automatic access" question="Trust this owner’s machine again?" confirm="Restore" onConfirm={() => void trust(d.id,true)} className={SECONDARY}>Restore automatic access</ConfirmButton>
@@ -262,7 +274,7 @@ export function DeviceList() {
           </div>
           {!isHere(device) && <label className="flex items-center gap-2 text-xs">
             {device.trusted_by_owner ? "Trusted by owner" : "Automatic access if owned"}
-            <Switch disabled={busy} label={`Trust ${device.name} by owner`} value={!device.excluded} onChange={on => void trust(device.id,on)} />
+            <Switch disabled={busy || !!known.damaged} label={`Trust ${device.name} by owner`} value={!known.damaged && !device.excluded} onChange={on => void trust(device.id,on)} />
           </label>}
           {device.approver && <ConfirmButton label="Disable device approvals" question="Stop approvals from this device?" confirm="Disable" onConfirm={() => void revoke(device.id)} className={QUIET}>Disable device approvals</ConfirmButton>}
           {device.programs !== undefined && !isHere(device) && (

@@ -10,7 +10,7 @@ Say which version you use (Settings → Updates), what an attacker could do, and
 
 ## What counts
 
-- Another website, computer, user or Tailscale account reaching NB Code's API, or a device of yours that you didn't allow or that you removed.
+- Another website, computer, user or Tailscale account reaching NB Code's API, or an excluded device regaining automatic access. NB Code trusts verified same-owner Tailscale machines by default. Programs on them may use the same browser flow, including supervised chat decisions and terminal commands. See [device trust](docs/REFERENCE.md#trusted-by-owner).
 - Text from a model, a web page, a repository or a file that runs code in the interface or the daemon without the approval it should need.
 - Reading or writing files through NB Code by someone who may not use it.
 - Keys or tokens in logs, error messages, conversations, exports or saved training data.

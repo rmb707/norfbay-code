@@ -1,10 +1,12 @@
 // A disposable Tailscale CLI and Serve proxy. No calls against the real tailnet.
+import { DatabaseSync } from "node:sqlite";
+import { poll } from "../helpers.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tailscaleProxy } from "./devices.check.mjs";
-export const options = {projects:1, threads:1, messages:0, opensPages:false};
+export const options = {projects:1, threads:2, messages:0, opensPages:false, env:{NB_CODE_ALLOWED_LOGINS:"second@example.com"}};
 
-export default async function ({sandbox, check}) {
+export default async function ({sandbox, chrome, check}) {
   const bin=join(sandbox.home,".local/bin");
   mkdirSync(bin,{recursive:true});
   const ip = n => "100.64.0."+n;
@@ -27,11 +29,11 @@ esac
 `,{mode:0o755});
   await sandbox.restart("SIGTERM");
   const servers=[];
-  const source = async n => {
-    const proxy=await tailscaleProxy(sandbox,ip(n));
+  const source = async (n,login) => {
+    const proxy=await tailscaleProxy(sandbox,ip(n),true,login);
     servers.push(proxy);
-    return async (path,body,key,headers={}) => {
-      const result=await fetch(proxy.base+path,{method:body?"POST":"GET",
+    return async (path,body,key,headers={},method=body?"POST":"GET") => {
+      const result=await fetch(proxy.base+path,{method,
         headers:{"Content-Type":"application/json",...(key?{"x-nb-key":key}:{}),...headers},
         body:body?JSON.stringify(body):undefined});
       return {status:result.status,body:await result.json().catch(()=>null)};
@@ -48,11 +50,64 @@ esac
     const known=await sandbox.api("GET","/api/devices");
     const row=known.devices.find(d=>d.id==="node3");
     check("owner trust does not grant programs or approvals",row?.trusted_by_owner && !row.programs && !row.approver && !known.waiting.length);
-    check("no device management, secrets or supervised approval", (await Promise.all([
-      from("/api/devices",null,key),from("/api/secrets",null,key),from("/api/approvals/test/decide",{},key),
+    check("no device administration, secrets, project keys or MCP", (await Promise.all([
+      from("/api/devices",null,key),from("/api/secrets",null,key),from("/api/projects/"+sandbox.projects[0].project.id+"/keys",null,key),from("/api/mcp",{},key),
       from("/api/device-requests/test/decide",{number:"1234",allow:true},key)
     ])).every(r=>r.status===403));
+    const [{project, threads:[task, question]}] = sandbox.projects;
+    for (const [path,body,method] of [
+      ["/api/integrations/github/sync-mcp",{}],
+      ["/api/tailscale/bundle",null],
+      ["/api/tailscale/apply",{}],
+      ["/api/tailscale/sync",{}],
+      [`/api/projects/${project.id}/connectors`,{},"PATCH"],
+      ["/api/import/run",{mcps:true}],
+    ]) {
+      const result=await from(path,body,key,{},method);
+      check("explicit approval required for "+path,result.status===403 && result.body?.code==="explicit_grant_required",result.status);
+    }
+    const db = new DatabaseSync(join(sandbox.home,"nb-code.sqlite"));
+    const page = await chrome.page(servers[0].base,"desktop",{key:null});
+    try {
+      db.prepare("INSERT INTO approvals (id,project_id,thread_id,tool_name,canonical_args_json,call_digest,reason,status,created_at) VALUES (?,?,?,'run_command','{}',?,?,'pending',?)")
+        .run("appr_safe",project.id,task.id,"test_decision","Check a sandbox fixture",new Date().toISOString());
+      await page.send("Page.navigate",{url:servers[0].base+"/?project="+project.id+"&thread="+task.id});
+      await page.ready();
+      check("a new owner browser enters without a pairing prompt",await page.ev(`!document.querySelector('[data-get-in]') && !!document.querySelector('.nb-composer-input')`));
+      const approve = `[...document.querySelectorAll("button")].find(b=>b.offsetParent && b.innerText.trim()==="Approve and continue")`;
+      await page.until(approve);
+      await page.ev(`${approve}?.setAttribute("data-test-approve","")`);
+      await page.click("[data-test-approve]");
+      check("a person on that browser can approve a supervised sandbox step",await poll(()=>db.prepare("SELECT status FROM approvals WHERE id='appr_safe'").get()?.status === "approved"));
+      const thread = "/api/threads/"+question.id;
+      await sandbox.api("POST",thread+"/send",{content:"[[slow]] [[long]] Review the sample project"});
+      await page.goto("/?project="+project.id+"&thread="+question.id);
+      await page.until("document.querySelector('[data-work-rail-live]')");
+      const answer=sandbox.api("POST",thread+"/ask",{question:"Which format?",options:["CSV","JSON"],timeout_secs:30});
+      await page.until("document.querySelector('[data-question-option]')");
+      await page.click("[data-question-option='1']");
+      check("the trusted browser can answer the chat question",(await answer).answer==="JSON");
+      await sandbox.api("POST",thread+"/stop");
+      await page.ev(`window.dispatchEvent(new CustomEvent("nb-terminal-run",{detail:{command:"echo sandbox-$((40+2))"}}))`);
+      check("terminal WebSocket runs a harmless command",await page.until(`document.querySelector('[data-terminal-pane][data-active="true"] .xterm-rows')?.innerText.includes("sandbox-42")`,20000));
+      await page.key(",","m");
+      await page.until("document.querySelector('[data-settings-tab=privacy]')");
+      await page.click("[data-settings-tab=privacy]");
+      check("the secret refusal explains one-time approval",await page.until(`document.body.innerText.includes("one-time link") && document.body.innerText.includes("nb open")`));
+      check("the trusted workspace has no page errors",!page.errors.length,page.errors);
+    } finally {
+      db.close();
+      await page.close();
+    }
     for(const n of [4,5,6]) check("account, tag or share refused "+n,(await (await source(n))(ask,{})).status===403);
+    const extra=await source(4,"second@example.com");
+    const asked=await extra(ask,{});
+    check("a configured secondary login still requires human approval",asked.body?.state==="waiting");
+    const pending=(await sandbox.api("GET","/api/devices")).waiting.find(w=>w.number===asked.body?.number && w.address===ip(4));
+    await sandbox.api("POST","/api/devices/"+pending.id+"/allow");
+    check("the secondary login's explicit grant still works",(await extra("/api/projects",null,asked.body.key)).status===200);
+    const foreign=await source(4,"different@example.com");
+    check("unlisted users cannot connect",(await foreign(ask,{})).status===403);
     const unknown=await source(7);
     check("whois failure asks instead of trusting",(await unknown(ask,{})).body?.state==="waiting");
     const fresh=await source(8);

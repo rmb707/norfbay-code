@@ -21,7 +21,10 @@ fn unsuitable(n: &Value) -> bool {
 fn identity(status: &Value, who: &Value, node: &Node) -> Identity {
     let me = &status["Self"];
     let peer = &who["Node"];
-    if unsuitable(me) || unsuitable(peer) {
+    if addresses_of(me).any(|ip| ip == node.address) || unsuitable(me) {
+        return Identity::Unknown;
+    }
+    if unsuitable(peer) {
         return Identity::Refuse;
     }
     let Some(other) = device_at(status, node.address) else { return Identity::Unknown };
@@ -61,14 +64,21 @@ pub(crate) async fn check(node: &Node) -> Identity {
         return Identity::Unknown;
     }
     // Coalesce simultaneous startup requests. Don't keep a subprocess per asset.
-    static RECENT: Mutex<Option<(Instant, IpAddr, String, Identity)>> = Mutex::const_new(None);
-    let mut recent = RECENT.lock().await;
-    if let Some((at, addr, id, result)) = &*recent
-        && *addr == node.address
-        && *id == node.id
+    type Slot = Arc<Mutex<Option<(Instant, Identity)>>>;
+    type Cache = std::collections::BTreeMap<(IpAddr, String), Slot>;
+    static RECENT: Mutex<Cache> = Mutex::const_new(Cache::new());
+    let slot = {
+        let mut cache = RECENT.lock().await;
+        if cache.len() >= 256 {
+            cache.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        cache.entry((node.address, node.id.clone())).or_default().clone()
+    };
+    let mut recent = slot.lock().await;
+    if let Some((at, result)) = *recent
         && at.elapsed() < Duration::from_secs(5)
     {
-        return *result;
+        return result;
     }
     let lookup = async {
         let task = tokio::process::Command::new(nb_core::tailscale_program())
@@ -83,7 +93,7 @@ pub(crate) async fn check(node: &Node) -> Identity {
         Some(identity(&status?, &serde_json::from_slice(&output.stdout).ok()?, node))
     };
     let result = tokio::time::timeout(Duration::from_secs(3), lookup).await.ok().flatten().unwrap_or(Identity::Unknown);
-    *recent = Some((Instant::now(), node.address, node.id.clone(), result));
+    *recent = Some((Instant::now(), result));
     result
 }
 
@@ -91,12 +101,21 @@ pub(crate) async fn check(node: &Node) -> Identity {
 pub(super) fn requires_explicit_grant(method: &Method, path: &str) -> bool {
     web_pairing::computer_only(method, path)
         || path.starts_with("/api/secrets")
-        || path.starts_with("/api/approvals/")
+        || path.starts_with("/api/sign-ins")
+        || path == "/api/projects/apply-autonomy"
+        || (path.starts_with("/api/projects/") && matches!(path.split('/').nth(4), Some("keys" | "connectors")))
+        || (path.starts_with("/api/automations/") && path.ends_with("/address"))
         || path.starts_with("/api/browser/asks/")
+        || matches!(
+            path,
+            "/api/integrations/github/sync-mcp"
+                | "/api/tailscale/bundle"
+                | "/api/tailscale/apply"
+                | "/api/tailscale/sync"
+                | "/api/import/run"
+        )
         || path.starts_with("/api/mcp")
-        || path.ends_with("/terminal/ws")
         || path.starts_with("/api/tailscale/website-approval")
-        || (method != Method::GET && (path.ends_with("/approve") || path.ends_with("/answer")))
 }
 
 #[cfg(test)]
@@ -111,6 +130,9 @@ mod tests {
             "UserProfile":{"ID":10,"LoginName":"owner@example.com"}});
         let node = Node { id: "peer".into(), name: "arbitrary".into(), address: "100.64.0.9".parse().unwrap() };
         assert_eq!(identity(&status, &who, &node), Identity::Owner);
+        let mut local = status.clone();
+        local["Self"]["TailscaleIPs"] = json!(["100.64.0.9"]);
+        assert_eq!(identity(&local, &who, &node), Identity::Unknown);
         for (field, value) in [
             ("Tags", json!(["tag:machine"])),
             ("Sharer", json!(99)),

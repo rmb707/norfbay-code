@@ -164,7 +164,7 @@ struct Saved {
     devices: Vec<Device>,
     #[serde(default)]
     excluded: std::collections::BTreeMap<String, String>,
-    #[serde(skip)]
+    #[serde(default)]
     damaged: bool,
 }
 
@@ -281,6 +281,18 @@ impl Devices {
     fn owner_enabled(&self, id: &str) -> bool {
         let saved = lock(&self.saved);
         !saved.damaged && id != HERE && !saved.excluded.contains_key(id)
+    }
+
+    fn recover_owner_trust(&self) -> Result<()> {
+        let _serial = lock(&self.decisions);
+        let mut saved = lock(&self.saved);
+        anyhow::ensure!(saved.damaged, "Automatic access is already available.");
+        let mut next = saved.clone();
+        next.damaged = false;
+        self.save(&next)?;
+        *saved = next;
+        self.changes.send_replace(());
+        Ok(())
     }
 
     fn owner_setting(&self, id: &str, enabled: bool) -> Result<()> {
@@ -528,7 +540,7 @@ impl Devices {
             .filter(|(id, _)| !saved.devices.iter().any(|d| d.id == **id))
             .map(|(id, name)| json!({"id":id,"name":name}))
             .collect();
-        json!({ "devices": devices.collect::<Vec<_>>(), "waiting": waiting, "excluded":excluded })
+        json!({ "devices": devices.collect::<Vec<_>>(), "waiting": waiting, "excluded":excluded, "damaged":saved.damaged })
     }
 }
 
@@ -570,6 +582,7 @@ impl AllowedDevice {
 pub fn routes() -> Router<Arc<AppState>> {
     let decisions = Router::new()
         .route("/api/devices", get(list_api))
+        .route("/api/devices/recover-owner", post(recover_owner_api))
         .route("/api/devices/link", post(link_api))
         .route("/api/devices/approver-code", post(approvals::invitation))
         .route("/api/devices/{id}/approver", delete(approvals::revoke))
@@ -734,8 +747,14 @@ struct ProgramsReq {
     allowed: bool,
 }
 
+async fn recover_owner_api(State(state): State<Arc<AppState>>) -> Response {
+    answer(&state, state.devices.recover_owner_trust())
+}
+
 async fn owner_api(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Json(req): Json<ProgramsReq>) -> Response {
-    answer(&state, state.devices.owner_setting(&id, req.allowed))
+    let changed = state.devices.owner_setting(&id, req.allowed);
+    let forgotten = if !req.allowed && changed.is_ok() { state.alerts.forget_node(&id) } else { Ok(()) };
+    answer(&state, changed.and(forgotten))
 }
 
 async fn programs_api(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Json(req): Json<ProgramsReq>) -> Response {
@@ -786,6 +805,25 @@ mod tests {
         assert!(!restored.owner_enabled("owned"));
         assert!(restored.pass_owner(&client, browser.clone()).is_none());
         assert!(restored.save_grant(client, browser, true).is_err());
+    }
+
+    #[test]
+    fn damaged_exclusions_cannot_be_reset_by_a_normal_save() {
+        let file = std::env::temp_dir().join(nb_core::new_id("damaged-devices-test"));
+        std::fs::write(&file, b"{").unwrap();
+        let devices = Devices::open(file.clone());
+        assert!(!devices.owner_enabled("other"));
+        devices.allow(node("one"), browser("explicit")).unwrap();
+        let reopened = Devices::open(file.clone());
+        assert!(!reopened.owner_enabled("other"));
+        assert_eq!(reopened.list()["damaged"], true);
+        reopened.owner_setting("one", false).unwrap();
+        reopened.recover_owner_trust().unwrap();
+        let restored = Devices::open(file.clone());
+        assert!(restored.owner_enabled("other"));
+        assert!(!restored.owner_enabled("one"));
+        assert!(restored.recover_owner_trust().is_err());
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
