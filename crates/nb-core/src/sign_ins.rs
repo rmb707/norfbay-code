@@ -91,6 +91,12 @@ struct Saved {
     hands_free_key: Option<SealingKey>,
     #[serde(default)]
     sign_ins: Vec<Kept>,
+    /// Secrets in the keychain that `change` deletes: these when the list could not be written, and `dropped` once it is.
+    /// So the list never names a secret that is gone.
+    #[serde(skip)]
+    added: Vec<(String, String)>,
+    #[serde(skip)]
+    dropped: Vec<(String, Option<String>)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,24 +123,41 @@ fn load() -> Result<Saved> {
 fn change<T>(edit: impl FnOnce(&mut Saved) -> Result<T>) -> Result<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut saved = load()?;
-    let result = edit(&mut saved)?;
-    crate::files::write_without_copy(&path(), &saved)?;
-    Ok(result)
+    let result = edit(&mut saved).and_then(|result| {
+        crate::files::write_without_copy(&path(), &saved)?;
+        Ok(result)
+    });
+    if result.is_err() {
+        for (service, kept_as) in &saved.added {
+            let _ = keychain::delete(service, Some(kept_as));
+        }
+        return result;
+    }
+    // One that can't be deleted keeps none of the others.
+    let deleted: Vec<_> = saved.dropped.iter().map(|(service, kept_as)| keychain::delete(service, kept_as.as_deref())).collect();
+    for one in deleted {
+        one.context("this was saved, but an old password could not be deleted")?;
+    }
+    result
+}
+
+/// Whether this computer can open it. One that a Mac sealed opens only there.
+fn can_open(kept: &Kept, saved: &Saved) -> bool {
+    match (&kept.sealed, kept.about.hands_free) {
+        (None, _) => keeps_in_local_store(),
+        (Some(_), true) => fingerprint::is_available() && saved.hands_free_key.is_some(),
+        (Some(_), false) => fingerprint::is_available() && saved.key.is_some(),
+    }
 }
 
 /// Include unavailable entries for the owner's settings only. A copied Mac
 /// record is metadata on Linux. Never try to decrypt it or fall back to a file.
 pub fn inventory() -> Result<(Vec<SignIn>, Vec<SignIn>)> {
-    let saved = load()?;
+    let mut saved = load()?;
     let mut usable = Vec::new();
     let mut reconnect = Vec::new();
-    for kept in saved.sign_ins {
-        let available = if kept.sealed.is_some() {
-            fingerprint::is_available() && if kept.about.hands_free { saved.hands_free_key.is_some() } else { saved.key.is_some() }
-        } else {
-            keeps_in_local_store()
-        };
-        if available {
+    for kept in std::mem::take(&mut saved.sign_ins) {
+        if can_open(&kept, &saved) {
             usable.push(kept.about);
         } else {
             // A grant on another device is never a grant on this one.
@@ -321,13 +344,14 @@ fn add(
         let key = sealing_key(saved, hands_free)?;
         Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&new))?))
     } else {
+        saved.added.push((service(&new.id), kept_as(&new)));
         keychain::write(&service(&new.id), &kept_as(&new), &content)?;
         None
     };
     // Several passkeys of one account are several keys, as with any other place that keeps them.
     let replaced = |old: &SignIn| same_password_of(old, &new) && (old.untested || !untested);
     for old in saved.sign_ins.extract_if(.., |old| replaced(&old.about)) {
-        forget_secret(&old)?;
+        saved.dropped.extend(secret_of(&old));
     }
     saved.sign_ins.push(Kept { about: new.clone(), sealed });
     Ok(new)
@@ -358,8 +382,9 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
                 let key = sealing_key(saved, hands_free)?;
                 Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&updated))?))
             } else {
+                saved.added.push((service(&updated.id), kept_as(&updated)));
                 keychain::write(&service(&updated.id), &kept_as(&updated), &content)?;
-                keychain::delete(&service(&updated.id), Some(&kept_as(&old.about)))?;
+                saved.dropped.push((service(&updated.id), Some(kept_as(&old.about))));
                 None
             };
             saved.sign_ins[at] = Kept { about: updated.clone(), sealed: new_sealed };
@@ -385,17 +410,16 @@ fn kept_as(of: &SignIn) -> String {
     label(of).replace('\n', " ")
 }
 
-fn forget_secret(of: &Kept) -> Result<()> {
-    if of.sealed.is_none() {
-        keychain::delete(&service(&of.about.id), None)?;
-    }
-    Ok(())
+/// Where the keychain has the secret, whatever the file says it is for now.
+fn secret_of(kept: &Kept) -> Option<(String, Option<String>)> {
+    kept.sealed.is_none().then(|| (service(&kept.about.id), None))
 }
 
 pub fn remove(id: &str) -> Result<bool> {
     change(|saved| {
         let Some(at) = saved.sign_ins.iter().position(|kept| kept.about.id == id) else { return Ok(false) };
-        forget_secret(&saved.sign_ins.remove(at))?;
+        let removed = saved.sign_ins.remove(at);
+        saved.dropped.extend(secret_of(&removed));
         Ok(true)
     })
 }
@@ -525,8 +549,8 @@ pub async fn connect_keychain(address: String, account: String) -> Result<SignIn
     save_connected(site, account, password).await
 }
 
-/// The owner selected one login with their password manager. A second confirmation
-/// on the Mac keeps an agent from granting itself permission through a local request.
+/// The owner selected one login with their password manager. On a Mac a second confirmation keeps an agent from
+/// granting itself permission through a local request. Elsewhere the click is all there is.
 pub async fn connect_autofill(address: String, account: String, password: String) -> Result<SignIn> {
     let site = keychain_site(&address)?;
     if account.trim().is_empty() || account.chars().any(char::is_control) || password.is_empty() {
@@ -547,11 +571,14 @@ async fn save_connected(site: String, account: String, password: String) -> Resu
         }
         let secret = Secret::Password { password, code_key: None };
         let sign_in = change(|saved| {
-            if saved.sign_ins.iter().any(|x| {
+            let is_same = |x: &Kept| {
                 x.about.kind == Kind::Password && same_site(&x.about.site, &site) && x.about.account.eq_ignore_ascii_case(&account)
-            }) {
+            };
+            if saved.sign_ins.iter().any(|x| is_same(x) && can_open(x, saved)) {
                 bail!("This login is already saved. Choose it in Sign-ins to change its permissions.");
             }
+            // What is left of it was saved on another computer, and this takes its place.
+            saved.sign_ins.retain(|x| !is_same(x));
             add(saved, &site, &account, &secret, None, true, false)
         })?;
         Ok((sign_in, secret))
@@ -625,7 +652,7 @@ pub fn mark_used(id: &str) -> Result<()> {
             let can_more = |old: &SignIn| (old.has_code && !works.has_code) || (old.hands_free && !works.hands_free);
             let is_replaced = |old: &SignIn| old.id != works.id && same_password_of(old, &works) && !can_more(old);
             for old in saved.sign_ins.extract_if(.., |old| is_replaced(&old.about)) {
-                forget_secret(&old)?;
+                saved.dropped.extend(secret_of(&old));
             }
         }
         Ok(())
@@ -667,7 +694,8 @@ pub fn import(table: &str) -> Result<Imported> {
             let site = if address.contains("://") { site_of(address) } else { site_of(&format!("https://{address}")) };
             // A space can be a part of a password.
             let password = row.get(password).unwrap_or("");
-            let (Some(site), false, false) = (site, cell(account).is_empty(), password.is_empty()) else {
+            let is_name = !cell(account).is_empty() && !cell(account).chars().any(char::is_control);
+            let (Some(site), true, false) = (site, is_name, password.is_empty()) else {
                 done.skipped += 1;
                 continue;
             };
@@ -1040,6 +1068,52 @@ mod tests {
         assert!(!unavailable[0].hands_free);
         assert!(set_hands_free(&login.id, true, true).await.is_err());
         assert_eq!(std::fs::read(path()).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn an_import_that_stops_halfway_loses_no_password() {
+        let _alone = start().await;
+        let ada = save("shop.example", "ada", &password("works"), None).unwrap();
+        let secrets = || {
+            let mut all = keychain::names("dev.nbcode.sign-in.").unwrap();
+            all.sort();
+            all
+        };
+        let before = secrets();
+        let stopped: Result<()> = change(|saved| {
+            add(saved, "shop.example", "ada", &password("newer"), None, false, false)?;
+            add(saved, "mail.example", "ben", &password("other"), None, false, false)?;
+            bail!("the disk is full")
+        });
+        assert!(stopped.is_err());
+        assert_eq!(list().unwrap(), std::slice::from_ref(&ada));
+        assert!(matches!(open(&ada.id, "shop.example", true).await, Ok(Secret::Password { password, .. }) if password == "works"));
+        assert_eq!(secrets(), before, "nothing is left of what was not saved");
+
+        let table =
+            "url,username,password\nhttps://shop.example,ada,newer\nhttps://mail.example,\"a\tb\",odd\nhttps://news.example,cy,last\n";
+        assert_eq!(import(table).unwrap(), Imported { saved: 2, skipped: 1 }, "a name that can't be saved stops nobody else's");
+        assert_eq!(secrets().len(), before.len() + 1);
+        assert!(keychain::read(&service(&ada.id), None).unwrap().is_none(), "the replaced one is gone");
+        for one in list().unwrap() {
+            assert!(open(&one.id, &one.site, true).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_from_another_computer_can_be_connected_again() {
+        let _alone = start().await;
+        save("www.shop.example", "Ada", &password("sealed there"), None).unwrap();
+        change(|saved| {
+            saved.sign_ins[0].sealed = Some("only that Mac opens this".into());
+            Ok(())
+        })
+        .unwrap();
+        let connect = || connect_autofill("https://shop.example".into(), "ada".into(), "typed again".into());
+        let one = connect().await.unwrap();
+        assert_eq!(inventory().unwrap(), (vec![one.clone()], vec![]), "the old entry is gone");
+        assert!(matches!(open(&one.id, "shop.example", false).await, Ok(Secret::Password { password, .. }) if password == "typed again"));
+        assert!(connect().await.unwrap_err().to_string().contains("already saved"));
     }
 
     #[cfg(target_os = "macos")]

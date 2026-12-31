@@ -17,7 +17,7 @@
 | Local dictation | English via Riku (58 MB first download); other languages via `mlx-audio` or `whisper.cpp` + `ffmpeg` | Riku, or `whisper.cpp` + `ffmpeg` | Riku, or `whisper.cpp` + `ffmpeg` |
 | Reading aloud | yes | with `espeak-ng` | no |
 | Saved secrets store | macOS Keychain | Secret Service, or `secrets.json` without a keyring | Windows Credential Manager |
-| Saved browser sign-ins for agents | yes | no | no |
+| Saved browser sign-ins for agents | yes (fingerprint) | yes (a click) | yes (a click) |
 | Keep computer awake while working | yes (`caffeinate`) | yes (`systemd-inhibit`) | yes (`SetThreadExecutionState`) |
 | List of running dev servers | yes | yes (`lsof` or `ss`) | yes (matches project if command names folder) |
 | Threads in a container or over SSH | yes | yes | no |
@@ -56,7 +56,7 @@ New projects start **supervised**: the agent edits files and runs ordinary comma
 - [**Live sessions**](live-sessions.md) let you take over a page inside a reply, compare two signed-in users side by side, open private SSH previews, and run an approved Linux program on its own display.
 - **Shared browser & screen control:** Annotate pages, test phone/tablet sizes, compare before/after, or record interactions into a video, step list, and Playwright test. Agents work without stealing your window; press *Show* to watch. Pages of an account share one browser profile so sign-ins persist across agent and human sessions.
 - **Models and accounts:** **Settings → Providers** adds API keys, additional Claude or Codex accounts, or your own OpenAI-compatible servers.
-- **Browser sign-ins (macOS).** See [Connect a login](FEATURES.md#connect-a-login) for the setup and [security limits](../SECURITY.md#passwords-in-the-built-in-browser) for what an agent can do.
+- **Browser sign-ins.** See [Connect a login](FEATURES.md#connect-a-login) for the setup and [security limits](../SECURITY.md#passwords-in-the-built-in-browser) for what an agent can do.
 - **Containers & SSH:** *Container or SSH* above the composer runs a thread inside Docker (`devcontainer.json`, asking before executing container setup) or over SSH (`~/.ssh/config` host or `user@host`), keeping files synced.
 - **`/compare`:** Gives one task to up to four models in parallel isolated worktrees so you can merge the best result.
 - **Thread organization:** Threads auto-title and support pinning, snoozing, settling, and full-text search.
@@ -222,7 +222,7 @@ nb doctor     # checks your environment and explains how to fix issues
 | `shortcuts.json`, `prices.json` | Custom shortcuts and model price overrides, if configured |
 | `browser-profile/`, `browser-profiles/` | Built-in browser cookies and site storage |
 | `browser-pages.json` | Open agent page URLs from the last 24 hours for restart recovery |
-| `sign-ins.json` | macOS saved browser passwords/passkeys (gated by Touch ID / Mac password unless marked "Without asking") |
+| `sign-ins.json` | List of saved browser passwords and passkeys. On a Mac they are sealed in it (gated by Touch ID / Mac password unless marked "Without asking"). On Linux and Windows the passwords are in the secret store below |
 | `crashes.json`, `running.json` | Local crash diagnostics for **Settings → Health** (no chat text, never sent anywhere) |
 | `worktrees/` | Separate git working copies — **may contain unmerged changes** |
 | `scratch/` | Folders for projectless threads — **may contain files created there** |
@@ -234,7 +234,7 @@ nb doctor     # checks your environment and explains how to fix issues
 
 API keys are stored in macOS Keychain, Windows Credential Manager, or Linux Secret Service (falling back to unencrypted `secrets.json` on headless servers without a keyring — exclude from shared backups). Most entries use the `dev.nbcode.` or `nb-code` prefix; custom secrets can be managed in **Settings → Privacy**.
 
-To **back up or migrate**, quit NB Code, copy `~/.nb-code` to the same location on the new machine with your projects in matching paths, and re-sign-in to your agents (macOS Keychain keys and saved sign-ins do not transfer).
+To **back up or migrate**, quit NB Code, copy `~/.nb-code` to the same location on the new machine with your projects in matching paths, and re-sign-in to your agents (macOS Keychain keys and sign-ins saved on a Mac do not transfer). On Linux without a keyring, this copy contains your website passwords and API keys as plain text: keep it private.
 
 </details>
 
