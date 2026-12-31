@@ -68,7 +68,7 @@ esac
       const result=await from(path,body,key,{},method);
       check("explicit approval required for "+path,result.status===403 && result.body?.code==="explicit_grant_required",result.status);
     }
-    const db = new DatabaseSync(join(sandbox.home,"nb-code.sqlite"));
+    const db = new DatabaseSync(join(sandbox.home,"nb-code.sqlite"), { timeout: 15_000 });
     const page = await chrome.page(servers[0].base,"desktop",{key:null});
     try {
       db.prepare("INSERT INTO approvals (id,project_id,thread_id,tool_name,canonical_args_json,call_digest,reason,status,created_at) VALUES (?,?,?,'run_command','{}',?,?,'pending',?)")

@@ -25,7 +25,7 @@ export default async function ({ sandbox, check }) {
   const original = await run("Check all evidence [[say Dated worker observation.\nVERDICT: FIX]]");
   const [worker, reviewer] = original.tasks;
   check("the reviewer found the gap", worker.status === "done" && reviewer.status === "blocked" && original.used === 2);
-  const db = new DatabaseSync(join(home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(home, "nb-code.sqlite"), { timeout: 15_000 });
   try {
     db.exec("PRAGMA busy_timeout=5000");
     original.sources = [{id: threads[0].id, title:threads[0].title}];

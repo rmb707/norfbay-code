@@ -37,7 +37,7 @@ export default async function ({ sandbox, chrome, check }) {
   await act(id,"start");
   await until(id,b=>b.status==="blocked");
   // Give the sandbox a linked source like a handoff made in the desktop app.
-  const db=new DatabaseSync(join(home,"nb-code.sqlite"));
+  const db=new DatabaseSync(join(home,"nb-code.sqlite"), { timeout: 15_000 });
   try {
     db.prepare("UPDATE project_loops SET body=json_set(body,'$.sources',json(?)),revision=revision+1 WHERE id=?").run(JSON.stringify([{id:threads[0].id,title:"Lead"}]),id);
   } finally {db.close();}

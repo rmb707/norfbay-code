@@ -62,7 +62,7 @@ export default async function ({ sandbox, chrome, check }) {
   const { threads } = sandbox.projects[0];
   const servers = await Promise.all(Object.keys(LINKS).map(listen));
   const links = Object.values(LINKS).map((page, i) => block("html-preview", page(servers[i].at))).join("\n\n");
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000");
   [CHARTS, TIMES, PARTS, PAGES, links].forEach((reply, i) => db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run(reply, threads[i].id));
   db.close();

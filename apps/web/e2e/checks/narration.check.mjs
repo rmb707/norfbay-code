@@ -132,7 +132,7 @@ exec '${process.execPath}' '${join(bin, name)}.cjs' "$@"
   check("the oldest steps say that they are only counted", await page.until(`${log}[0].includes("These steps are only counted.")`), await page.ev(`${log}[0]`));
 
   // As versions before 0.10.0 saved it: all in one text.
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000");
   const old = ["I'll look at the login first.", "The cookie is dropped. Checking who sets it.", "Found it. I'm fixing both places.", "**Two are fixed:**\n\n- Login\n- Logout", "Now the tests for both.", "Running them again to be sure.", "All 12 pass. Last step: the notes.", "**Login works again.** The cookie now lasts.", "Try it when you're ready."];
   db.prepare("INSERT INTO timeline_items (id, project_id, epoch_id, thread_id, role, content, metadata_json, tokens_in, tokens_out, provider_id, model, latency_ms, created_at) VALUES ('old-1',?,(SELECT id FROM epochs WHERE project_id=? ORDER BY epoch_number DESC),?,'assistant',?,?,0,0,'mock','mock-1',65000,'2026-03-05T09:00:00Z')")

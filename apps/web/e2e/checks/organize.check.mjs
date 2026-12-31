@@ -53,7 +53,7 @@ export default async function ({ sandbox, chrome, check }) {
   const shown = (project) => page.ev(`[...${q(`[data-project-id="${project}"]`)}.parentElement.querySelectorAll("[data-thread-id]")].map((el) => el.dataset.threadId)`);
   const undoKey = () => page.key("z", "m");
   const sql = (statement, ...values) => {
-    const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+    const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
     db.exec("PRAGMA busy_timeout=5000");
     db.prepare(statement).run(...values);
     db.close();

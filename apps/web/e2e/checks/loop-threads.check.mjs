@@ -23,7 +23,7 @@ export default async function ({ sandbox, chrome, check }) {
   };
   check("saving a loop creates its own thread with one initial progress entry",await checkThread());
   // Simulate a previous version's saved board with no conversation.
-  const db = new DatabaseSync(join(home,"nb-code.sqlite"));
+  const db = new DatabaseSync(join(home,"nb-code.sqlite"), { timeout: 15_000 });
   try {
     db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON");
     db.prepare("DELETE FROM timeline_items WHERE thread_id=?").run(id);

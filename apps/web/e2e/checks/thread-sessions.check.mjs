@@ -34,7 +34,7 @@ export default async function ({ sandbox, chrome, check }) {
       check("another chat cannot act on a page", (await call(chat, "POST", path + "/act", { action: "scroll" })).status === 403);
     }
     const body = `[Review the storefront](nb-browser://${id})`;
-    const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+    const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
     db.exec("PRAGMA busy_timeout=5000");
     db.prepare("UPDATE timeline_items SET content=? WHERE thread_id IN (?,?) AND role='assistant'").run(body, a.id, b.id);
     db.close();

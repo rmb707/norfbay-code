@@ -115,7 +115,7 @@ export default async function ({ sandbox, chrome, check }) {
     `![Missing shot](${missing})`,
   ].join("\n");
 
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run(markdown, thread.id);
   db.close();
 

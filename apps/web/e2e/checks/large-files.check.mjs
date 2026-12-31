@@ -53,7 +53,7 @@ export default async function ({ sandbox, chrome, check }) {
   writeFileSync(FILE, Array.from({ length: 90 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n") + "\n");
   writeFileSync(join(dir, "docs/notes.md"), `# Why the key changed\n\nThe old key was only the user. See [the basket](${FILE}).\n\n${"A line of the notes that goes on for a while, so that it breaks somewhere. ".repeat(30)}\n`);
   writeFileSync(join(dir, "docs/map.png"), png(2400, 1600));
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000");
   db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run(REPLY, threads[0].id);
   db.close();

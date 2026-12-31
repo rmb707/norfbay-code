@@ -10,7 +10,7 @@ export default async function ({ sandbox, chrome, check }) {
   const phone = await chrome.page(sandbox.base, "phone");
 
   const database = (read) => {
-    const open = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+    const open = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
     open.exec("PRAGMA busy_timeout=5000");
     try { return read(open); } finally { open.close(); }
   };

