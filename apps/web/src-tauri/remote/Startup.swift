@@ -124,7 +124,7 @@ final class Startup: NSObject, NSApplicationDelegate {
         defaults.set(server.url.absoluteString, forKey: preference)
         if let current = client, current.server.allows(server.url) {
             window.orderOut(nil)
-            if let link = destination.once { current.pair(using: link) }
+            if let link = destination.once { current.openPairingLink(using: link) }
             else if current.page.isHidden { current.connect() }
             current.window.makeKeyAndOrderFront(nil)
             return

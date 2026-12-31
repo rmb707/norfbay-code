@@ -95,11 +95,11 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         }
         if let link = firstLink {
             firstLink = nil
-            pair(using: link)
+            openPairingLink(using: link)
         } else { connect() }
     }
 
-    func pair(using link: URL) {
+    func openPairingLink(using link: URL) {
         guard server.pairingLink(link.absoluteString) != nil else { return }
         lastPage = nil
         load(link)
@@ -129,7 +129,7 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
             alert.runModal()
             return
         }
-        pair(using: link)
+        openPairingLink(using: link)
     }
 
     @objc func connect() { load(lastPage ?? server.url) }
