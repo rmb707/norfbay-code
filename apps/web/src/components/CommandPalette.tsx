@@ -403,7 +403,12 @@ export function CommandPalette({
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return;
-              if ((e.key === "ArrowDown" || e.key === "ArrowUp") && rows.length) {
+              const target = rows[activeIdx]?.projectId;
+              if (target && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "n") {
+                e.preventDefault();
+                e.stopPropagation();
+                choose(() => onNewThread(target));
+              } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && rows.length) {
                 e.preventDefault();
                 moveTo((activeIdx + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length);
               } else if (e.key === "Enter" && rows[activeIdx]) {

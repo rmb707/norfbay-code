@@ -41,7 +41,7 @@ function Quota({ pool, main }: { pool: Pool; main: QuotaWindowSummary | null }) 
         <>
           <Headline
             value={percent(of.left_percent)}
-            says={`${/week/i.test(main?.label ?? "") ? "left this week" : "left"}${shared.length > 1 ? `, the most of ${shared.length} subscriptions` : ""}`}
+            says={`${/week/i.test(main?.label ?? "") ? "left this week" : "left"}${shared.length > 1 ? ` · Best of ${shared.length} plans` : ""}`}
             aside={word && <span className="font-medium" style={{ color: TONE[tone] }}>{word}</span>}
           />
           <span className="block py-1" title={main?.expected_left_percent == null ? undefined : `At an even pace, ${percent(main.expected_left_percent)} would be left now`}>
@@ -56,7 +56,7 @@ function Quota({ pool, main }: { pool: Pool; main: QuotaWindowSummary | null }) 
             {of.shortfall_secs != null && of.shortfall_secs > 1800 && `, ${duration(of.shortfall_secs)} too short`}.{" "}
           </>
         )}
-        {resets && `It resets ${resets}.`}
+        {resets && `Resets ${resets}.`}
       </p>
       {shared.length > 1 ? (
         <Subscriptions all={shared} />
@@ -145,7 +145,7 @@ export function UsagePopover({
   return (
     <div ref={box} style={room ? { maxHeight: `min(60vh, ${room}px)` } : undefined} id="nb-usage-horizon-popover" role="region" aria-label="Usage" data-usage-popover="true" className={POPOVER}>
       <div className={SECTION}>
-        <p className="truncate font-medium">
+        <p className="truncate text-sm font-semibold">
           {title}
           {auto && <span className="font-normal text-[var(--fg-muted)]"> with {auto}, picked for you</span>}
         </p>

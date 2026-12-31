@@ -16,6 +16,7 @@ import { EffortMenu } from "./EffortMenu";
 import { ModelIcon } from "./ModelIcon";
 import { formatTokenBudget } from "./TokenBudgetControl";
 import { quotaOf, type ModelQuota } from "../usage/modelQuota";
+import { Meter, TONE } from "../usage/Meter";
 import { Tooltip } from "./Tooltip";
 
 const LOCAL = "fleet-local";
@@ -48,7 +49,7 @@ interface Choice {
   label: string;
 }
 
-const QUOTA_TONE: Record<ModelQuota["tone"], string> = { bad: "text-[var(--danger)]", warn: "text-[var(--warning)]", quiet: "text-[var(--fg-subtle)]" };
+const QUOTA_TONE: Record<ModelQuota["tone"], string> = { bad: "text-[var(--danger)]", warn: "text-[var(--warning)]", quiet: "text-[var(--fg-muted)]" };
 
 const routeOf = ({ provider, model }: Choice): FavoriteModel => ({ provider_id: provider.id, model: sanitizeModelId(model.id) });
 
@@ -59,7 +60,20 @@ const OwnBadge = ({ own, className = "" }: { own: OwnModels; className?: string 
   </span>
 );
 
+function Allowance({ quota, model, provider }: { quota: ModelQuota; model?: string; provider?: string }) {
+  const { remaining, text, tone, title, resets } = quota;
+  return (
+    <span className={`nb-allowance ${QUOTA_TONE[tone]}`} title={[title, resets].filter(Boolean).join(" ")}>
+      <span><span data-model-quota={model} data-quota={provider}>{text}</span>{remaining != null && text.endsWith("%") && " left"}</span>
+      {remaining != null && (
+        <Meter parts={[{ width: Math.min(100, Math.max(0, remaining)), color: TONE[tone === "quiet" ? "good" : tone] }]} />
+      )}
+    </span>
+  );
+}
+
 export const ModelPicker = memo(function ModelPicker({
+  children,
   providers,
   modelsByProvider,
   sys,
@@ -72,6 +86,7 @@ export const ModelPicker = memo(function ModelPicker({
   onChange,
   onNotify,
 }: {
+  children?: ReactNode;
   providers: ProviderInstanceConfig[];
   modelsByProvider: Record<string, DiscoveredModel[]>;
   sys: SystemStatusPayload | null;
@@ -136,8 +151,24 @@ export const ModelPicker = memo(function ModelPicker({
   const harness =
     !selected || selected.id === ORCHESTRATOR ? null : hasOwnHarness(selected) ? nameOf(selected).replace(/^OpenAI /, "").split(" ")[0] : "NB";
 
+  const controls = (
+    <>
+      {selected && efforts.length > 0 && (
+        <EffortMenu
+          options={efforts}
+          value={currentEffort}
+          onChange={(next) => onChange(providerId, model, next, speed)}
+          speeds={details?.speeds}
+          speed={speed}
+          onSpeed={(next) => onChange(providerId, model, currentEffort, next)}
+        />
+      )}
+      {children}
+    </>
+  );
+
   return (
-    <div className="flex min-w-0 max-w-full items-center gap-x-0.5">
+    <div className="nb-model-group flex min-w-0 max-w-full items-center">
       <div ref={wrapRef} className="relative flex min-w-0">
         <Tooltip
           label={modelName}
@@ -192,6 +223,8 @@ export const ModelPicker = memo(function ModelPicker({
         </Tooltip>
         {open && (
           <ModelDialog
+            controls={controls}
+            activeModel={modelName}
             offered={offered}
             modelsByProvider={modelsByProvider}
             sys={sys}
@@ -211,21 +244,14 @@ export const ModelPicker = memo(function ModelPicker({
         )}
       </div>
 
-      {selected && efforts.length > 0 && (
-        <EffortMenu
-          options={efforts}
-          value={currentEffort}
-          onChange={(next) => onChange(providerId, model, next, speed)}
-          speeds={details?.speeds}
-          speed={speed}
-          onSpeed={(next) => onChange(providerId, model, currentEffort, next)}
-        />
-      )}
+      {!open && controls}
     </div>
   );
 });
 
 function ModelDialog({
+  controls,
+  activeModel,
   offered,
   modelsByProvider,
   sys,
@@ -236,6 +262,8 @@ function ModelDialog({
   onNotify,
   onManage,
 }: {
+  controls: ReactNode;
+  activeModel: string;
   offered: ProviderInstanceConfig[];
   modelsByProvider: Record<string, DiscoveredModel[]>;
   sys: SystemStatusPayload | null;
@@ -329,18 +357,21 @@ function ModelDialog({
       const column = (anchor.closest(".nb-stage-cq") ?? document.documentElement).getBoundingClientRect();
       const above = (box.top - 64 * scale) / scale;
       const beneath = (window.innerHeight - box.bottom) / scale - 20;
-      const below = above < 320 && beneath > above;
-      const width = Math.min(560, column.width / scale - 16);
+      const below = beneath > above && above < 410;
+      const width = Math.min(700, column.width / scale - 20);
       setPlace({
         below,
         width,
-        height: Math.max(240, Math.min(width < NARROW ? 480 : 400, below ? beneath : above)),
+        height: Math.max(208, Math.min(540, below ? beneath : above)),
         left: Math.min(0, column.width / scale - 8 - width - (box.left - column.left) / scale),
       });
     };
     fit();
+    const resize = new ResizeObserver(fit);
+    const stage = boxRef.current?.closest(".nb-stage-cq");
+    if (stage) resize.observe(stage);
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    return () => { resize.disconnect(); window.removeEventListener("resize", fit); };
   }, []);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -422,15 +453,13 @@ function ModelDialog({
     const quota = p.id === ORCHESTRATOR ? null : quotaOf(sys, p.id);
     return viewButton(p.id, p === viewed, (
       <>
-        <ProviderLogo provider={p} className="size-3.5" />
-        <span className="min-w-0 flex-1 truncate">{nameOf(p)}</span>
-        {signedIn[p.id] === false && <span className="text-[11px] text-[var(--warning)]">Signed out</span>}
-        {p.id === LOCAL && sys?.cluster?.local_router_ok === false && <span className="text-[11px] text-[var(--fg-subtle)]">Offline</span>}
-        {quota && signedIn[p.id] !== false && (
-          <span data-quota={p.id} title={[quota.title, quota.resets].filter(Boolean).join(" ")} className={`shrink-0 text-[11px] tabular-nums ${QUOTA_TONE[quota.tone]}`}>
-            {quota.text}
-          </span>
-        )}
+        <ProviderLogo provider={p} className="size-4" />
+        <span className="flex min-w-0 flex-1 flex-col items-start gap-1">
+          <span className="max-w-full truncate font-medium">{nameOf(p)}</span>
+          {signedIn[p.id] === false ? <span className="text-xs text-[var(--warning)]">Signed out</span>
+            : p.id === LOCAL && sys?.cluster?.local_router_ok === false ? <span className="text-xs">Offline</span>
+            : quota && <Allowance quota={quota} provider={p.id} />}
+        </span>
       </>
     ));
   };
@@ -442,7 +471,7 @@ function ModelDialog({
       aria-label="Choose a model"
       data-model-picker-dialog="true"
       style={{ height: place.height, left: place.left, width: place.width }}
-      className={`nb-pop nb-glass-popover absolute z-40 flex flex-col overflow-hidden rounded-2xl text-xs text-[var(--fg)] ${
+      className={`nb-model-dialog nb-pop nb-glass-popover absolute z-40 flex flex-col rounded-2xl text-[13px] text-[var(--fg)] ${
         place.below ? "top-[calc(100%+10px)]" : "bottom-[calc(100%+10px)]"
       }`}
     >
@@ -460,7 +489,7 @@ function ModelDialog({
           aria-haspopup="grid"
           aria-controls="nb-model-list"
           aria-activedescendant={choices[atRow] ? `nb-model-${atRow}` : undefined}
-          placeholder="Search all models"
+          placeholder="Search models and providers"
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);
@@ -479,14 +508,14 @@ function ModelDialog({
               {offered.map(providerButton)}
             </div>
           ) : (
-            <div className="w-[196px] shrink-0 space-y-2 overflow-y-auto border-r border-[var(--border)] p-1.5">
+            <div className="w-[33%] min-w-44 max-w-60 shrink-0 space-y-2 overflow-y-auto border-r border-[var(--border)] p-1.5">
               {favoritesButton}
               {(Object.keys(FAMILIES) as Family[]).map((id) => {
                 const members = offered.filter((p) => familyOf(p) === id);
                 return (
                   members.length > 0 && (
                     <section key={id}>
-                      <h3 className="px-2 py-1 text-[11px] font-medium text-[var(--fg-subtle)]">{FAMILIES[id]}</h3>
+                      <h3 className="px-2.5 py-1.5 text-xs font-semibold text-[var(--fg-muted)]">{FAMILIES[id]}</h3>
                       {members.map(providerButton)}
                     </section>
                   )
@@ -503,7 +532,6 @@ function ModelDialog({
             const current = isCurrent(choice);
             // Models that come with what is left of their own, such as the orchestrator's, keep that.
             const quota = provider.id === ORCHESTRATOR || m.remaining_percent != null ? null : quotaOf(sys, provider.id, m.id);
-            const hint = [mixed ? nameOf(provider) : provider.id === LOCAL ? localModelRoleHint(m.id) : null, quota?.resets].filter(Boolean).join(" · ");
             const favorite = isFavorite(choice);
             const trained = ownModel(m.id);
             const limit = replyLimit(sys?.model_governance, provider.id, m.id);
@@ -511,7 +539,9 @@ function ModelDialog({
               mixed && signedIn[provider.id] === false && "Signed out",
               m.supports_audio ? "Audio" : m.supports_vision === false && "Text only",
               limit && `Up to ${formatTokenBudget(limit)}`,
+              m.context_window && provider.id !== ORCHESTRATOR ? `${windowLabel(m.context_window)} context` : null,
             ].filter(Boolean);
+            const hint = [mixed ? nameOf(provider) : provider.id === LOCAL ? localModelRoleHint(m.id) : null, ...facts, quota?.resets].filter(Boolean).join(" · ");
             return (
               <div
                 key={`${provider.id}:${m.id}`}
@@ -538,31 +568,18 @@ function ModelDialog({
                         <span className={`min-w-0 font-medium [overflow-wrap:anywhere] ${current ? "text-[var(--accent)]" : ""}`}>{label}</span>
                         {trained && <OwnBadge own={trained} />}
                       </span>
-                      {hint && <span className="block truncate text-[11px] text-[var(--fg-muted)]">{hint}</span>}
+                      {hint && <span className="mt-0.5 block text-xs leading-snug text-[var(--fg-muted)] [overflow-wrap:anywhere]">{hint}</span>}
                     </span>
                     {!!m.speeds?.length && (
                       <span title={`Also runs at ${m.speeds.map((one) => one.name).join(" and ")} speed`} className="shrink-0 text-[var(--fg-subtle)]">
                         <Zap aria-label="Has faster speeds" className="size-3" />
                       </span>
                     )}
-                    {facts.length > 0 && <span className="min-w-0 shrink truncate text-[11px] text-[var(--fg-subtle)]">{facts.join(" · ")}</span>}
-                    {quota && (
-                      <span data-model-quota={m.id} title={quota.title} className={`shrink-0 text-[11px] tabular-nums ${QUOTA_TONE[quota.tone]}`}>
-                        {quota.text}
-                      </span>
-                    )}
-                    {m.remaining_percent != null ? (
-                      <span className={`shrink-0 text-[11px] tabular-nums ${m.status === "exhausted" ? "text-[var(--danger)]" : "text-[var(--fg-subtle)]"}`}>
-                        {Math.round(m.remaining_percent)}% left
-                      </span>
-                    ) : (
-                      !!m.context_window &&
-                      provider.id !== ORCHESTRATOR && (
-                        <span title="Context window" className="w-9 shrink-0 text-right text-[11px] tabular-nums text-[var(--fg-subtle)]">
-                          {windowLabel(m.context_window)}
-                        </span>
-                      )
-                    )}
+                    {quota && <Allowance model={m.id} quota={quota} />}
+                    {m.remaining_percent != null && <Allowance model={m.id} quota={{
+                      text: `${Math.round(m.remaining_percent)}% left`, remaining: m.remaining_percent, resets: "",
+                      title: "Remaining quota", tone: m.status === "exhausted" ? "bad" : m.remaining_percent <= 15 ? "warn" : "quiet",
+                    }} />}
                     <Check className={`size-3.5 shrink-0 text-[var(--accent)] ${current ? "" : "invisible"}`} />
                   </button>
                 </div>
@@ -592,7 +609,11 @@ function ModelDialog({
         </div>
       </div>
 
-      <footer className="flex shrink-0 items-center gap-3 border-t border-[var(--border)] px-3.5 py-1.5 text-[11px] text-[var(--fg-muted)]">
+      <div data-model-controls role="group" aria-label="Current model settings">
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--fg-muted)]" title={activeModel}>Using {activeModel}</span>
+        {controls}
+      </div>
+      <footer className="flex shrink-0 items-center gap-3 px-3.5 pb-1.5 text-xs text-[var(--fg-muted)]">
         <span className="min-w-0 flex-1" aria-live="polite">
           {note}
         </span>

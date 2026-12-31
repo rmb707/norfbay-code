@@ -1037,6 +1037,7 @@ export const ComposerDock = memo(function ComposerDock({
         {above}
         <div
           ref={composerWrapRef}
+          data-composer-thread={threadKey}
           data-composer-shell="true"
           onKeyDownCapture={asked ? onQuestionKey : undefined}
           data-composer-needs-input={waiting ? "true" : undefined}
@@ -1442,22 +1443,23 @@ export const ComposerDock = memo(function ComposerDock({
               onEnsureModels={onEnsureModels}
               onChange={onRouteChange}
               onNotify={onNotify}
-            />
-            {onModeChange && <ModeMenu {...modes} agent={activeProviderCfg?.display_name ?? ""} custom={custom} onOpen={askForCustomAgents} onChange={onModeChange} />}
-            {worksIn && <HeldElsewhere inContainer={worksIn === "container"} />}
-            {onProjectSandboxChange && onSandboxPortsChange && (
-              <SandboxMenu
-                projectMode={projectSandboxMode}
-                threadOverride={threadSandboxOverride}
-                hasThread={hasThread}
-                status={sandboxStatus}
-                driver={activeProviderCfg?.driver}
-                onChangeProject={onProjectSandboxChange}
-                onChangeThread={onThreadSandboxChange}
-                ports={sandboxPorts}
-                onChangePorts={onSandboxPortsChange}
-              />
-            )}
+            >
+              {onModeChange && <ModeMenu {...modes} agent={activeProviderCfg?.display_name ?? ""} custom={custom} onOpen={askForCustomAgents} onChange={onModeChange} />}
+              {worksIn && <HeldElsewhere inContainer={worksIn === "container"} />}
+              {onProjectSandboxChange && onSandboxPortsChange && (
+                <SandboxMenu
+                  projectMode={projectSandboxMode}
+                  threadOverride={threadSandboxOverride}
+                  hasThread={hasThread}
+                  status={sandboxStatus}
+                  driver={activeProviderCfg?.driver}
+                  onChangeProject={onProjectSandboxChange}
+                  onChangeThread={onThreadSandboxChange}
+                  ports={sandboxPorts}
+                  onChangePorts={onSandboxPortsChange}
+                />
+              )}
+            </ModelPicker>
             {limit && setLimit && (
               <Tooltip label={`Replies stop at ${formatTokenBudget(limit)} tokens`} hint="Click to remove the limit" side="top">
                 <button type="button" data-reply-limit="true" aria-label={`Replies stop at ${formatTokenBudget(limit)} tokens. Remove the limit`} onClick={() => setLimit(null)} className={`${OPTION_ON} nb-c-hide-4`}>

@@ -36,6 +36,14 @@ export function useNewThread({
     return { ...USUAL, speed: speedForModel(speed, [], speeds) };
   };
 
+  const openFresh = (thread: Parameters<typeof openThread>[0]) => {
+    openThread(thread);
+    window.dispatchEvent(new CustomEvent("nb-thread-started", { detail: thread.project_id }));
+    requestAnimationFrame(() => {
+      if (selectedThreadIdRef.current !== thread.id) return;
+      document.querySelector<HTMLTextAreaElement>(`[data-composer-thread="${CSS.escape(thread.id)}"] textarea`)?.focus({ preventScroll: true });
+    });
+  };
   const startThread = async (pid: string, targetHost?: string, title = "New thread") => {
     const host = targetHost || defaultThreadHost || "mac";
     const epoch = selectionEpochRef.current;
@@ -67,7 +75,7 @@ export function useNewThread({
     }
     // What was typed on the project's start page is for a new thread. It goes along before the box changes over.
     moveDraft(`proj:${pid}`, thread.id);
-    if (selectionEpochRef.current === epoch) openThread(thread);
+    if (selectionEpochRef.current === epoch) openFresh(thread);
     void refreshAll();
     if (host !== "mac") notify(`New thread works on ${host}`);
     return thread;
@@ -82,13 +90,12 @@ export function useNewThread({
     const empty = treeRef.current
       .find((node) => node.project.id === pid)
       ?.threads.find(({ thread: t }) =>
-        t.title === "New thread" && t.created_at === t.updated_at && !t.named_by && !t.worktree_path && t.status === "active" &&
+        t.kind === "task" && !t.snoozed_until && !t.led_by && t.title === "New thread" && t.created_at === t.updated_at && !t.named_by && !t.worktree_path && t.status === "active" &&
         (!hasRoute || (t.provider_id === providerId && t.model === model && t.effort === effort)) && t.mode === chosen.mode && t.speed === chosen.speed &&
         t.target_host === host && isEmptyDraft(t.id));
     if (empty) {
       moveDraft(`proj:${pid}`, empty.thread.id);
-      openThread(empty.thread);
-      document.querySelector<HTMLElement>("[data-composer-shell] textarea")?.focus();
+      openFresh(empty.thread);
       return;
     }
     startingThreadRef.current = true;

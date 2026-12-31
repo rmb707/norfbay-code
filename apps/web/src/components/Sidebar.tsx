@@ -288,7 +288,8 @@ export const Sidebar = memo(function Sidebar({
   useEffect(() => save("nb-code-open-projects", JSON.stringify(expanded)), [expanded]);
 
   // Typing never waits for a long list to redraw.
-  const search = useDeferredValue(query);
+  const deferred = useDeferredValue(query);
+  const search = query ? deferred : "";
   const inUse = useListInUse(treeRef);
   /** What a view by state listed last. Opening a thread there often takes it out of that view. */
   const listedBefore = useRef<{ triage: Triage; ids: string[] }>({ triage, ids: [] });
@@ -553,17 +554,32 @@ export const Sidebar = memo(function Sidebar({
   const settledShown = settledOpen ?? false;
 
   /** Where a new thread goes. */
-  const here = nodes.find((node) => node.project.id === selectedProjectId) ?? listed[0];
+  // A successful start should reveal the live row even when a blank thread was
+  // reused and selection didn't change. Failed or superseded starts emit nothing.
+  useEffect(() => {
+    const started = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      revealed.current = null;
+      setFilterOpen(false);
+      setQuery("");
+      setTriage("all");
+      setExpanded(before => ({ ...before, [id]: true }));
+      if (activeProfileId && !scoped.some(n => n.project.id === id)) onSelectProfile?.(null);
+    };
+    window.addEventListener("nb-thread-started", started);
+    return () => window.removeEventListener("nb-thread-started", started);
+  }, [activeProfileId, scoped, onSelectProfile]);
+  const exact = searching && listed.find(n => projectName(n.project.title).toLowerCase() === search.trim().toLowerCase());
+  const match = exact || (searching && listed.length === 1 && projectMatches(listed[0], filter.words) ? listed[0] : undefined);
+  const here = match ?? nodes.find((node) => node.project.id === selectedProjectId) ?? listed[0];
   return (
-    <aside
+    <aside data-navigation-rail
       style={{
         width,
         contain: "layout style",
-        backgroundImage: activeProfile
-          ? `linear-gradient(180deg, color-mix(in srgb, ${activeProfile.color} 7%, transparent) 0%, transparent 180px)`
-          : undefined,
+        ...(activeProfile && { "--rail-tint": activeProfile.color }),
       }}
-      className="flex shrink-0 flex-col bg-[var(--sidebar)]"
+      className="nb-rail flex shrink-0 flex-col bg-[var(--sidebar)]"
     >
       <div className="flex h-12 shrink-0 items-center justify-between gap-1.5 pl-3 pr-2.5">
         <NBCodeLogo onClick={onOpenSettings} />
@@ -649,6 +665,61 @@ export const Sidebar = memo(function Sidebar({
         </div>
       )}
 
+      <div className="shrink-0 px-2.5 pb-2">
+        {!filterOpen && (
+          <button type="button" data-find-project className="nb-rail-find flex w-full items-center gap-2 px-2.5 text-left text-xs text-[var(--fg-muted)]" onClick={() => setFilterOpen(true)}>
+            <Search size={14} /><span className="truncate">Find a project or thread</span>
+          </button>
+        )}
+        {filterOpen && (
+          <div className="nb-rail-find flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)]/80 px-2 py-1 focus-within:border-[var(--accent)]/60">
+            <Search className="h-3 w-3 shrink-0 text-[var(--fg-subtle)]" />
+            <input
+              autoFocus
+              data-sidebar-filter="true"
+              aria-label="Filter projects and threads"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                const rows = treeRef.current!.querySelectorAll<HTMLElement>("[data-nav-row]");
+                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && match) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handlers.onNewThread(match.project.id);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setQuery("");
+                  if (!query) setFilterOpen(false);
+                } else if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  rows[0]?.focus();
+                } else if (e.key === "Enter" && searching) {
+                  e.preventDefault();
+                  if (match) {
+                    handlers.onSelectProject(match.project.id);
+                    setFilterFolds(folds => ({...folds, [match.project.id]: true}));
+                  } else {
+                    const live = Array.from(rows).find(row => row.closest("[data-project-block] [data-thread-id]"));
+                    (live ?? rows[0])?.click();
+                  }
+                }
+              }}
+              placeholder="Filter projects and threads"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--fg)] placeholder:text-[var(--fg-subtle)] focus:outline-none"
+            />
+            {query && (
+              <Tooltip label="Clear" side="bottom">
+                <button type="button" onClick={() => setQuery("")} aria-label="Clear filter" className="inline-flex items-center justify-center text-[var(--fg-subtle)] hover:text-[var(--fg)]">
+                  <X className="h-3 w-3" />
+                </button>
+              </Tooltip>
+            )}
+            {!query && <button type="button" aria-label="Close filter" className="p-1" onClick={() => setFilterOpen(false)}><X size={14} /></button>}
+          </div>
+        )}
+
+      </div>
       <nav
         ref={treeRef}
         aria-label="Projects and threads"
@@ -683,8 +754,8 @@ export const Sidebar = memo(function Sidebar({
 
         {nodes.length > 0 && (
           <section>
-            <div className="mb-0.5 flex items-center justify-between gap-1 pl-2 text-[11px] touch:text-[13px]">
-              <span className="truncate font-medium" style={{ color: activeProfile ? `color-mix(in srgb, ${activeProfile.color} 72%, var(--fg))` : "var(--fg-subtle)" }}>
+            <div className="mb-1 flex items-center justify-between gap-1 pl-2.5 text-xs touch:text-[13px]">
+              <span className="truncate font-semibold" style={{ color: activeProfile ? `color-mix(in srgb, ${activeProfile.color} 72%, var(--fg))` : "var(--fg-subtle)" }}>
                 {activeProfile?.name ?? "Projects"}
               </span>
               <div className="flex shrink-0 items-center">
@@ -753,45 +824,7 @@ export const Sidebar = memo(function Sidebar({
               </RowMenu>
             )}
 
-            {filterOpen && (
-              <div className="mb-1.5 flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)]/80 px-2 py-1 focus-within:border-[var(--accent)]/60">
-                <Search className="h-3 w-3 shrink-0 text-[var(--fg-subtle)]" />
-                <input
-                  autoFocus
-                  data-sidebar-filter="true"
-                  aria-label="Filter projects and threads"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing) return;
-                    const rows = treeRef.current!.querySelectorAll<HTMLElement>("[data-nav-row]");
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setQuery("");
-                      if (!query) setFilterOpen(false);
-                    } else if (e.key === "ArrowDown") {
-                      e.preventDefault();
-                      rows[0]?.focus();
-                    } else if (e.key === "Enter" && searching) {
-                      // The first thread found, or the project when only that matches.
-                      (Array.from(rows).find((row) => row.closest("[data-thread-id]")) ?? rows[0])?.click();
-                    }
-                  }}
-                  placeholder="Filter projects and threads"
-                  className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--fg)] placeholder:text-[var(--fg-subtle)] focus:outline-none"
-                />
-                {query && (
-                  <Tooltip label="Clear" side="bottom">
-                    <button type="button" onClick={() => setQuery("")} className="inline-flex items-center justify-center text-[var(--fg-subtle)] hover:text-[var(--fg)]">
-                      <X className="h-3 w-3" />
-                    </button>
-                  </Tooltip>
-                )}
-              </div>
-            )}
-
             <div className="space-y-0.5">{listed.map(project)}</div>
-
             {nothingFound && (
               <div data-triage-empty="true" className="mt-2 rounded-xl border border-dashed border-[var(--border-strong)] px-3 py-4 text-center text-[12px] text-[var(--fg-muted)]">
                 <p className="break-words">
@@ -915,7 +948,7 @@ export const Sidebar = memo(function Sidebar({
       <SelectionBar nodes={nodes} listRef={treeRef} on={handlers} />
 
       {note}
-      <div className="relative flex min-h-11 shrink-0 items-center gap-1 border-t border-[var(--border)] px-2 touch:min-h-14">
+      <div data-rail-tools className="relative flex min-h-11 shrink-0 items-center gap-1 border-t border-[var(--border)] px-2 touch:min-h-14">
         {profiles.length > 0 && nodes.length > 0 && onSelectProfile && (
           <SidebarProfiles
             nodes={nodes}
@@ -947,7 +980,7 @@ export const Sidebar = memo(function Sidebar({
               onClick={onOpenTelemetry}
               className={`${FOOT} relative`}
             >
-              <Gauge className="h-3.5 w-3.5" />
+              <Gauge className="h-4 w-4" />
               {usageDot && (
                 <span
                   aria-hidden

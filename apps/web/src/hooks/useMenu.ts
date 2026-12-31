@@ -26,6 +26,8 @@ export function useMenu() {
     const onKey = (e: KeyboardEvent) => {
       // A question that something in the menu asks has the keys.
       if (dialogsOpen() > dialogs) return;
+      // A nested control owns Escape and arrows until its list closes.
+      if (wrapRef.current?.querySelector('[data-model-controls]')?.querySelector('[aria-expanded="true"]')) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

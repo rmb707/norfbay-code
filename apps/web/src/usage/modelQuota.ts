@@ -4,13 +4,14 @@ import { backAt, money, percent, resetTime } from "./format";
 /** What the model picker says beside a provider or one of its models. */
 export interface ModelQuota {
   text: string;
+  remaining?: number;
   /** "Resets Dec 27, 4:00 PM", or nothing when nobody can tell. */
   resets: string;
   title: string;
   tone: "bad" | "warn" | "quiet";
 }
 
-const say = (text: string, tone: ModelQuota["tone"] = "quiet", title = text, resets = ""): ModelQuota => ({ text, resets, title, tone });
+const say = (text: string, tone: ModelQuota["tone"] = "quiet", title = text, resets = "", remaining?: number): ModelQuota => ({ text, resets, title, tone, remaining });
 
 /** Antigravity counts Google's own models and all others apart. */
 const familyOf = (model: string) => (/claude|opus|sonnet|haiku|gpt/i.test(model) ? "3p" : "gemini");
@@ -59,16 +60,16 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
       // The first account that is back is enough.
       const [first] = accounts.flatMap((one) => backOf(one.windows.filter((w) => !w.model)) ?? []).sort();
       const back = resetTime(first, null);
-      return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`);
+      return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`, 0);
     }
     const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
-    return say(`${active}/${accounts.length} active · ${percent(left)}`, tone, `${active} of ${accounts.length} subscriptions have something left, the most ${percent(left)}.${old}`, resets && `Resets ${resets}`);
+    return say(`${active}/${accounts.length} active · ${percent(left)}`, tone, `${active} of ${accounts.length} subscriptions have something left, the most ${percent(left)}.${old}`, resets && `Resets ${resets}`, left);
   }
   const spent = windows.filter((w) => w.left_percent <= 0);
   if (spent.length > 0 || pool.status === "exhausted" && !family) {
     const back = resetTime(spent.length > 0 ? backOf(spent) : pool.resets_at_utc, null);
-    return say("Used up", "bad", `Used up.${old}`, back && `Back ${back}`);
+    return say("Used up", "bad", `Used up.${old}`, back && `Back ${back}`, 0);
   }
   const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
-  return say(percent(left), tone, `${percent(left)} of its allowance left.${old}`, resets && `Resets ${resets}`);
+  return say(percent(left), tone, `${percent(left)} of its allowance left.${old}`, resets && `Resets ${resets}`, left);
 }

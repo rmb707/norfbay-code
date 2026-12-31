@@ -1,0 +1,152 @@
+/* Tint the glass with the selected workspace profile. Keep the scroller
+   transparent so only the stationary rail needs a backdrop. */
+.nb-rail {
+  --rail-color: var(--rail-tint, var(--accent));
+  --rail-edge: color-mix(in srgb, var(--glass-rim) 72%, transparent);
+  background:
+    radial-gradient(130% 390px at 10% -50px, color-mix(in srgb, var(--rail-color) 16%, transparent), transparent 85%),
+    linear-gradient(160deg, var(--glass-card), transparent 52%, color-mix(in srgb, var(--rail-color) 4%, transparent)),
+    color-mix(in srgb, var(--sidebar) 89%, transparent);
+  -webkit-backdrop-filter: blur(34px) saturate(145%);
+  backdrop-filter: blur(34px) saturate(145%);
+  box-shadow: inset -1px 0 var(--rail-edge);
+}
+.nb-rail .nb-side-action, .nb-rail .nb-rail-find, .nb-model-group {
+  background: linear-gradient(155deg, var(--glass-card-hover), transparent), var(--glass-pill);
+  border: 1px solid var(--glass-rim);
+  border-radius: 12px;
+  box-shadow: inset 0 1px var(--glass-card-hover), 0 2px 5px #00000008;
+}
+.nb-rail .nb-side-action:hover, .nb-rail .nb-rail-find:hover { background-color: var(--glass-pill-hover); }
+.nb-rail [data-sidebar-new-thread] {
+  background-color: color-mix(in srgb, var(--rail-color) 15%, var(--glass-card));
+  border-color: color-mix(in srgb, var(--rail-color) 30%, var(--glass-rim));
+}
+.nb-rail [data-sidebar-new-thread]:hover { background-color: color-mix(in srgb, var(--rail-color) 26%, transparent); }
+.nb-rail .nb-rail-find {
+  min-height: 34px;
+  background-color: color-mix(in srgb, var(--bg) 42%, transparent);
+  font-size: 13px;
+}
+.nb-rail .nb-rail-find:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.nb-rail [data-sidebar-triage-bar] .nb-segmented-glass { border-radius: 12px; font-size: 11.5px; }
+.nb-rail [data-triage-filter] { min-height: 27px; border-radius: 9px; }
+.nb-rail [data-triage-filter][aria-pressed=true] {
+  box-shadow: inset 0 1px var(--glass-rim), 0 1px 4px #00000016;
+  background: linear-gradient(145deg, var(--glass-card-hover), transparent), var(--glass-segmented-active);
+}
+.nb-rail nav { scroll-padding-block: 10px; }
+.nb-rail [data-project-block] { margin-block: 3px; border-radius: 15px; }
+/* Expanded folders keep their own glass surface and a continuous guide
+   down the left side. No change of geometry when the selection moves. */
+.nb-rail [data-project-open=true] {
+  background: linear-gradient(138deg, var(--glass-card-hover), var(--glass-card) 70%);
+  box-shadow: inset 0 0 0 1px var(--rail-edge), inset 0 1px var(--glass-card);
+}
+.nb-rail [data-project-open=true] .nb-collapse-inner { padding-inline-end: 4px; }
+.nb-rail [data-project-open=true] .nb-collapse-inner > div { padding-bottom: 6px; }
+.nb-rail [data-project-selected=true] .nb-collapse-inner > div { border-color: color-mix(in srgb, var(--rail-color) 30%, transparent); }
+.nb-rail-folder {
+  display: inline-grid; place-items: center; width: 25px; height: 25px;
+  flex: none; border-radius: 8px; background: var(--glass-pill);
+  color: var(--fg-muted); box-shadow: inset 0 1px var(--glass-rim);
+}
+.nb-rail [data-project-selected=true] .nb-rail-folder {
+  color: var(--rail-color); background: var(--accent-soft);
+}
+.nb-rail [data-project-id] { color: var(--fg); padding-inline: 6px; gap: 4px; min-height: 39px; }
+.nb-rail [data-project-id] [data-nav-row] { gap: 8px; font-size: 13.5px; letter-spacing: -.015em; }
+.nb-rail [data-project-id] [data-new-thread-btn] { color: var(--fg-muted); }
+.nb-rail [data-project-id] [data-new-thread-btn]:hover { color: var(--rail-color); background: var(--accent-soft); }
+.nb-rail [data-project-id] time { font-size: 11px; }
+.nb-rail [data-project-id] [data-nav-row] > span.font-medium { font-weight: 550; }
+.nb-rail [data-thread-id] { border-radius: 11px; }
+.nb-rail [data-thread-id] [data-thread-title] { font-size: 13px; letter-spacing: -.008em; }
+.nb-rail [data-thread-id]:has(> [data-nav-row][aria-current=true]) {
+  background: linear-gradient(110deg, color-mix(in srgb, var(--rail-color) 18%, transparent), var(--glass-card-hover));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rail-color) 19%, transparent), inset 0 1px var(--glass-card-hover);
+}
+.nb-rail [data-rail-tools] { background: var(--glass-card); border-color: var(--rail-edge); }
+.nb-rail [data-rail-tools] button { border-radius: 10px; }
+.nb-rail button:focus-visible, .nb-model-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Closed, the current route is one capsule. Mode and isolation remain
+   recognizable shortcuts. Opening the picker restores their full labels. */
+.nb-model-group { border-radius: 14px; padding: 1px; }
+.nb-model-group > div:not(:first-child) > .nb-composer-pick {
+  min-width: 28px; padding-inline: 6px; justify-content: center; gap: 3px;
+}
+.nb-model-group > div:not(:first-child) > .nb-composer-pick > :is(span.nb-c-hide-3,svg.lucide-chevron-down),
+.nb-model-group > div > :is([data-mode-control=build],[data-sandbox-control]) > span.max-w-32 { display: none; }
+.nb-model-group > div:first-child > [data-model-picker-trigger] { font-size: 13px; font-weight: 550; border-radius: 11px; }
+.nb-model-group > div:first-child:not(:last-child) { border-right: 1px solid var(--border-strong); }
+.nb-model-dialog.nb-glass-popover {
+  container-type: inline-size;
+  border-radius: 20px;
+  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 54%), var(--glass-popover);
+  box-shadow: inset 0 1px var(--glass-rim), var(--shadow-popover);
+  font-size: 14px;
+}
+.nb-model-dialog > label { padding: 14px 17px; gap: 10px; }
+.nb-model-dialog input[role=combobox] { font-size: 15px; }
+.nb-model-dialog [data-model-provider] { padding: 9px 11px; border-radius: 12px; font-size: 13px; }
+.nb-model-dialog [data-model-provider][aria-pressed=true] {
+  background: var(--accent-soft); color: var(--fg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.nb-model-dialog [data-model-row] { border-radius: 13px; margin-bottom: 2px; }
+.nb-model-dialog [data-model-option] { min-height: 48px; padding-block: 9px; }
+.nb-model-dialog [data-model-row][aria-selected=true] { background: var(--accent-soft); }
+.nb-model-dialog [data-model-option] .font-medium { font-weight: 555; }
+.nb-model-dialog .nb-allowance {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 5px;
+  min-width: 64px; max-width: 42%; font-size: 12px; font-weight: 560; font-variant-numeric: tabular-nums; line-height: 1.25; text-align: right;
+}
+.nb-model-dialog [data-model-provider] .nb-allowance { align-items: start; max-width: 100%; text-align: left; width: 100%; }
+.nb-model-dialog [data-model-controls] {
+  display: flex; align-items: center; flex-wrap: wrap; flex-shrink: 0;
+  gap: 5px; padding: 10px 12px; border-top: 1px solid var(--border);
+}
+[data-composer-toolbar] [data-model-controls] > div,
+[data-composer-toolbar] [data-model-controls] .nb-composer-pick > span,
+[data-composer-toolbar] [data-model-controls] .nb-composer-pick > svg { display: inline-flex !important; }
+[data-model-controls] .nb-composer-pick {
+  font-size: 12.5px; color: var(--fg); background: var(--glass-pill); border: 1px solid var(--glass-rim);
+  height: 34px; border-radius: 11px;
+}
+[data-model-controls] .nb-composer-pick:hover { background: var(--surface-hover); }
+[data-model-controls] .nb-composer-pick[aria-expanded=true] { background: var(--accent-soft); border-color: var(--accent); }
+[data-usage-kind=quota].nb-composer-pick {
+  border-radius: 10px; background-color: var(--glass-pill); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+[data-usage-kind=quota].nb-composer-pick:hover { background: var(--glass-pill-hover); }
+[data-usage-popover] { font-size: 13px; line-height: 1.45; }
+[data-usage-popover] > div:first-child { background: linear-gradient(145deg, var(--accent-soft), transparent 70%); }
+[data-usage-popover] [data-subscription] { padding-block: 3px; }
+[data-usage-popover] [data-subscription] > p { margin-top: 3px; color: var(--fg-muted); }
+[data-usage-popover] [data-subscription] > div > span:last-child,
+[data-usage-popover] [data-plan-line] > span:last-child { color: var(--fg); font-weight: 580; }
+[data-usage-popover] [data-plan-line] { min-height: 27px; }
+@media (min-width: 700px) {
+  [data-usage-popover] { width: min(436px, calc(100vw - 36px)); }
+}
+[data-usage-popover] :is(.text-\[10\.5px\],.text-\[11px\]) { font-size: 12px; }
+@container (max-width: 480px) {
+  [data-model-controls] > span:first-child { display: none; }
+  [data-model-controls] .nb-composer-pick { padding-inline: 6px; gap: 4px; font-size: 12px; }
+  .nb-model-dialog [data-model-option] { font-size: 13px; gap: 6px; }
+  .nb-model-dialog [data-model-provider] { white-space: nowrap; }
+}
+@media (hover: none) {
+  .nb-rail .nb-rail-find, .nb-rail [data-project-id], [data-model-controls] .nb-composer-pick { min-height: 44px; }
+  .nb-rail [data-project-id] [data-nav-row], .nb-rail [data-thread-id] [data-thread-title] { font-size: 14px; }
+  .nb-rail [data-triage-filter] { min-height: 36px; }
+  .nb-model-group > div:not(:first-child) > .nb-composer-pick { min-width: 40px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .nb-rail :is(.nb-rail-find,.nb-side-action,[data-thread-id],[data-triage-filter]), .nb-model-dialog [data-model-row] {
+    transition: background-color 160ms ease, box-shadow 180ms ease, border-color 160ms ease;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .nb-rail,.nb-model-dialog.nb-glass-popover { background: var(--surface-modal); backdrop-filter: none; -webkit-backdrop-filter: none; }
+}

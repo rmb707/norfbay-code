@@ -238,7 +238,7 @@ export const ProjectItem = memo(function ProjectItem({
 
   const openProject = () => {
     const first =
-      threads.find((tn) => tn.thread.kind === "master") ?? threads[0] ?? node.threads.find((tn) => tn.thread.kind === "master") ?? node.threads[0];
+      threads.find((tn) => tn.thread.kind === "master") ?? threads[0] ?? node.threads.find((tn) => tn.thread.kind === "master") ?? node.threads.find(tn => !isPutAway(tn));
     if (!first) {
       on.onToggleProject(p.id, true);
       on.onSelectProject(p.id);
@@ -256,7 +256,7 @@ export const ProjectItem = memo(function ProjectItem({
   };
 
   return (
-    <div data-project-block="true" className="select-none [contain-intrinsic-size:auto_34px] [content-visibility:auto]">
+    <div data-project-block="true" data-project-open={open} data-project-selected={selected} className="select-none [contain-intrinsic-size:auto_34px] [content-visibility:auto]">
       <div
         data-project-id={p.id}
         data-project-name={title}
@@ -312,7 +312,7 @@ export const ProjectItem = memo(function ProjectItem({
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-left touch:gap-2"
             >
-              {without ? <MessagesSquare className="h-4 w-4 shrink-0 text-[var(--fg-subtle)]" /> : <ProjectIcon iconPath={p.icon_path} title={title} open={open} color={color} size={16} className={!open && !selected && !p.icon_path ? "opacity-75" : ""} />}
+              {without ? <MessagesSquare className="h-4 w-4 shrink-0 text-[var(--fg-subtle)]" /> : <span className="nb-rail-folder"><ProjectIcon iconPath={p.icon_path} title={title} open={open} color={color} size={16} className={!open && !selected && !p.icon_path ? "opacity-75" : ""} /></span>}
               <span className="truncate font-medium">{title}</span>
               {place && <span className="min-w-6 max-w-24 shrink-[2] truncate text-[11px] text-[var(--fg-subtle)]">{place}</span>}
             </button>
@@ -339,7 +339,7 @@ export const ProjectItem = memo(function ProjectItem({
             </span>
           </Tooltip>
         )}
-        {touchedAt > 0 && !renaming && (
+        {touchedAt > 0 && !renaming && !filter.words.length && (
           <time
             dateTime={new Date(touchedAt).toISOString()}
             className={`shrink-0 text-[10px] tabular-nums text-[var(--fg-subtle)] touch:hidden ${busy ? "hidden" : "group-hover:hidden group-focus-within:hidden"}`}
@@ -348,7 +348,7 @@ export const ProjectItem = memo(function ProjectItem({
           </time>
         )}
         {!renaming && (
-          <div onClick={(e) => e.stopPropagation()} className={`${busy ? "flex" : "hidden group-hover:flex group-focus-within:flex touch:flex"} shrink-0 items-center gap-0.5 touch:gap-0`}>
+          <div onClick={(e) => e.stopPropagation()} className={`${busy || filter.words.length ? "flex" : "hidden group-hover:flex group-focus-within:flex touch:flex"} shrink-0 items-center gap-0.5 touch:gap-0`}>
             <Tooltip label="New thread" hint={machines.length > 1 ? "Choose the computer it works on" : undefined} side="top" disabled={busy}>
               <button
                 type="button"
