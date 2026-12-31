@@ -18,7 +18,6 @@ jobs:
         working-directory: apps/web/src-tauri/remote
         run: |
           set -euo pipefail
-          ./test.sh
           ./build.sh https://build.example.com:7337 "$RUNNER_TEMP/Pinned.app"
           test ! -e "$RUNNER_TEMP/Pinned.app/Contents/Helpers"
           curl --fail --location --retry 2 -o "$RUNNER_TEMP/local.tgz" https://github.com/rmb707/norfbay-code/releases/download/v0.16.8/NB-Code-macos-arm64.tar.gz
@@ -28,6 +27,8 @@ jobs:
           "$GITHUB_WORKSPACE/apps/web/src-tauri/remote/build.sh" --choose "$RUNNER_TEMP/NB Code Connect.app" "$RUNNER_TEMP/NB Code.app"
           codesign --verify --deep --strict "NB Code Connect.app"
           ditto -c -k --keepParent "NB Code Connect.app" "NB-Code-Connect.zip"
+      - name: Verify the server chooser and WebKit
+        run: apps/web/src-tauri/remote/test.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: NB-Code-Connect-macOS-arm64

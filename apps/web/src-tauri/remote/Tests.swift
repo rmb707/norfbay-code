@@ -51,10 +51,11 @@ struct Tests {
         preview.page.isHidden = true
         preview.page.loadHTMLString("<title>NB Code workspace</title><main>Workspace</main>", baseURL: server.url)
         let until = Date().addingTimeInterval(8)
-        while preview.page.isHidden && Date() < until {
+        while (preview.page.isHidden || preview.page.title != "NB Code workspace") && Date() < until {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
-        precondition(!preview.page.isHidden && preview.status.isHidden && preview.page.title == "NB Code workspace")
+        precondition(!preview.page.isHidden && preview.status.isHidden && preview.page.title == "NB Code workspace",
+                     "hidden=\(preview.page.isHidden), status=\(preview.status.isHidden), loading=\(preview.page.isLoading), origin=\(preview.page.url?.host ?? "none"), title=\(preview.page.title ?? "none"), state=\(preview.message.stringValue)")
         print("Same-origin WebKit document opened")
     }
 }
