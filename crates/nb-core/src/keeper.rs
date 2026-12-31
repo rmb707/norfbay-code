@@ -314,7 +314,9 @@ else: say(0, json.dumps(asked).encode())
             assert!(matches!(open_hands_free(b"other key", &sealed, label), Err(Refused::ByMac(why)) if why.contains("no longer")));
             revoke(&[BASE64.encode(&sealed)]).unwrap();
             let hidden = "Password\nshop.example\nada\u{202e}\n";
-            assert!(matches!(open(9, &make_key().unwrap()[65..], &sealed, hidden, "x"), Err(Refused::ByMac(why)) if why.contains("safely")));
+            assert!(
+                matches!(open(9, &make_key().unwrap()[65..], &sealed, hidden, "x"), Err(Refused::ByMac(why)) if why.contains("safely"))
+            );
         });
     }
 }

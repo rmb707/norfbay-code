@@ -411,7 +411,7 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
         return Ok(current);
     }
     if hands_free && !crate::is_trial() {
-        let granted = grant_hands_free(vec![id.into()], clicked).await?;
+        let granted = Box::pin(grant_hands_free(vec![id.into()], clicked)).await?;
         return granted.into_iter().next().ok_or(NotOpened::Failed("this sign-in is no longer saved".into()));
     }
     let secret = open_for(id, &current.site, clicked, true, |one| hands_free_purpose(&one.site, &one.account)).await?;
@@ -697,9 +697,11 @@ async fn save_connected(site: String, account: String, password: String, ask: bo
         bail!("This account has no password.");
     }
     let is_new = |saved: &Saved, site: &str, account: &str| {
-        if saved.sign_ins.iter().any(|x| {
-            x.about.kind == Kind::Password && same_site(&x.about.site, site) && x.about.account.eq_ignore_ascii_case(account)
-        }) {
+        if saved
+            .sign_ins
+            .iter()
+            .any(|x| x.about.kind == Kind::Password && same_site(&x.about.site, site) && x.about.account.eq_ignore_ascii_case(account))
+        {
             bail!("This login is already saved. Choose it in Sign-ins to change its permissions.");
         }
         Ok(())
