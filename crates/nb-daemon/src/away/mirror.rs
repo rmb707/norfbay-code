@@ -536,7 +536,11 @@ impl Mirror {
             // Git writes the names it was given into the file, so these are readable ones instead of long numbers.
             // Outside of `refs/` Git makes nearly any name, and takes only those of capitals and `_` away again.
             let label = self.away.label.to_ascii_uppercase();
-            let there: String = label.chars().map(|letter| if letter.is_ascii_uppercase() { letter } else { '_' }).collect();
+            let mut there: String = label.chars().map(|letter| if letter.is_ascii_uppercase() { letter } else { '_' }).collect();
+            // Git's own names, such as HEAD, would take the branch away, and HERE is this side.
+            if there.is_empty() || there.ends_with("HEAD") || matches!(&*there, "HERE" | "AUTO_MERGE") {
+                there.push('_');
+            }
             for (side, tree) in [("HERE", &ours), (&*there, &theirs)] {
                 git(folder, &["update-ref", side, &self.commit(tree, &base).await?], None, None).await?;
             }

@@ -212,6 +212,14 @@ async fn changes_on_both_sides_come_together_on_a_computer_with_a_dash_in_its_na
     come_together("build-box-4", "BUILD_BOX__").await;
 }
 
+/// `HEAD` would be the branch itself, and `HERE` is this side.
+#[tokio::test]
+async fn changes_on_both_sides_come_together_on_a_computer_with_a_name_that_git_uses() {
+    for (label, shown) in [("head", "HEAD_"), ("here", "HERE_"), ("merge-head", "MERGE_HEAD_")] {
+        come_together(label, shown).await;
+    }
+}
+
 async fn come_together(label: &str, shown: &str) {
     let two = Two::new();
     let (here, there) = (two.here(), two.there());
@@ -219,6 +227,7 @@ async fn come_together(label: &str, shown: &str) {
     mirror.away.label = label.into();
     mirror.away.prepare().await.unwrap();
     mirror.sync().await.unwrap();
+    let head = git(&here, "rev-parse HEAD");
 
     two.write_in(&here, "a.txt", "MINE\ntwo\nthree\nfour\nfive\n");
     two.write_in(&there, "a.txt", "one\ntwo\nthree\nfour\nTHEIRS\n");
@@ -242,9 +251,13 @@ async fn come_together(label: &str, shown: &str) {
         "{both}"
     );
     assert_eq!(read(&here, "other.txt"), "other\n");
+    // A worktree has a folder of its own for these names.
+    let own = PathBuf::from(git(&here, "rev-parse --absolute-git-dir"));
+    assert!(own.join("HEAD").exists());
     for side in ["HERE", shown] {
-        assert!(!here.join(".git").join(side).exists(), "{side} is left behind");
+        assert!(!own.join(side).exists(), "{side} is left behind");
     }
+    assert_eq!(git(&here, "rev-parse HEAD"), head);
 
     two.write_in(&here, "a.txt", "settled\n");
     assert_eq!(mirror.sync().await.unwrap(), Taken::default());
