@@ -268,12 +268,56 @@ pub fn save(site: &str, account: &str, secret: &Secret, credential_id: Option<St
 
 /// Saves a sign-in, optionally marked `hands_free` so agents can use it on this exact site without asking each time.
 pub fn save_with_hands_free(site: &str, account: &str, secret: &Secret, credential_id: Option<String>, hands_free: bool) -> Result<SignIn> {
-    change(|saved| add(saved, site, account, secret, credential_id, hands_free, false))
+    change(|saved| add(saved, site, account, secret, credential_id, hands_free, false, None))
+}
+
+/// Saves a password that agents may use on this exact site without asking, once its owner has said yes to that. After a no
+/// nothing is saved.
+pub async fn save_allowed(site: String, account: String, secret: Secret) -> Result<SignIn, NotOpened> {
+    let sealed = allow_new(&site, &account, &secret).await?;
+    off_thread(move || keep_allowed(sealed, |sealed| change(|saved| add(saved, &site, &account, &secret, None, true, false, sealed))))
+        .await
+        .map_err(|e| NotOpened::Failed(format!("{e:#}")))
+}
+
+/// Seals a new password for the key that asks nobody, which only the owner's yes can do. Nothing while NB Code is tried out.
+async fn allow_new(site: &str, account: &str, secret: &Secret) -> Result<Option<String>, NotOpened> {
+    if crate::is_trial() {
+        return Ok(None);
+    }
+    let content = serde_json::to_string(secret).map_err(|e| NotOpened::Failed(e.to_string()))?;
+    let label = label_of(Kind::Password, site, account, None, false);
+    let request = off_thread(move || {
+        let (from, to) = change(|saved| Ok((sealing_key(saved, false)?, sealing_key(saved, true)?)))?;
+        let sealed = fingerprint::seal(&BASE64.decode(&from.public)?, content.as_bytes(), &label)?;
+        Ok(request_for(&from, &to, &[(BASE64.encode(sealed), label)]))
+    });
+    let request = request.await.map_err(|e| NotOpened::Failed(format!("{e:#}")))?;
+    let sealed = fingerprint::grant(request).await.map_err(refused)?;
+    let sealed: Vec<String> = serde_json::from_slice(&sealed).map_err(|_| NotOpened::Failed("the Mac gave no usable answer".into()))?;
+    sealed.into_iter().next().map(Some).ok_or(NotOpened::Failed("the Mac gave no usable answer".into()))
+}
+
+/// What the owner allowed but NB Code could not save must not stay allowed.
+fn keep_allowed<T>(sealed: Option<String>, save: impl FnOnce(Option<String>) -> Result<T>) -> Result<T> {
+    save(sealed.clone()).map_err(|e| take_back(sealed.as_slice(), e))
+}
+
+fn take_back(sealed: &[String], why: anyhow::Error) -> anyhow::Error {
+    match fingerprint::revoke(sealed) {
+        Ok(()) => why,
+        Err(_) => why.context("the Mac could not take back its yes"),
+    }
+}
+
+fn request_for(from: &SealingKey, to: &SealingKey, items: &[(String, String)]) -> serde_json::Value {
+    let items: Vec<_> = items.iter().map(|(sealed, label)| serde_json::json!({ "sealed": sealed, "label": label })).collect();
+    serde_json::json!({ "key": from.private, "to": to.private, "items": items })
 }
 
 /// Keeps a password that the site did not take, so that its owner never has to type it again. One that worked stays beside it.
 pub fn save_untested(site: &str, account: &str, secret: &Secret) -> Result<SignIn> {
-    change(|saved| add(saved, site, account, secret, None, false, true))
+    change(|saved| add(saved, site, account, secret, None, false, true, None))
 }
 
 /// Whether both are passwords of the same account on the same site.
@@ -285,7 +329,8 @@ fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
     let slot = if hands_free { &mut saved.hands_free_key } else { &mut saved.key };
     let keeper = fingerprint::keeper();
     match slot {
-        Some(key) if key.keeper == keeper => Ok(key.clone()),
+        // An agent could have put a key of its own into the file, so one that another Mac keeps comes from there each time.
+        Some(key) if keeper.is_none() && key.keeper.is_none() => Ok(key.clone()),
         // One that came with a copied list is of no use here.
         _ => {
             let (public, private) = if hands_free { fingerprint::new_hands_free_key()? } else { fingerprint::new_key()? };
@@ -294,6 +339,8 @@ fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
     }
 }
 
+/// `allowed` is the secret as the owner's yes sealed it, for one that agents may use without asking.
+#[allow(clippy::too_many_arguments)]
 fn add(
     saved: &mut Saved,
     site: &str,
@@ -302,6 +349,7 @@ fn add(
     credential_id: Option<String>,
     hands_free: bool,
     untested: bool,
+    allowed: Option<String>,
 ) -> Result<SignIn> {
     let kind = match secret {
         Secret::Password { .. } => Kind::Password,
@@ -326,12 +374,18 @@ fn add(
         last_used_at: None,
     };
     let content = serde_json::to_string(secret)?;
-    let sealed = if fingerprint::is_available() {
-        let key = sealing_key(saved, hands_free)?;
-        Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&new))?))
-    } else {
+    // Not by whether the fingerprint is there just now: a Mac that went away meanwhile must not leave a password unprotected.
+    let sealed = if crate::is_trial() {
         keychain::write(&service(&new.id), &kept_as(&new), &content)?;
         None
+    } else if allowed.is_some() {
+        allowed
+    } else {
+        if hands_free && fingerprint::keeper().is_some() {
+            bail!("only its owner's yes can let agents use this without asking");
+        }
+        let key = sealing_key(saved, hands_free)?;
+        Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&new))?))
     };
     // Several passkeys of one account are several keys, as with any other place that keeps them.
     let replaced = |old: &SignIn| same_password_of(old, &new) && (old.untested || !untested);
@@ -356,6 +410,10 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
     if current.hands_free == hands_free {
         return Ok(current);
     }
+    if hands_free && !crate::is_trial() {
+        let granted = grant_hands_free(vec![id.into()], clicked).await?;
+        return granted.into_iter().next().ok_or(NotOpened::Failed("this sign-in is no longer saved".into()));
+    }
     let secret = open_for(id, &current.site, clicked, true, |one| hands_free_purpose(&one.site, &one.account)).await?;
     let id = id.to_string();
     off_thread(move || {
@@ -364,9 +422,11 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
             let at = saved.sign_ins.iter().position(|kept| kept.about.id == id).context("this sign-in is no longer saved")?;
             let old = saved.sign_ins[at].clone();
             let updated = SignIn { hands_free, ..old.about.clone() };
-            let new_sealed = if fingerprint::is_available() {
+            let new_sealed = if !crate::is_trial() {
                 let key = sealing_key(saved, hands_free)?;
-                Some(BASE64.encode(fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&updated))?))
+                let sealed = fingerprint::seal(&BASE64.decode(&key.public)?, content.as_bytes(), &label(&updated))?;
+                forget_secret(&old)?;
+                Some(BASE64.encode(sealed))
             } else {
                 keychain::write(&service(&updated.id), &kept_as(&updated), &content)?;
                 keychain::delete(&service(&updated.id), Some(&kept_as(&old.about)))?;
@@ -384,16 +444,16 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
 /// Lets agents use all of these without asking, after one yes for the list. Either all are changed or none.
 pub async fn grant_hands_free(ids: Vec<String>, clicked: bool) -> Result<Vec<SignIn>, NotOpened> {
     let failed = |e: anyhow::Error| NotOpened::Failed(format!("{e:#}"));
-    if !fingerprint::is_available() {
+    if crate::is_trial() {
         let mut granted = Vec::new();
         for id in ids {
             granted.push(set_hands_free(&id, true, clicked).await?);
         }
         return Ok(granted);
     }
-    let (chosen, request) = off_thread(move || {
+    let (chosen, requests) = off_thread(move || {
         change(|saved| {
-            let to = sealing_key(saved, true)?;
+            let (from, to) = (sealing_key(saved, false)?, sealing_key(saved, true)?);
             let chosen = ids.iter().map(|id| {
                 let kept = saved.sign_ins.iter().find(|kept| kept.about.id == *id).context("one of these sign-ins is no longer saved")?;
                 if !kept.opens_here(saved) || kept.about.hands_free {
@@ -402,24 +462,28 @@ pub async fn grant_hands_free(ids: Vec<String>, clicked: bool) -> Result<Vec<Sig
                 Ok(kept.clone())
             });
             let chosen = chosen.collect::<Result<Vec<Kept>>>()?;
-            let key = saved.key.as_ref().filter(|_| !chosen.is_empty()).context("there is nothing to allow")?;
-            let items: Vec<_> =
-                chosen.iter().map(|kept| serde_json::json!({ "sealed": kept.sealed, "label": label(&kept.about) })).collect();
-            let request = serde_json::json!({ "key": key.private, "to": to.public, "items": items }).to_string();
-            Ok((chosen, request))
+            if chosen.is_empty() {
+                bail!("there is nothing to allow");
+            }
+            let items: Vec<_> = chosen.iter().map(|kept| (kept.sealed.clone().unwrap_or_default(), label(&kept.about))).collect();
+            let requests: Vec<_> = items.chunks(fingerprint::names_in_a_prompt()).map(|part| request_for(&from, &to, part)).collect();
+            Ok((chosen, requests))
         })
     })
     .await
     .map_err(failed)?;
-    let sealed = fingerprint::grant(request).await.map_err(refused)?;
+    let mut sealed: Vec<String> = Vec::new();
+    for request in requests {
+        let part = fingerprint::grant(request).await.map_err(refused)?;
+        sealed.extend(serde_json::from_slice::<Vec<String>>(&part).map_err(|_| NotOpened::Failed("the Mac gave no usable answer".into()))?);
+    }
     off_thread(move || {
-        let sealed: Vec<String> = serde_json::from_slice(&sealed).context("the Mac gave no usable answer")?;
-        if sealed.len() != chosen.len() {
-            bail!("the Mac did not answer for every sign-in");
-        }
         change(|saved| {
+            if sealed.len() != chosen.len() {
+                bail!("the Mac did not answer for every sign-in");
+            }
             let mut granted = Vec::new();
-            for (before, sealed) in chosen.iter().zip(sealed) {
+            for (before, sealed) in chosen.iter().zip(sealed.iter().cloned()) {
                 let kept = saved.sign_ins.iter_mut().find(|kept| kept.about.id == before.about.id && kept.sealed == before.sealed);
                 let kept = kept.context("a sign-in was changed meanwhile, so nothing was allowed. Try again")?;
                 kept.about.hands_free = true;
@@ -428,6 +492,7 @@ pub async fn grant_hands_free(ids: Vec<String>, clicked: bool) -> Result<Vec<Sig
             }
             Ok(granted)
         })
+        .map_err(|e| take_back(&sealed, e))
     })
     .await
     .map_err(failed)
@@ -448,8 +513,12 @@ fn service(id: &str) -> String {
 
 /// What a sealed secret is tied to. Someone who edits the file can't make it open for another site or flip `hands_free`.
 fn label(of: &SignIn) -> String {
-    let base = format!("{:?}\n{}\n{}\n{}", of.kind, of.site, of.account, of.credential_id.as_deref().unwrap_or(""));
-    if of.hands_free { format!("{base}\nhands_free") } else { base }
+    label_of(of.kind, &of.site, &of.account, of.credential_id.as_deref(), of.hands_free)
+}
+
+fn label_of(kind: Kind, site: &str, account: &str, credential_id: Option<&str>, hands_free: bool) -> String {
+    let base = format!("{kind:?}\n{site}\n{account}\n{}", credential_id.unwrap_or(""));
+    if hands_free { format!("{base}\nhands_free") } else { base }
 }
 
 /// The same for a secret in the keychain, which only gives it out for the same name.
@@ -458,8 +527,15 @@ fn kept_as(of: &SignIn) -> String {
 }
 
 fn forget_secret(of: &Kept) -> Result<()> {
-    if of.sealed.is_none() {
-        keychain::delete(&service(&of.about.id), None)?;
+    match &of.sealed {
+        None => {
+            keychain::delete(&service(&of.about.id), None)?;
+        }
+        // Someone could have a copy, which would go on opening.
+        Some(sealed) if of.about.hands_free && of.keeper == fingerprint::keeper() => {
+            fingerprint::revoke(std::slice::from_ref(sealed)).context("agents could still use it, so nothing was changed")?;
+        }
+        Some(_) => {}
     }
     Ok(())
 }
@@ -602,7 +678,7 @@ pub async fn connect_keychain(address: String, account: String) -> Result<SignIn
         }
     })
     .await?;
-    save_connected(site, account, password).await
+    save_connected(site, account, password, false).await
 }
 
 /// The owner selected one login with their password manager. A second confirmation
@@ -612,25 +688,32 @@ pub async fn connect_autofill(address: String, account: String, password: String
     if account.trim().is_empty() || account.chars().any(char::is_control) || password.is_empty() {
         bail!("Choose a login with a user name and password.");
     }
-    if !crate::is_trial() {
-        fingerprint::confirm(hands_free_purpose(&site, &account)).await?;
-    }
-    save_connected(site, account, password).await
+    save_connected(site, account, password, true).await
 }
 
-async fn save_connected(site: String, account: String, password: String) -> Result<SignIn> {
-    let (saved, original) = off_thread(move || {
-        if password.is_empty() {
-            bail!("This account has no password.");
+/// With `ask`, its owner still has to say yes.
+async fn save_connected(site: String, account: String, password: String, ask: bool) -> Result<SignIn> {
+    if password.is_empty() {
+        bail!("This account has no password.");
+    }
+    let is_new = |saved: &Saved, site: &str, account: &str| {
+        if saved.sign_ins.iter().any(|x| {
+            x.about.kind == Kind::Password && same_site(&x.about.site, site) && x.about.account.eq_ignore_ascii_case(account)
+        }) {
+            bail!("This login is already saved. Choose it in Sign-ins to change its permissions.");
         }
-        let secret = Secret::Password { password, code_key: None };
-        let sign_in = change(|saved| {
-            if saved.sign_ins.iter().any(|x| {
-                x.about.kind == Kind::Password && same_site(&x.about.site, &site) && x.about.account.eq_ignore_ascii_case(&account)
-            }) {
-                bail!("This login is already saved. Choose it in Sign-ins to change its permissions.");
-            }
-            add(saved, &site, &account, &secret, None, true, false)
+        Ok(())
+    };
+    let secret = Secret::Password { password, code_key: None };
+    let (at, name) = (site.clone(), account.clone());
+    off_thread(move || is_new(&load()?, &at, &name)).await?;
+    let sealed = if ask { allow_new(&site, &account, &secret).await? } else { None };
+    let (saved, original) = off_thread(move || {
+        let sign_in = keep_allowed(sealed, |sealed| {
+            change(|saved| {
+                is_new(saved, &site, &account)?;
+                add(saved, &site, &account, &secret, None, true, false, sealed)
+            })
         })?;
         Ok((sign_in, secret))
     })
@@ -673,7 +756,7 @@ pub fn move_older(site: &str, account: &str) -> Result<SignIn> {
         if saved.sign_ins.iter().any(|kept| is_same(&kept.about)) {
             bail!("a newer one is saved for {account} on {site}, which stays. Delete the old one when you no longer need it");
         }
-        add(saved, site, account, &Secret::Password { password, code_key: None }, None, false, false)
+        add(saved, site, account, &Secret::Password { password, code_key: None }, None, false, false, None)
     })?;
     delete_older(site, account)?;
     Ok(moved)
@@ -750,7 +833,7 @@ pub fn import(table: &str) -> Result<Imported> {
                 continue;
             };
             let code_key = code.map(cell).filter(|key| code_at(key, 0).is_some()).map(String::from);
-            add(saved, &site, cell(account), &Secret::Password { password: password.into(), code_key }, None, false, false)?;
+            add(saved, &site, cell(account), &Secret::Password { password: password.into(), code_key }, None, false, false, None)?;
             done.saved += 1;
         }
         Ok(done)
@@ -1111,6 +1194,21 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    /// An agent can write to the file, and what is sealed for its key is open to it.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn nothing_is_sealed_for_a_key_that_someone_put_into_the_file() {
+        let of_an_agent = SealingKey { public: BASE64.encode([4; 65]), private: "theirs".into(), keeper: Some("mini".into()) };
+        let mut saved = Saved { key: Some(of_an_agent.clone()), hands_free_key: Some(of_an_agent), sign_ins: Vec::new() };
+        crate::keeper::tests::as_mac("mini", || {
+            for (hands_free, of_the_mac) in [(false, b'A'), (true, b'H')] {
+                let key = sealing_key(&mut saved, hands_free).unwrap();
+                assert_eq!(BASE64.decode(key.public).unwrap(), [of_the_mac; 65]);
+            }
+        });
+        crate::keeper::tests::as_mac("off", || assert!(sealing_key(&mut saved, false).is_err()));
+    }
+
     #[test]
     fn tests_never_ask_for_a_fingerprint() {
         assert!(!fingerprint::is_available());

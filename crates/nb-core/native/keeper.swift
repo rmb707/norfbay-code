@@ -1,18 +1,77 @@
 // Keeps the keys of the sign-ins for NB Code on another computer that has no Secure Enclave (`keeper.rs`). It runs in the
 // session of the Mac's owner, because only there can a prompt appear, and listens on a socket only that account can open.
 // NB Code comes in over SSH as `nb-keeper relay`, which passes one request and one answer, each a line of JSON.
+//
+// It believes nothing that it is sent. Both keys and the list of what the owner allowed stay here, and the prompts name what the
+// sealed label says. So someone who can only send requests opens what is allowed and nothing else.
 
-import Foundation
+import AppKit
+import CryptoKit
+import LocalAuthentication
 
 let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/NB Code Sign-ins")
 let socketPath = folder.appending(path: "keeper.sock").path
-/// Longer than a prompt stays.
-let longest = 150
 
 struct Request: Decodable {
     let op: String
-    let key, sealed, request: Data?
+    /// `key` is the SHA-256 of the public key that something was sealed for.
+    let key, sealed: Data?
     let label, reason: String?
+    let hands_free: Bool?
+    let items: [Item]?
+    let revoked: [Data]?
+
+    /// Seconds after which nobody waits any more. A little longer than the prompts of `fingerprint.rs`.
+    var longest: UInt32 {
+        switch op {
+        case "open", "confirm": 150
+        case "grant": 330
+        default: 20
+        }
+    }
+}
+
+/// What only this account can read or change: the keys, which mean nothing outside this Secure Enclave, and which sealed secrets
+/// open without asking.
+struct Kept: Codable {
+    var key, handsFreeKey: Data?
+    /// The SHA-256 of each.
+    var allowed: Set<Data> = []
+
+    static let lock = NSLock()
+    static let file = folder.appending(path: "keys.json")
+
+    static func load() throws -> Kept {
+        guard FileManager.default.fileExists(atPath: file.path) else { return Kept() }
+        return try JSONDecoder().decode(Kept.self, from: Data(contentsOf: file))
+    }
+
+    static func change<T>(_ edit: (inout Kept) throws -> T) throws -> T {
+        try lock.withLock {
+            var kept = try load()
+            let result = try edit(&kept)
+            try JSONEncoder().encode(kept).write(to: file, options: .atomic)
+            return result
+        }
+    }
+
+    /// The key, which is made when it is first needed.
+    static func key(handsFree: Bool) throws -> Data {
+        let place = handsFree ? \Kept.handsFreeKey : \Kept.key
+        if let known = try lock.withLock({ try load()[keyPath: place] }) { return known }
+        return try change { kept in
+            if let known = kept[keyPath: place] { return known }
+            let made = try newKey(asks: !handsFree).dataRepresentation
+            kept[keyPath: place] = made
+            return made
+        }
+    }
+}
+
+func digest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+
+func publicKey(_ blob: Data) throws -> Data {
+    try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob).publicKey.x963Representation
 }
 
 func address() -> sockaddr_un {
@@ -50,33 +109,138 @@ func send(_ bytes: Data, to file: Int32) {
     }
 }
 
-func answer(_ request: Request, _ prompt: UInt64) -> (Int32, Data) {
-    var bytes: Bytes?, size = 0
-    func raw(_ data: Data?, _ use: (UnsafePointer<UInt8>, Int) -> Int32) -> Int32 {
-        let data = data ?? Data()
-        return (data.isEmpty ? Data([0]) : data).withUnsafeBytes { use($0.bindMemory(to: UInt8.self).baseAddress!, data.count) }
+func isLocked() -> Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+/// macOS refuses a prompt behind a locked screen, so it waits for the owner to come.
+func startPrompt(_ number: UInt64) throws -> LAContext {
+    let context = prompts.start(number)
+    while isLocked() {
+        guard prompts.isOpen(number) else { throw LAError(.appCancel) }
+        Thread.sleep(forTimeInterval: 0.5)
     }
-    let label = Data((request.label ?? "").utf8), reason = Data((request.reason ?? "").utf8)
-    let status: Int32
+    guard prompts.isOpen(number) else { throw LAError(.appCancel) }
+    return context
+}
+
+/// Shows a list that is too long for a prompt. It stays until the prompt after it is answered.
+@MainActor final class List: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private var answer: ((Bool) -> Void)?
+
+    init(_ names: [String], _ answer: @escaping (Bool) -> Void) {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 460), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        self.answer = answer
+        super.init()
+        window.title = "NB Code"
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        let title = NSTextField(wrappingLabelWithString: "Let agents sign in without asking at these \(names.count) sites?")
+        title.font = .boldSystemFont(ofSize: 15)
+        let scroll = NSTextView.scrollableTextView()
+        let text = scroll.documentView as! NSTextView
+        text.string = names.enumerated().map { "\($0 + 1).  \($1)" }.joined(separator: "\n")
+        text.isEditable = false
+        text.font = .systemFont(ofSize: 13)
+        text.textContainerInset = NSSize(width: 6, height: 8)
+        let no = NSButton(title: "Cancel", target: self, action: #selector(cancel))
+        no.keyEquivalent = "\u{1b}"
+        let yes = NSButton(title: "Allow all \(names.count)…", target: self, action: #selector(allow))
+        let buttons = NSStackView(views: [no, yes])
+        let all = NSStackView(views: [title, scroll, buttons])
+        all.orientation = .vertical
+        all.alignment = .leading
+        all.spacing = 12
+        all.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        buttons.trailingAnchor.constraint(equalTo: all.trailingAnchor, constant: -16).isActive = true
+        scroll.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -32).isActive = true
+        window.contentView = all
+        window.center()
+        window.level = .floating
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func say(_ yes: Bool) { answer?(yes); answer = nil }
+    @objc private func allow() { say(true) }
+    @objc private func cancel() { say(false) }
+    func windowWillClose(_: Notification) { say(false) }
+    func close() { answer = nil; window.close() }
+}
+
+func grant(_ items: [Item], _ number: UInt64) throws -> Data {
+    let names = try items.map { try Owner($0.label).name }
+    guard !names.isEmpty else { throw Problem("There is nothing to allow") }
+    let (key, handsFreeKey) = (try Kept.key(handsFree: false), try Kept.key(handsFree: true))
+    let context = try startPrompt(number)
+    defer { prompts.end(number) }
+    var list: List?
+    defer { if let list { DispatchQueue.main.sync { list.close() } } }
+    if names.count > 3 {
+        let answered = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var yes = false
+        list = DispatchQueue.main.sync { List(names) { yes = $0; answered.signal() } }
+        while answered.wait(timeout: .now() + 0.5) == .timedOut {
+            guard prompts.isOpen(number) else { throw LAError(.appCancel) }
+        }
+        guard yes else { throw LAError(.userCancel) }
+        try ask(context, "let agents sign in without asking at the \(names.count) sites in its list")
+    } else {
+        try ask(context, "let agents sign in without asking at " + names.joined(separator: ", "))
+    }
+    let again = try regrant(items, from: key, to: handsFreeKey, context)
+    try Kept.change { $0.allowed.formUnion(again.map(digest)) }
+    return try JSONEncoder().encode(again)
+}
+
+/// The site and the account come first and from the label. What the server says it is for comes after that.
+func purpose(_ owner: Owner, _ said: String) throws -> String {
+    let usual = "sign in to \(owner.site)" + (owner.account.isEmpty ? "" : " as \(owner.account)")
+    if said == usual { return usual }
+    guard said.count <= 600, isPlain(said) else { throw Problem("This request can't be shown safely") }
+    return "open what is saved for \(owner.name), to \(said)"
+}
+
+func answer(_ request: Request, _ number: UInt64) throws -> Data {
+    let (sealed, label) = (request.sealed ?? Data(), request.label ?? "")
+    func ours(handsFree: Bool) throws -> Data {
+        let key = try Kept.key(handsFree: handsFree)
+        guard try digest(publicKey(key)) == request.key else { throw Problem("This Mac no longer has the key for it") }
+        return key
+    }
     switch request.op {
-    case "available": status = available() ? 0 : 2
-    case "make_key": status = makeKey(&bytes, &size)
-    case "make_hands_free_key": status = makeHandsFreeKey(&bytes, &size)
+    case "available":
+        guard available() else { throw Problem("This Mac can't ask for a fingerprint or a password") }
+        return Data()
+    case "key":
+        let key = try publicKey(Kept.key(handsFree: request.hands_free ?? false))
+        return key + digest(key)
     case "open":
-        status = raw(request.key) { k, ks in raw(request.sealed) { s, ss in raw(label) { l, ls in raw(reason) { r, rs in
-            open(prompt, k, ks, s, ss, l, ls, r, rs, &bytes, &size)
-        } } } }
+        let (key, reason) = (try ours(handsFree: false), try purpose(Owner(label), request.reason ?? ""))
+        let context = try startPrompt(number)
+        defer { prompts.end(number) }
+        try ask(context, reason)
+        return try opened(sealed, with: .init(dataRepresentation: key, authenticationContext: context), Data(label.utf8))
     case "open_hands_free":
-        status = raw(request.key) { k, ks in raw(request.sealed) { s, ss in raw(label) { l, ls in
-            openHandsFree(k, ks, s, ss, l, ls, &bytes, &size)
-        } } }
-    case "confirm": status = raw(reason) { confirm(prompt, $0, $1, &bytes, &size) }
-    case "grant": status = raw(request.request) { grant(prompt, $0, $1, &bytes, &size) }
-    default: return (2, Data("This Mac runs an older version of the part that keeps sign-ins. Set it up again".utf8))
+        let key = try ours(handsFree: true)
+        guard try Kept.lock.withLock({ try Kept.load().allowed.contains(digest(sealed)) }) else {
+            throw Problem("Its owner did not allow this without asking, or took it back")
+        }
+        return try opened(sealed, with: .init(dataRepresentation: key), Data(label.utf8))
+    case "confirm":
+        let reason = request.reason ?? ""
+        guard reason.count <= 600, isPlain(reason) else { throw Problem("This request can't be shown safely") }
+        let context = try startPrompt(number)
+        defer { prompts.end(number) }
+        try ask(context, reason)
+        return Data()
+    case "grant": return try grant(request.items ?? [], number)
+    case "revoke":
+        try Kept.change { $0.allowed.subtract((request.revoked ?? []).map(digest)) }
+        return Data()
+    default: throw Problem("This Mac runs an older version of the part that keeps sign-ins. Set it up again")
     }
-    guard let bytes else { return (status, Data()) }
-    defer { NBKeeper.free(bytes, size) }
-    return (status, Data(bytes: bytes, count: size))
 }
 
 func serve(_ client: Int32, _ number: UInt64) {
@@ -88,7 +252,11 @@ func serve(_ client: Int32, _ number: UInt64) {
     let left = DispatchSource.makeReadSource(fileDescriptor: client, queue: .global())
     left.setEventHandler { cancel(number); left.cancel() }
     left.resume()
-    let (status, data) = answer(request, number)
+    let (status, data): (Int32, Data)
+    do { (status, data) = (0, try answer(request, number)) } catch {
+        let (ended, why) = outcome(error)
+        (status, data) = (ended, Data(why.utf8))
+    }
     left.cancel()
     if var reply = try? JSONEncoder().encode(Answer(status: status, data: data)) {
         reply.append(10)
@@ -116,18 +284,23 @@ func listen() -> Never {
             Thread.detachNewThread { serve(client, mine) }
         }
     }
-    // The prompts of macOS need a main loop.
-    dispatchMain()
+    // Windows and the prompts of macOS need a main loop.
+    MainActor.assumeIsolated {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        NSApplication.shared.run()
+    }
+    exit(0)
 }
 
 func relay() -> Never {
-    alarm(UInt32(longest))
+    alarm(20)
     let server = socket(AF_UNIX, SOCK_STREAM, 0)
     guard with(address(), { connect(server, $0, $1) }) == 0 else {
         FileHandle.standardError.write(Data("nb-keeper is not running in the Mac's login session\n".utf8))
         exit(3)
     }
-    guard let asked = line(from: 0) else { exit(4) }
+    guard let asked = line(from: 0), let request = try? JSONDecoder().decode(Request.self, from: asked) else { exit(4) }
+    alarm(request.longest)
     send(asked + [10], to: server)
     // Once whoever asked is gone, this ends, and with it the prompt.
     Thread.detachNewThread {

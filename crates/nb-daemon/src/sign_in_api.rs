@@ -170,19 +170,14 @@ async fn save_api(Json(req): Json<SaveReq>) -> Response {
     if account.is_empty() || req.password.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "A sign-in needs a user name and a password.");
     }
-    if req.hands_free && fingerprint::is_available() {
-        let reason = sign_ins::hands_free_purpose(&site, &account);
-        if let Err(why) = fingerprint::confirm(reason).await {
-            return fail(StatusCode::BAD_REQUEST, format!("Could not turn on hands-free sign-in: {why}"));
-        }
+    let secret = Secret::Password { password: req.password, code_key };
+    if req.hands_free {
+        return match sign_ins::save_allowed(site, account, secret).await {
+            Ok(sign_in) => Json(json!({ "sign_in": sign_in })).into_response(),
+            Err(why) => fail(StatusCode::BAD_REQUEST, format!("Could not turn on hands-free sign-in: {why}")),
+        };
     }
-    let hands_free = req.hands_free;
-    blocking(move || {
-        Ok(json!({
-            "sign_in": sign_ins::save_with_hands_free(&site, &account, &Secret::Password { password: req.password, code_key }, None, hands_free)?
-        }))
-    })
-    .await
+    blocking(move || Ok(json!({ "sign_in": sign_ins::save(&site, &account, &secret, None)? }))).await
 }
 
 #[derive(Deserialize)]

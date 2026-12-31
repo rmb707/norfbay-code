@@ -1,13 +1,21 @@
 #!/bin/bash
 # Lets a Mac of yours keep the keys of the sign-ins for NB Code on this computer, which has no Secure Enclave.
 #   scripts/keep-sign-ins-on-mac.sh NAME            sets up the Mac that `ssh NAME` reaches, or updates it
-#   scripts/keep-sign-ins-on-mac.sh NAME --remove   takes it off again. Sign-ins that it sealed can't be opened after that.
-# It needs Xcode's command line tools there, and you logged in at its screen. Nothing runs as an administrator.
+#   scripts/keep-sign-ins-on-mac.sh NAME --remove   takes it off again, with its keys. What they sealed stays closed for good.
+# On the Mac itself, NAME is --here. It needs Xcode's command line tools there, and you logged in at its screen. Nothing runs as an
+# administrator.
+#
+# Agents on this computer can use every SSH key that you can. So once this works, let the key do nothing else in that account of the
+# Mac: put this before it in ~/.ssh/authorized_keys there, and update from the Mac itself after that.
+#   restrict,command="'Library/Application Support/NB Code Sign-ins/NB Code Sign-ins.app/Contents/MacOS/nb-keeper' relay"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mac=${1:?the name of the Mac, as ssh knows it}
-case $mac in -*) echo "not a name: $mac" >&2; exit 64 ;; esac
-reach=(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$mac")
+case $mac in
+  --here) reach=(env -C "$HOME" bash -c) ;;
+  -*) echo "not a name: $mac" >&2; exit 64 ;;
+  *) reach=(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$mac") ;;
+esac
 name=ai.norfbay.nb-code.sign-ins
 
 if [ "${2:-}" = --remove ]; then

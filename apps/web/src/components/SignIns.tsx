@@ -172,7 +172,7 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
             </li>)}
           </ul>
           <p>
-            {keeper ? <>You confirm the whole list once on the screen of <b>{keeper}</b>, with its password or your fingerprint. </> : byFingerprint && "You confirm the whole list once. "}
+            {keeper ? <>You confirm the whole list once on the screen of <b>{keeper}</b>, with its password or your fingerprint. </> : byFingerprint && (review.length > 12 ? "You confirm it in parts of 12. " : "You confirm the whole list once. ")}
             To revoke access, choose “Without asking” beside a login.
           </p>
         </ActionDialog>
