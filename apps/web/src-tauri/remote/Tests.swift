@@ -35,5 +35,18 @@ struct Tests {
         waitForFailure()
         print("WebKit offline state and Retry passed without a daemon")
         remote.window.orderOut(nil)
+
+        // Use an in-memory document with the configured origin, without
+        // connecting to a production server or supplying an account.
+        let preview = Remote(server: server)
+        preview.page.navigationDelegate = preview
+        preview.page.isHidden = true
+        preview.page.loadHTMLString("<title>NB Code workspace</title><main>Workspace</main>", baseURL: server.url)
+        let until = Date().addingTimeInterval(8)
+        while preview.page.isHidden && Date() < until {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        precondition(!preview.page.isHidden && preview.status.isHidden && preview.page.title == "NB Code workspace")
+        print("Same-origin WebKit document opened")
     }
 }
