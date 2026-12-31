@@ -92,7 +92,7 @@ pub async fn grant(request: serde_json::Value) -> Result<Vec<u8>, Refused> {
 /// Takes back what `grant` allowed. A Mac that keeps its own keys has no list of that: there each program of the owner can use them.
 pub fn revoke(sealed: &[String]) -> Result<(), Refused> {
     #[cfg(not(target_os = "macos"))]
-    if keeper().is_some() && !crate::is_trial() && !sealed.is_empty() {
+    if !crate::is_trial() && !sealed.is_empty() {
         return mac::revoke(sealed);
     }
     let _ = sealed;

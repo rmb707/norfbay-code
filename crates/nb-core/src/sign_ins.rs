@@ -325,6 +325,17 @@ fn same_password_of(a: &SignIn, b: &SignIn) -> bool {
     a.kind == Kind::Password && b.kind == Kind::Password && a.site == b.site && a.account == b.account
 }
 
+/// Whether a prompt can show the whole account and nothing else: `isPlain` in `touch.swift` opens no other.
+fn can_be_shown(account: &str) -> bool {
+    let is_hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{180e}' | '\u{200b}'..='\u{200f}')
+            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{e000}'..='\u{f8ff}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+            || c >= '\u{e0000}'
+    };
+    account.chars().count() <= 200 && !account.chars().any(is_hidden)
+}
+
 fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
     let slot = if hands_free { &mut saved.hands_free_key } else { &mut saved.key };
     let keeper = fingerprint::keeper();
@@ -357,6 +368,9 @@ fn add(
     };
     if site.is_empty() || (kind == Kind::Password && account.is_empty()) {
         bail!("a sign-in needs a site and an account");
+    }
+    if !can_be_shown(account) {
+        bail!("the account for {site} is too long or has hidden characters, so no prompt could show it");
     }
     if !can_keep() {
         bail!("this computer can't ask for a fingerprint or its owner's password, so NB Code keeps no sign-ins on it");
@@ -532,7 +546,8 @@ fn forget_secret(of: &Kept) -> Result<()> {
             keychain::delete(&service(&of.about.id), None)?;
         }
         // Someone could have a copy, which would go on opening.
-        Some(sealed) if of.about.hands_free && of.keeper == fingerprint::keeper() => {
+        // The Mac can have another name by now, and does not mind to be told about one it doesn't know.
+        Some(sealed) if of.about.hands_free && of.keeper.is_some() => {
             fingerprint::revoke(std::slice::from_ref(sealed)).context("agents could still use it, so nothing was changed")?;
         }
         Some(_) => {}
@@ -649,6 +664,9 @@ pub fn keychain_accounts(site: &str) -> Result<Vec<String>> {
 
 /// Leave the original intact. Only the saved sign-in's public details go back to the window.
 pub async fn connect_keychain(address: String, account: String) -> Result<SignIn> {
+    if !cfg!(target_os = "macos") && !crate::is_trial() {
+        bail!("Apple Keychain is available on a Mac.");
+    }
     let site = keychain_site(&address)?;
     if account.trim().is_empty() || account.chars().any(char::is_control) {
         bail!("Choose a Keychain account.");
@@ -798,7 +816,7 @@ pub fn mark_used(id: &str) -> Result<()> {
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Imported {
     pub saved: usize,
-    /// Rows without a web address, a name or a password.
+    /// Rows without a web address, a password or a name that a prompt can show.
     pub skipped: usize,
 }
 
@@ -830,7 +848,7 @@ pub fn import(table: &str) -> Result<Imported> {
             let site = if address.contains("://") { site_of(address) } else { site_of(&format!("https://{address}")) };
             // A space can be a part of a password.
             let password = row.get(password).unwrap_or("");
-            let (Some(site), false, false) = (site, cell(account).is_empty(), password.is_empty()) else {
+            let (Some(site), true, false) = (site, !cell(account).is_empty() && can_be_shown(cell(account)), password.is_empty()) else {
                 done.skipped += 1;
                 continue;
             };
@@ -1196,6 +1214,16 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn an_account_that_no_prompt_can_show_is_not_saved() {
+        for good in ["ada@shop.example", "Ada Lovelace", "José", "愛"] {
+            assert!(can_be_shown(good), "{good}");
+        }
+        for bad in ["ada\u{202e}", "a\u{200d}da", "a\nda", &"a".repeat(201)] {
+            assert!(!can_be_shown(bad), "{bad:?}");
+        }
+    }
+
     /// An agent can write to the file, and what is sealed for its key is open to it.
     #[test]
     #[cfg(not(target_os = "macos"))]
