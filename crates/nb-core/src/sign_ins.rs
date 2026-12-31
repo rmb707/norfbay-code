@@ -619,7 +619,7 @@ pub fn move_older(site: &str, account: &str) -> Result<SignIn> {
     let password = keychain::read(&format!("{OLDER}{site}"), Some(account))?.context("this password is no longer there")?;
     let moved = change(|saved| {
         let is_same = |one: &SignIn| one.kind == Kind::Password && same_site(&one.site, site) && one.account.eq_ignore_ascii_case(account);
-        if saved.sign_ins.iter().any(|kept| is_same(&kept.about)) {
+        if saved.sign_ins.iter().any(|kept| is_same(&kept.about) && can_open(kept, saved)) {
             bail!("a newer one is saved for {account} on {site}, which stays. Delete the old one when you no longer need it");
         }
         add(saved, site, account, &Secret::Password { password, code_key: None }, None, false, false)
@@ -770,8 +770,10 @@ mod tests {
 
     async fn start() -> tokio::sync::MutexGuard<'static, ()> {
         let alone = ALONE.lock().await;
-        for one in list().unwrap() {
-            remove(&one.id).unwrap();
+        // Also what an earlier run left behind, and what this computer can't open.
+        let _ = std::fs::remove_file(path());
+        for (service, account) in ["dev.nbcode.sign-in.", OLDER].iter().flat_map(|start| keychain::names(start).unwrap()) {
+            keychain::delete(&service, Some(&account)).unwrap();
         }
         alone
     }
