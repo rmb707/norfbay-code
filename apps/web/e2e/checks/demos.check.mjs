@@ -215,6 +215,8 @@ export default async function ({ sandbox, chrome, check }) {
   await shot(phone, "demo-phone-writing");
   await phone.ev(`${button("Add note", EDITOR)}.click()`);
   check("and adds the note", await phone.until("document.querySelector('[data-page-note-chip=\"1\"]')?.innerText.includes('More hills')"), await chips(phone));
+  // The note above the message box moves the conversation up, and a tap right then lands where the button was.
+  await phone.settled();
   await phone.click(COMMENT);
   check("Done ends it", await phone.until("!document.querySelector('[data-pointing]')"));
   await shot(phone, "demo-phone-note");
