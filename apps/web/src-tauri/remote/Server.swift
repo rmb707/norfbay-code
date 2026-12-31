@@ -45,3 +45,22 @@ struct Server {
         (target.port ?? 443) == port && target.user == nil && target.password == nil
     }
 }
+
+/// Accept only an origin or NB Code's own one-time link. Nothing from a
+/// fragment is part of the saved address.
+struct Destination {
+    let server: Server
+    let once: URL?
+
+    init?(_ input: String) {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = String(value.prefix { $0 != "#" })
+        guard let origin = Server(base) else { return nil }
+        if base == value { once = nil }
+        else {
+            guard let link = origin.pairingLink(value) else { return nil }
+            once = link
+        }
+        server = origin
+    }
+}

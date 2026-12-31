@@ -15,7 +15,7 @@ The client has no daemon, updater, native command bridge or local access key. It
 
 The selectable **NB Code Connect** build has two entry points.
 
-- **Connect to server** opens the supplied HTTPS origin. The next launch remembers the address but waits for a choice. **View → Choose Server** returns to the chooser. A connection failure offers Retry and never starts local work.
+- **Connect to server** takes either a trusted HTTPS address or a complete one-time HTTPS link. A link opens in a single step. Only the origin is remembered. The next launch remembers the address but waits for a choice. **View → Choose Server** returns to the chooser. A connection failure offers Retry and never starts local work.
 - **Start local server** asks for confirmation, then opens the bundled desktop app with its own data in `~/Library/Application Support/NB Code Connect/Local` and loopback port 7348. This is a separate workspace. It does not import the contents of a previous server. Its background jobs can continue after a window closes.
 
 Each browser has its own approval. Match the number in the owner window on the server, or use **View → Pair This Mac** and paste a fresh HTTPS link for another device from the server's `nb open` command. Only a one-time link for the selected server is accepted. Keep the link private. NB Code redeems it through the same web flow as in the browser.

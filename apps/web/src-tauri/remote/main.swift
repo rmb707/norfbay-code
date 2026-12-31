@@ -19,7 +19,11 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     private var lastPage: URL?
     private var failed = false
 
-    init(server: Server) { self.server = server }
+    private var firstLink: URL?
+    init(server: Server, firstLink: URL? = nil) {
+        self.server = server
+        self.firstLink = firstLink
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bar = NSMenu()
@@ -89,7 +93,16 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
-        connect()
+        if let link = firstLink {
+            firstLink = nil
+            pair(using: link)
+        } else { connect() }
+    }
+
+    func pair(using link: URL) {
+        guard server.pairingLink(link.absoluteString) != nil else { return }
+        lastPage = nil
+        load(link)
     }
 
     @objc func choose() { chooseServer?() }
@@ -116,7 +129,7 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
             alert.runModal()
             return
         }
-        load(link)
+        pair(using: link)
     }
 
     @objc func connect() { load(lastPage ?? server.url) }

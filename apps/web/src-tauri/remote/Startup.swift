@@ -70,11 +70,11 @@ final class Startup: NSObject, NSApplicationDelegate {
             add(field)
         }
         label("Where do you want to work?", size: 23, weight: .semibold)
-        label("Connect to an existing NB Code server to use its projects, conversations and agents.", size: 14, weight: .regular)
+        label("Enter your HTTPS server address or paste its one-time link for another device.", size: 14, weight: .regular)
         address.placeholderString = "https://computer.tailnet.ts.net:7337"
         address.stringValue = defaults.string(forKey: preference) ?? ""
         address.controlSize = .large
-        address.setAccessibilityLabel("HTTPS server address")
+        address.setAccessibilityLabel("Server address or one-time link")
         address.target = self
         address.action = #selector(connect)
         add(address)
@@ -112,15 +112,20 @@ final class Startup: NSObject, NSApplicationDelegate {
 
     @objc func connect() {
         let value = address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let server = Server(value) else {
-            report("Use an HTTPS server address without a path, login or pairing code.")
+        if value.contains("#") { address.stringValue = "" }
+        guard let destination = Destination(value) else {
+            report("Enter a trusted HTTPS origin or the complete one-time link from NB Code.")
             return
         }
+        let server = destination.server
+        address.stringValue = server.url.absoluteString
+        address.currentEditor()?.undoManager?.removeAllActions()
         problem.isHidden = true
         defaults.set(server.url.absoluteString, forKey: preference)
         if let current = client, current.server.allows(server.url) {
             window.orderOut(nil)
-            if current.page.isHidden { current.connect() }
+            if let link = destination.once { current.pair(using: link) }
+            else if current.page.isHidden { current.connect() }
             current.window.makeKeyAndOrderFront(nil)
             return
         }
@@ -129,7 +134,7 @@ final class Startup: NSObject, NSApplicationDelegate {
             current.page.stopLoading()
             current.page.navigationDelegate = nil
         }
-        let remote = Remote(server: server)
+        let remote = Remote(server: server, firstLink: destination.once)
         remote.chooseServer = { [weak self] in self?.show() }
         client = remote
         window.orderOut(nil)

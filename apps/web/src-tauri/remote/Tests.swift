@@ -24,6 +24,11 @@ struct Tests {
             precondition(server.pairingLink(wrong + example) == nil)
         }
         precondition(server.pairingLink("https://build.example.com:7337/#allow=1234") == nil)
+        let link = "https://build.example.com:7337/" + example
+        let chosen = Destination(link)!
+        precondition(chosen.once?.absoluteString == link && chosen.server.url.fragment == nil)
+        precondition(Destination("https://build.example.com:7337")?.once == nil)
+        precondition(Destination(link + "x") == nil && Destination("https://build.example.com/#bad") == nil)
         print("Origin and URL validation passed")
         let local = LocalWorkspace.command(bundle: URL(fileURLWithPath: "/Example.app"),
             support: URL(fileURLWithPath: "/ExampleSupport"),
@@ -43,10 +48,11 @@ struct Tests {
         chooser.address.stringValue = "http://localhost:7337"
         chooser.connect()
         precondition(chooser.client == nil && prefs.string(forKey: "LastRemoteOrigin") == nil)
-        chooser.address.stringValue = "https://offline.invalid:7337"
+        chooser.address.stringValue = "https://offline.invalid:7337/" + example
         chooser.connect()
         let remote = chooser.client!
         precondition(prefs.string(forKey: "LastRemoteOrigin") == remote.server.url.absoluteString)
+        precondition(chooser.address.stringValue == remote.server.url.absoluteString && !chooser.address.stringValue.contains("#"))
         print("Chooser rejects insecure URLs and remembers a valid origin")
         func waitForFailure() {
             let until = Date().addingTimeInterval(25)
