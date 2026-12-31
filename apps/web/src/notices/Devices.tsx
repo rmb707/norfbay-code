@@ -215,7 +215,7 @@ export function DeviceList() {
             Programs on this device
             <Switch label="Programs on this device" value={known.own_programs} disabled={busy} onChange={on => void ownPrograms(on)} />
           </label>
-          <p className="leading-relaxed text-[var(--fg-muted)]">Lets all programs here, including MCP clients, read projects and run commands on the server. Turn off to revoke program access.</p>
+          <p className="leading-relaxed text-[var(--fg-muted)]">Lets all programs here, including MCP clients, read projects and run commands on the server. Off blocks direct MCP access. Programs can still use the terminal through automatic owner access. Turn that off on the server to stop it.</p>
         </div>
       )}
       {remote ? (

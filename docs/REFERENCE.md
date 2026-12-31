@@ -183,7 +183,7 @@ If the device list becomes unreadable, automatic access stays off across restart
 
 ### Connect a program on this device
 
-In an explicitly approved browser on the machine running your MCP client, open **Settings → Phone and tablet → Device approvals → Programs on this device**. Turn it on, then reconnect your client. This grants all programs on that machine access to the server, including commands and project files. It applies only to the current machine. Turn the switch off to revoke program access. Separate browser permissions still work.
+In an explicitly approved browser on the machine running your MCP client, open **Settings → Phone and tablet → Device approvals → Programs on this device**. Turn it on, then reconnect your client. This grants all programs on that machine access to the server, including commands and project files. It applies only to the current machine. Turning the switch off revokes general program access, including direct MCP access. Separate browser permissions still work. Programs can still act like browsers and run terminal commands through automatic owner access. Disable automatic access for this machine on the server to close that path.
 
 Automatic owner access alone cannot change this switch. Use a browser approved with a matching number or a one-time link. No additional enrollment is needed to manage Programs on your own device.
 

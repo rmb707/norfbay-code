@@ -52,6 +52,16 @@ export default async function ({sandbox, chrome, check}) {
     await app.send("Page.navigate",{url:phone.base+"/"});
     await app.ready();
     check("program access alone cannot review requests", await programGet(phone.base+"/api/device-requests")===403);
+    await settings(app);
+    await app.until("document.querySelector('[data-phone-approval-code]')");
+    check("program access alone does not expose the switch",await app.ev("!document.querySelector('[data-own-programs]')"));
+    const {address}=await api("POST","/api/devices/link");
+    await app.send("Page.navigate",{url:phone.base+"/#allow="+address.split("#allow=")[1]});
+    await app.until("!location.hash && document.documentElement.dataset.nbReady==='1'");
+    await settings(app);
+    check("a one-time link upgrades a browser already admitted through Programs",
+      await app.until("document.querySelector('[data-own-programs] [aria-checked=true]')"));
+    await app.key("Escape");
     await owner.send("Page.bringToFront");
     await owner.goto("/");
     await settings(owner);

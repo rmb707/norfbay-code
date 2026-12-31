@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { errorText, jsonFetch } from "./api";
+import { ApiError, errorText, jsonFetch } from "./api";
 import { NorfBayMonogram } from "./components/NBCodeLogo";
 import { PRIMARY, SECONDARY } from "./components/SettingsRows";
 import { isHostedWebOrigin } from "./daemonTransport";
@@ -49,14 +49,26 @@ const post = <T,>(path: string, body: object = {}) => jsonFetch<T>(path, { metho
 
 let taking: Promise<boolean> | undefined;
 
-/** Whether the address had a code that lets this browser in. One that is allowed already keeps its key. */
+/** A Programs grant admits the app but does not approve this browser. */
+async function admittedByPrograms() {
+  try {
+    const review = await jsonFetch<{ own_programs?: boolean | null }>("/api/device-requests", { cache: "no-store" });
+    return review.own_programs === null;
+  } catch (e) {
+    // The local owner window does not have a remote browser grant.
+    if (e instanceof ApiError && (e.status === 403 || e.status === 404)) return false;
+    throw e;
+  }
+}
+
+/** Keep an explicit approval, but redeem a link when admission is only automatic. */
 const takeCode = () =>
   (taking ??= (async () => {
     const code = CODE.exec(window.location.hash)?.[1];
     if (!code) return false;
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     const health = key() ? await jsonFetch<{ allowed?: boolean; trusted_by_owner?: boolean }>("/api/health") : null;
-    if (!health?.allowed || health.trusted_by_owner) keepKey((await post<{ key: string }>("/api/key/redeem", { code })).key);
+    if (!health?.allowed || health.trusted_by_owner || await admittedByPrograms()) keepKey((await post<{ key: string }>("/api/key/redeem", { code })).key);
     if (health?.trusted_by_owner) {
       void import("./notices/device").then(m => m.refreshApprovedNotices())
         .catch(e => console.warn("Could not refresh notifications after approval", e));
