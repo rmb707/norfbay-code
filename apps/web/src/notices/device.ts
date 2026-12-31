@@ -176,6 +176,18 @@ async function signUp() {
   keep({ way: "push", endpoint });
 }
 
+/** Keep an existing registration when this browser upgrades from owner trust. */
+export async function refreshApprovedNotices() {
+  if (device.way !== "app" && device.way !== "push") return;
+  const alerts = await loadAlerts();
+  if (!alerts.devices.some(d => d.id === device.id)) return;
+  if (device.way === "app") {
+    await changeAlerts("PUT", `devices/${device.id}`, { name: deviceName(), sound: device.sound, push: null });
+  } else if (noticeAccess() === "granted") {
+    await signUp();
+  }
+}
+
 /** Asks for permission, so only after someone chose this. False when they said no. */
 export async function turnOn(): Promise<boolean> {
   if (noticeAccess() === "default") await Notification.requestPermission();

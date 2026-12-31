@@ -34,6 +34,7 @@ interface Request {
 }
 interface Known {
   damaged?: boolean;
+  own_programs?: boolean | null;
   enrolled?: boolean;
   excluded?: {id:string;name:string}[];
   devices?: Device[];
@@ -106,6 +107,7 @@ function useDevices() {
     error,
     allow: (request: Request) => decide(request, true),
     remove: (request: Request) => decide(request, false),
+    ownPrograms: (allowed: boolean) => change("PUT", "programs", {allowed}),
     recover: () => change("POST", "recover-owner", {}),
     trust: (id: string, allowed: boolean) => change("PUT", `${encodeURIComponent(id)}/owner`, {allowed}),
     allowPrograms: ({ id }: { id: string }, allowed: boolean) => change("PUT", `${encodeURIComponent(id)}/programs`, { allowed }),
@@ -184,7 +186,7 @@ export function DeviceRequest() {
 }
 
 export function DeviceList() {
-  const { known, error, allow, remove, allowPrograms, remote, busy, enroll, revoke, trust, recover } = useDevices();
+  const { known, error, allow, remove, allowPrograms, remote, busy, enroll, revoke, trust, recover, ownPrograms } = useDevices();
   const [code, setCode] = useState("");
   const [problem, setProblem] = useState("");
   useEffect(() => {
@@ -205,8 +207,17 @@ export function DeviceList() {
       {remote && <p className="px-3 pt-3 text-xs leading-relaxed text-[var(--fg-muted)]">
         Owner trust lets apps and programs on your computer use terminals and answer supervised questions.
         To use restricted features, open a fresh one-time link from the server’s <code>nb open</code> command in this app.
-        Device management stays on the server.
+        Only a separately approved browser can change Programs on this device.
       </p>}
+      {remote && typeof known.own_programs === "boolean" && (
+        <div data-own-programs className="space-y-1 p-3 text-xs">
+          <label className="flex items-center justify-between gap-3 font-medium">
+            Programs on this device
+            <Switch label="Programs on this device" value={known.own_programs} disabled={busy} onChange={on => void ownPrograms(on)} />
+          </label>
+          <p className="leading-relaxed text-[var(--fg-muted)]">Lets all programs here, including MCP clients, read projects and run commands on the server. Turn off to revoke program access.</p>
+        </div>
+      )}
       {remote ? (
         known.enrolled ? <p data-phone-enrolled className="p-3 text-xs">This device can review new browser requests. {known.waiting.length === 0 && "No requests waiting."}</p> :
         <form className="space-y-2 p-3 text-sm" onSubmit={event => {
@@ -230,7 +241,7 @@ export function DeviceList() {
             <p>Automatic access is off because the device list could not be read. Restore a known good list first if you need to keep previous exclusions.</p>
             <ConfirmButton label="Reset automatic access" question="Previously excluded machines may reconnect if their exclusions were lost. Reset automatic access?" confirm="Reset" onConfirm={() => void recover()} className={SECONDARY}>Reset automatic access</ConfirmButton>
           </div> }
-          <p>Enable one signed-in app to review matching requests from other devices. It cannot grant program access.</p>
+          <p>Enable one signed-in app to review matching requests from other devices. Approval privileges alone do not enable Programs.</p>
           {code ? <>
             <p>Enter this once on your device within three minutes.</p>
             <output data-enrollment-code className="block select-text font-mono text-lg tracking-wider">{code}</output>

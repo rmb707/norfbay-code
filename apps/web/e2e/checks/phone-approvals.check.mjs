@@ -1,6 +1,6 @@
 // The existing Android bridge runs against a real daemon in a disposable sandbox.
 import { readFileSync } from "node:fs";
-import { get } from "node:http";
+import { get, request } from "node:http";
 import { join } from "node:path";
 import { tailscaleProxy } from "./devices.check.mjs";
 export const options = { projects:1, threads:1, messages:0, env:{ NB_CODE_ALLOWED_LOGINS:"owner@example.com" } };
@@ -9,6 +9,19 @@ export default async function ({sandbox, chrome, check}) {
   const {api, base} = sandbox;
   const programGet = url => new Promise((resolve,reject) => {
     get(url, response => {response.resume();resolve(response.statusCode)}).on("error",reject);
+  });
+  const listTools = base => new Promise((resolve,reject) => {
+    const req=request(base+"/api/mcp",{method:"POST",headers:{"Content-Type":"application/json"}},response=>{
+      let data="";
+      response.setEncoding("utf8");
+      response.on("data",chunk=>data+=chunk);
+      response.on("end",()=>{
+        try {resolve({status:response.statusCode,tools:JSON.parse(data)?.result?.tools})}
+        catch {reject(new Error("Unexpected MCP response "+response.statusCode))}
+      });
+    });
+    req.on("error",reject);
+    req.end(JSON.stringify({jsonrpc:"2.0",method:"tools/list",id:1,params:{}}));
   });
   const phone = await tailscaleProxy(sandbox,"100.64.0.9");
   const other = await tailscaleProxy(sandbox,"100.64.0.10");
@@ -82,6 +95,18 @@ export default async function ({sandbox, chrome, check}) {
     check("the matched browser now enters",await requester.until("document.documentElement.dataset.nbReady==='1'",12000));
     check("a program on the other device did not get in",await programGet(other.base+"/api/projects")===403);
     check("the phone still cannot administer devices",await app.ev('fetch("/api/devices").then(r=>r.status)')===403);
+    check("MCP is off before the person enables programs",(await listTools(other.base)).status===403);
+    await settings(requester);
+    const selector='[data-own-programs] [role=switch]';
+    const at=on=>requester.until(`document.querySelector('${selector}[aria-checked="${on}"]:enabled')`);
+    check("an explicitly approved browser has its own Programs switch",await at(false));
+    await requester.click(selector);
+    check("the switch turns on",await at(true));
+    const listed=await listTools(other.base);
+    check("MCP tools/list works after opting in",listed.status===200 && listed.tools?.length>0,listed.status);
+    if(process.env.E2E_SHOTS) await requester.shot(join(process.env.E2E_SHOTS,"own-programs.jpg"));
+    await requester.click(selector);
+    check("turning it back off refuses MCP again",await at(false) && (await listTools(other.base)).status===403);
     check("no page errors",app.errors.length===0,app.errors);
   } finally {
     await Promise.all([app.close(),requester.close(),owner.close()]);

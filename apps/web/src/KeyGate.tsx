@@ -57,6 +57,10 @@ const takeCode = () =>
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     const health = key() ? await jsonFetch<{ allowed?: boolean; trusted_by_owner?: boolean }>("/api/health") : null;
     if (!health?.allowed || health.trusted_by_owner) keepKey((await post<{ key: string }>("/api/key/redeem", { code })).key);
+    if (health?.trusted_by_owner) {
+      void import("./notices/device").then(m => m.refreshApprovedNotices())
+        .catch(e => console.warn("Could not refresh notifications after approval", e));
+    }
     return true;
   })());
 

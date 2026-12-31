@@ -181,6 +181,12 @@ On the host, **Settings → Phone and tablet** labels trusted devices and lets y
 
 If the device list becomes unreadable, automatic access stays off across restarts. Restore a known good device list before restarting to keep old exclusions. If none is available, **Reset automatic access** in the host settings keeps the current list and exclusions, but machines whose exclusions were lost can connect again.
 
+### Connect a program on this device
+
+In an explicitly approved browser on the machine running your MCP client, open **Settings → Phone and tablet → Device approvals → Programs on this device**. Turn it on, then reconnect your client. This grants all programs on that machine access to the server, including commands and project files. It applies only to the current machine. Turn the switch off to revoke program access. Separate browser permissions still work.
+
+Automatic owner access alone cannot change this switch. Use a browser approved with a matching number or a one-time link. No additional enrollment is needed to manage Programs on your own device.
+
 ### Approve another device
 
 An owner in the host interface can choose **Enable device approvals** and enter the single-use setup code in the other app under **Settings → Phone and tablet**. It expires in three minutes. Only the enrolled browser on that device can review requests. This permission can be withdrawn separately on the host. No agent or program approval is granted by enrollment.

@@ -100,6 +100,14 @@ impl Device {
         })
     }
 
+    fn explicit_browser(&self, client: &AllowedDevice) -> bool {
+        self.id != HERE
+            && self.id == client.id
+            && !client.owner_only()
+            && matches!(client.by, By::Browser(_))
+            && self.browser(&client.by).is_some()
+    }
+
     fn lets_in(&self, by: &By) -> bool {
         self.programs || (*by == By::Website && !self.automatic_only) || self.browser(by).is_some()
     }
@@ -426,13 +434,21 @@ impl Devices {
 
     /// Lets everything else on a device in too, or no longer.
     fn set_programs(&self, id: &str, allowed: bool) -> Result<()> {
+        self.change_programs(id, allowed, None)
+    }
+
+    fn change_programs(&self, id: &str, allowed: bool, remote: Option<&AllowedDevice>) -> Result<()> {
         let _serial = lock(&self.decisions);
         if id == HERE {
             bail!("Programs on this computer use the key in NB Code's folder.");
         }
         let mut saved = lock(&self.saved);
         let mut next = saved.clone();
-        next.devices.iter_mut().find(|device| device.id == id).context("That device is no longer in the list.")?.programs = allowed;
+        let target = next.devices.iter_mut().find(|device| device.id == id).context("That device is no longer in the list.")?;
+        if let Some(client) = remote {
+            anyhow::ensure!(target.explicit_browser(client), "Only a separately approved browser on this device can change Programs.");
+        }
+        target.programs = allowed;
         self.save(&next)?;
         *saved = next;
         drop(saved);

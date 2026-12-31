@@ -96,7 +96,8 @@ impl Devices {
             }
             waiting.sort_by_key(|w| w["id"].to_string());
         }
-        json!({"enrolled":enrolled, "waiting":waiting})
+        let programs = lock(&self.saved).devices.iter().find(|d| d.explicit_browser(client)).map(|d| d.programs);
+        json!({"enrolled":enrolled, "waiting":waiting, "own_programs":programs})
     }
 
     fn decide_remote(&self, client: &AllowedDevice, id: &str, decision: Decision) -> Result<()> {
@@ -156,6 +157,19 @@ async fn list(State(state): State<Arc<AppState>>, Extension(client): Extension<A
     Json(state.devices.review_list(&client))
 }
 
+// No target ID is accepted. Recheck the explicit grant under the write lock.
+async fn own_programs(
+    State(state): State<Arc<AppState>>,
+    Extension(client): Extension<AllowedDevice>,
+    Json(req): Json<ProgramsReq>,
+) -> Response {
+    if let Err(e) = state.devices.change_programs(&client.id, req.allowed, Some(&client)) {
+        return fail(StatusCode::FORBIDDEN, e);
+    }
+    changed(&state);
+    Json(state.devices.review_list(&client)).into_response()
+}
+
 async fn decide(
     State(state): State<Arc<AppState>>,
     Extension(client): Extension<AllowedDevice>,
@@ -175,6 +189,7 @@ async fn decide(
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/device-requests", get(list))
+        .route("/api/device-requests/programs", put(own_programs))
         .route("/api/device-requests/enroll", post(enroll))
         .route("/api/device-requests/{id}/decide", post(decide))
         .route_layer(from_fn(remote_only))
@@ -212,6 +227,7 @@ mod tests {
         let client = devices.pass(&first, By::browser("one")).unwrap();
         let program = devices.pass(&first, By::Program).unwrap();
         let other = devices.pass(&first, By::browser("two")).unwrap();
+        assert!(devices.change_programs("mobile", false, Some(&other)).is_err());
         let code = devices.invite().unwrap();
         assert!(devices.enroll(&program, &code).is_err());
         assert!(devices.enroll(&client, "bad").is_err());

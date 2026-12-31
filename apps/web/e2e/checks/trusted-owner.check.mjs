@@ -20,7 +20,8 @@ export default async function ({sandbox, chrome, check}) {
   writeFileSync(join(bin,"tailscale"),`#!/bin/sh
 case "$1" in
   status) echo '${JSON.stringify(status)}';;
-  whois) case "$3" in
+  whois) if [ "$3" = "${ip(3)}" ] && [ ! -f "$0.retried" ]; then touch "$0.retried"; exit 1; fi
+    case "$3" in
     ${[3,4,5,6,8].map(n=>ip(n)+") echo '"+JSON.stringify(who(n))+"';;").join("\n    ")}
     *) exit 1;;
   esac;;
@@ -51,6 +52,7 @@ esac
     const row=known.devices.find(d=>d.id==="node3");
     check("owner trust does not grant programs or approvals",row?.trusted_by_owner && !row.programs && !row.approver && !known.waiting.length);
     check("no device administration, secrets, project keys or MCP", (await Promise.all([
+      from("/api/device-requests/programs",{allowed:true},key,{},"PUT"),
       from("/api/devices",null,key),from("/api/secrets",null,key),from("/api/projects/"+sandbox.projects[0].project.id+"/keys",null,key),from("/api/mcp",{},key),
       from("/api/device-requests/test/decide",{number:"1234",allow:true},key)
     ])).every(r=>r.status===403));
@@ -95,6 +97,15 @@ esac
       await page.click("[data-settings-tab=privacy]");
       check("the secret refusal explains one-time approval",await page.until(`document.body.innerText.includes("one-time link") && document.body.innerText.includes("nb open")`));
       check("the trusted workspace has no page errors",!page.errors.length,page.errors);
+      const notice={id:"desktop-upgrade",sound:false,way:"app"};
+      await page.ev(`localStorage.setItem("nb-code-device",JSON.stringify(${JSON.stringify(notice)}))`);
+      const subscribed=await from("/api/alerts/devices/"+notice.id,{name:"Test desktop",sound:false,push:null},key,{},"PUT");
+      check("automatic browser registers desktop notifications",subscribed.status===200);
+      const link=await sandbox.api("POST","/api/devices/link");
+      await page.send("Page.navigate",{url:servers[0].base+"/#allow="+link.address.split("#allow=")[1]});
+      check("explicit approval refreshes the existing registration",await poll(async ()=>
+        (await sandbox.api("GET","/api/alerts")).devices.some(d=>d.id===notice.id && d.name!=="Test desktop")));
+
     } finally {
       db.close();
       await page.close();
@@ -123,6 +134,8 @@ exec "$0.ok" "$@"
     const pending=(await sandbox.api("GET","/api/devices")).waiting.find(w=>w.number===asked.body?.number && w.address===ip(4));
     await sandbox.api("POST","/api/devices/"+pending.id+"/allow");
     check("the secondary login's explicit grant still works",(await extra("/api/projects",null,asked.body.key)).status===200);
+    check("an identified agent cannot change Programs from an approved browser",
+      (await extra("/api/device-requests/programs",{allowed:true},asked.body.key,{"x-nb-asker":"helper"},"PUT")).status===403);
     const foreign=await source(4,"different@example.com");
     check("unlisted users cannot connect",(await foreign(ask,{})).status===403);
     const unknown=await source(7);
@@ -131,6 +144,8 @@ exec "$0.ok" "$@"
     check("agent tool gets no owner trust",(await fresh(ask,{},null,{"x-nb-asker":"helper"})).body?.state!=="allowed");
     check("Funnel gets no automatic access",(await fresh(ask,{},null,{"tailscale-funnel-request":"true"})).body?.state!=="allowed");
     await sandbox.api("PUT","/api/devices/node3/owner",{allowed:false});
+    check("upgraded desktop keeps notifications after exclusion",
+      (await sandbox.api("GET","/api/alerts")).devices.some(d=>d.id==="desktop-upgrade"));
     check("exclusion cuts off the earlier browser",(await from("/api/projects",null,key)).status===401 && (await from(ask,{})).body?.state!=="allowed");
     await sandbox.api("PUT","/api/devices/node3/owner",{allowed:true});
     check("restoring owner trust works", (await from(ask,{})).body?.state==="allowed");
