@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { IcosahedronGeometry, Mesh } from "three";
 import { OBJExporter } from "three/addons/exporters/OBJExporter.js";
 import { STLExporter } from "three/addons/exporters/STLExporter.js";
-import { connect } from "../helpers.mjs";
+import { connect, patient } from "../helpers.mjs";
 import { daemon } from "../sandbox.mjs";
 
 export const options = { projects: 1, threads: 4, messages: 2, opensPages: false };
