@@ -215,6 +215,8 @@ export default async function ({ sandbox, chrome, check }) {
   await shot(phone, "demo-phone-writing");
   await phone.ev(`${button("Add note", EDITOR)}.click()`);
   check("and adds the note", await phone.until("document.querySelector('[data-page-note-chip=\"1\"]')?.innerText.includes('More hills')"), await chips(phone));
+  // The card is still closing the field, and the button moves with it.
+  await phone.settled();
   await phone.click(COMMENT);
   check("Done ends it", await phone.until("!document.querySelector('[data-pointing]')"));
   await shot(phone, "demo-phone-note");
