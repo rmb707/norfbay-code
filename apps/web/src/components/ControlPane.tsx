@@ -514,7 +514,7 @@ export function ControlPane({
           </div>
         </section>
       )}
-      <SignIns onNotify={onNotify} />
+      <SignIns onNotify={onNotify} onOpenSite={url => void openPage(url)} />
 
       {computers.length > 0 && (
         <section aria-label="Computers">

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Fingerprint, KeyRound, Trash2 } from "lucide-react";
 import { api, errorText } from "../api";
+import { passwordHost } from "../browser/passwordSelection";
 import { bringPasswords } from "../browser/passwordFile";
 import type { OlderPassword, SavedSignIn } from "../types";
 import { ConnectLogin } from "./ConnectLogin";
@@ -15,10 +16,11 @@ const CHECK_EVERY = 4000;
 const EMPTY = { site: "", account: "", password: "", code_key: "", hands_free: false };
 
 /** The passwords and passkeys that agents sign in with once their owner agrees. Nothing here shows a password. */
-export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: "success" | "danger" }) => void }) {
+export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) => void; onNotify: (msg: string, opts?: { tone?: "success" | "danger" }) => void }) {
   const [list, setList] = useState<SavedSignIn[] | null>(null);
+  const [reconnect, setReconnect] = useState<SavedSignIn[]>([]);
   const [byFingerprint, setByFingerprint] = useState(true);
-  const [canSave, setCanSave] = useState(true);
+  const [canSave, setCanSave] = useState(false);
   const [older, setOlder] = useState<OlderPassword[]>([]);
   const [failed, setFailed] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -27,12 +29,14 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
   const [removing, setRemoving] = useState<SavedSignIn | OlderPassword | null>(null);
   const [busy, setBusy] = useState(false);
+  const [review, setReview] = useState<SavedSignIn[] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     try {
       const saved = await api.signIns();
       setList(saved.sign_ins);
+      setReconnect(saved.reconnect ?? []);
       setByFingerprint(saved.by_fingerprint);
       setCanSave(saved.can_save);
       setKeychain(Boolean(saved.site_keychain));
@@ -86,6 +90,27 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
       return next ? `Agents can sign in to ${one.site} without asking` : `${one.site} will ask each time again`;
     });
 
+  // Only the IDs shown at the start of review. A later import or a replacement
+  // must not inherit an earlier decision. Keep the same server checks per item.
+  const approveReviewed = async () => {
+    if (!review || busy) return;
+    setBusy(true);
+    let approved = 0;
+    try {
+      for (const item of review) {
+        await api.signInSetHandsFree(item.id, true);
+        approved++;
+      }
+      onNotify("Updated the reviewed sign-ins", { tone: "success" });
+    } catch (err) {
+      onNotify(`Stopped after ${approved} of ${review.length}. ${errorText(err)}`, { tone: "danger" });
+    } finally {
+      setReview(null);
+      await load();
+      setBusy(false);
+    }
+  };
+
   const bringIn = (file: File) => work("The passwords could not be imported", () => bringPasswords(file));
 
   const move = (one: OlderPassword) =>
@@ -103,6 +128,8 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
       return `Deleted ${one.account || "the passkey"} for ${one.site}`;
     });
 
+  const eligible = (list ?? []).filter(one => one.kind === "password" && !one.hands_free && !one.untested &&
+    !!one.account && !!one.site && passwordHost(one.site) === one.site);
   const query = filter.trim().toLowerCase();
   const shown = (list ?? []).filter((one) => `${one.site} ${one.account}`.toLowerCase().includes(query));
   return (
@@ -133,6 +160,28 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
           }}
         />
       </div>
+
+      {eligible.length > 1 && (
+        <button type="button" className={quiet} disabled={busy} data-review-logins onClick={() => setReview(eligible)}>
+          Review access for {eligible.length} logins
+        </button>
+      )}
+      {review && (
+        <ActionDialog title="Allow agents to sign in without asking?" icon={<KeyRound className="h-4 w-4" />}
+          busy={busy} onClose={() => setReview(null)}
+          footer={<button type="button" disabled={busy} data-approve-logins onClick={() => void approveReviewed()}
+            className="rounded-lg bg-[var(--accent)] px-3 py-2 font-medium text-[var(--accent-fg)] disabled:opacity-50">
+              {busy ? "Updating…" : "Allow listed logins"}
+          </button>}>
+          <p>Agents will be able to use these accounts on the exact sites shown. New accounts and other hosts still require approval.</p>
+          <ul className="space-y-2">
+            {review.map(one => <li key={one.id} className="break-words">
+              <b>https://{one.site}</b> · {one.account}{one.has_code && " · includes authenticator codes"}
+            </li>)}
+          </ul>
+          <p>Your device may ask for confirmation for each account. To revoke access, choose “Without asking” beside a login.</p>
+        </ActionDialog>
+      )}
 
       {connecting && <ConnectLogin keychain={keychain} onClose={() => setConnecting(false)}
         onConnected={one => {
@@ -190,11 +239,38 @@ export function SignIns({ onNotify }: { onNotify: (msg: string, opts?: { tone?: 
         </form>
       )}
 
+      {reconnect.length > 0 && (
+        <div data-reconnect-logins className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+          <h4 className="font-medium text-[var(--fg)]">Reconnect on this device</h4>
+          <p className="leading-relaxed text-[var(--fg-muted)]">
+            The server can’t unlock these sign-ins. Previous permissions do not transfer.
+            {canSave ? " Add the account again to protect it here." : " Sign in directly on the site. This server can’t save a replacement."}
+          </p>
+          {reconnect.map(one => (
+            <div className="flex flex-wrap items-center gap-2" key={one.id}>
+              <div className="min-w-0 flex-1">
+                <p className="truncate">{one.site}</p>
+                <p className="truncate text-[var(--fg-muted)]">{one.account} · {one.kind === "password" ? "Password" : "Passkey"}</p>
+              </div>
+              {(!canSave || one.kind === "passkey") && one.site && passwordHost(one.site) === one.site && (
+                <button type="button" className={quiet} disabled={busy} onClick={() => onOpenSite("https://" + one.site + "/")}>
+                  Open site
+                </button>
+              )}
+              {canSave && one.kind === "password" && (
+                <button type="button" className={quiet} disabled={busy}
+                  onClick={() => setAdding({ ...EMPTY, site: one.site, account: one.account })}>Reconnect</button>
+              )}
+              <button type="button" disabled={busy} className={quiet} onClick={() => setRemoving(one)}>Delete</button>
+            </div>
+          ))}
+        </div>
+      )}
       {failed && !list ? (
         <p role="alert" className="text-[var(--danger)] [overflow-wrap:anywhere]">
           {failed}
         </p>
-      ) : list?.length === 0 && !adding ? (
+      ) : list?.length === 0 && reconnect.length > 0 ? null : list?.length === 0 && !adding ? (
         <p className="leading-relaxed text-[var(--fg-muted)]">
           {canSave
             ? `Save a password here and your agents can sign in with it. ${byFingerprint ? "You give your fingerprint each time" : "You are asked each time"}, and NB Code types it for them.`

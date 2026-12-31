@@ -725,7 +725,7 @@ async fn without_scripts(s: &mut ManagedBrowserSession) -> Result<BrowserObserva
 fn new_site(allowed: &[String], url: &str) -> Result<Option<String>> {
     let here = sign_ins::site_of(url).filter(|here| sign_ins::same_owner(here, &allowed[0]));
     let here = here.with_context(|| format!("The browser went from {} to {url}, so nothing was typed there", allowed[0]))?;
-    Ok((!allowed.iter().any(|site| sign_ins::same_site(site, &here))).then_some(here))
+    Ok((!allowed.contains(&here)).then_some(here))
 }
 
 /// Does what this page asks for, unless it needs its owner first.
@@ -967,7 +967,8 @@ mod tests {
     fn a_secret_goes_to_another_site_of_the_same_owner_only_after_a_yes() {
         let allowed = ["acme.host.com".to_string()];
         assert_eq!(new_site(&allowed, "https://acme.host.com/password").unwrap(), None);
-        assert_eq!(new_site(&allowed, "https://www.acme.host.com/").unwrap(), None);
+        assert_eq!(new_site(&allowed, "https://www.acme.host.com/").unwrap().as_deref(), Some("www.acme.host.com"));
+        assert!(new_site(&allowed, "https://acme.host.com:8443/").is_err());
         assert_eq!(new_site(&allowed, "https://evil.host.com/login").unwrap().as_deref(), Some("evil.host.com"));
         for elsewhere in ["https://acme.host.com.evil.net/", "http://acme.host.com/", "about:blank"] {
             assert!(new_site(&allowed, elsewhere).is_err(), "{elsewhere}");

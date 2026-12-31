@@ -86,7 +86,8 @@ async fn blocking(work: impl FnOnce() -> anyhow::Result<Value> + Send + 'static)
 async fn list_api() -> Response {
     blocking(|| {
         let (by_fingerprint, can_save) = (fingerprint::is_available(), sign_ins::can_keep());
-        Ok(json!({ "sign_ins": sign_ins::list()?, "by_fingerprint": by_fingerprint, "can_save": can_save, "site_keychain": cfg!(target_os = "macos") && can_save }))
+        let (available, reconnect) = sign_ins::inventory()?;
+        Ok(json!({ "sign_ins": available, "reconnect": reconnect, "by_fingerprint": by_fingerprint, "can_save": can_save, "site_keychain": cfg!(target_os = "macos") && can_save }))
     })
     .await
 }

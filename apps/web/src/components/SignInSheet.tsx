@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AppWindow, Check, Eye, Fingerprint, KeyRound } from "lucide-react";
 import { api, errorText } from "../api";
 import { openBrowserWindow } from "../browser/BrowserWindow";
@@ -31,7 +31,6 @@ export function SignInSheet({
   const ask = checkpoint.ask?.wants === "by_hand" ? null : checkpoint.ask;
   const agentWaits = Boolean(checkpoint.ask);
   const site = checkpoint.ask?.site || gate.domain || "this site";
-  const bare = (name: string) => name.replace(/^www\.|:\d+$/g, "");
   const takesPassword = gate.kind === "login_form";
   const takesCode = gate.kind === "code";
   const [account, setAccount] = useState("");
@@ -39,15 +38,43 @@ export function SignInSheet({
   const [code, setCode] = useState("");
   const [save, setSave] = useState(true);
   const [handsFree, setHandsFree] = useState(false);
+  const [reconnect, setReconnect] = useState<string[]>([]);
   const [canSave, setCanSave] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [keychain, setKeychain] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [answering, setAnswering] = useState(false);
+  const [answering, setAnswering] = useState<"accept" | "decline" | null>(null);
+  const answerRound = useRef(0);
+  const [cancelling, setCancelling] = useState(false);
+  const waitingForPasskey = ask?.wants === "own_passkey" && answering === "accept";
+  useEffect(() => {
+    // Clearing the answered question during refresh must still close its sheet.
+    if (checkpoint.ask?.id) {
+      answerRound.current++;
+      setAnswering(null);
+      setCancelling(false);
+    }
+  }, [checkpoint.ask?.id]);
+  useEffect(() => () => { answerRound.current++; }, []);
   const [error, setError] = useState("");
   const [windowId, setWindowId] = useState<string | null>(null);
 
-  useEffect(() => void api.signIns().then(({ can_save, site_keychain }) => { setCanSave(can_save); setKeychain(Boolean(site_keychain)); }, () => {}), []);
+  useEffect(() => {
+    let closed = false;
+    setReconnect([]);
+    setCanSave(false);
+    setKeychain(false);
+    void api.signIns().then(({ can_save, site_keychain, reconnect = [] }) => {
+      if (closed) return;
+      setCanSave(can_save);
+      setKeychain(Boolean(site_keychain));
+      const url = new URL(checkpoint.url);
+      if (url.protocol === "https:" && !url.username && !url.password) {
+        setReconnect(reconnect.filter(one => one.kind === "password" && one.site === url.host).map(one => one.account));
+      }
+    }).catch(() => {});
+    return () => { closed = true; };
+  }, [checkpoint.url]);
 
   const run = async (work: () => Promise<void>, working = setBusy) => {
     working(true);
@@ -83,12 +110,32 @@ export function SignInSheet({
   };
 
   // A sign-in that the owner started can ask too, so this doesn't wait for it.
-  const answer = (yes: boolean, always = false) =>
-    run(async () => {
-      await api.browserAnswer(checkpoint.ask!.id, yes, always);
+  const answer = async (yes: boolean, always = false) => {
+    if (!checkpoint.ask || cancelling || (answering && (yes || !waitingForPasskey))) return;
+    // Keep the original request pending until the server accepts cancellation.
+    // If the network drops, Cancel remains available and a second prompt cannot start.
+    const cancel = !yes && waitingForPasskey;
+    let round = cancel ? answerRound.current : ++answerRound.current;
+    if (cancel) setCancelling(true);
+    else setAnswering(yes ? "accept" : "decline");
+    setError("");
+    try {
+      await api.browserAnswer(checkpoint.ask.id, yes, always);
+      if (round !== answerRound.current) return;
+      round = ++answerRound.current;
+      setAnswering(null);
+      setCancelling(false);
       await onSignedIn();
-      onClose();
-    }, setAnswering);
+      if (round === answerRound.current) onClose();
+    } catch (e) {
+      if (round === answerRound.current) setError(errorText(e));
+    } finally {
+      if (round === answerRound.current) {
+        if (cancel) setCancelling(false);
+        else setAnswering(null);
+      }
+    }
+  };
 
   const openWindow = () =>
     run(async () => {
@@ -116,16 +163,16 @@ export function SignInSheet({
   const canAlwaysAllow = ask?.wants === "sign_in" && !ask.saved_for && !ask.by_fingerprint && Boolean(ask.sign_in_id);
   const yesNo = (yes: string) => (
     <div className="flex flex-wrap items-center justify-end gap-2">
-      <button type="button" disabled={answering} onClick={() => void answer(false)} className={quietButton}>
-        Not now
+      <button type="button" disabled={cancelling || (!!answering && !waitingForPasskey)} onClick={() => void answer(false)} className={quietButton}>
+        {waitingForPasskey ? "Cancel passkey" : "Not now"}
       </button>
       {canAlwaysAllow && (
-        <button type="button" disabled={answering} onClick={() => void answer(true, true)} className={quietButton}>
+        <button type="button" disabled={cancelling || !!answering} onClick={() => void answer(true, true)} className={quietButton}>
           Always allow
         </button>
       )}
-      <button type="button" disabled={answering} onClick={() => void answer(true)} className={mainButton}>
-        {ask?.wants === "own_passkey" && answering ? "Waiting for your passkey…" : yes}
+      <button type="button" disabled={cancelling || !!answering} onClick={() => void answer(true)} className={mainButton}>
+        {waitingForPasskey ? "Waiting for your passkey…" : yes}
       </button>
     </div>
   );
@@ -204,7 +251,7 @@ export function SignInSheet({
                   <span className="truncate">
                     {one.account ? `Sign in as ${one.account}` : "Sign in with your passkey"}
                     {one.untested && " (not tested yet)"}
-                    {bare(one.site) !== bare(gate.domain) && ` with what you saved for ${one.site}`}
+                    {one.site !== gate.domain && ` with what you saved for ${one.site}`}
                   </span>
                 </button>
               );
@@ -213,6 +260,20 @@ export function SignInSheet({
               <button type="button" disabled={busy} onClick={() => setConnecting(true)} className={quietButton}>
                 <KeyRound className="h-4 w-4" /> Use a saved login
               </button>
+            )}
+            {takesPassword && reconnect.length > 0 && (
+              <div className="space-y-2">
+                <p className={text}>Reconnect on this device. Choose your account and sign in again.
+                  {!canSave && " This server can’t save a new password."}</p>
+                {reconnect.map(name => (
+                  <button type="button" key={name} disabled={busy} className={quietButton} onClick={() => {
+                    setAccount(name);
+                    setPassword("");
+                    setHandsFree(false);
+                    setSave(canSave);
+                  }}>{name}</button>
+                ))}
+              </div>
             )}
             {takesPassword && (
               <form onSubmit={submit} className="space-y-2.5">
@@ -284,8 +345,8 @@ export function SignInSheet({
                 </button>
               )}
               {agentWaits && (
-                <button type="button" disabled={busy || answering} onClick={() => void answer(false)} className="ml-auto px-1 py-2 text-[11.5px] text-[var(--fg-muted)] hover:text-[var(--fg)]">
-                  Not now
+                <button type="button" disabled={busy || !!answering} onClick={() => void answer(false)} className="ml-auto px-1 py-2 text-[11.5px] text-[var(--fg-muted)] hover:text-[var(--fg)]">
+                  {waitingForPasskey ? "Cancel passkey" : "Not now"}
                 </button>
               )}
             </div>

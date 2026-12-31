@@ -122,11 +122,34 @@ fn change<T>(edit: impl FnOnce(&mut Saved) -> Result<T>) -> Result<T> {
     Ok(result)
 }
 
-/// All of them, by site.
+/// Include unavailable entries for the owner's settings only. A copied Mac
+/// record is metadata on Linux. Never try to decrypt it or fall back to a file.
+pub fn inventory() -> Result<(Vec<SignIn>, Vec<SignIn>)> {
+    let saved = load()?;
+    let mut usable = Vec::new();
+    let mut reconnect = Vec::new();
+    for kept in saved.sign_ins {
+        let available = if kept.sealed.is_some() {
+            fingerprint::is_available() && if kept.about.hands_free { saved.hands_free_key.is_some() } else { saved.key.is_some() }
+        } else {
+            crate::is_trial()
+        };
+        if available {
+            usable.push(kept.about);
+        } else {
+            // A grant on another device is never a grant on this one.
+            reconnect.push(SignIn { hands_free: false, credential_id: None, ..kept.about });
+        }
+    }
+    for group in [&mut usable, &mut reconnect] {
+        group.sort_by(|a, b| (shown_site(&a.site), &a.account).cmp(&(shown_site(&b.site), &b.account)));
+    }
+    Ok((usable, reconnect))
+}
+
+/// Only sign-ins this computer can actually offer to a page.
 pub fn list() -> Result<Vec<SignIn>> {
-    let mut all: Vec<SignIn> = load()?.sign_ins.into_iter().map(|kept| kept.about).collect();
-    all.sort_by(|a, b| (shown_site(&a.site), &a.account).cmp(&(shown_site(&b.site), &b.account)));
-    Ok(all)
+    Ok(inventory()?.0)
 }
 
 /// The host of a web page as a sign-in keeps it. `None` where no password should be typed: without encryption,
@@ -199,20 +222,21 @@ pub fn same_site(a: &str, b: &str) -> bool {
 /// for what is saved for another one, so the prompt names both.
 pub fn purpose(at: &str, account: &str, saved_for: Option<&str>) -> String {
     let account = if account.is_empty() { String::new() } else { format!(" as {account}") };
-    let saved_for = saved_for.map(|site| format!(", with what is saved for {}", shown_site(site))).unwrap_or_default();
-    format!("sign in to {}{account}{saved_for}", shown_site(at))
+    let saved_for = saved_for.map(|site| format!(", with what is saved for {site}")).unwrap_or_default();
+    format!("sign in to {at}{account}{saved_for}")
 }
 
 /// The site a sign-in was saved for, when that is not the one of the page.
 pub fn other_site<'a>(one: &'a SignIn, at: &str) -> Option<&'a str> {
     // A passkey knows no port.
     let at = if one.kind == Kind::Passkey { at.split(':').next().unwrap_or(at) } else { at };
-    (!same_site(&one.site, at)).then_some(&one.site)
+    // Keep the password's actual host and port, including a leading www.
+    (one.site != at).then_some(&one.site)
 }
 
 /// What the fingerprint is asked for before agents may use a sign-in without asking.
 pub fn hands_free_purpose(site: &str, account: &str) -> String {
-    format!("let agents sign in to {} as {account} without asking", shown_site(site))
+    format!("let agents sign in to {site} as {account} without asking")
 }
 
 /// Whether its owner lets agents sign in with it on the site `at` without asking. Another site of the same owner always asks.
@@ -308,14 +332,12 @@ fn add(
 /// owner's approval first and re-seals it under the hands-free key (bound to this exact site).
 pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result<SignIn, NotOpened> {
     let failed = |e: anyhow::Error| NotOpened::Failed(format!("{e:#}"));
-    let saved = off_thread(load).await.map_err(failed)?;
-    let current = saved
-        .sign_ins
-        .iter()
-        .find(|kept| kept.about.id == id)
-        .ok_or_else(|| NotOpened::Failed("this sign-in is no longer saved".into()))?
-        .about
-        .clone();
+    let current = off_thread(list)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .find(|one| one.id == id)
+        .ok_or_else(|| NotOpened::Failed("This sign-in is no longer available. Reconnect on this device.".into()))?;
     if current.hands_free == hands_free {
         return Ok(current);
     }
@@ -895,7 +917,10 @@ mod tests {
         let acme = one(Kind::Password, "acme.host.com", "ada");
         assert_eq!(asks(acme.clone(), "acme.host.com"), "sign in to acme.host.com as ada");
         assert_eq!(asks(acme, "evil.host.com"), "sign in to evil.host.com as ada, with what is saved for acme.host.com");
-        assert_eq!(asks(one(Kind::Password, "www.shop.com", "ada"), "shop.com"), "sign in to shop.com as ada");
+        assert_eq!(
+            asks(one(Kind::Password, "www.shop.com", "ada"), "shop.com"),
+            "sign in to shop.com as ada, with what is saved for www.shop.com"
+        );
         assert_eq!(asks(one(Kind::Passkey, "localhost", ""), "localhost:4000"), "sign in to localhost:4000");
         assert_eq!(asks(one(Kind::Passkey, "shop.com", ""), "pay.shop.com"), "sign in to pay.shop.com, with what is saved for shop.com");
     }
@@ -979,6 +1004,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn copied_sealed_entries_are_never_offered_or_granted() {
+        let _alone = start().await;
+        let login = save("shop.example", "ada", &password("test only"), None).unwrap();
+        change(|saved| {
+            let entry = saved.sign_ins.iter_mut().find(|e| e.about.id == login.id).unwrap();
+            saved.hands_free_key = Some(SealingKey { public: "dummy".into(), private: "dummy".into() });
+            entry.sealed = Some("invalid-test-envelope".into());
+            entry.about.hands_free = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = std::fs::read(path()).unwrap();
+        let (available, unavailable) = inventory().unwrap();
+        assert!(available.is_empty() && for_site("shop.example").unwrap().is_empty());
+        assert_eq!(unavailable.len(), 1);
+        assert!(!unavailable[0].hands_free);
+        assert!(set_hands_free(&login.id, true, true).await.is_err());
+        assert_eq!(std::fs::read(path()).unwrap(), before);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn tests_never_ask_for_a_fingerprint() {
@@ -990,8 +1036,11 @@ mod tests {
         let _alone = start().await;
         let saved = save_with_hands_free("shop.example", "ada", &password("secret-1"), None, true).unwrap();
         assert!(saved.hands_free);
-        // Exact site (including www alias) opens hands-free without a click.
-        let opened = open(&saved.id, "www.shop.example", false).await.unwrap();
+        // A different host cannot inherit an unattended grant.
+        for other in ["www.shop.example", "shop.example:8443"] {
+            assert!(matches!(open(&saved.id, other, false).await, Err(NotOpened::NeedsClick)));
+        }
+        let opened = open(&saved.id, "shop.example", false).await.unwrap();
         assert!(matches!(opened, Secret::Password { password, .. } if password == "secret-1"));
         assert!(matches!(open_after_asking(&saved.id, "shop.example", false).await, Err(NotOpened::NeedsClick)));
         // Negative case: another subdomain of the same owner still requires approval.

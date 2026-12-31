@@ -43,6 +43,12 @@ Some sites give you a new sign-in each time a page asks them for something, and 
 
 On Mac, **Connect login** saves one account after you approve the website and user name. Only eligible HTTPS internet passwords are available through the Mac Keychain picker. AutoFill depends on your password manager and browser. If you select a CSV here, NB Code filters it locally and sends only the selected login to your local daemon. The separate **Import** command imports the full list. A CSV can contain unencrypted passwords, so keep it private and delete it when finished.
 
+**Reconnect on this device** lists records the server knows it cannot unlock, including Mac-sealed records on Linux. NB Code keeps them out of sign-in suggestions and automatic approval. On a server without supported protected storage, **Open site** lets you sign in directly. This does not transfer the password or enable unattended sign-in. The general secrets file is not a substitute for protected website storage.
+
+**Review access** shows the eligible saved website passwords before you grant access. Approval covers only the listed accounts. New or replaced accounts need separate approval. Each account still uses the device’s normal authorization process. If you stop partway through, earlier approvals remain in effect. Revoke a grant by switching its row back to **Ask each time**. Different hosts, including a name with or without `www.`, and different ports do not inherit approval.
+
+While a passkey is pending, **Cancel passkey** declines that request. The site decides which other sign-in methods it offers.
+
 NB Code types a saved password into the page for the agent, and takes it out again before the agent can look. This is what it can't prevent:
 
 - An agent that may run any command without asking could read along while the password is typed. Use a supervised chat for the accounts that matter most.
