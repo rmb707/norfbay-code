@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 /// How long an answer about whether the Mac is there counts.
 const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(20);
+/// An older answer serves while the next one is on its way, unless it is older than this.
+const TOO_OLD_AFTER: Duration = Duration::from_secs(180);
 
 /// The Mac's name in the SSH settings of this user.
 pub fn host() -> Option<String> {
@@ -109,7 +111,7 @@ pub fn available() -> bool {
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     match *known {
         Some((at, answer)) if at.elapsed() < ASKED_AGAIN_AFTER => answer,
-        Some((_, answer)) => {
+        Some((at, answer)) if at.elapsed() < TOO_OLD_AFTER => {
             *known = Some((Instant::now(), answer));
             drop(known);
             std::thread::spawn(move || {
@@ -118,7 +120,7 @@ pub fn available() -> bool {
             });
             answer
         }
-        None => {
+        _ => {
             let answer = now();
             *known = Some((Instant::now(), answer));
             answer
@@ -233,7 +235,7 @@ else: say(0, json.dumps(asked).encode())
 
     pub(super) fn way_to(host: &str) -> Command {
         // For a try with a real Mac, see below.
-        if std::env::var_os("NB_KEEPER_REAL").is_some() {
+        if std::env::var_os("REAL_KEEPER").is_some() {
             let mut ssh = Command::new("ssh");
             ssh.args(["-o", "BatchMode=yes", "--", host]);
             ssh.arg("'Library/Application Support/NB Code Sign-ins/NB Code Sign-ins.app/Contents/MacOS/nb-keeper' relay");
@@ -299,11 +301,11 @@ else: say(0, json.dumps(asked).encode())
         assert_eq!(as_mac("me@mac-mini.local", host).as_deref(), Some("me@mac-mini.local"));
     }
 
-    /// With a Mac that was set up: `NB_KEEPER_REAL=mac-mini cargo test -p nb-core a_real_mac -- --ignored`
+    /// With a Mac that was set up: `REAL_KEEPER=mac-mini cargo test -p nb-core a_real_mac -- --ignored`
     #[test]
     #[ignore = "needs a Mac that keeps sign-ins"]
     fn a_real_mac_opens_nothing_its_owner_did_not_allow() {
-        let host = std::env::var("NB_KEEPER_REAL").unwrap();
+        let host = std::env::var("REAL_KEEPER").unwrap();
         as_mac(&host, || {
             let mut public = make_hands_free_key().unwrap();
             let private = public.split_off(65);

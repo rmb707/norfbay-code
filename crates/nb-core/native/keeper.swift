@@ -113,15 +113,23 @@ func isLocked() -> Bool {
     (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
 }
 
+/// One at a time, so that nobody can lay a list of theirs over the one that the owner reads.
+let turn = DispatchSemaphore(value: 1)
+
+func whileOpen(_ number: UInt64) throws -> LAContext {
+    guard let context = prompts.context(number) else { throw LAError(.appCancel) }
+    return context
+}
+
 /// macOS refuses a prompt behind a locked screen, so it waits for the owner to come.
-func startPrompt(_ number: UInt64) throws -> LAContext {
-    let context = prompts.start(number)
+func prompting<T>(_ number: UInt64, _ use: (LAContext) throws -> T) throws -> T {
+    while turn.wait(timeout: .now() + 0.5) == .timedOut { _ = try whileOpen(number) }
+    defer { turn.signal() }
     while isLocked() {
-        guard prompts.isOpen(number) else { throw LAError(.appCancel) }
+        _ = try whileOpen(number)
         Thread.sleep(forTimeInterval: 0.5)
     }
-    guard prompts.isOpen(number) else { throw LAError(.appCancel) }
-    return context
+    return try use(whileOpen(number))
 }
 
 /// Shows a list that is too long for a prompt. It stays until the prompt after it is answered.
@@ -173,32 +181,38 @@ func grant(_ items: [Item], _ number: UInt64) throws -> Data {
     let names = try items.map { try Owner($0.label).name }
     guard !names.isEmpty else { throw Problem("There is nothing to allow") }
     let (key, handsFreeKey) = (try Kept.key(handsFree: false), try Kept.key(handsFree: true))
-    let context = try startPrompt(number)
-    defer { prompts.end(number) }
+    let short = "let agents sign in without asking at " + names.joined(separator: ", ")
+    let again = try prompting(number) { context in
+        try askAbout(names, short, context, number)
+        return try regrant(items, from: key, to: handsFreeKey, context)
+    }
+    try Kept.change { $0.allowed.formUnion(again.map(digest)) }
+    return try JSONEncoder().encode(again)
+}
+
+func askAbout(_ names: [String], _ short: String, _ context: LAContext, _ number: UInt64) throws {
     var list: List?
     defer { if let list { DispatchQueue.main.sync { list.close() } } }
-    if names.count > 3 {
+    // macOS cuts a long text off, and nobody would see what is missing.
+    if names.count > 3 || short.count > 200 {
         let answered = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var yes = false
         list = DispatchQueue.main.sync { List(names) { yes = $0; answered.signal() } }
         while answered.wait(timeout: .now() + 0.5) == .timedOut {
-            guard prompts.isOpen(number) else { throw LAError(.appCancel) }
+            _ = try whileOpen(number)
         }
         guard yes else { throw LAError(.userCancel) }
         try ask(context, "let agents sign in without asking at the \(names.count) sites in its list")
     } else {
-        try ask(context, "let agents sign in without asking at " + names.joined(separator: ", "))
+        try ask(context, short)
     }
-    let again = try regrant(items, from: key, to: handsFreeKey, context)
-    try Kept.change { $0.allowed.formUnion(again.map(digest)) }
-    return try JSONEncoder().encode(again)
 }
 
 /// The site and the account come first and from the label. What the server says it is for comes after that.
 func purpose(_ owner: Owner, _ said: String) throws -> String {
     let usual = "sign in to \(owner.site)" + (owner.account.isEmpty ? "" : " as \(owner.account)")
     if said == usual { return usual }
-    guard said.count <= 600, isPlain(said) else { throw Problem("This request can't be shown safely") }
+    guard said.unicodeScalars.count <= 600, isPlain(said) else { throw Problem("This request can't be shown safely") }
     return "open what is saved for \(owner.name), to \(said)"
 }
 
@@ -218,10 +232,10 @@ func answer(_ request: Request, _ number: UInt64) throws -> Data {
         return key + digest(key)
     case "open":
         let (key, reason) = (try ours(handsFree: false), try purpose(Owner(label), request.reason ?? ""))
-        let context = try startPrompt(number)
-        defer { prompts.end(number) }
-        try ask(context, reason)
-        return try opened(sealed, with: .init(dataRepresentation: key, authenticationContext: context), Data(label.utf8))
+        return try prompting(number) { context in
+            try ask(context, reason)
+            return try opened(sealed, with: .init(dataRepresentation: key, authenticationContext: context), Data(label.utf8))
+        }
     case "open_hands_free":
         let key = try ours(handsFree: true)
         guard try Kept.lock.withLock({ try Kept.load().allowed.contains(digest(sealed)) }) else {
@@ -230,10 +244,8 @@ func answer(_ request: Request, _ number: UInt64) throws -> Data {
         return try opened(sealed, with: .init(dataRepresentation: key), Data(label.utf8))
     case "confirm":
         let reason = request.reason ?? ""
-        guard reason.count <= 600, isPlain(reason) else { throw Problem("This request can't be shown safely") }
-        let context = try startPrompt(number)
-        defer { prompts.end(number) }
-        try ask(context, reason)
+        guard reason.unicodeScalars.count <= 600, isPlain(reason) else { throw Problem("This request can't be shown safely") }
+        try prompting(number) { try ask($0, reason) }
         return Data()
     case "grant": return try grant(request.items ?? [], number)
     case "revoke":
@@ -244,20 +256,24 @@ func answer(_ request: Request, _ number: UInt64) throws -> Data {
 }
 
 func serve(_ client: Int32, _ number: UInt64) {
-    defer { close(client) }
     struct Answer: Encodable { let status: Int32, data: Data }
-    guard let asked = line(from: client) else { return }
-    guard let request = try? JSONDecoder().decode(Request.self, from: asked) else { return }
-    // When NB Code no longer waits, the prompt goes too.
+    guard let asked = line(from: client), let request = try? JSONDecoder().decode(Request.self, from: asked) else { close(client); return }
+    // When NB Code no longer waits, the prompt goes too, also one that has not opened yet.
+    _ = prompts.start(number)
+    defer { prompts.end(number) }
     let left = DispatchSource.makeReadSource(fileDescriptor: client, queue: .global())
+    let isQuiet = DispatchSemaphore(value: 0)
     left.setEventHandler { cancel(number); left.cancel() }
+    left.setCancelHandler { isQuiet.signal() }
     left.resume()
+    defer { close(client) }
     let (status, data): (Int32, Data)
     do { (status, data) = (0, try answer(request, number)) } catch {
         let (ended, why) = outcome(error)
         (status, data) = (ended, Data(why.utf8))
     }
     left.cancel()
+    isQuiet.wait()
     if var reply = try? JSONEncoder().encode(Answer(status: status, data: data)) {
         reply.append(10)
         send(reply, to: client)

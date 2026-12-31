@@ -60,7 +60,8 @@ final class Prompts: @unchecked Sendable {
         return context
     }
 
-    func isOpen(_ id: UInt64) -> Bool { lock.withLock { open[id] != nil } }
+    /// Nothing once it was taken back.
+    func context(_ id: UInt64) -> LAContext? { lock.withLock { open[id] } }
 
     func end(_ id: UInt64) { lock.withLock { open.removeValue(forKey: id) }?.invalidate() }
 }
@@ -126,17 +127,22 @@ struct Owner {
     init(_ label: String) throws {
         let parts = label.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 4, ["Password", "Passkey"].contains(parts[0]),
-              (1...260).contains(parts[1].utf8.count), parts[1].utf8.allSatisfy({ (33...126).contains($0) }),
-              parts[2].count <= 200, isPlain(parts[2])
+              (1...260).contains(parts[1].utf8.count), parts[1].utf8.allSatisfy({ (33...126).contains($0) })
         else { throw Problem("The name of this sign-in can't be shown safely, so it stays closed") }
+        guard parts[2].unicodeScalars.count <= 200, isPlain(parts[2])
+        else { throw Problem("The account saved for \(parts[1]) can't be shown safely, so it stays closed") }
         (site, account) = (parts[1], parts[2])
     }
 }
 
-/// Without marks that nobody sees, that turn the direction of the text or that start a new line.
+/// Without marks that nobody sees, that turn the direction of the text, that start a new line or that pile up over other lines.
+/// `can_be_shown` in `sign_ins.rs` refuses to save such an account.
 func isPlain(_ text: String) -> Bool {
-    text.unicodeScalars.allSatisfy {
-        ![.control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned].contains($0.properties.generalCategory)
+    var marks = 0
+    return text.unicodeScalars.allSatisfy {
+        let kind = $0.properties.generalCategory
+        marks = [.nonspacingMark, .enclosingMark].contains(kind) ? marks + 1 : 0
+        return marks <= 3 && ![.control, .format, .lineSeparator, .paragraphSeparator, .privateUse].contains(kind)
     }
 }
 
