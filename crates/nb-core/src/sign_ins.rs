@@ -302,7 +302,7 @@ fn add(
         bail!("a sign-in needs a site and an account");
     }
     if !can_keep() {
-        bail!("this computer can't ask for a fingerprint or its owner's password, so NB Code keeps no sign-ins on it");
+        bail!("this computer can't keep sign-ins");
     }
     let new = SignIn {
         id: new_id("sgn"),
@@ -535,7 +535,7 @@ pub async fn connect_autofill(address: String, account: String, password: String
     if fingerprint::is_available() {
         fingerprint::confirm(hands_free_purpose(&site, &account)).await?;
     } else if !can_keep() {
-        bail!("this computer can't ask for a fingerprint or its owner's password, so NB Code keeps no sign-ins on it");
+        bail!("this computer can't keep sign-ins");
     }
     save_connected(site, account, password).await
 }

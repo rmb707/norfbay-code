@@ -274,7 +274,7 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
         <p className="leading-relaxed text-[var(--fg-muted)]">
           {canSave
             ? `Save a password here and your agents can sign in with it. ${byFingerprint ? "You give your fingerprint each time" : "You are asked each time"}, and NB Code types it for them.`
-            : "This computer can't ask for your fingerprint or password, so no passwords are kept here. When an agent needs a site, you sign in yourself."}
+            : "This computer can't keep website passwords, so none are saved here. When an agent needs a site, you sign in yourself."}
         </p>
       ) : (
         <>

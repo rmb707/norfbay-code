@@ -279,7 +279,7 @@ async fn create(cdp: &Arc<CdpClient>, asker: &Asker, asked: &Asked, site: &str) 
     let account = asked.request.account.clone().unwrap_or_default();
     let no = Some(json!({ "refused": true }));
     if !off_thread(|| Ok(sign_ins::can_keep())).await.unwrap_or_default() {
-        note(&cdp.console, "warning", "NB Code can't keep a passkey here: this computer can't ask for a fingerprint.").await;
+        note(&cdp.console, "warning", "NB Code can't keep a passkey here.").await;
         return no;
     }
     if asked.request.conditional || !may_ask(cdp, asker, asked).await || !asker.may_save_passkey(site, &account, &asked.url).await {
