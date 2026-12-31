@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// How long a prompt stays before it counts as a no. People are often in another room.
 const PROMPT_STAYS: Duration = Duration::from_secs(120);
+/// A list takes longer to read.
+const LIST_STAYS: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Refused {
@@ -77,9 +79,24 @@ pub async fn open_hands_free(private: Vec<u8>, sealed: Vec<u8>, label: String) -
         .unwrap_or_else(|e| Err(Refused::ByMac(e.to_string())))
 }
 
+/// How many one prompt can name. The Mac that keeps keys for another computer shows longer lists in a window.
+pub fn names_in_a_prompt() -> usize {
+    if keeper().is_some() { usize::MAX } else { 12 }
+}
+
 /// Seals many secrets again for the key that asks nobody, after one yes for all. `request` is described in `touch.swift`.
-pub async fn grant(request: String) -> Result<Vec<u8>, Refused> {
-    prompt(move |number| mac::grant(number, &request)).await
+pub async fn grant(request: serde_json::Value) -> Result<Vec<u8>, Refused> {
+    prompt_for(LIST_STAYS, move |number| mac::grant(number, &request)).await
+}
+
+/// Takes back what `grant` allowed. A Mac that keeps its own keys has no list of that: there each program of the owner can use them.
+pub fn revoke(sealed: &[String]) -> Result<(), Refused> {
+    #[cfg(not(target_os = "macos"))]
+    if keeper().is_some() && !crate::is_trial() && !sealed.is_empty() {
+        return mac::revoke(sealed);
+    }
+    let _ = sealed;
+    Ok(())
 }
 
 /// Asks for the fingerprint as a yes.
@@ -97,6 +114,13 @@ impl Drop for Shown {
 }
 
 async fn prompt<T: Send + 'static>(ask: impl FnOnce(u64) -> Result<T, Refused> + Send + 'static) -> Result<T, Refused> {
+    prompt_for(PROMPT_STAYS, ask).await
+}
+
+async fn prompt_for<T: Send + 'static>(
+    stays: Duration,
+    ask: impl FnOnce(u64) -> Result<T, Refused> + Send + 'static,
+) -> Result<T, Refused> {
     /// Two prompts on top of each other would leave the person guessing which one the finger answers.
     static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -104,7 +128,7 @@ async fn prompt<T: Send + 'static>(ask: impl FnOnce(u64) -> Result<T, Refused> +
     let shown = Shown(NEXT.fetch_add(1, Ordering::Relaxed));
     let number = shown.0;
     let asked = tokio::task::spawn_blocking(move || ask(number));
-    match tokio::time::timeout(PROMPT_STAYS, asked).await {
+    match tokio::time::timeout(stays, asked).await {
         Ok(answer) => answer.unwrap_or_else(|e| Err(Refused::ByMac(e.to_string()))),
         Err(_) => Err(Refused::ByPerson),
     }
@@ -269,7 +293,8 @@ mod mac {
         take(|out, count| unsafe { nb_touch_confirm(prompt, reason.as_ptr(), size(reason.as_bytes()), out, count) }).map(|_| ())
     }
 
-    pub fn grant(prompt: u64, request: &str) -> Result<Vec<u8>, Refused> {
+    pub fn grant(prompt: u64, request: &serde_json::Value) -> Result<Vec<u8>, Refused> {
+        let request = request.to_string();
         take(|out, count| unsafe { nb_touch_grant(prompt, request.as_ptr(), size(request.as_bytes()), out, count) })
     }
 

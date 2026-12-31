@@ -436,14 +436,15 @@ impl BrowserController {
                 (Some(one), _) => off_thread(move || sign_ins::mark_used(&one.id)).await?,
                 // Only one that the site took replaces a good password.
                 (None, Some(password)) if req.save && !login.account.is_empty() => {
-                    let mut hands_free = actor.agent.is_none() && req.hands_free;
-                    if hands_free && nb_core::fingerprint::is_available() {
-                        let reason = sign_ins::hands_free_purpose(&site, &login.account);
-                        hands_free = nb_core::fingerprint::confirm(reason).await.is_ok();
-                    }
                     let (at, secret) = (site.clone(), Secret::Password { password, code_key: login.code_key });
-                    let saved = off_thread(move || sign_ins::save_with_hands_free(&at, &login.account, &secret, None, hands_free)).await;
-                    saved.context("You are signed in, but the password could not be saved")?;
+                    let allowed = actor.agent.is_none()
+                        && req.hands_free
+                        && sign_ins::save_allowed(at.clone(), login.account.clone(), secret.clone()).await.is_ok();
+                    // After a no it is still saved, and asks each time.
+                    if !allowed {
+                        let saved = off_thread(move || sign_ins::save(&at, &login.account, &secret, None)).await;
+                        saved.context("You are signed in, but the password could not be saved")?;
+                    }
                 }
                 _ => {}
             }

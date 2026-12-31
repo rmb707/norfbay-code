@@ -1,10 +1,11 @@
 //! A computer without a Secure Enclave, such as a Linux server, can leave the keys of its sign-ins to a Mac of the same
 //! owner. That Mac shows the prompts and opens one secret at a time, for the exact site it was sealed for. This computer
-//! keeps only what is sealed, so its files open nothing, and nobody here can give the owner's yes.
+//! keeps only what is sealed, so its files open nothing, and nobody here can give the owner's yes. The Mac believes nothing it
+//! is sent: both keys and the list of what the owner allowed are there, and it writes its prompts from the sealed label.
 //!
 //! `scripts/keep-sign-ins-on-mac.sh` sets the Mac up (`native/keeper.swift`), and `NB_SIGN_IN_MAC` names it as `ssh` does.
 //! An agent that may run any command as the same user can also reach the Mac over that SSH login, and open what its owner
-//! allowed without asking. What still asks stays closed to it.
+//! allowed without asking. What still asks stays closed to it, if that login can do nothing but this (`SECURITY.md`).
 
 use crate::fingerprint::Refused;
 use base64::Engine as _;
@@ -15,10 +16,10 @@ use ring::hkdf::{HKDF_SHA256, Salt};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long an answer about whether the Mac is there counts.
@@ -42,8 +43,17 @@ fn way_to(host: &str) -> Command {
 #[cfg(test)]
 use tests::way_to;
 
-/// The prompts that are open, so that they can be taken back.
-static OPEN: Mutex<BTreeMap<u64, Child>> = Mutex::new(BTreeMap::new());
+/// The prompts that are open, so that they can be taken back, and those that were before they opened.
+struct Prompts {
+    open: BTreeMap<u64, Child>,
+    taken_back: BTreeSet<u64>,
+}
+
+static PROMPTS: Mutex<Prompts> = Mutex::new(Prompts { open: BTreeMap::new(), taken_back: BTreeSet::new() });
+
+fn prompts() -> MutexGuard<'static, Prompts> {
+    PROMPTS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Deserialize)]
 struct Answer {
@@ -60,7 +70,12 @@ fn ask_mac(prompt: Option<u64>, request: &Value) -> Result<Vec<u8>, Refused> {
     // The Mac takes a closed input for a caller that went away, so it stays open until the answer is there.
     let sent = asks.write_all(format!("{request}\n").as_bytes());
     let waiting = if let Some(prompt) = prompt {
-        OPEN.lock().unwrap_or_else(|e| e.into_inner()).insert(prompt, child);
+        let mut prompts = prompts();
+        prompts.open.insert(prompt, child);
+        if prompts.taken_back.remove(&prompt) {
+            drop(prompts);
+            cancel(prompt);
+        }
         None
     } else {
         Some(child)
@@ -68,7 +83,7 @@ fn ask_mac(prompt: Option<u64>, request: &Value) -> Result<Vec<u8>, Refused> {
     let mut line = String::new();
     let read = sent.and_then(|()| says.read_to_string(&mut line));
     drop(asks);
-    if let Some(mut child) = waiting.or_else(|| OPEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&prompt?)) {
+    if let Some(mut child) = waiting.or_else(|| prompts().open.remove(&prompt?)) {
         let _ = child.kill();
         let _ = child.wait();
     } else {
@@ -111,12 +126,31 @@ pub fn available() -> bool {
     }
 }
 
+/// The public key to seal for, and what the Mac knows it by. It comes from the Mac and not from a file here, where someone could
+/// put a key of their own. A list of hundreds of passwords needs it for each.
+fn key(hands_free: bool) -> Result<Vec<u8>, Refused> {
+    type Known = BTreeMap<(String, bool), (Instant, Vec<u8>)>;
+    static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
+    let which = (host().unwrap_or_default(), hands_free);
+    if let Some((at, key)) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&which)
+        && at.elapsed() < ASKED_AGAIN_AFTER
+    {
+        return Ok(key.clone());
+    }
+    let key = ask_mac(None, &json!({ "op": "key", "hands_free": hands_free }))?;
+    if key.len() != 65 + 32 {
+        return Err(Refused::ByMac("the Mac gave no usable key".into()));
+    }
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(which, (Instant::now(), key.clone()));
+    Ok(key)
+}
+
 pub fn make_key() -> Result<Vec<u8>, Refused> {
-    ask_mac(None, &json!({ "op": "make_key" }))
+    key(false)
 }
 
 pub fn make_hands_free_key() -> Result<Vec<u8>, Refused> {
-    ask_mac(None, &json!({ "op": "make_hands_free_key" }))
+    key(true)
 }
 
 /// The same as `nb_touch_seal`. It needs no key of the Mac, and a list of hundreds of passwords would take minutes there.
@@ -148,8 +182,13 @@ pub fn open_hands_free(private: &[u8], sealed: &[u8], label: &str) -> Result<Vec
     ask_mac(None, &json!({ "op": "open_hands_free", "key": BASE64.encode(private), "sealed": BASE64.encode(sealed), "label": label }))
 }
 
-pub fn grant(prompt: u64, request: &str) -> Result<Vec<u8>, Refused> {
-    ask_mac(Some(prompt), &json!({ "op": "grant", "request": BASE64.encode(request) }))
+pub fn grant(prompt: u64, request: &Value) -> Result<Vec<u8>, Refused> {
+    ask_mac(Some(prompt), &json!({ "op": "grant", "items": request["items"] }))
+}
+
+/// From now on these need the owner's yes again, also in a copy that someone kept.
+pub fn revoke(sealed: &[String]) -> Result<(), Refused> {
+    ask_mac(None, &json!({ "op": "revoke", "revoked": sealed })).map(|_| ())
 }
 
 pub fn confirm(prompt: u64, reason: &str) -> Result<(), Refused> {
@@ -157,9 +196,16 @@ pub fn confirm(prompt: u64, reason: &str) -> Result<(), Refused> {
 }
 
 pub fn cancel(prompt: u64) {
-    if let Some(mut child) = OPEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&prompt) {
+    let mut prompts = prompts();
+    if let Some(mut child) = prompts.open.remove(&prompt) {
         let _ = child.kill();
         let _ = child.wait();
+    } else {
+        // It has not opened yet, or was answered. Numbers are given once, so a few of the last are enough.
+        prompts.taken_back.insert(prompt);
+        if prompts.taken_back.len() > 64 {
+            prompts.taken_back.pop_first();
+        }
     }
 }
 
@@ -169,7 +215,7 @@ pub fn bring_forward(_: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Plays the Mac, by the name it is called.
@@ -181,6 +227,7 @@ if host == "off": sys.exit(255)
 elif host == "waits": time.sleep(60)
 elif host == "says-no": say(1)
 elif host == "broken": say(2, b"no Secure Enclave")
+elif asked["op"] == "key": say(0, (b"H" if asked["hands_free"] else b"A") * 97)
 else: say(0, json.dumps(asked).encode())
 "#;
 
@@ -200,7 +247,7 @@ else: say(0, json.dumps(asked).encode())
     /// The tests share one environment.
     static ALONE: Mutex<()> = Mutex::new(());
 
-    fn as_mac<T>(name: &str, test: impl FnOnce() -> T) -> T {
+    pub(crate) fn as_mac<T>(name: &str, test: impl FnOnce() -> T) -> T {
         let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: only these tests read or write this variable, one at a time.
         unsafe { std::env::set_var("NB_SIGN_IN_MAC", name) };
@@ -225,11 +272,21 @@ else: say(0, json.dumps(asked).encode())
         as_mac("waits", || {
             let began = Instant::now();
             let prompt = std::thread::spawn(|| confirm(7, "sign in"));
-            while !OPEN.lock().unwrap().contains_key(&7) {
+            while !prompts().open.contains_key(&7) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             cancel(7);
             assert!(matches!(prompt.join().unwrap(), Err(Refused::ByPerson)));
+            assert!(began.elapsed() < Duration::from_secs(20));
+        });
+    }
+
+    #[test]
+    fn a_prompt_taken_back_before_it_opens_does_not_stay() {
+        as_mac("waits", || {
+            let began = Instant::now();
+            cancel(8);
+            assert!(matches!(confirm(8, "sign in"), Err(Refused::ByPerson)));
             assert!(began.elapsed() < Duration::from_secs(20));
         });
     }
@@ -245,15 +302,19 @@ else: say(0, json.dumps(asked).encode())
     /// With a Mac that was set up: `NB_KEEPER_REAL=mac-mini cargo test -p nb-core a_real_mac -- --ignored`
     #[test]
     #[ignore = "needs a Mac that keeps sign-ins"]
-    fn a_real_mac_opens_only_what_was_sealed_for_the_same_site() {
+    fn a_real_mac_opens_nothing_its_owner_did_not_allow() {
         let host = std::env::var("NB_KEEPER_REAL").unwrap();
         as_mac(&host, || {
             let mut public = make_hands_free_key().unwrap();
             let private = public.split_off(65);
             let label = "Password\nshop.example\nada\n\nhands_free";
             let sealed = seal(&public, b"only a test", label).unwrap();
-            assert_eq!(open_hands_free(&private, &sealed, label).unwrap(), b"only a test");
-            assert!(open_hands_free(&private, &sealed, &label.replace("shop", "evil")).is_err());
+            // Anyone can seal for a public key. That makes nothing allowed.
+            assert!(matches!(open_hands_free(&private, &sealed, label), Err(Refused::ByMac(why)) if why.contains("did not allow")));
+            assert!(matches!(open_hands_free(b"other key", &sealed, label), Err(Refused::ByMac(why)) if why.contains("no longer")));
+            revoke(&[BASE64.encode(&sealed)]).unwrap();
+            let hidden = "Password\nshop.example\nada\u{202e}\n";
+            assert!(matches!(open(9, &make_key().unwrap()[65..], &sealed, hidden, "x"), Err(Refused::ByMac(why)) if why.contains("safely")));
         });
     }
 }
