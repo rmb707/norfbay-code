@@ -50,6 +50,8 @@ pub struct RetryReason {
     pub refused: u32,
     /// How often in a row it was refused before it got anything done.
     pub in_a_row: u32,
+    /// How often in a row the agent's program ended under it.
+    pub cut_off: u32,
     /// What the turn is about, in the words of the person.
     pub task: String,
     pub max_output_tokens: Option<u32>,

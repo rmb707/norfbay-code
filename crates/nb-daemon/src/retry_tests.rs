@@ -217,8 +217,9 @@ async fn a_reply_that_was_cut_off_goes_on_at_once_and_not_for_ever() {
     assert!(wait <= TimeDelta::seconds(5), "{wait}");
     assert!(retry.why.cause == "cut_off" && retry.why.reason.ends_with(CUT_OFF), "{:?}", retry.why);
 
-    for refused in [2, 3] {
-        app.model.refuse("A little more.", CUT_OFF);
+    // Other refusals don't count for this, and one in between starts the count again.
+    for (refused, error) in [(2, BUSY), (3, BUSY), (4, CUT_OFF), (5, CUT_OFF), (6, CUT_OFF)] {
+        app.model.refuse("A little more.", error);
         app.later().await;
         app.until("it was cut off again", |a| a.retry(&a.thread_id).is_some_and(|retry| retry.why.refused == refused)).await;
         app.until_idle().await;
@@ -229,7 +230,7 @@ async fn a_reply_that_was_cut_off_goes_on_at_once_and_not_for_ever() {
     app.until("a person has to look", |a| a.live().is_some_and(|(status, _)| status == "error")).await;
     app.until_idle().await;
     assert!(app.state.store.retry(&app.thread_id).unwrap().is_none());
-    assert_eq!(app.requests(), 4);
+    assert_eq!(app.requests(), 7);
 }
 
 #[tokio::test]

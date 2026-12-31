@@ -465,9 +465,11 @@ pub(crate) async fn play_turn(
             acp.leave(false).await;
             continue;
         }
-        let (signed_out, mut message) = failure(&launch, &error, &notes);
-        // Only of agents that are known to end in order. One that breaks down would do so again.
-        if !signed_out && pool::supports_pooling(&provider.driver) && acp.was_cut_off(&error) {
+        let (mut signed_out, mut message) = failure(&launch, &error, &notes);
+        // What a shared program printed can be about another chat, so a reply that had begun was signed in.
+        let was_signed_in = !signed_out || acp.outcome.has_output();
+        if was_signed_in && pool::supports_pooling(&provider.driver) && acp.was_cut_off(&error) {
+            signed_out = false;
             let last = if notes.is_empty() {
                 String::new()
             } else {
@@ -701,13 +703,14 @@ impl<'a> Acp<'a> {
         matches!(self.transport, AcpTransport::Pooled(_))
     }
 
-    /// Whether the program ended under a reply that had begun, without NB Code asking for it.
+    /// Whether the program ended under this reply, without NB Code asking for it. Of a program that has only this reply
+    /// nobody knows who ended it, so there the reply has to have begun: one that never starts would do so again.
     fn was_cut_off(&self, error: &anyhow::Error) -> bool {
         let ended = match &self.transport {
             AcpTransport::Pooled(handle) => handle.ended_from_outside(),
-            AcpTransport::Dedicated(_) => true,
+            AcpTransport::Dedicated(_) => self.outcome.has_output(),
         };
-        ended && self.outcome.has_output() && error.to_string().contains("exited before it answered")
+        ended && error.to_string().contains("exited before it answered")
     }
 
     fn drain_pooled_connection(&self) {

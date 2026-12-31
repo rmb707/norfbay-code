@@ -74,7 +74,7 @@ pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
     let room_at = opens(state, refused.provider, refused.model, failure).await?;
     let before = state.store.retry(refused.whose.id()).ok().flatten().map(|retry| retry.why).unwrap_or_default();
     let is_cut_off = failure.cause == "cut_off";
-    if before.refused >= MOST_TRIES || (is_cut_off && before.cause == "cut_off" && before.refused >= MOST_CUT_OFF) {
+    if before.refused >= MOST_TRIES || (is_cut_off && before.cut_off >= MOST_CUT_OFF) {
         return None;
     }
     let in_a_row = if refused.got_on { 0 } else { before.in_a_row };
@@ -89,6 +89,7 @@ pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
             reason: failure.what_happened().into(),
             refused: before.refused + 1,
             in_a_row: in_a_row + 1,
+            cut_off: if is_cut_off { before.cut_off + 1 } else { 0 },
             task: refused.task.into(),
             max_output_tokens: refused.max_output_tokens,
             goal: refused.goal,
