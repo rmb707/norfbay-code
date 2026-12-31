@@ -43,7 +43,7 @@ export function SignInSheet({
   const [connecting, setConnecting] = useState(false);
   const [keychain, setKeychain] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [answering, setAnswering] = useState<"accept" | "decline" | null>(null);
+  const [answering, setAnswering] = useState<"accept" | "decline" | "settling" | null>(null);
   const answerRound = useRef(0);
   const [cancelling, setCancelling] = useState(false);
   const waitingForPasskey = ask?.wants === "own_passkey" && answering === "accept";
@@ -115,7 +115,8 @@ export function SignInSheet({
     // Keep the original request pending until the server accepts cancellation.
     // If the network drops, Cancel remains available and a second prompt cannot start.
     const cancel = !yes && waitingForPasskey;
-    let round = cancel ? answerRound.current : ++answerRound.current;
+    const pendingRound = cancel ? answerRound.current : ++answerRound.current;
+    let round = pendingRound;
     if (cancel) setCancelling(true);
     else setAnswering(yes ? "accept" : "decline");
     setError("");
@@ -123,7 +124,9 @@ export function SignInSheet({
       await api.browserAnswer(checkpoint.ask.id, yes, always);
       if (round !== answerRound.current) return;
       round = ++answerRound.current;
-      setAnswering(null);
+      // The next passkey prompt can have the same account and button labels.
+      // Keep this answer disabled until the refreshed question takes its place.
+      setAnswering("settling");
       setCancelling(false);
       await onSignedIn();
       if (round === answerRound.current) onClose();
@@ -132,7 +135,7 @@ export function SignInSheet({
     } finally {
       if (round === answerRound.current) {
         if (cancel) setCancelling(false);
-        else setAnswering(null);
+        if (!cancel || round !== pendingRound) setAnswering(null);
       }
     }
   };
