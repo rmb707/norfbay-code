@@ -101,10 +101,12 @@ esac
       await page.ev(`localStorage.setItem("nb-code-device",JSON.stringify(${JSON.stringify(notice)}))`);
       const subscribed=await from("/api/alerts/devices/"+notice.id,{name:"Test desktop",sound:false,push:null},key,{},"PUT");
       check("automatic browser registers desktop notifications",subscribed.status===200);
+      await sandbox.api("PUT","/api/devices/node3/programs",{allowed:true});
       const link=await sandbox.api("POST","/api/devices/link");
       await page.send("Page.navigate",{url:servers[0].base+"/#allow="+link.address.split("#allow=")[1]});
       check("explicit approval refreshes the existing registration",await poll(async ()=>
         (await sandbox.api("GET","/api/alerts")).devices.some(d=>d.id===notice.id && d.name!=="Test desktop")));
+      await sandbox.api("PUT","/api/devices/node3/programs",{allowed:false});
 
     } finally {
       db.close();
