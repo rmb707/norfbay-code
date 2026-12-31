@@ -137,6 +137,12 @@ sealed class Connect : Form
             web.NavigationCompleted += (_,e) => {
                 if (view != browser || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
                 timeout.Stop();
+                if (e.HttpStatusCode == 401 || e.HttpStatusCode == 403) {
+                    BeginInvoke(new Action(() => {
+                        if (view == browser) Choose("This server refused access. Check your Tailscale account or use a new one-time link from the owner.");
+                    }));
+                    return;
+                }
                 if (!e.IsSuccess || e.HttpStatusCode >= 500) { BeginInvoke(new Action(() => { if(view==browser) Offline(); })); return; }
                 Text = "NB Code · " + origin.Origin.Host;
                 browser.Focus();
@@ -173,10 +179,23 @@ sealed class Connect : Form
         } catch (Exception) { problem.Text = "Could not start the local desktop. Check the installation."; }
     }
 
+    // Keep the runtime and browser switches under the signed-in desktop's control.
+    static void ClearBrowserOverrides()
+    {
+        foreach (var name in Environment.GetEnvironmentVariables().Keys.Cast<string>())
+            if (name.StartsWith("WEBVIEW2_", StringComparison.OrdinalIgnoreCase))
+                Environment.SetEnvironmentVariable(name, null, EnvironmentVariableTarget.Process);
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
+        ClearBrowserOverrides();
         if (args.SequenceEqual(new[]{"--self-test"})) {
+            Environment.SetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","test-only");
+            Environment.SetEnvironmentVariable("webview2_test_option","test-only");
+            ClearBrowserOverrides();
+            if (Environment.GetEnvironmentVariables().Keys.Cast<string>().Any(k => k.StartsWith("WEBVIEW2_",StringComparison.OrdinalIgnoreCase))) return 4;
             var host = "https://build.example.com:7337";
             var pair = host + "/#allow=" + new string('a',32);
             var link = Destination.Parse(pair);
