@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Test WebKit and build both client modes
+      - name: Build the pinned and selectable Mac clients
         working-directory: apps/web/src-tauri/remote
         run: |
           set -euo pipefail
@@ -28,7 +28,7 @@ jobs:
           codesign --verify --deep --strict "NB Code Connect.app"
           ditto -c -k --keepParent "NB Code Connect.app" "NB-Code-Connect.zip"
       - name: Verify the server chooser and WebKit
-        run: apps/web/src-tauri/remote/test.sh
+        run: apps/web/src-tauri/remote/test.sh "$RUNNER_TEMP/NB Code Connect.app"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: NB-Code-Connect-macOS-arm64

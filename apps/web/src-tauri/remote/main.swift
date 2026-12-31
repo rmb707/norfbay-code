@@ -1,4 +1,4 @@
-// Remote-only Mac client. There is no local daemon, command bridge or access-key injection.
+// Remote web content gets no command bridge or local access key.
 import AppKit
 import WebKit
 
@@ -39,6 +39,7 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         if chooseServer != nil {
             view.addItem(withTitle: "Choose Server…", action: #selector(choose), keyEquivalent: "K").target = self
         }
+        view.addItem(withTitle: "Pair This Mac…", action: #selector(pair), keyEquivalent: "").target = self
         view.addItem(withTitle: "Reconnect to \(server.name)", action: #selector(connect), keyEquivalent: "r").target = self
         view.addItem(withTitle: "Back", action: #selector(back), keyEquivalent: "[").target = self
         view.addItem(withTitle: "Forward", action: #selector(forward), keyEquivalent: "]").target = self
@@ -95,7 +96,32 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     @objc func back() { if !failed && page.canGoBack { page.goBack() } }
     @objc func forward() { if !failed && page.canGoForward { page.goForward() } }
 
-    @objc func connect() {
+    @objc func pair() {
+        let prompt = NSAlert()
+        prompt.messageText = "Pair this Mac with \(server.name)"
+        prompt.informativeText = "Paste the one-time HTTPS link for another device from nb open on \(server.host). The four digits on the screen are for matching an approval, not for this field."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 30))
+        field.placeholderString = "One-time link for \(server.name)"
+        field.setAccessibilityLabel("One-time link")
+        prompt.accessoryView = field
+        prompt.addButton(withTitle: "Pair")
+        prompt.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        prompt.window.initialFirstResponder = field
+        defer { field.stringValue = "" }
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        guard let link = server.pairingLink(field.stringValue) else {
+            let alert = NSAlert()
+            alert.messageText = "That link does not match this server."
+            alert.informativeText = "Use a new HTTPS link from the selected computer. Do not open it in Safari first."
+            alert.runModal()
+            return
+        }
+        load(link)
+    }
+
+    @objc func connect() { load(lastPage ?? server.url) }
+
+    private func load(_ target: URL) {
         timeout?.invalidate()
         pending = nil
         page.stopLoading()
@@ -105,7 +131,6 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         message.stringValue = "Connecting to \(server.name)…"
         detail.stringValue = server.url.absoluteString
         retry.isHidden = true
-        let target = lastPage ?? server.url
         pending = page.load(URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15))
         if pending == nil { unavailable() }
     }
@@ -137,7 +162,7 @@ final class Remote: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         guard pending === navigation, !failed, let url = webView.url, server.allows(url) else { return }
         timeout?.invalidate()
         pending = nil
-        lastPage = url
+        lastPage = url.fragment == nil ? url : server.url
         status.isHidden = true
         page.isHidden = false
         window.makeFirstResponder(page)

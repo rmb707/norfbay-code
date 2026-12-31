@@ -30,6 +30,16 @@ struct Server {
     var name: String { String(host.prefix { $0 != "." }).uppercased() }
     var offline: String { "\(name) doesn't answer" }
 
+    /// A one-time link is for this origin only. It is never a saved address.
+    func pairingLink(_ input: String) -> URL? {
+        guard let link = URL(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              allows(link), ["", "/"].contains(link.path), link.query == nil,
+              let fragment = link.fragment, fragment.hasPrefix("allow="),
+              fragment.count == 38, fragment.dropFirst(6).allSatisfy({ "0123456789abcdef".contains($0) })
+        else { return nil }
+        return link
+    }
+
     func allows(_ target: URL) -> Bool {
         target.scheme?.lowercased() == "https" && target.host?.lowercased() == host &&
         (target.port ?? 443) == port && target.user == nil && target.password == nil

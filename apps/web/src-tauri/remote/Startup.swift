@@ -21,9 +21,9 @@ enum LocalWorkspace {
 final class Startup: NSObject, NSApplicationDelegate {
     private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 430),
                                   styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-    private let address = NSTextField()
+    let address = NSTextField()
     private let problem = NSTextField(wrappingLabelWithString: "")
-    private var client: Remote?
+    private(set) var client: Remote?
     private var local: Process?
     private let defaults: UserDefaults
     private let preference = "LastRemoteOrigin"
@@ -110,7 +110,7 @@ final class Startup: NSObject, NSApplicationDelegate {
         show()
     }
 
-    @objc private func connect() {
+    @objc func connect() {
         let value = address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let server = Server(value) else {
             report("Use an HTTPS server address without a path, login or pairing code.")
@@ -120,6 +120,7 @@ final class Startup: NSObject, NSApplicationDelegate {
         defaults.set(server.url.absoluteString, forKey: preference)
         if let current = client, current.server.allows(server.url) {
             window.orderOut(nil)
+            if current.page.isHidden { current.connect() }
             current.window.makeKeyAndOrderFront(nil)
             return
         }

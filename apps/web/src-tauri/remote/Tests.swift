@@ -16,6 +16,14 @@ struct Tests {
                         "https://other.example.com:7337", "https://build.example.com:7337@other.example.com", "file:///tmp"] {
             precondition(!server.allows(URL(string:address)!))
         }
+        let example = "#allow=" + String(repeating: "a", count: 32)
+        precondition(server.pairingLink("https://build.example.com:7337/" + example) != nil)
+        for wrong in ["https://other.example.com:7337/", "https://build.example.com/",
+                      "http://build.example.com:7337/", "https://build.example.com:7337/another",
+                      "https://build.example.com:7337/?other"] {
+            precondition(server.pairingLink(wrong + example) == nil)
+        }
+        precondition(server.pairingLink("https://build.example.com:7337/#allow=1234") == nil)
         print("Origin and URL validation passed")
         let local = LocalWorkspace.command(bundle: URL(fileURLWithPath: "/Example.app"),
             support: URL(fileURLWithPath: "/ExampleSupport"),
@@ -27,8 +35,19 @@ struct Tests {
         print("Local mode is isolated and requires a launch")
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        let remote = Remote(server: Server("https://offline.invalid:7337")!)
-        remote.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        let name = "chooser-test-" + UUID().uuidString
+        let prefs = UserDefaults(suiteName: name)!
+        defer { prefs.removePersistentDomain(forName: name) }
+        let chooser = Startup(defaults: prefs)
+        chooser.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        chooser.address.stringValue = "http://localhost:7337"
+        chooser.connect()
+        precondition(chooser.client == nil && prefs.string(forKey: "LastRemoteOrigin") == nil)
+        chooser.address.stringValue = "https://offline.invalid:7337"
+        chooser.connect()
+        let remote = chooser.client!
+        precondition(prefs.string(forKey: "LastRemoteOrigin") == remote.server.url.absoluteString)
+        print("Chooser rejects insecure URLs and remembers a valid origin")
         func waitForFailure() {
             let until = Date().addingTimeInterval(25)
             while remote.retry.isHidden && Date() < until {
@@ -57,5 +76,25 @@ struct Tests {
         precondition(!preview.page.isHidden && preview.status.isHidden && preview.page.title == "NB Code workspace",
                      "hidden=\(preview.page.isHidden), status=\(preview.status.isHidden), loading=\(preview.page.isLoading), origin=\(preview.page.url?.host ?? "none"), title=\(preview.page.title ?? "none"), state=\(preview.message.stringValue)")
         print("Same-origin WebKit document opened")
+        if CommandLine.arguments.count == 2 {
+            let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let desktop = LocalWorkspace.command(bundle: URL(fileURLWithPath: CommandLine.arguments[1]), support: support, inherited: ProcessInfo.processInfo.environment)
+            do {
+                try desktop.run()
+                defer { if desktop.isRunning { desktop.terminate() } }
+                let health = Process()
+                health.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+                health.arguments = ["-fsS", "--retry-connrefused", "--retry", "6", "--retry-delay", "1", "--max-time", "4", "http://127.0.0.1:7348/api/health"]
+                let data = Pipe()
+                health.standardOutput = data
+                try health.run()
+                health.waitUntilExit()
+                precondition(health.terminationStatus == 0 && desktop.isRunning)
+                let info = try JSONSerialization.jsonObject(with: data.fileHandleForReading.readDataToEndOfFile()) as! [String:Any]
+                precondition(info["version"] as? String == "0.16.8")
+                precondition(FileManager.default.fileExists(atPath: desktop.environment!["NB_CODE_HOME"]!))
+                print("Bundled Mac desktop started an isolated local server on the requested port")
+            } catch { fatalError("Local desktop did not start: \(error)") }
+        }
     }
 }
