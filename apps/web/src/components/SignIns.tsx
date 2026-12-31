@@ -25,6 +25,8 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
   const [failed, setFailed] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [keychain, setKeychain] = useState(false);
+  /** The Mac that keeps the keys and asks for the owner's yes, when it is another computer. */
+  const [keeper, setKeeper] = useState("");
   const [filter, setFilter] = useState("");
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
   const [removing, setRemoving] = useState<SavedSignIn | OlderPassword | null>(null);
@@ -40,6 +42,7 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
       setByFingerprint(saved.by_fingerprint);
       setCanSave(saved.can_save);
       setKeychain(Boolean(saved.site_keychain));
+      setKeeper(saved.keeper ?? "");
       setFailed("");
     } catch (err) {
       setFailed(errorText(err));
@@ -90,25 +93,14 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
       return next ? `Agents can sign in to ${one.site} without asking` : `${one.site} will ask each time again`;
     });
 
-  // Only the IDs shown at the start of review. A later import or a replacement
-  // must not inherit an earlier decision. Keep the same server checks per item.
+  // Only the IDs shown at the start of review. A later import or a replacement must not inherit an earlier decision.
   const approveReviewed = async () => {
     if (!review || busy) return;
-    setBusy(true);
-    let approved = 0;
-    try {
-      for (const item of review) {
-        await api.signInSetHandsFree(item.id, true);
-        approved++;
-      }
-      onNotify("Updated the reviewed sign-ins", { tone: "success" });
-    } catch (err) {
-      onNotify(`Stopped after ${approved} of ${review.length}. ${errorText(err)}`, { tone: "danger" });
-    } finally {
-      setReview(null);
-      await load();
-      setBusy(false);
-    }
+    await work("Nothing was allowed", async () => {
+      await api.signInsAllow(review.map(({ id }) => id));
+      return "Updated the reviewed sign-ins";
+    });
+    setReview(null);
   };
 
   const bringIn = (file: File) => work("The passwords could not be imported", () => bringPasswords(file));
@@ -171,7 +163,7 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
           busy={busy} onClose={() => setReview(null)}
           footer={<button type="button" disabled={busy} data-approve-logins onClick={() => void approveReviewed()}
             className="rounded-lg bg-[var(--accent)] px-3 py-2 font-medium text-[var(--accent-fg)] disabled:opacity-50">
-              {busy ? "Updating…" : "Allow listed logins"}
+              {!busy ? "Allow listed logins" : keeper ? `Confirm on ${keeper}…` : "Updating…"}
           </button>}>
           <p>Agents will be able to use these accounts on the exact sites shown. New accounts and other hosts still require approval.</p>
           <ul className="space-y-2">
@@ -179,7 +171,10 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
               <b>https://{one.site}</b> · {one.account}{one.has_code && " · includes authenticator codes"}
             </li>)}
           </ul>
-          <p>Your device may ask for confirmation for each account. To revoke access, choose “Without asking” beside a login.</p>
+          <p>
+            {keeper ? <>You confirm the whole list once on the screen of <b>{keeper}</b>, with its password or your fingerprint. </> : byFingerprint && "You confirm the whole list once. "}
+            To revoke access, choose “Without asking” beside a login.
+          </p>
         </ActionDialog>
       )}
 
@@ -244,7 +239,7 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
           <h4 className="font-medium text-[var(--fg)]">Reconnect on this device</h4>
           <p className="leading-relaxed text-[var(--fg-muted)]">
             The server can’t unlock these sign-ins. Previous permissions do not transfer.
-            {canSave ? " Add the account again to protect it here." : " Sign in directly on the site. This server can’t save a replacement."}
+            {canSave ? " Add the account again to protect it here." : keeper ? ` ${keeper}, the Mac that keeps your sign-ins, doesn’t answer. Check that it is on and that you are logged in there.` : " Sign in directly on the site. This server can’t save a replacement."}
           </p>
           {reconnect.map(one => (
             <div className="flex flex-wrap items-center gap-2" key={one.id}>
@@ -273,7 +268,9 @@ export function SignIns({ onNotify, onOpenSite }: { onOpenSite: (url: string) =>
       ) : list?.length === 0 && reconnect.length > 0 ? null : list?.length === 0 && !adding ? (
         <p className="leading-relaxed text-[var(--fg-muted)]">
           {canSave
-            ? `Save a password here and your agents can sign in with it. ${byFingerprint ? "You give your fingerprint each time" : "You are asked each time"}, and NB Code types it for them.`
+            ? `Save a password here and your agents can sign in with it. ${keeper ? `You confirm it on ${keeper} each time` : byFingerprint ? "You give your fingerprint each time" : "You are asked each time"}, and NB Code types it for them.`
+            : keeper
+            ? `${keeper}, the Mac that keeps your sign-ins, doesn't answer. Check that it is on and that you are logged in there.`
             : "This computer can't ask for your fingerprint or password, so no passwords are kept here. When an agent needs a site, you sign in yourself."}
         </p>
       ) : (

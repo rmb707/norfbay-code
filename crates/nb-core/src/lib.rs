@@ -29,6 +29,8 @@ pub mod git_version;
 pub mod globs;
 pub mod goals;
 pub mod inside;
+#[cfg(not(target_os = "macos"))]
+mod keeper;
 pub mod keychain;
 pub mod leaving_t3;
 pub mod lessons;

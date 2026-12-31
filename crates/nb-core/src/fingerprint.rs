@@ -3,6 +3,8 @@
 //! protect what is open: a program that runs as the owner can watch the browser while it is being signed in, and can
 //! show the same prompt.
 
+#[cfg(not(target_os = "macos"))]
+use crate::keeper as mac;
 use anyhow::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,7 +20,15 @@ pub enum Refused {
     ByMac(String),
 }
 
-/// Whether this computer can ask for a fingerprint or its owner's password. Never while something is tried out:
+/// The Mac that keeps the keys for this computer, when it is another one.
+pub fn keeper() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return None;
+    #[cfg(not(target_os = "macos"))]
+    mac::host()
+}
+
+/// Whether this computer, or the Mac that keeps its keys, can ask for a fingerprint or its owner's password. Never while something is tried out:
 /// tests and staging must not put a prompt on anyone's screen.
 pub fn is_available() -> bool {
     !crate::is_trial() && mac::available()
@@ -65,6 +75,11 @@ pub async fn open_hands_free(private: Vec<u8>, sealed: Vec<u8>, label: String) -
     tokio::task::spawn_blocking(move || mac::open_hands_free(&private, &sealed, &label))
         .await
         .unwrap_or_else(|e| Err(Refused::ByMac(e.to_string())))
+}
+
+/// Seals many secrets again for the key that asks nobody, after one yes for all. `request` is described in `touch.swift`.
+pub async fn grant(request: String) -> Result<Vec<u8>, Refused> {
+    prompt(move |number| mac::grant(number, &request)).await
 }
 
 /// Asks for the fingerprint as a yes.
@@ -157,6 +172,7 @@ mod mac {
             size: *mut isize,
         ) -> i32;
         fn nb_touch_confirm(prompt: u64, reason: *const u8, reason_size: isize, out: *mut *mut u8, size: *mut isize) -> i32;
+        fn nb_touch_grant(prompt: u64, request: *const u8, request_size: isize, out: *mut *mut u8, size: *mut isize) -> i32;
         fn nb_touch_cancel(prompt: u64);
         fn nb_touch_free(bytes: *mut u8, size: isize);
         fn nb_bring_forward(pid: i32) -> bool;
@@ -253,6 +269,10 @@ mod mac {
         take(|out, count| unsafe { nb_touch_confirm(prompt, reason.as_ptr(), size(reason.as_bytes()), out, count) }).map(|_| ())
     }
 
+    pub fn grant(prompt: u64, request: &str) -> Result<Vec<u8>, Refused> {
+        take(|out, count| unsafe { nb_touch_grant(prompt, request.as_ptr(), size(request.as_bytes()), out, count) })
+    }
+
     pub fn cancel(prompt: u64) {
         unsafe { nb_touch_cancel(prompt) }
     }
@@ -270,45 +290,3 @@ mod mac {
 }
 
 /// Other systems save secrets as `keychain.rs` does, and the person says yes with a click in NB Code.
-#[cfg(not(target_os = "macos"))]
-mod mac {
-    use super::Refused;
-
-    fn missing<T>() -> Result<T, Refused> {
-        Err(Refused::ByMac("this computer can't ask for a fingerprint".into()))
-    }
-
-    pub fn available() -> bool {
-        false
-    }
-
-    pub fn make_key() -> Result<Vec<u8>, Refused> {
-        missing()
-    }
-
-    pub fn make_hands_free_key() -> Result<Vec<u8>, Refused> {
-        missing()
-    }
-
-    pub fn seal(_: &[u8], _: &[u8], _: &str) -> Result<Vec<u8>, Refused> {
-        missing()
-    }
-
-    pub fn open(_: u64, _: &[u8], _: &[u8], _: &str, _: &str) -> Result<Vec<u8>, Refused> {
-        missing()
-    }
-
-    pub fn open_hands_free(_: &[u8], _: &[u8], _: &str) -> Result<Vec<u8>, Refused> {
-        missing()
-    }
-
-    pub fn confirm(_: u64, _: &str) -> Result<(), Refused> {
-        missing()
-    }
-
-    pub fn cancel(_: u64) {}
-
-    pub fn bring_forward(_: u32) -> bool {
-        false
-    }
-}

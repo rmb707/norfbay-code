@@ -200,7 +200,7 @@ export function SignInSheet({
           <>
             <p className={`flex items-center gap-2.5 ${text}`}>
               <Fingerprint className="h-5 w-5 shrink-0 text-[var(--accent)]" />
-              Your computer asks for your fingerprint{ask.account && ` for ${ask.account}`}.
+              {ask.keeper ? `Confirm this on the screen of ${ask.keeper}` : "Your computer asks for your fingerprint"}{ask.account && ` for ${ask.account}`}.
             </p>
             {otherSite}
           </>

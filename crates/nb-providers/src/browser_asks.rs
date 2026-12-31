@@ -54,6 +54,9 @@ pub struct SignInAsk {
     pub url: String,
     /// The system shows its fingerprint prompt, so there is nothing to click.
     pub by_fingerprint: bool,
+    /// The Mac on whose screen that prompt is, when it is another computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keeper: Option<String>,
     pub asked_at: DateTime<Utc>,
     /// For the owner's own passkey: what the site asks it.
     #[serde(skip)]
@@ -393,6 +396,7 @@ impl Asker {
             sign_in_id: None,
             url: url.into(),
             by_fingerprint,
+            keeper: fingerprint::keeper().filter(|_| by_fingerprint),
             asked_at: Utc::now(),
             passkey_options: Value::Null,
         }

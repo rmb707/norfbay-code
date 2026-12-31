@@ -54,6 +54,13 @@ private final class Prompts: @unchecked Sendable {
 
 private let prompts = Prompts()
 
+/// A Mac that keeps sign-ins for a server is mostly locked, so there the keys also work behind a locked screen, once its owner
+/// has logged in after a start. Elsewhere they need an unlocked Mac.
+nonisolated(unsafe) var worksWhileLocked = false
+private var whenUsable: CFString {
+    worksWhileLocked ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+}
+
 @_cdecl("nb_touch_available")
 public func available() -> Bool {
     SecureEnclave.isAvailable && LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
@@ -66,7 +73,7 @@ public func makeKey(_ out: Out, _ size: Size) -> Int32 {
         var problem: Unmanaged<CFError>?
         // Any finger the Mac knows, or its password, so that a new finger or a closed lid locks nobody out.
         guard let access = SecAccessControlCreateWithFlags(
-            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .userPresence], &problem
+            nil, whenUsable, [.privateKeyUsage, .userPresence], &problem
         ) else { throw problem!.takeRetainedValue() as Error }
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
         give(key.publicKey.x963Representation + key.dataRepresentation, out, size)
@@ -81,12 +88,61 @@ public func makeHandsFreeKey(_ out: Out, _ size: Size) -> Int32 {
     do {
         var problem: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
-            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage], &problem
+            nil, whenUsable, [.privateKeyUsage], &problem
         ) else { throw problem!.takeRetainedValue() as Error }
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
         give(key.publicKey.x963Representation + key.dataRepresentation, out, size)
         return done
     } catch { return fail(error, out, size) }
+}
+
+/// Moves secrets from the key that asks to the one that doesn't, all with one yes. The person reads the sites from the labels
+/// that seal them, so nobody can show one list and open another.
+///     {"key": …, "to": …, "items": [{"sealed": …, "label": …}]}  ->  [the same secrets, sealed again]
+@_cdecl("nb_touch_grant")
+public func grant(_ prompt: UInt64, _ request: UnsafePointer<UInt8>, _ requestSize: Int, _ out: Out, _ size: Size) -> Int32 {
+    struct Item: Decodable { let sealed: Data, label: String }
+    struct Request: Decodable { let key: Data, to: Data, items: [Item] }
+    let context = prompts.start(prompt)
+    defer { prompts.end(prompt) }
+    do {
+        let asked = try JSONDecoder().decode(Request.self, from: data(request, requestSize))
+        let names = asked.items.map { item -> String in
+            let parts = item.label.split(separator: "\n", omittingEmptySubsequences: false)
+            return parts.count > 2 ? "\(parts[1]) (\(parts[2]))" : item.label
+        }
+        let more = names.count > 12 ? " and \(names.count - 12) more" : ""
+        context.localizedReason = "let agents sign in without asking at \(names.count) \(names.count == 1 ? "site" : "sites"): "
+            + names.prefix(12).joined(separator: ", ") + more
+        // One yes counts for as long as this context lives, which is until this function returns.
+        let answered = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var problem: Error?
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: context.localizedReason) { _, error in
+            problem = error
+            answered.signal()
+        }
+        answered.wait()
+        if let problem { return fail(problem, out, size) }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: asked.key, authenticationContext: context)
+        let receiver = try P256.KeyAgreement.PublicKey(x963Representation: asked.to)
+        let again = try asked.items.map { item -> Data in
+            let sender = item.sealed.prefix(65)
+            let shared = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sender))
+            let box = try AES.GCM.SealedBox(combined: item.sealed.dropFirst(65))
+            var secret = try AES.GCM.open(box, using: symmetricKey(shared, sender), authenticating: Data(item.label.utf8))
+            defer { secret.resetBytes(in: 0..<secret.count) }
+            return try sealFor(receiver, secret, Data((item.label + "\nhands_free").utf8))
+        }
+        give(try JSONEncoder().encode(again), out, size)
+        return done
+    } catch { return fail(error, out, size) }
+}
+
+private func sealFor(_ receiver: P256.KeyAgreement.PublicKey, _ secret: Data, _ label: Data) throws -> Data {
+    let once = P256.KeyAgreement.PrivateKey()
+    let sender = once.publicKey.x963Representation
+    let key = symmetricKey(try once.sharedSecretFromKeyAgreement(with: receiver), sender)
+    return sender + (try AES.GCM.seal(secret, using: key, authenticating: label)).combined!
 }
 
 /// Needs no fingerprint. `label` has to be the same when it is opened.
@@ -97,11 +153,7 @@ public func seal(
 ) -> Int32 {
     do {
         let receiver = try P256.KeyAgreement.PublicKey(x963Representation: data(publicKey, publicSize))
-        let once = P256.KeyAgreement.PrivateKey()
-        let sender = once.publicKey.x963Representation
-        let key = symmetricKey(try once.sharedSecretFromKeyAgreement(with: receiver), sender)
-        let box = try AES.GCM.seal(data(secret, secretSize), using: key, authenticating: data(label, labelSize))
-        give(sender + box.combined!, out, size)
+        give(try sealFor(receiver, data(secret, secretSize), data(label, labelSize)), out, size)
         return done
     } catch { return fail(error, out, size) }
 }
