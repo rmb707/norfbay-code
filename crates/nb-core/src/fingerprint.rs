@@ -288,5 +288,3 @@ mod mac {
         }
     }
 }
-
-/// Other systems save secrets as `keychain.rs` does, and the person says yes with a click in NB Code.
