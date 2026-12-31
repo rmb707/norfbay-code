@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -327,13 +327,10 @@ fn same_password_of(a: &SignIn, b: &SignIn) -> bool {
 
 /// Whether a prompt can show the whole account and nothing else: `isPlain` in `touch.swift` opens no other.
 fn can_be_shown(account: &str) -> bool {
-    let is_hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{180e}' | '\u{200b}'..='\u{200f}')
-            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{e000}'..='\u{f8ff}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
-            || c >= '\u{e0000}'
-    };
-    account.chars().count() <= 200 && !account.chars().any(is_hidden)
+    static HIDDEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Default_Ignorable_Code_Point}]|[\p{Mn}\p{Me}]{4}").expect("a fixed pattern")
+    });
+    account.chars().count() <= 200 && !HIDDEN.is_match(account)
 }
 
 fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
@@ -558,7 +555,11 @@ fn forget_secret(of: &Kept) -> Result<()> {
 pub fn remove(id: &str) -> Result<bool> {
     change(|saved| {
         let Some(at) = saved.sign_ins.iter().position(|kept| kept.about.id == id) else { return Ok(false) };
-        forget_secret(&saved.sign_ins.remove(at))?;
+        let old = saved.sign_ins.remove(at);
+        // Its owner can delete it also when no Mac keeps the keys any more. Then there is nobody to tell.
+        if old.keeper.is_none() || fingerprint::keeper().is_some() {
+            forget_secret(&old)?;
+        }
         Ok(true)
     })
 }
@@ -1219,7 +1220,8 @@ mod tests {
         for good in ["ada@shop.example", "Ada Lovelace", "José", "愛"] {
             assert!(can_be_shown(good), "{good}");
         }
-        for bad in ["ada\u{202e}", "a\u{200d}da", "a\nda", &"a".repeat(201)] {
+        for bad in ["ada\u{202e}", "a\u{200d}da", "a\nda", "a\u{301}\u{301}\u{301}\u{301}", "ada\u{2065}", "ada\u{110bd}", &"a".repeat(201)]
+        {
             assert!(!can_be_shown(bad), "{bad:?}");
         }
     }

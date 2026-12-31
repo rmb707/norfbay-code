@@ -142,7 +142,7 @@ func isPlain(_ text: String) -> Bool {
     return text.unicodeScalars.allSatisfy {
         let kind = $0.properties.generalCategory
         marks = [.nonspacingMark, .enclosingMark].contains(kind) ? marks + 1 : 0
-        return marks <= 3 && ![.control, .format, .lineSeparator, .paragraphSeparator, .privateUse].contains(kind)
+        return marks <= 3 && !$0.properties.isDefaultIgnorableCodePoint && ![.control, .format, .lineSeparator, .paragraphSeparator, .privateUse].contains(kind)
     }
 }
 

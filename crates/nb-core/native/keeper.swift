@@ -194,7 +194,7 @@ func askAbout(_ names: [String], _ short: String, _ context: LAContext, _ number
     var list: List?
     defer { if let list { DispatchQueue.main.sync { list.close() } } }
     // macOS cuts a long text off, and nobody would see what is missing.
-    if names.count > 3 || short.count > 200 {
+    if names.count > 3 || short.unicodeScalars.count > 200 {
         let answered = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var yes = false
         list = DispatchQueue.main.sync { List(names) { yes = $0; answered.signal() } }
