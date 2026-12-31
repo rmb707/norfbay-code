@@ -32,17 +32,20 @@ function EffortBars({ level, levels }: { level: number; levels: number }) {
 export function SpeedPart({ speeds, value, onChange }: { speeds: ModelSpeed[]; value: string; onChange: (speed: string) => void }) {
   const [near, setNear] = useState<string | null>(null);
   const about = speeds.find((one) => one.id === near) ?? speeds.find((one) => one.id === value) ?? speeds[0];
-  const choices = [{ id: "", name: "Usual" }, ...speeds];
+  const active = speeds.some(one => one.id === value) ? value : "";
+  const choices = [{ id: "", name: "Usual", description: "Standard speed", costs_extra: false }, ...speeds];
 
   return (
     <section aria-label="Speed" data-speed-part="true">
       <div role="radiogroup" aria-label="Speed" className="nb-segmented-glass flex rounded-xl p-0.5">
-        {choices.map(({ id, name }) => (
+        {choices.map(({ id, name, costs_extra, description }) => (
           <button
             key={id}
             type="button"
             role="radio"
-            aria-checked={id === value}
+            aria-checked={id === active}
+            title={[name, description, costs_extra && "May cost extra"].filter(Boolean).join(" · ")}
+            aria-label={costs_extra ? `${name}, may cost extra` : name}
             data-speed-option={id || "usual"}
             onPointerEnter={() => setNear(id)}
             onPointerLeave={() => setNear(null)}
@@ -50,18 +53,23 @@ export function SpeedPart({ speeds, value, onChange }: { speeds: ModelSpeed[]; v
             onBlur={() => setNear(null)}
             onClick={() => onChange(id)}
             className={`flex h-7 min-w-0 flex-1 items-center justify-center gap-1 rounded-[10px] px-1.5 text-[11.5px] font-medium transition touch:h-10 ${
-              id === value
+              id === active
                 ? "nb-segmented-pill-active text-[var(--fg)]"
                 : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
             }`}
           >
-            {id && <Zap aria-hidden="true" className={`size-3 shrink-0 ${id === value ? "fill-current text-[var(--warning)]" : ""}`} />}
+            {id && <Zap aria-hidden="true" className={`size-3 shrink-0 ${id === active ? "fill-current text-[var(--warning)]" : ""}`} />}
             <span className="truncate">{name}</span>
           </button>
         ))}
       </div>
+      {speeds.some(one => one.costs_extra) && (
+        <div data-speed-cost className="px-1.5 pt-1 text-xs font-medium text-[var(--warning)]">
+          May cost extra · {speeds.filter(one => one.costs_extra).map(one => one.name).join(", ")}
+        </div>
+      )}
       <p aria-live="polite" className={`px-1.5 pt-1.5 text-[11px] leading-snug ${about.costs_extra ? "text-[var(--warning)]" : "text-[var(--fg-muted)]"}`}>
-        <span className="font-medium">{about.name}:</span> {about.description}
+        <span className="font-medium">{about.name}</span>{about.description && `: ${about.description}`}
       </p>
     </section>
   );
@@ -91,7 +99,7 @@ export function EffortMenu({
 
   return (
     <div ref={wrapRef} className="nb-c-hide-10 nb-c-for-numbers relative inline-flex shrink-0">
-      <Tooltip label={`Effort: ${name}`} hint={faster?.costs_extra ? faster.description : `${current.description}. Shift-click for the next level.`} side="top" disabled={open}>
+      <Tooltip label={`${speeds.length ? "Effort and speed" : "Effort"}: ${name}`} hint={faster?.costs_extra ? faster.description : `${current.description}. Shift-click for the next level.`} side="top" disabled={open}>
         <button
           ref={triggerRef}
           type="button"

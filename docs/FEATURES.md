@@ -21,6 +21,8 @@ A thread holds the conversation, tools, and changes for one task. Start with one
 | A local model | **Settings → Local models** | Discover Ollama, LM Studio, llama.cpp, vLLM, or MLX servers. Check the estimated memory requirement before downloading. A model that fits can still be slow. |
 | Multiple accounts | Choose the provider and model below the composer | Check the selected account before sending. Usage and reset times depend on what the provider reports. |
 
+**Speed** appears in the model picker when the selected provider offers a choice for that model. Models list their available speeds by name. Choose **Usual** to return to the standard rate. Faster responses can use more of your allowance or cost extra. A speed flagged as paid must be selected again when changing models or subscriptions. Effort controls how much reasoning the model uses and is independent of speed.
+
 **Usage and plans** shows reported limits and estimates. Model prices can change, and a missing figure does not imply free usage. If a limit is reached, the thread can wait for a reset. Check **Settings → Behavior** for retry preferences.
 
 ## Steer a thread

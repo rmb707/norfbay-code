@@ -300,6 +300,35 @@ fn add_ultra(efforts: &mut Vec<String>) {
     }
 }
 
+/// Prefer the wire IDs in the service catalog. Older catalogs list only
+/// speed names. An explicit empty service list means the plan offers none.
+fn codex_speeds(item: &Value) -> Vec<Speed> {
+    let tiers = item["service_tiers"].as_array().or_else(|| item["additional_speed_tiers"].as_array());
+    let mut speeds: Vec<Speed> = Vec::new();
+    for tier in tiers.into_iter().flatten() {
+        let Some(raw) = tier["id"].as_str().or_else(|| tier.as_str()) else { continue };
+        let id = match raw.trim() {
+            "" | "auto" | "usual" | "default" | "standard" => continue,
+            "fast" if tier.is_string() => "priority",
+            id => id,
+        };
+        if speeds.iter().any(|s| s.id == id) {
+            continue;
+        }
+        let label = match id {
+            "priority" | "fast" => "Fast",
+            "ultrafast" => "Ultrafast",
+            _ => id,
+        };
+        let name = tier["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(label);
+        let description = tier["description"].as_str().unwrap_or_default().trim_end_matches('.');
+        let mut speed = Speed::new(id, name, description);
+        speed.costs_extra = tier["costs_extra"].as_bool().unwrap_or(false);
+        speeds.push(speed);
+    }
+    speeds
+}
+
 fn codex_models(catalog: &Value) -> Vec<DiscoveredModel> {
     let offered = catalog["models"].as_array().into_iter().flatten().filter(|item| item["visibility"] != "hide");
     offered
@@ -313,17 +342,7 @@ fn codex_models(catalog: &Value) -> Vec<DiscoveredModel> {
             if usual < most {
                 found.context_window_options = usual.into_iter().chain(most).collect();
             }
-            let tiers = item["service_tiers"].as_array().into_iter().flatten();
-            found.speeds = tiers
-                .filter_map(|tier| {
-                    let id = tier["id"].as_str()?;
-                    Some(Speed::new(
-                        id,
-                        tier["name"].as_str().unwrap_or(id),
-                        tier["description"].as_str().unwrap_or_default().trim_end_matches('.'),
-                    ))
-                })
-                .collect();
+            found.speeds = codex_speeds(item);
             Some(found)
         })
         .collect()
@@ -439,6 +458,21 @@ cat >/dev/null"#;
         assert_eq!(seen(&models), [("claude-opus-9", vec!["low", "xhigh", "max", "ultra"]), ("claude-sonnet-9", vec![])]);
         assert_eq!((models[0].speeds[0].id.as_str(), models[0].speeds[0].costs_extra), ("fast", true));
         assert!(models[1].speeds.is_empty());
+    }
+
+    #[test]
+    fn codex_speeds_stay_with_their_model_and_prefer_service_ids() {
+        let speeds = codex_speeds(&json!({
+            "service_tiers":[{"id":"priority","name":"Fast","description":"Increased usage.","costs_extra":true}, "priority", "", "default"],
+            "additional_speed_tiers":["fast","ultrafast"]
+        }));
+        assert_eq!(speeds.len(), 1);
+        assert_eq!(speeds[0].id, "priority");
+        assert_eq!(speeds[0].description, "Increased usage");
+        assert!(speeds[0].costs_extra);
+        let older = codex_speeds(&json!({"additional_speed_tiers":["fast","ultrafast"]}));
+        assert_eq!(older.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["priority", "ultrafast"]);
+        assert!(codex_speeds(&json!({"service_tiers":[],"additional_speed_tiers":["fast"]})).is_empty());
     }
 
     #[test]

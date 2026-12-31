@@ -12,7 +12,7 @@ import { type OwnModels, formatModelLabel, formatProviderName, ownModel, sanitiz
 import type { DiscoveredModel, ProviderInstanceConfig, SystemStatusPayload } from "../types";
 import { openAgents, useSignedIn } from "../codingAgents";
 import { ProviderLogo } from "./AgentLogo";
-import { EffortMenu } from "./EffortMenu";
+import { EffortMenu, SpeedPart } from "./EffortMenu";
 import { ModelIcon } from "./ModelIcon";
 import { formatTokenBudget } from "./TokenBudgetControl";
 import { quotaOf, type ModelQuota } from "../usage/modelQuota";
@@ -132,7 +132,8 @@ export const ModelPicker = memo(function ModelPicker({
 
   const choose = ({ provider, model: next, label }: Choice) => {
     const match = resolveEffortForModel(effort, effortsOf(provider.id, next));
-    onChange(provider.id, next.id, match.effort, speedForModel(speed, details?.speeds, next.speeds));
+    const sameRoute = provider.id === providerId && sanitizeModelId(next.id) === modelId;
+    onChange(provider.id, next.id, match.effort, speedForModel(speed, sameRoute ? details?.speeds : [], next.speeds));
     if (match.remappedFrom && match.remappedLabel) {
       const before = EFFORT_DEFAULTS[match.remappedFrom]?.label ?? match.remappedFrom;
       onNotify?.(`${label} doesn't have ${before} effort, so it's set to ${match.remappedLabel}`);
@@ -151,6 +152,8 @@ export const ModelPicker = memo(function ModelPicker({
   const harness =
     !selected || selected.id === ORCHESTRATOR ? null : hasOwnHarness(selected) ? nameOf(selected).replace(/^OpenAI /, "").split(" ")[0] : "NB";
 
+  const speeds = selected && details?.speeds;
+  const changeSpeed = (next: string) => onChange(providerId, model, currentEffort, next);
   const controls = (
     <>
       {selected && efforts.length > 0 && (
@@ -158,9 +161,9 @@ export const ModelPicker = memo(function ModelPicker({
           options={efforts}
           value={currentEffort}
           onChange={(next) => onChange(providerId, model, next, speed)}
-          speeds={details?.speeds}
+          speeds={open ? undefined : speeds}
           speed={speed}
-          onSpeed={(next) => onChange(providerId, model, currentEffort, next)}
+          onSpeed={changeSpeed}
         />
       )}
       {children}
@@ -224,6 +227,9 @@ export const ModelPicker = memo(function ModelPicker({
         {open && (
           <ModelDialog
             controls={controls}
+            speedControl={speeds?.length ? (
+              <SpeedPart key={`${providerId}:${modelId}`} speeds={speeds} value={speed} onChange={changeSpeed} />
+            ) : null}
             activeModel={modelName}
             offered={offered}
             modelsByProvider={modelsByProvider}
@@ -251,6 +257,7 @@ export const ModelPicker = memo(function ModelPicker({
 
 function ModelDialog({
   controls,
+  speedControl,
   activeModel,
   offered,
   modelsByProvider,
@@ -263,6 +270,7 @@ function ModelDialog({
   onManage,
 }: {
   controls: ReactNode;
+  speedControl: ReactNode;
   activeModel: string;
   offered: ProviderInstanceConfig[];
   modelsByProvider: Record<string, DiscoveredModel[]>;
@@ -275,7 +283,7 @@ function ModelDialog({
   onManage?: () => void;
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
-  const [place, setPlace] = useState({ below: false, height: 400, left: 0, width: 560 });
+  const [place, setPlace] = useState({ below: false, height: 400, left: 0, width: 560, top: undefined as number | undefined });
   const [query, setQuery] = useState("");
   const signedIn = useSignedIn();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -347,7 +355,10 @@ function ModelDialog({
     moved.current = false;
   }, [atRow, viewedId]);
 
-  // Kept inside the thread column, on whichever side of the button has room.
+  const hasSpeed = Boolean(speedControl);
+  const narrow = place.width < NARROW;
+  // On a short screen the controls can leave only a few pixels for the
+  // models. Use the available viewport instead of squeezing the list.
   useLayoutEffect(() => {
     const fit = () => {
       const anchor = boxRef.current?.parentElement;
@@ -359,10 +370,13 @@ function ModelDialog({
       const beneath = (window.innerHeight - box.bottom) / scale - 20;
       const below = beneath > above && above < 410;
       const width = Math.min(700, column.width / scale - 20);
+      const sheet = hasSpeed && Math.max(above, beneath) < 500;
+      const height = sheet ? Math.min(620, window.innerHeight / scale - 28) : Math.max(208, Math.min(540, below ? beneath : above));
       setPlace({
         below,
+        top: sheet ? (window.innerHeight / scale - height) / 2 - box.top / scale : undefined,
         width,
-        height: Math.max(208, Math.min(540, below ? beneath : above)),
+        height,
         left: Math.min(0, column.width / scale - 8 - width - (box.left - column.left) / scale),
       });
     };
@@ -372,7 +386,13 @@ function ModelDialog({
     if (stage) resize.observe(stage);
     window.addEventListener("resize", fit);
     return () => { resize.disconnect(); window.removeEventListener("resize", fit); };
-  }, []);
+  }, [hasSpeed]);
+
+  useLayoutEffect(() => {
+    const list = boxRef.current?.querySelector<HTMLElement>("[data-provider-list]");
+    const active = list?.querySelector('[aria-pressed="true"]');
+    if (list && active) showInList(list, active);
+  }, [viewedId, searching, narrow, place.height, hasSpeed]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
@@ -393,7 +413,6 @@ function ModelDialog({
     e.preventDefault();
   };
 
-  const narrow = place.width < NARROW;
   const offline = viewed?.id === LOCAL && sys?.cluster?.local_router_ok === false;
   const signedOut = !searching && !!viewed && signedIn[viewed.id] === false;
   const note = starred
@@ -428,9 +447,6 @@ function ModelDialog({
       type="button"
       aria-pressed={current}
       data-model-provider={id}
-      ref={(el) => {
-        if (el && narrow && current) showInList(el.parentElement!, el);
-      }}
       onClick={() => view(id)}
       className={`flex shrink-0 items-center gap-2 text-left transition-colors ${
         narrow ? "rounded-full border px-3 py-1.5" : "w-full rounded-lg px-2 py-1.5"
@@ -470,9 +486,9 @@ function ModelDialog({
       role="dialog"
       aria-label="Choose a model"
       data-model-picker-dialog="true"
-      style={{ height: place.height, left: place.left, width: place.width }}
+      style={{ height: place.height, left: place.left, width: place.width, top: place.top }}
       className={`nb-model-dialog nb-pop nb-glass-popover absolute z-40 flex flex-col rounded-2xl text-[13px] text-[var(--fg)] ${
-        place.below ? "top-[calc(100%+10px)]" : "bottom-[calc(100%+10px)]"
+        place.top !== undefined ? "" : place.below ? "top-[calc(100%+10px)]" : "bottom-[calc(100%+10px)]"
       }`}
     >
       <label className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] px-3.5 py-3">
@@ -503,12 +519,12 @@ function ModelDialog({
       <div className={`flex min-h-0 flex-1 ${narrow ? "flex-col" : ""}`}>
         {!searching &&
           (narrow ? (
-            <div className="nb-no-scrollbar flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border)] p-2">
+            <div data-provider-list className="nb-no-scrollbar flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border)] p-2">
               {favoritesButton}
               {offered.map(providerButton)}
             </div>
           ) : (
-            <div className="w-[33%] min-w-44 max-w-60 shrink-0 space-y-2 overflow-y-auto border-r border-[var(--border)] p-1.5">
+            <div data-provider-list className="w-[33%] min-w-44 max-w-60 shrink-0 space-y-2 overflow-y-auto border-r border-[var(--border)] p-1.5">
               {favoritesButton}
               {(Object.keys(FAMILIES) as Family[]).map((id) => {
                 const members = offered.filter((p) => familyOf(p) === id);
@@ -569,12 +585,13 @@ function ModelDialog({
                         {trained && <OwnBadge own={trained} />}
                       </span>
                       {hint && <span className="mt-0.5 block text-xs leading-snug text-[var(--fg-muted)] [overflow-wrap:anywhere]">{hint}</span>}
+                      {!!m.speeds?.length && (
+                        <span className="mt-1 flex items-center gap-1 text-xs text-[var(--fg-muted)]">
+                          <Zap aria-label="Has faster speeds" className="size-3 shrink-0 text-[var(--accent)]" />
+                          <span className="[overflow-wrap:anywhere]">{m.speeds.map(one => one.name).join(" · ")}</span>
+                        </span>
+                      )}
                     </span>
-                    {!!m.speeds?.length && (
-                      <span title={`Also runs at ${m.speeds.map((one) => one.name).join(" and ")} speed`} className="shrink-0 text-[var(--fg-subtle)]">
-                        <Zap aria-label="Has faster speeds" className="size-3" />
-                      </span>
-                    )}
                     {quota && <Allowance model={m.id} quota={quota} />}
                     {m.remaining_percent != null && <Allowance model={m.id} quota={{
                       text: `${Math.round(m.remaining_percent)}% left`, remaining: m.remaining_percent, resets: "",
@@ -609,8 +626,18 @@ function ModelDialog({
         </div>
       </div>
 
+      {speedControl && (
+        <div data-model-speed>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Zap size={14} aria-hidden className="shrink-0 text-[var(--accent)]" />
+            <span className="text-[13px] font-semibold">Speed</span>
+            <span className="truncate text-xs text-[var(--fg-muted)]" title={activeModel}>{activeModel}</span>
+          </div>
+          {speedControl}
+        </div>
+      )}
       <div data-model-controls role="group" aria-label="Current model settings">
-        <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--fg-muted)]" title={activeModel}>Using {activeModel}</span>
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--fg-muted)]" title={activeModel}>{speedControl ? "Thread settings" : `Using ${activeModel}`}</span>
         {controls}
       </div>
       <footer className="flex shrink-0 items-center gap-3 px-3.5 pb-1.5 text-xs text-[var(--fg-muted)]">

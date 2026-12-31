@@ -154,3 +154,30 @@
 @media (prefers-reduced-transparency: reduce) {
   .nb-rail,.nb-model-dialog.nb-glass-popover { background: var(--surface-modal); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }
+
+/* Speed belongs to the active subscription and model, independently of effort. */
+[data-model-speed] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(265px, 58%);
+  gap: 8px;
+  align-items: start;
+  padding: 10px 14px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--glass-card);
+  overflow-y: auto;
+  max-height: 35%;
+}
+[data-model-speed] > div:first-child { min-height: 32px; }
+[data-model-speed] [data-speed-part] { min-width: 0; }
+[data-model-speed] [role=radiogroup] { flex-wrap: wrap; }
+[data-model-speed] [data-speed-option] { flex: 1 1 72px; min-height: 32px; font-size: 12px; }
+[data-model-speed] [data-speed-part] p { font-size: 12px; }
+[data-model-speed] + [data-model-controls] { padding-top: 6px; padding-bottom: 6px; }
+@container (max-width: 480px) {
+  [data-model-speed] { grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 6px 10px; }
+  [data-model-speed] > div:first-child { min-height: 20px; }
+  [data-model-speed] + [data-model-controls] + footer { padding-bottom: 4px; }
+}
+@media (hover: none) {
+  [data-model-speed] [data-speed-option] { min-height: 44px; }
+}
