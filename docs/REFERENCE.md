@@ -234,7 +234,7 @@ nb doctor     # checks your environment and explains how to fix issues
 
 API keys are stored in macOS Keychain, Windows Credential Manager, or Linux Secret Service (falling back to unencrypted `secrets.json` on headless servers without a keyring — exclude from shared backups). Most entries use the `dev.nbcode.` or `nb-code` prefix; custom secrets can be managed in **Settings → Privacy**.
 
-To **back up or migrate**, quit NB Code, copy `~/.nb-code` to the same location on the new machine with your projects in matching paths, and re-sign-in to your agents (macOS Keychain keys and sign-ins saved on a Mac do not transfer). On Linux without a keyring, this copy contains your website passwords and API keys as plain text: keep it private.
+To **back up or migrate**, quit NB Code, copy `~/.nb-code` to the same location on the new machine with your projects in matching paths, and re-sign-in to your agents (keys and website passwords in a keychain, keyring or Credential Manager do not transfer, and neither do sign-ins saved on a Mac). On Linux without a keyring, this copy contains your website passwords and API keys as plain text: keep it private.
 
 </details>
 

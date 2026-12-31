@@ -377,6 +377,10 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
             let content = serde_json::to_string(&secret)?;
             let at = saved.sign_ins.iter().position(|kept| kept.about.id == id).context("this sign-in is no longer saved")?;
             let old = saved.sign_ins[at].clone();
+            // Another window was faster. The secret already has its new name, which must not be deleted as the old one.
+            if old.about.hands_free == hands_free {
+                return Ok(old.about);
+            }
             let updated = SignIn { hands_free, ..old.about.clone() };
             let new_sealed = if fingerprint::is_available() {
                 let key = sealing_key(saved, hands_free)?;
@@ -1099,6 +1103,18 @@ mod tests {
         assert!(keychain::read(&service(&ada.id), None).unwrap().is_none(), "the replaced one is gone");
         for one in list().unwrap() {
             assert!(open(&one.id, &one.site, true).await.is_ok());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_windows_that_allow_the_same_login_at_once_keep_its_password() {
+        let _alone = start().await;
+        for _ in 0..20 {
+            let one = save("shop.example", "ada", &password("works"), None).unwrap();
+            let (a, b) = tokio::join!(set_hands_free(&one.id, true, true), set_hands_free(&one.id, true, true));
+            // One that comes in the middle can miss the old name, and says so. The password stays.
+            assert!(a.is_ok() || b.is_ok());
+            assert!(matches!(open(&one.id, "shop.example", false).await, Ok(Secret::Password { password, .. }) if password == "works"));
         }
     }
 
