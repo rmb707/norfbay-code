@@ -132,7 +132,7 @@ Use [project actions](REFERENCE.md#projects-that-set-themselves-up-nbjson) for r
 
 *Physical iPad Pro, companion build 0.16.6. The offline demo uses sample projects and runs no real commands.*
 
-On the computer, open **Settings → Phone and tablet**. Scan its QR code on your own device. Use your local network or Tailscale for remote access. A paired device can follow replies, answer questions, approve or decline actions, and send text, files, and photos. Revoke unused devices in Settings.
+On the computer, open **Settings → Phone and tablet**. Connect to its Tailscale address in the native app. [Owner trust and device approvals](REFERENCE.md#trusted-by-owner) explain automatic access, its limits and how to exclude a machine. A paired device can follow replies, answer questions, approve or decline actions, and send text, files, and photos. Revoke unused devices in Settings.
 
 [Android on Google Play](https://play.google.com/store/apps/details?id=com.norfbay.nbcode) · [Browser setup and notifications](REFERENCE.md#use-it-from-your-other-devices) · [iOS app](../apps/ios/README.md)
 

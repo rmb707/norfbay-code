@@ -169,7 +169,22 @@ See [SECURITY.md](../SECURITY.md) for vulnerability reporting.
 
 Install [Tailscale](https://tailscale.com) on both devices, then open **Settings → Phone and tablet** to get your private address and QR code.
 
-Each browser gets its own hashed device key after you scan the QR code or approve the matching 4-digit code on your computer. Revoke any device at any time in **Settings → Phone and tablet**. (`NB_CODE_ALLOWED_LOGINS` allows additional Tailscale accounts.)
+### Trusted by owner
+
+Open the server’s HTTPS Tailscale address in NB Code on another device. When Tailscale Serve and the server’s own tailscaled confirm an untagged, unshared node with the same user ID, the app can connect without a pairing question. NB Code checks the source address, stable node ID and owner against both WhoIs and the network map. Results are cached briefly. A failed lookup does not confer automatic access. An explicit browser approval or the usual pairing prompt can still be used where permitted. Added logins do not get owner trust. Funnel, websites, shared nodes and tagged machines do not qualify.
+
+**Trust applies to a machine, not a person sitting at it.** Programs on the same machine can make browser requests too. They can read projects, files and conversations, send messages, run work through agents and affect the workspace. Such work can spend subscription quota, modify files and use configured integrations. Treat every machine on the account as part of the security boundary. The separate Programs switch is not enabled automatically.
+
+Automatic access alone cannot administer devices, approve supervised tool calls, open the terminal socket, call the secrets or MCP APIs, or decide sign-in requests. Existing, explicitly granted permissions are separate. A worker with access to a project may still be able to act using the project’s environment and connected services. Never put secrets into messages or project files.
+
+On the host, **Settings → Phone and tablet** labels trusted devices and lets you turn automatic trust off. **Remove** also revokes existing device permissions and remembers the exclusion across restarts. Explicitly restore automatic access from the excluded list to re-enable it.
+
+### Approve another device
+
+An owner in the host interface can choose **Enable device approvals** and enter the single-use setup code in the other app under **Settings → Phone and tablet**. It expires in three minutes. Only the enrolled browser on that device can review requests. This permission can be withdrawn separately on the host. No agent or program approval is granted by enrollment.
+
+The app shows the requesting device and four matching digits. Choose **Allow** only when the digits match and you started the request. Choose **Don’t allow** to refuse it, or dismiss and return to the list in Settings. Notifications open the request for review and never decide it. The native mobile notification bridge requires the app to be open.
+
 
 On a phone or tablet, choose **Add to Home Screen** in your browser to run it like a native app (required on iPhone/iPad for push notifications). Configure alerts and quiet hours in **Settings → Notifications**, and keep your computer awake while agents work in **Settings → Behavior**.
 

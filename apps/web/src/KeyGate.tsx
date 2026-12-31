@@ -74,7 +74,10 @@ function GetIn({ onIn }: { onIn: () => void }) {
       try {
         const next = await post<Asked>("/api/key/ask", { key: key() });
         if (over) return;
-        if (next.state === "allowed") return onIn();
+        if (next.state === "allowed") {
+          if (next.key && next.key !== key()) keepKey(next.key);
+          return onIn();
+        }
         setAsked(next);
         // After a no, only someone who wants it asks again.
         if (next.state === "refused") return;

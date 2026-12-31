@@ -249,6 +249,8 @@ export async function keepUp() {
 }
 
 interface Notice {
+  path?: string;
+  silent?: boolean;
   id: string;
   thread_id: string;
   title: string;

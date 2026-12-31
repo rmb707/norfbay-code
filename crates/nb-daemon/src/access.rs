@@ -18,6 +18,7 @@
 //! (the last one covers DNS rebinding).
 
 use crate::account::Account;
+pub(crate) mod owner;
 use crate::activity::Asked;
 use crate::devices::{AllowedDevice, By, Devices, Node, is_same};
 use crate::socket_user::Opener;
@@ -723,6 +724,7 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
         req.extensions_mut().insert(device);
         return Ok(run(req, next).await);
     }
+    let mut verified_owner = false;
     let (caller, node) = if via_tailscale || is_proxied(headers) {
         let Some((login, address)) = tailnet_identity(headers) else {
             return Err(refuse("only `tailscale serve` can pass requests on, from a device with a user signed in"));
@@ -738,7 +740,22 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
         if web_pairing::computer_only(req.method(), &path) {
             return Err(refuse("this can only be done on the computer that runs NB Code"));
         }
-        (Caller::Tailnet { login, address: address.to_string() }, device_node(address).await)
+        let node = device_node(address).await;
+        if via_tailscale
+            && website.is_none()
+            && !by_agent
+            && ticket.is_none()
+            && !headers.contains_key(crate::nb_mcp::ASKER_HEADER)
+            && !headers.contains_key("tailscale-funnel-request")
+            && (shown.is_some() || path == "/api/key/ask")
+        {
+            match owner::check(&node).await {
+                owner::Identity::Owner => verified_owner = true,
+                owner::Identity::Refuse => return Err(refuse("This device is not owned by this computer's Tailscale user.")),
+                owner::Identity::Unknown => {}
+            }
+        }
+        (Caller::Tailnet { login, address: address.to_string() }, node)
     } else if asked_locally(authority(req.uri(), headers), &env_list("NB_CODE_ALLOWED_HOSTS")) {
         (Caller::Local, Node::here())
     } else {
@@ -769,13 +786,19 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             None
         } else {
             match shown {
-                Some(shown) => gate.devices.pass(&node, shown.browser()),
+                Some(shown) => {
+                    let by = shown.browser();
+                    gate.devices.pass(&node, by.clone()).or_else(|| if verified_owner { gate.devices.pass_owner(&node, by) } else { None })
+                }
                 None if caller.is_remote() => gate.devices.pass(&node, By::Program),
                 None => None,
             }
         };
         match device {
             Some(device) => {
+                if device.owner_only() && owner::requires_explicit_grant(req.method(), &path) {
+                    return Err(refuse("This action requires an explicitly approved device."));
+                }
                 req.extensions_mut().insert(device);
             }
             None if needs_no_key(req.method(), &path) => {
@@ -799,6 +822,9 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
     }
     if let Some(held) = ticket {
         req.extensions_mut().insert(Held(held));
+    }
+    if verified_owner {
+        req.extensions_mut().insert(owner::VerifiedOwner);
     }
     req.extensions_mut().insert(caller);
     req.extensions_mut().insert(node);

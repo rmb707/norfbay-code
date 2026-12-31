@@ -29,6 +29,7 @@ export function PhoneSetup(props: { onError: (message: string) => void; onOpenNo
     <div className="space-y-6">
       {/* An app with an account to make would have to delete it, too. The account is the computer's. */}
       {!app && <NorfBayAccount onError={props.onError} />}
+      <DeviceList />
       {app ? <InTheApp onOpenNotifications={props.onOpenNotifications} onOpenApp={app.openSettings} /> : ON_PHONE ? <OnThePhone {...props} /> : <FromTheComputer onError={props.onError} />}
     </div>
   );
@@ -211,7 +212,6 @@ function FromTheComputer({ onError }: { onError: (message: string) => void }) {
           )}
         </Step>
       </Steps>
-      <DeviceList />
     </div>
   );
 }

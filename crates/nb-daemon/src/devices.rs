@@ -11,7 +11,9 @@
 //! A device is known by the ID that Tailscale gives it, not by a name it chose. One that is removed is cut off at once,
 //! open connections too.
 
+mod approvals;
 use crate::access::ByAgent;
+use crate::access::owner::{self, VerifiedOwner};
 use crate::api::fail;
 use crate::orchestrator::AppState;
 use anyhow::{Context, Result, bail};
@@ -72,6 +74,14 @@ pub struct Device {
     /// Those on it that were let in. The one that was used last is at the end.
     #[serde(default)]
     browsers: Vec<Browser>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owner_browsers: Vec<Browser>,
+    // Before owner trust, every device row was approved by a person. A
+    // paired website still requires that decision, even after programs stop.
+    #[serde(default)]
+    automatic_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approver: Option<Browser>,
     /// Whether everything else on it is let in too, such as agents that work there.
     #[serde(default)]
     programs: bool,
@@ -79,7 +89,11 @@ pub struct Device {
 
 impl Device {
     fn browser(&self, by: &By) -> Option<usize> {
-        self.browsers.iter().position(|browser| match by {
+        Self::matching(&self.browsers, by)
+    }
+
+    fn matching(list: &[Browser], by: &By) -> Option<usize> {
+        list.iter().position(|browser| match by {
             By::Browser(shown) => browser == shown,
             By::Link { address, tag } => is_same(tag, &access_key::address_tag(&browser.links, address)),
             By::Program | By::Website => false,
@@ -87,7 +101,7 @@ impl Device {
     }
 
     fn lets_in(&self, by: &By) -> bool {
-        self.programs || *by == By::Website || self.browser(by).is_some()
+        self.programs || (*by == By::Website && !self.automatic_only) || self.browser(by).is_some()
     }
 }
 
@@ -148,6 +162,10 @@ impl Node {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Saved {
     devices: Vec<Device>,
+    #[serde(default)]
+    excluded: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    damaged: bool,
 }
 
 struct Waiting {
@@ -183,6 +201,8 @@ pub struct Devices {
     waiting: Mutex<HashMap<String, Waiting>>,
     refused: Mutex<Vec<Refused>>,
     codes: Mutex<Vec<Code>>,
+    invitation: Mutex<Option<approvals::Invitation>>,
+    decisions: Mutex<()>,
     opened: Mutex<Vec<Instant>>,
     /// Signalled when a device is removed.
     changes: watch::Sender<()>,
@@ -196,6 +216,8 @@ impl Default for Devices {
             waiting: Mutex::default(),
             refused: Mutex::default(),
             codes: Mutex::default(),
+            invitation: Mutex::default(),
+            decisions: Mutex::default(),
             opened: Mutex::default(),
             changes: watch::Sender::new(()),
         }
@@ -212,13 +234,13 @@ impl Devices {
         let saved = match std::fs::read(&file) {
             Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|e| {
                 tracing::error!("{} is damaged, so each device has to be allowed again: {e}", file.display());
-                Saved::default()
+                Saved { damaged: true, ..Default::default() }
             }),
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     tracing::error!("{} could not be read, so each device has to be allowed again: {e}", file.display());
                 }
-                Saved::default()
+                Saved { damaged: e.kind() != std::io::ErrorKind::NotFound, ..Default::default() }
             }
         };
         Self { file: Some(file), saved: Mutex::new(saved), ..Default::default() }
@@ -243,7 +265,39 @@ impl Devices {
                 tracing::warn!("{e:#}");
             }
         }
-        Some(AllowedDevice { id: node.id.clone(), by, devices: self.clone() })
+        Some(AllowedDevice { id: node.id.clone(), by, devices: self.clone(), owner: None })
+    }
+
+    pub(crate) fn pass_owner(self: &Arc<Self>, node: &Node, by: By) -> Option<AllowedDevice> {
+        let saved = lock(&self.saved);
+        if saved.damaged || saved.excluded.contains_key(&node.id) {
+            return None;
+        }
+        let device = saved.devices.iter().find(|d| d.id == node.id)?;
+        Device::matching(&device.owner_browsers, &by)?;
+        Some(AllowedDevice { id: node.id.clone(), by, devices: self.clone(), owner: Some(node.clone()) })
+    }
+
+    fn owner_enabled(&self, id: &str) -> bool {
+        let saved = lock(&self.saved);
+        !saved.damaged && id != HERE && !saved.excluded.contains_key(id)
+    }
+
+    fn owner_setting(&self, id: &str, enabled: bool) -> Result<()> {
+        let _serial = lock(&self.decisions);
+        let mut saved = lock(&self.saved);
+        let mut next = saved.clone();
+        if enabled {
+            next.excluded.remove(id).context("This device is not excluded.")?;
+        } else {
+            let device = next.devices.iter_mut().find(|d| d.id == id && id != HERE).context("Choose a remote device.")?;
+            device.owner_browsers.clear();
+            next.excluded.insert(id.to_owned(), device.name.clone());
+        }
+        self.save(&next)?;
+        *saved = next;
+        self.changes.send_replace(());
+        Ok(())
     }
 
     /// Remembers that someone asked. True when they weren't waiting already.
@@ -290,19 +344,41 @@ impl Devices {
     }
 
     fn allow(&self, node: Node, by: By) -> Result<()> {
+        self.save_grant(node, by, false)
+    }
+
+    fn save_grant(&self, node: Node, by: By, automatic: bool) -> Result<()> {
         let mut saved = lock(&self.saved);
         let mut next = saved.clone();
+        if automatic && (next.damaged || node.id == HERE || next.excluded.contains_key(&node.id) || !matches!(by, By::Browser(_))) {
+            bail!("Automatic access is disabled for this device.");
+        }
         let at = next.devices.iter().position(|device| device.id == node.id).unwrap_or_else(|| {
             let (id, name, address) = (node.id.clone(), node.name.clone(), node.address);
-            next.devices.push(Device { id, name, address, allowed_at: Utc::now(), last_seen: None, browsers: vec![], programs: false });
+            next.devices.push(Device {
+                id,
+                name,
+                address,
+                allowed_at: Utc::now(),
+                last_seen: None,
+                browsers: vec![],
+                owner_browsers: vec![],
+                automatic_only: automatic,
+                approver: None,
+                programs: false,
+            });
             next.devices.len() - 1
         });
         let device = &mut next.devices[at];
+        if !automatic {
+            device.automatic_only = false;
+        }
         match &by {
             By::Browser(browser) => {
-                device.browsers.push(browser.clone());
-                let too_many = device.browsers.len().saturating_sub(MAX_BROWSERS);
-                device.browsers.drain(..too_many);
+                let entries = if automatic { &mut device.owner_browsers } else { &mut device.browsers };
+                entries.push(browser.clone());
+                let too_many = entries.len().saturating_sub(MAX_BROWSERS);
+                entries.drain(..too_many);
             }
             By::Program => device.programs = true,
             By::Link { .. } | By::Website => {}
@@ -316,6 +392,7 @@ impl Devices {
     }
 
     pub(crate) fn allow_waiting(&self, id: &str) -> Result<()> {
+        let _serial = lock(&self.decisions);
         let Some((node, by)) = lock(&self.waiting).get(id).map(|w| (w.node.clone(), w.by.clone())) else {
             bail!("That device is no longer waiting. Open NB Code there again.");
         };
@@ -324,6 +401,7 @@ impl Devices {
 
     /// Lets everything else on a device in too, or no longer.
     fn set_programs(&self, id: &str, allowed: bool) -> Result<()> {
+        let _serial = lock(&self.decisions);
         if id == HERE {
             bail!("Programs on this computer use the key in NB Code's folder.");
         }
@@ -342,6 +420,7 @@ impl Devices {
 
     /// Says no to one that asks, or removes a device. That takes effect at once, also when it can't be saved.
     fn remove(&self, id: &str) -> Result<()> {
+        let _serial = lock(&self.decisions);
         {
             // In the same order as `ask`, or the two could wait for each other for ever.
             let (mut refused, mut waiting) = (lock(&self.refused), lock(&self.waiting));
@@ -351,6 +430,10 @@ impl Devices {
             }
         }
         let mut saved = lock(&self.saved);
+        if let Some(device) = saved.devices.iter().find(|d| d.id == id && id != HERE) {
+            let name = device.name.clone();
+            saved.excluded.insert(id.into(), name);
+        }
         saved.devices.retain(|device| device.id != id);
         let written = self.save(&saved);
         drop(saved);
@@ -435,10 +518,17 @@ impl Devices {
         let devices = saved.devices.iter().map(|device| {
             json!({
                 "id": device.id, "name": device.name, "address": device.address, "is_here": device.id == HERE,
-                "last_seen": device.last_seen, "programs": device.programs,
+                "last_seen": device.last_seen, "programs": device.programs, "approver":device.approver.is_some(),
+                "trusted_by_owner":!device.owner_browsers.is_empty(), "excluded":saved.excluded.contains_key(&device.id),
             })
         });
-        json!({ "devices": devices.collect::<Vec<_>>(), "waiting": waiting })
+        let excluded: Vec<_> = saved
+            .excluded
+            .iter()
+            .filter(|(id, _)| !saved.devices.iter().any(|d| d.id == **id))
+            .map(|(id, name)| json!({"id":id,"name":name}))
+            .collect();
+        json!({ "devices": devices.collect::<Vec<_>>(), "waiting": waiting, "excluded":excluded })
     }
 }
 
@@ -448,10 +538,26 @@ pub struct AllowedDevice {
     pub id: String,
     by: By,
     devices: Arc<Devices>,
+    owner: Option<Node>,
 }
 
 impl AllowedDevice {
+    pub(crate) fn owner_only(&self) -> bool {
+        self.owner.is_some()
+    }
+
     pub async fn ended(&self) {
+        if let Some(node) = &self.owner {
+            let mut changes = self.devices.changes.subscribe();
+            loop {
+                if self.devices.pass_owner(node, self.by.clone()).is_none() || owner::check(node).await != owner::Identity::Owner {
+                    return;
+                }
+                if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(15), changes.changed()).await {
+                    return;
+                }
+            }
+        }
         let mut changes = self.devices.changes.subscribe();
         while lock(&self.devices.saved).devices.iter().any(|device| device.id == self.id && device.lets_in(&self.by)) {
             if changes.changed().await.is_err() {
@@ -465,8 +571,12 @@ pub fn routes() -> Router<Arc<AppState>> {
     let decisions = Router::new()
         .route("/api/devices", get(list_api))
         .route("/api/devices/link", post(link_api))
+        .route("/api/devices/approver-code", post(approvals::invitation))
+        .route("/api/devices/{id}/approver", delete(approvals::revoke))
+        .merge(approvals::routes())
         .route("/api/devices/{id}/allow", post(allow_api))
         .route("/api/devices/{id}/programs", put(programs_api))
+        .route("/api/devices/{id}/owner", put(owner_api))
         .route("/api/devices/{id}", delete(remove_api))
         .route_layer(from_fn(people_only));
     // `access::guard` lets a browser without a key do these three.
@@ -478,7 +588,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 async fn people_only(ByAgent(by_agent): ByAgent, req: Request, next: Next) -> Response {
-    if by_agent {
+    if by_agent || req.extensions().get::<crate::access::Held>().is_some() {
         return fail(StatusCode::FORBIDDEN, "Only the person at this computer decides who gets in.");
     }
     next.run(req).await
@@ -495,7 +605,39 @@ struct AskReq {
 }
 
 /// A browser without a key asks for one, and asks again until it has the answer. What it gets works after a yes.
-async fn ask_api(State(state): State<Arc<AppState>>, Extension(node): Extension<Node>, Json(req): Json<AskReq>) -> Response {
+async fn ask_api(
+    State(state): State<Arc<AppState>>,
+    Extension(node): Extension<Node>,
+    verified: Option<Extension<VerifiedOwner>>,
+    Json(req): Json<AskReq>,
+) -> Response {
+    if verified.is_some() && state.devices.owner_enabled(&node.id) {
+        if let Some(key) = req.key.as_deref().filter(|k| !k.is_empty()) {
+            let by = By::browser(key);
+            if state.devices.pass(&node, by.clone()).is_some() || state.devices.pass_owner(&node, by).is_some() {
+                return Json(json!({"state":"allowed"})).into_response();
+            }
+        }
+        if state.devices.pass(&node, By::Program).is_none() {
+            let result = access_key::random().and_then(|key| state.devices.save_grant(node.clone(), By::browser(&key), true).map(|_| key));
+            return match result {
+                Ok(key) => {
+                    changed(&state);
+                    Json(json!({"state":"allowed","key":key})).into_response()
+                }
+                Err(e) => fail(StatusCode::FORBIDDEN, e),
+            };
+        }
+    }
+    // Programs may already use this node. Give its WebView a unique identity
+    // rather than treating every fresh browser as the same empty key. This
+    // does not register the browser or grant approval rights.
+    if req.key.as_deref().is_none_or(str::is_empty) && state.devices.pass(&node, By::Program).is_some() {
+        return match access_key::random() {
+            Ok(key) => Json(json!({"state":"allowed","key":key})).into_response(),
+            Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+    }
     let known = req.key.map(|key| (By::browser(&key), key));
     if let Some((by, _)) = &known
         && state.devices.pass(&node, by.clone()).is_some()
@@ -592,6 +734,10 @@ struct ProgramsReq {
     allowed: bool,
 }
 
+async fn owner_api(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Json(req): Json<ProgramsReq>) -> Response {
+    answer(&state, state.devices.owner_setting(&id, req.allowed))
+}
+
 async fn programs_api(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Json(req): Json<ProgramsReq>) -> Response {
     answer(&state, state.devices.set_programs(&id, req.allowed))
 }
@@ -612,6 +758,34 @@ mod tests {
 
     fn browser(name: &str) -> By {
         By::browser(&digest(name))
+    }
+
+    #[tokio::test]
+    async fn owner_access_is_distinct_from_granted_access_and_removal_persists() {
+        let folder = std::env::temp_dir();
+        let file = folder.join(nb_core::new_id("devices-test"));
+        let d = Arc::new(Devices::open(file.clone()));
+        let client = node("owned");
+        let browser = browser("new-webview");
+        d.save_grant(client.clone(), browser.clone(), true).unwrap();
+        assert!(d.pass(&client, browser.clone()).is_none());
+        assert!(d.pass(&client, By::Program).is_none());
+        assert!(d.pass(&client, By::Website).is_none());
+        assert!(d.pass_owner(&client, By::Program).is_none());
+        let session = d.pass_owner(&client, browser.clone()).unwrap();
+        assert!(session.owner_only());
+        assert_eq!(d.list()["devices"][0]["trusted_by_owner"], true);
+        d.owner_setting("owned", false).unwrap();
+        assert!(d.pass_owner(&client, browser.clone()).is_none());
+        assert!(d.save_grant(client.clone(), browser.clone(), true).is_err());
+        d.owner_setting("owned", true).unwrap();
+        d.save_grant(client.clone(), browser.clone(), true).unwrap();
+        d.remove("owned").unwrap();
+        let restored = Arc::new(Devices::open(file.clone()));
+        std::fs::remove_file(file).unwrap();
+        assert!(!restored.owner_enabled("owned"));
+        assert!(restored.pass_owner(&client, browser.clone()).is_none());
+        assert!(restored.save_grant(client, browser, true).is_err());
     }
 
     #[test]

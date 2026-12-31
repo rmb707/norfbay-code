@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, errorText, jsonFetch } from "../api";
 import { Modal } from "../components/Modal";
 import { ConfirmButton, PRIMARY, QUIET, SECONDARY, SettingsGroup } from "../components/SettingsRows";
 import { Switch } from "../components/Switch";
 import { inAPause } from "../hooks/useModalDialog";
+import { useAlerts } from "./alerts";
+import { noticeAccess, showHere, tellWorker, useThisDevice } from "./device";
 import { AnswerOrder } from "../utils/answerOrder";
 
 interface Device {
@@ -13,6 +15,9 @@ interface Device {
   last_seen?: string | null;
   /** Whether agents and commands that run there may use this computer too. */
   programs?: boolean;
+  approver?: boolean;
+  trusted_by_owner?: boolean;
+  excluded?: boolean;
   /** True for the browsers of this computer itself. */
   is_here?: boolean;
 }
@@ -28,7 +33,9 @@ interface Request {
   number?: string | null;
 }
 interface Known {
-  devices: Device[];
+  enrolled?: boolean;
+  excluded?: {id:string;name:string}[];
+  devices?: Device[];
   waiting: Request[];
 }
 
@@ -39,36 +46,66 @@ const CHANGED = "nb-devices-changed";
 /** Said by the app when the daemon reports that a device asked or was let in. */
 export const devicesChanged = () => window.dispatchEvent(new Event(CHANGED));
 
-/** Null on any other device: only the computer itself decides who gets in. */
+const REVIEW_PATH = "/api/device-requests";
+const REQUESTS_PATH = "/?device-requests=1";
+
+
+/** The server authenticates the enrolled browser. Layout is not authorization. */
 function useDevices() {
+  const [remote, setRemote] = useState(false);
+  const path = remote ? REVIEW_PATH : "/api/devices";
+  const [busy, setBusy] = useState(false);
   const [known, setKnown] = useState<Known | null>(null);
   const [error, setError] = useState("");
   const [order] = useState(() => new AnswerOrder());
   // One that comes late would ask again about a device that was answered, in place of the one that asks now.
   const show = (asked: number) => (now: Known) => order.accept("devices", asked) && setKnown(now);
   useEffect(() => {
-    const look = () => void jsonFetch<Known>("/api/devices").then(show(order.ask()), (e) => {
-      if (!(e instanceof ApiError && e.status === 403)) setError(errorText(e));
+    const look = () => void jsonFetch<Known>(path, {cache:"no-store"}).then(show(order.ask()), (e) => {
+      if (e instanceof ApiError && e.status === 403) {
+        setKnown(null);
+        if (!remote) setRemote(true);
+      } else setError(errorText(e));
     });
     look();
     window.addEventListener(CHANGED, look);
-    return () => window.removeEventListener(CHANGED, look);
-  }, []);
-  const change = async (method: "POST" | "PUT" | "DELETE", path: string, body?: unknown) => {
+    const resume = () => { if (!document.hidden) look(); };
+    document.addEventListener("visibilitychange", resume);
+    const timer = remote ? window.setInterval(resume, 8000) : undefined;
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener(CHANGED, look);
+    };
+  }, [path, remote]);
+  const change = async (method: "POST" | "PUT" | "DELETE", suffix: string, body?: unknown) => {
+    if (busy) return;
+    setBusy(true);
     setError("");
     const asked = order.ask();
     try {
-      show(asked)(await jsonFetch<Known>(`/api/devices/${path}`, { method, ...(body !== undefined && { body: JSON.stringify(body) }) }));
+      show(asked)(await jsonFetch<Known>(`${path}/${suffix}`, { method, ...(body !== undefined && { body: JSON.stringify(body) }) }));
     } catch (e) {
       setError(errorText(e));
     }
+    setBusy(false);
     devicesChanged();
   };
+  const decide = (request: Request, allow: boolean) => {
+    const id = encodeURIComponent(request.id);
+    if (remote) return change("POST", `${id}/decide`, { number: request.number, allow });
+    return allow ? change("POST", `${id}/allow`) : change("DELETE", id);
+  };
   return {
+    busy,
+    remote,
+    enroll: (code: string) => change("POST", "enroll", {code}),
+    revoke: (id: string) => change("DELETE", `${encodeURIComponent(id)}/approver`),
     known,
     error,
-    allow: ({ id }: { id: string }) => change("POST", `${encodeURIComponent(id)}/allow`),
-    remove: ({ id }: { id: string }) => change("DELETE", encodeURIComponent(id)),
+    allow: (request: Request) => decide(request, true),
+    remove: (request: Request) => decide(request, false),
+    trust: (id: string, allowed: boolean) => change("PUT", `${encodeURIComponent(id)}/owner`, {allowed}),
     allowPrograms: ({ id }: { id: string }, allowed: boolean) => change("PUT", `${encodeURIComponent(id)}/programs`, { allowed }),
   };
 }
@@ -76,11 +113,44 @@ function useDevices() {
 /** Asks about a device that opened NB Code and wasn't allowed yet. Whatever asks on this computer itself is only listed
  *  in Settings: it could be any program, and nobody should say yes to one because a question got in the way. */
 export function DeviceRequest() {
-  const { known, error, allow, remove } = useDevices();
+  const { known, error, allow, remove, remote, busy } = useDevices();
+  const notices = useThisDevice();
+  const rules = useAlerts()?.rules;
+  const shown = useRef(new Set<string>());
+  useEffect(() => {
+    if (!remote || !known) return;
+    const active = new Set(known.waiting.map(d => d.id));
+    const closed = [...shown.current].filter(id => !active.has(id));
+    if (closed.length) tellWorker({close:closed.map(id => "device-" + id)});
+    for (const id of closed) shown.current.delete(id);
+    if (!notices.way || !rules?.needs_you || noticeAccess() !== "granted") return;
+    const quiet = rules.quiet_hours;
+    const time = new Date().toTimeString().slice(0, 5);
+    if (quiet.on && (quiet.from <= quiet.to ? time >= quiet.from && time < quiet.to : time >= quiet.from || time < quiet.to)) return;
+    for (const d of known.waiting) {
+      if (!d.number || shown.current.has(d.id)) continue;
+      shown.current.add(d.id);
+      const tag = "device-" + d.id;
+      void showHere({id:tag, thread_id:tag, title:"Approve a device?", body:rules.hide_text ? "Open NB Code to review a request." : `${d.name} · ${d.number}. Open NB Code to review.`, path:REQUESTS_PATH, silent:!notices.sound});
+    }
+  }, [remote, known, notices, rules]);
   const [later, setLater] = useState<string[]>([]);
   const [asked, setAsked] = useState("");
+  useEffect(() => {
+    const onNotice = (e: MessageEvent) => {
+      if (e.data?.openPath !== REQUESTS_PATH) return;
+      setLater([]);
+      devicesChanged();
+    };
+    navigator.serviceWorker?.addEventListener("message", onNotice);
+    return () => navigator.serviceWorker?.removeEventListener("message", onNotice);
+  }, []);
   const device = known?.waiting.find(({ id, is_here }) => !is_here && !later.includes(id));
   const id = device?.id;
+  useEffect(() => {
+    if (known) setLater(before => before.some(id => !known.waiting.some(d => d.id === id))
+      ? before.filter(id => known.waiting.some(d => d.id === id)) : before);
+  }, [known]);
   useEffect(() => (id ? inAPause(() => setAsked(id)) : undefined), [id]);
   if (!device || asked !== id) return null;
   return (
@@ -90,20 +160,20 @@ export function DeviceRequest() {
           <p>Agents and commands there could then do everything you can do here. Only allow it for a computer you trust.</p>
         ) : (
           <p>
-            It is signed in to your Tailscale account and asks to open NB Code ({device.address}). Whoever uses it can read your
+            It asks to open NB Code ({device.address}). Whoever uses it can read your
             projects and run commands here. Allow it only if you are opening NB Code there right now.
           </p>
         )}
         {device.number && (
           <p>
-            It shows <strong data-device-number="true" className="font-mono text-[15px] tracking-wider text-[var(--fg)]">{device.number}</strong>.
+            It shows <strong data-device-number="true" className="my-2 block text-center font-mono text-3xl tracking-widest text-[var(--fg)]">{device.number}</strong>.
             Allow it only if you see the same number there.
           </p>
         )}
         {error && <p role="alert" className="text-[var(--danger)]">{error}</p>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={() => void remove(device)} className={SECONDARY}>Don’t allow</button>
-          <button type="button" data-allow-device="true" onClick={() => void allow(device)} className={`${PRIMARY} text-xs`}>Allow</button>
+          <button type="button" disabled={busy} onClick={() => void remove(device)} className={SECONDARY}>Don’t allow</button>
+          <button type="button" data-allow-device="true" disabled={busy} onClick={() => void allow(device)} className={`${PRIMARY} text-xs`}>Allow</button>
         </div>
       </div>
     </Modal>
@@ -111,10 +181,51 @@ export function DeviceRequest() {
 }
 
 export function DeviceList() {
-  const { known, error, allow, remove, allowPrograms } = useDevices();
+  const { known, error, allow, remove, allowPrograms, remote, busy, enroll, revoke, trust } = useDevices();
+  const [code, setCode] = useState("");
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    if (remote || !code) return;
+    const timer = window.setTimeout(() => setCode(""),180000);
+    return () => window.clearTimeout(timer);
+  },[remote,code]);
+  const issue = async () => {
+    setProblem("");
+    try {
+      const reply = await jsonFetch<{code:string}>("/api/devices/approver-code",{method:"POST"});
+      setCode(reply.code);
+    } catch (e) { setProblem(errorText(e)); }
+  };
   if (!known) return null;
   return (
-    <SettingsGroup title="Devices that can use this computer">
+    <SettingsGroup title={remote ? "Device approvals" : "Devices that can use this computer"}>
+      {remote ? (
+        known.enrolled ? <p data-phone-enrolled className="p-3 text-xs">This device can review new browser requests. {known.waiting.length === 0 && "No requests waiting."}</p> :
+        <form className="space-y-2 p-3 text-sm" onSubmit={event => {
+          event.preventDefault();
+          if (code.trim() && !busy) { void enroll(code); setCode(""); }
+        }}>
+          <label className="block">Enter the setup code from Settings → Phone and tablet → Enable device approvals on the server.
+            <input type="password" autoComplete="off" data-phone-approval-code maxLength={12}
+              className="mt-2 block w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2" value={code}
+              onChange={event => setCode(event.target.value)} />
+          </label>
+          <button type="submit" data-phone-enroll disabled={busy || code.trim().length !== 12} className={PRIMARY}>Enable approvals</button>
+        </form>
+      ) : (
+        <div className="space-y-2 p-3 text-xs">
+          <p className="font-medium">Trusted by owner</p>
+          <p>Browsers and apps on machines that Tailscale verifies belong to this server’s owner can connect automatically. Programs on those machines can make the same browser requests. This does not enable the separate Programs switch or device approvals.</p>
+          <p>Turn off automatic access to require manual approval. Removing a device also keeps automatic access off.</p>
+          <p>Enable one signed-in app to review matching requests from other devices. It cannot grant program access.</p>
+          {code ? <>
+            <p>Enter this once on your device within three minutes.</p>
+            <output data-enrollment-code className="block select-text font-mono text-lg tracking-wider">{code}</output>
+            <button type="button" className={QUIET} onClick={() => setCode("")}>Hide code</button>
+          </> : <button type="button" data-enable-phone-approvals className={SECONDARY} onClick={() => void issue()}>Enable device approvals</button>}
+          {problem && <p role="alert">{problem}</p>}
+        </div>
+      )}
       {known.waiting.map((device) => (
         <div key={device.id} data-waiting-device={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-2.5">
           <div className="min-w-0 flex-[1_1_14rem]">
@@ -125,17 +236,23 @@ export function DeviceList() {
                 : `${device.is_program ? "A program there asks to use this computer" : "Asks to use this computer"}${device.number ? `. It shows ${device.number}` : ""}`}
             </div>
           </div>
-          <button type="button" aria-label={`Don’t allow ${device.name}`} onClick={() => void remove(device)} className={QUIET}>Don’t allow</button>
+          <button type="button" disabled={busy} aria-label={`Don’t allow ${device.name}`} onClick={() => void remove(device)} className={QUIET}>Don’t allow</button>
           {device.is_here ? (
             // The rows can move just before the click, so it names the number and asks once more.
             <ConfirmButton label={`Allow the browser that shows ${device.number}`} question={`Allow ${device.number}?`} confirm="Allow" onConfirm={() => void allow(device)} className={SECONDARY}>{`Allow ${device.number}`}</ConfirmButton>
           ) : (
-            <button type="button" aria-label={`Allow ${device.name}`} onClick={() => void allow(device)} className={SECONDARY}>Allow</button>
+            <button type="button" disabled={busy} aria-label={`Allow ${device.name}`} onClick={() => void allow(device)} className={SECONDARY}>Allow</button>
           )}
         </div>
       ))}
-      {known.devices.length === 0 && known.waiting.length === 0 && <p className="px-3.5 py-3 text-[11.5px] text-[var(--fg-muted)]">None yet. Each one is allowed once, here on this computer.</p>}
-      {known.devices.map((device) => (
+      {known.devices?.length === 0 && known.waiting.length === 0 && <p className="px-3.5 py-3 text-[11.5px] text-[var(--fg-muted)]">None yet. Each one is allowed once, here on this computer.</p>}
+      {known.excluded?.map(d => (
+        <div key={d.id} className="flex items-center gap-3 p-3 text-xs">
+          <span className="min-w-0 flex-1 break-words">{d.name} · Automatic access off</span>
+          <ConfirmButton label="Restore automatic access" question="Trust this owner’s machine again?" confirm="Restore" onConfirm={() => void trust(d.id,true)} className={SECONDARY}>Restore automatic access</ConfirmButton>
+        </div>
+      ))}
+      {known.devices?.map((device) => (
         <div key={device.id} data-device={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-2.5">
           <div className="min-w-0 flex-[1_1_8rem]">
             <div className="truncate text-[12.5px] font-medium">{isHere(device) ? "Browsers on this computer" : device.name}</div>
@@ -143,6 +260,11 @@ export function DeviceList() {
               {device.last_seen ? `Last used ${new Date(device.last_seen).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : "Not used yet"}
             </div>
           </div>
+          {!isHere(device) && <label className="flex items-center gap-2 text-xs">
+            {device.trusted_by_owner ? "Trusted by owner" : "Automatic access if owned"}
+            <Switch disabled={busy} label={`Trust ${device.name} by owner`} value={!device.excluded} onChange={on => void trust(device.id,on)} />
+          </label>}
+          {device.approver && <ConfirmButton label="Disable device approvals" question="Stop approvals from this device?" confirm="Disable" onConfirm={() => void revoke(device.id)} className={QUIET}>Disable device approvals</ConfirmButton>}
           {device.programs !== undefined && !isHere(device) && (
             <label title="For agents that work on that computer" className="flex items-center gap-2 text-[11.5px] text-[var(--fg-muted)]">
               Programs on it too

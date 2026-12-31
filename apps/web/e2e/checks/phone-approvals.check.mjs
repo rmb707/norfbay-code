@@ -1,0 +1,90 @@
+// The existing Android bridge runs against a real daemon in a disposable sandbox.
+import { readFileSync } from "node:fs";
+import { get } from "node:http";
+import { join } from "node:path";
+import { tailscaleProxy } from "./devices.check.mjs";
+export const options = { projects:1, threads:1, messages:0, env:{ NB_CODE_ALLOWED_LOGINS:"owner@example.com" } };
+
+export default async function ({sandbox, chrome, check}) {
+  const {api, base} = sandbox;
+  const programGet = url => new Promise((resolve,reject) => {
+    get(url, response => {response.resume();resolve(response.statusCode)}).on("error",reject);
+  });
+  const phone = await tailscaleProxy(sandbox,"100.64.0.9");
+  const other = await tailscaleProxy(sandbox,"100.64.0.10");
+  const app = await chrome.page(phone.base,"phone",{key:null});
+  const requester = await chrome.page(other.base,"desktop",{key:null});
+  const owner = await chrome.page(base);
+  const bridge = readFileSync(new URL("../../../mobile/page.js",import.meta.url),"utf8").replace('"PERMISSION"', '"granted"');
+  const settings = async page => {
+    await page.key(",","m");
+    await page.until("document.querySelector('[data-settings-tab=phone]')");
+    await page.click("[data-settings-tab=phone]");
+  };
+  try {
+    await programGet(phone.base+"/api/projects");
+    const program=(await api("GET","/api/devices")).waiting.find(d=>d.is_program);
+    await api("POST", "/api/devices/"+program.id+"/allow");
+    await app.send("Page.addScriptToEvaluateOnNewDocument",{source:`
+      window.shown=[];
+      localStorage.setItem("nb-code-device",JSON.stringify({id:"test-phone",sound:false,way:null}));
+      window.nbAndroid={postMessage(raw){
+        const {id,name,message}=JSON.parse(raw);
+        if (name==="nbNotify" && message.show) shown.push(message.show);
+        queueMicrotask(()=>nbAndroid.onmessage({data:JSON.stringify({id,reply:true})}));
+      }};
+
+      ${bridge}`});
+    await app.send("Page.bringToFront");
+    await app.send("Page.navigate",{url:phone.base+"/"});
+    await app.ready();
+    check("program access alone cannot review requests", await programGet(phone.base+"/api/device-requests")===403);
+    await owner.send("Page.bringToFront");
+    await owner.goto("/");
+    await settings(owner);
+    await owner.click("[data-enable-phone-approvals]");
+    await owner.until("document.querySelector('[data-enrollment-code]')");
+    const code = await owner.ev("document.querySelector('[data-enrollment-code]').textContent");
+    await app.send("Page.bringToFront");
+    await settings(app);
+    await app.until("document.querySelector('[data-phone-approval-code]')");
+    await app.click("[data-phone-approval-code]");
+    await app.type(code);
+    await app.click("[data-phone-enroll]");
+    check("the phone can enroll from the owner window",await app.until("document.querySelector('[data-phone-enrolled]')"));
+    await app.click("[data-settings-tab=notifications]");
+    const notices = '[role=switch][aria-label="Notifications"]';
+    await app.until(`document.querySelector('${notices}') && !document.querySelector('${notices}').disabled`);
+    await app.click(notices);
+    check("the person enables app notifications",await app.until(`document.querySelector('${notices}')?.ariaChecked==="true"`));
+    await app.key("Escape");
+    await requester.send("Page.bringToFront");
+    await requester.send("Page.navigate",{url:other.base+"/"});
+    const number = "document.querySelector('[data-number]')?.textContent";
+    await requester.until(`/^\\d{4}$/.test(${number})`);
+    const match = await requester.ev(number);
+    await app.send("Page.bringToFront");
+    const prompt = "document.querySelector('[data-device-number]')?.textContent";
+    check("phone shows the number of the other browser",await app.until(`${prompt}===${JSON.stringify(match)}`,12000));
+    check("one native notification gives its number and opens review",await app.until(
+      `shown.filter(n=>n.body.includes(${JSON.stringify(match)})&&n.path==="/?device-requests=1").length===1`));
+    if(process.env.E2E_SHOTS) await app.shot(join(process.env.E2E_SHOTS,"phone-approval.jpg"));
+    await app.key("Escape");
+    await app.send("Page.bringToFront");
+    await settings(app);
+    check("deferring keeps the request in Settings",await app.until(
+      `document.querySelector('[data-waiting-device]')?.innerText.includes(${JSON.stringify(match)})`));
+    await app.key("Escape");
+    await app.ev('window.__nbOpen("/?device-requests=1")');
+    await app.until("document.querySelector('[data-allow-device]')");
+    await app.click("[data-allow-device]");
+    await requester.send("Page.bringToFront");
+    check("the matched browser now enters",await requester.until("document.documentElement.dataset.nbReady==='1'",12000));
+    check("a program on the other device did not get in",await programGet(other.base+"/api/projects")===403);
+    check("the phone still cannot administer devices",await app.ev('fetch("/api/devices").then(r=>r.status)')===403);
+    check("no page errors",app.errors.length===0,app.errors);
+  } finally {
+    await Promise.all([app.close(),requester.close(),owner.close()]);
+    await Promise.all([phone.close(),other.close()]);
+  }
+}
