@@ -1263,7 +1263,7 @@ export const api = {
   /** Says yes or no to what a page asks its owner for. */
   browserAnswer: (askId: string, yes: boolean, always = false) =>
     jsonFetch<{ ok: boolean }>(`/api/browser/asks/${encodeURIComponent(askId)}`, { method: "POST", body: JSON.stringify({ yes, always }) }),
-  /** `can_save` is false on a computer that can't ask its owner. */
+  /** `can_save` is false on a computer that can neither ask for a fingerprint nor keep a local secret store. */
   signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; reconnect?: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean; site_keychain?: boolean }>("/api/sign-ins"),
   connectAutoFill: (site: string, account: string, password: string) =>
     jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins/autofill", { method: "POST", body: JSON.stringify({ site, account, password }) }),

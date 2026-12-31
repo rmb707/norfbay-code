@@ -1,9 +1,9 @@
 //! The owner's saved sign-ins for websites: passwords, codes from an authenticator app, and passkeys that NB Code
 //! made. Agents use them without being shown them.
 //!
-//! What a secret belongs to is in `sign-ins.json`. The secret itself is sealed in there too, for the fingerprint
-//! (`fingerprint.rs`). A computer that can't ask for one keeps none: there an agent could give the owner's yes itself,
-//! and read the file. While NB Code is tried out, `keychain.rs` keeps them and a click counts as the yes.
+//! What a secret belongs to is in `sign-ins.json`. On a Mac the secret is sealed for the fingerprint (`fingerprint.rs`).
+//! A computer that can't ask for one keeps them in `keychain.rs`, the same store as its other secrets, and a click in
+//! NB Code counts as the yes. While NB Code is tried out, that store is a private file.
 
 use crate::{fingerprint, keychain, nb_home_dir, new_id};
 use anyhow::{Context, Result, bail};
@@ -132,7 +132,7 @@ pub fn inventory() -> Result<(Vec<SignIn>, Vec<SignIn>)> {
         let available = if kept.sealed.is_some() {
             fingerprint::is_available() && if kept.about.hands_free { saved.hands_free_key.is_some() } else { saved.key.is_some() }
         } else {
-            crate::is_trial()
+            keeps_in_local_store()
         };
         if available {
             usable.push(kept.about);
@@ -244,9 +244,14 @@ pub fn opens_without_asking(one: &SignIn, at: &str) -> bool {
     one.hands_free && other_site(one, at).is_none()
 }
 
+/// Whether this computer keeps sign-ins in `keychain.rs` instead of sealing them for a fingerprint.
+fn keeps_in_local_store() -> bool {
+    crate::is_trial() || !cfg!(target_os = "macos")
+}
+
 /// Whether this computer keeps sign-ins.
 pub fn can_keep() -> bool {
-    fingerprint::is_available() || crate::is_trial()
+    fingerprint::is_available() || keeps_in_local_store()
 }
 
 /// Saves a sign-in, instead of the one with the same account on the same site.
@@ -441,7 +446,7 @@ async fn open_for(
         }
         (Some(_), None) => return Err(NotOpened::Failed("the key for this sign-in is gone. Remove it and save it again".into())),
         (None, _) => {
-            may_open_unsealed(crate::is_trial(), clicked || may_use)?;
+            may_open_unsealed(keeps_in_local_store(), clicked || may_use)?;
             let (service, kept_as) = (service(&one.id), kept_as(one));
             let found = off_thread(move || keychain::read(&service, Some(&kept_as))).await.map_err(failed)?;
             found.ok_or(NotOpened::Failed("the secret of this sign-in is gone. Remove it and save it again".into()))?
@@ -527,8 +532,10 @@ pub async fn connect_autofill(address: String, account: String, password: String
     if account.trim().is_empty() || account.chars().any(char::is_control) || password.is_empty() {
         bail!("Choose a login with a user name and password.");
     }
-    if !crate::is_trial() {
+    if fingerprint::is_available() {
         fingerprint::confirm(hands_free_purpose(&site, &account)).await?;
+    } else if !can_keep() {
+        bail!("this computer can't ask for a fingerprint or its owner's password, so NB Code keeps no sign-ins on it");
     }
     save_connected(site, account, password).await
 }
@@ -598,10 +605,10 @@ pub fn delete_older(site: &str, account: &str) -> Result<bool> {
     keychain::delete(&format!("{OLDER}{site}"), Some(account))
 }
 
-/// Nothing on this computer tells a click of the owner from a program of theirs that says it was one, and an agent can
-/// run such a program. So only the fingerprint opens what is saved for real.
-fn may_open_unsealed(is_trial: bool, clicked: bool) -> Result<(), NotOpened> {
-    match (is_trial, clicked) {
+/// On a Mac, only the fingerprint opens what is saved for real: nothing there tells a click of the owner from a program
+/// of theirs. A computer that keeps sign-ins in its local store takes a click in NB Code, or a standing yes for that site.
+fn may_open_unsealed(local_store: bool, clicked: bool) -> Result<(), NotOpened> {
+    match (local_store, clicked) {
         (false, _) => Err(NotOpened::Failed("this sign-in is not protected by a fingerprint. Remove it and save it again".into())),
         (true, false) => Err(NotOpened::NeedsClick),
         (true, true) => Ok(()),
@@ -897,6 +904,16 @@ mod tests {
         assert!(matches!(may_open_unsealed(false, true), Err(NotOpened::Failed(_))));
         assert!(matches!(may_open_unsealed(true, false), Err(NotOpened::NeedsClick)));
         assert!(may_open_unsealed(true, true).is_ok());
+    }
+
+    #[test]
+    fn a_computer_without_a_fingerprint_keeps_sign_ins_in_its_local_store() {
+        if cfg!(target_os = "macos") {
+            assert!(!keeps_in_local_store() || crate::is_trial());
+        } else {
+            assert!(keeps_in_local_store());
+            assert!(can_keep());
+        }
     }
 
     #[test]

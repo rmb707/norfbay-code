@@ -8,6 +8,7 @@
 
 December 29, 2026 · Desktop preview
 
+- Linux and Windows keep website sign-ins in the local secret store, so agents can use a saved password without a Mac.
 - [Project Loops](docs/FEATURES.md#project-loops) keep the goal, task order, evidence and activity together across chats and restarts.
 - Dispatch independent tasks in parallel. Apply checked edits from isolated copies before dependent tasks run. A separate reviewer checks the goal.
 - Schedule recurring read-only checks with a launch limit. The included templates start paused and need access to evidence in your project.

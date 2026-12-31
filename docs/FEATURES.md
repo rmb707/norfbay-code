@@ -109,7 +109,7 @@ NB Browser is bundled with all three desktop packages. Some pages or profiles st
 
 ## Connect a login
 
-On Mac, open **Sign-ins → Connect login** in the browser panel. Enter the website, choose the account, and confirm the site before granting unattended use. You can also start from **Use a saved login** on a supported sign-in page.
+Open **Sign-ins** in the browser panel. On a Mac, **Connect login** takes one account from Keychain after you confirm the site. On Linux and Windows, save the website, user name and password there, or from **Use a saved login** on a supported sign-in page. Mark **Without asking** if agents should sign in on that exact site without waiting for you.
 
 - Mac Keychain lookup is limited to eligible HTTPS internet passwords. Password manager AutoFill depends on what the browser and OS offer.
 - Choosing a Google or Apple CSV here filters it locally and connects just the selected account. **Import** is a separate bulk action. Keep password files private.
