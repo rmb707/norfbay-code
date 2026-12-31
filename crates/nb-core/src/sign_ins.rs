@@ -403,7 +403,8 @@ pub async fn grant_hands_free(ids: Vec<String>, clicked: bool) -> Result<Vec<Sig
             });
             let chosen = chosen.collect::<Result<Vec<Kept>>>()?;
             let key = saved.key.as_ref().filter(|_| !chosen.is_empty()).context("there is nothing to allow")?;
-            let items: Vec<_> = chosen.iter().map(|kept| serde_json::json!({ "sealed": kept.sealed, "label": label(&kept.about) })).collect();
+            let items: Vec<_> =
+                chosen.iter().map(|kept| serde_json::json!({ "sealed": kept.sealed, "label": label(&kept.about) })).collect();
             let request = serde_json::json!({ "key": key.private, "to": to.public, "items": items }).to_string();
             Ok((chosen, request))
         })
@@ -493,8 +494,18 @@ async fn open_for(
     let saved = off_thread(load).await.map_err(failed)?;
     let kept = saved.sign_ins.iter().find(|kept| kept.about.id == id);
     let kept = kept.ok_or(NotOpened::Failed("this sign-in is no longer saved".into()))?;
-    if kept.sealed.is_some() && !off_thread({ let kept = kept.clone(); let keys = Saved { sign_ins: Vec::new(), ..saved.clone() }; move || Ok(kept.opens_here(&keys)) }).await.map_err(failed)? {
-        return Err(NotOpened::Failed("this computer can't open this sign-in right now. If another one saved it, save it again here".into()));
+    if kept.sealed.is_some()
+        && !off_thread({
+            let kept = kept.clone();
+            let keys = Saved { sign_ins: Vec::new(), ..saved.clone() };
+            move || Ok(kept.opens_here(&keys))
+        })
+        .await
+        .map_err(failed)?
+    {
+        return Err(NotOpened::Failed(
+            "this computer can't open this sign-in right now. If another one saved it, save it again here".into(),
+        ));
     }
     let Kept { about: one, sealed, .. } = kept;
     let may_use = hands_free && opens_without_asking(one, at);

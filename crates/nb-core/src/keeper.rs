@@ -54,12 +54,8 @@ struct Answer {
 fn ask_mac(prompt: Option<u64>, request: &Value) -> Result<Vec<u8>, Refused> {
     let host = host().ok_or_else(|| Refused::ByMac("this computer can't ask for a fingerprint".into()))?;
     let away = |why: String| Refused::ByMac(format!("{host}, the Mac that keeps your sign-ins, does not answer{why}"));
-    let mut child = way_to(&host)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| away(format!(": {e}")))?;
+    let mut child =
+        way_to(&host).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| away(format!(": {e}")))?;
     let (mut asks, mut says) = (child.stdin.take().expect("stdin is piped"), child.stdout.take().expect("stdout is piped"));
     // The Mac takes a closed input for a caller that went away, so it stays open until the answer is there.
     let sent = asks.write_all(format!("{request}\n").as_bytes());
