@@ -340,7 +340,11 @@ fn take_in(state: &AppState, message: &Value) {
         }
         "sign_in_asked" => {
             let ask = &event["ask"];
-            let how = if ask["by_fingerprint"] == true { "Give your fingerprint on your computer." } else { "Open NB Code to sign in." };
+            let how = match ask["keeper"].as_str() {
+                Some(mac) => format!("Confirm it on the screen of {mac}."),
+                None if ask["by_fingerprint"] == true => "Give your fingerprint on your computer.".into(),
+                None => "Open NB Code to sign in.".to_string(),
+            };
             let text = format!("It needs you for {}. {how}", ask["site"].as_str().unwrap_or("a site"));
             let id = ask["id"].as_str().map(String::from);
             add(state, News { id, ..News::new(thread_id, AlertKind::Question, &text) });

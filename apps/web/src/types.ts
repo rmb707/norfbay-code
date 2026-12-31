@@ -1395,6 +1395,8 @@ export interface SignInCheckpoint {
     sign_in_id?: string | null;
     /** The computer asks for the fingerprint. */
     by_fingerprint: boolean;
+    /** The Mac on whose screen that is asked, when it is another computer. */
+    keeper?: string | null;
   } | null;
   detected_at: string;
 }

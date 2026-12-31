@@ -24,6 +24,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/sign-ins/keychain/accounts", post(keychain_accounts_api))
         .route("/api/sign-ins/keychain/connect", post(connect_keychain_api))
         .route("/api/sign-ins/import", post(import_api).layer(DefaultBodyLimit::max(20 * 1024 * 1024)))
+        .route("/api/sign-ins/hands-free", post(grant_api))
         .route("/api/sign-ins/older", get(older_api).post(move_older_api).delete(delete_older_api))
         .route("/api/sign-ins/{id}", delete(remove_api).patch(update_api))
         .route("/api/browser/asks/{id}", post(answer_api))
@@ -87,7 +88,7 @@ async fn list_api() -> Response {
     blocking(|| {
         let (by_fingerprint, can_save) = (fingerprint::is_available(), sign_ins::can_keep());
         let (available, reconnect) = sign_ins::inventory()?;
-        Ok(json!({ "sign_ins": available, "reconnect": reconnect, "by_fingerprint": by_fingerprint, "can_save": can_save, "site_keychain": cfg!(target_os = "macos") && can_save }))
+        Ok(json!({ "sign_ins": available, "reconnect": reconnect, "by_fingerprint": by_fingerprint, "can_save": can_save, "keeper": fingerprint::keeper(), "site_keychain": cfg!(target_os = "macos") && can_save }))
     })
     .await
 }
@@ -192,6 +193,19 @@ struct UpdateReq {
 async fn update_api(Path(id): Path<String>, Json(req): Json<UpdateReq>) -> Response {
     match sign_ins::set_hands_free(&id, req.hands_free, true).await {
         Ok(sign_in) => Json(json!({ "sign_in": sign_in })).into_response(),
+        Err(e) => fail(StatusCode::BAD_REQUEST, format!("{e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct GrantReq {
+    ids: Vec<String>,
+}
+
+/// One yes for a whole list, which the owner saw before.
+async fn grant_api(Json(req): Json<GrantReq>) -> Response {
+    match sign_ins::grant_hands_free(req.ids, true).await {
+        Ok(granted) => Json(json!({ "sign_ins": granted })).into_response(),
         Err(e) => fail(StatusCode::BAD_REQUEST, format!("{e}")),
     }
 }

@@ -1264,7 +1264,7 @@ export const api = {
   browserAnswer: (askId: string, yes: boolean, always = false) =>
     jsonFetch<{ ok: boolean }>(`/api/browser/asks/${encodeURIComponent(askId)}`, { method: "POST", body: JSON.stringify({ yes, always }) }),
   /** `can_save` is false on a computer that can't ask its owner. */
-  signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; reconnect?: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean; site_keychain?: boolean }>("/api/sign-ins"),
+  signIns: () => jsonFetch<{ sign_ins: SavedSignIn[]; reconnect?: SavedSignIn[]; by_fingerprint: boolean; can_save: boolean; keeper?: string | null; site_keychain?: boolean }>("/api/sign-ins"),
   connectAutoFill: (site: string, account: string, password: string) =>
     jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins/autofill", { method: "POST", body: JSON.stringify({ site, account, password }) }),
   keychainAccounts: (site: string) =>
@@ -1275,6 +1275,9 @@ export const api = {
     jsonFetch<{ sign_in: SavedSignIn }>("/api/sign-ins", { method: "POST", body: JSON.stringify(body) }),
   signInSetHandsFree: (id: string, hands_free: boolean) =>
     jsonFetch<{ sign_in: SavedSignIn }>(`/api/sign-ins/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ hands_free }) }),
+  /** Lets agents use all of these without asking, after one yes. */
+  signInsAllow: (ids: string[]) =>
+    jsonFetch<{ sign_ins: SavedSignIn[] }>("/api/sign-ins/hands-free", { method: "POST", body: JSON.stringify({ ids }) }),
   /** Takes the list of passwords that a browser or a password app exported. */
   signInsImport: (table: string) =>
     jsonFetch<{ saved: number; skipped: number }>("/api/sign-ins/import", { method: "POST", headers: { "Content-Type": "text/csv" }, body: table }),

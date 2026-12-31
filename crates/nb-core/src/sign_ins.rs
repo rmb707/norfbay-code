@@ -2,8 +2,8 @@
 //! made. Agents use them without being shown them.
 //!
 //! What a secret belongs to is in `sign-ins.json`. The secret itself is sealed in there too, for the fingerprint
-//! (`fingerprint.rs`). A computer that can't ask for one keeps none: there an agent could give the owner's yes itself,
-//! and read the file. While NB Code is tried out, `keychain.rs` keeps them and a click counts as the yes.
+//! (`fingerprint.rs`). A computer that can't ask for one leaves the keys to a Mac of the same owner (`keeper.rs`), or
+//! keeps none: there an agent could give the owner's yes itself, and read the file. While NB Code is tried out, `keychain.rs` keeps them and a click counts as the yes.
 
 use crate::{fingerprint, keychain, nb_home_dir, new_id};
 use anyhow::{Context, Result, bail};
@@ -80,9 +80,23 @@ struct Kept {
     /// Only the fingerprint opens it. Without this, the secret is in the keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<String>,
+    /// The Mac that has the key for it, when that is another computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keeper: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+impl Kept {
+    /// Whether this computer can open it, with its owner's yes or without. A list that was copied here says nothing about that.
+    fn opens_here(&self, keys: &Saved) -> bool {
+        if self.sealed.is_none() {
+            return crate::is_trial();
+        }
+        let key = if self.about.hands_free { &keys.hands_free_key } else { &keys.key };
+        fingerprint::is_available() && self.keeper == fingerprint::keeper() && key.as_ref().is_some_and(|key| key.keeper == self.keeper)
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<SealingKey>,
@@ -98,6 +112,9 @@ struct SealingKey {
     public: String,
     /// Means nothing outside the Secure Enclave that made it.
     private: String,
+    /// The Mac whose Secure Enclave that is, when it is another computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keeper: Option<String>,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -125,16 +142,11 @@ fn change<T>(edit: impl FnOnce(&mut Saved) -> Result<T>) -> Result<T> {
 /// Include unavailable entries for the owner's settings only. A copied Mac
 /// record is metadata on Linux. Never try to decrypt it or fall back to a file.
 pub fn inventory() -> Result<(Vec<SignIn>, Vec<SignIn>)> {
-    let saved = load()?;
+    let mut saved = load()?;
     let mut usable = Vec::new();
     let mut reconnect = Vec::new();
-    for kept in saved.sign_ins {
-        let available = if kept.sealed.is_some() {
-            fingerprint::is_available() && if kept.about.hands_free { saved.hands_free_key.is_some() } else { saved.key.is_some() }
-        } else {
-            crate::is_trial()
-        };
-        if available {
+    for kept in std::mem::take(&mut saved.sign_ins) {
+        if kept.opens_here(&saved) {
             usable.push(kept.about);
         } else {
             // A grant on another device is never a grant on this one.
@@ -271,11 +283,13 @@ fn same_password_of(a: &SignIn, b: &SignIn) -> bool {
 
 fn sealing_key(saved: &mut Saved, hands_free: bool) -> Result<SealingKey> {
     let slot = if hands_free { &mut saved.hands_free_key } else { &mut saved.key };
+    let keeper = fingerprint::keeper();
     match slot {
-        Some(key) => Ok(key.clone()),
-        None => {
+        Some(key) if key.keeper == keeper => Ok(key.clone()),
+        // One that came with a copied list is of no use here.
+        _ => {
             let (public, private) = if hands_free { fingerprint::new_hands_free_key()? } else { fingerprint::new_key()? };
-            Ok(slot.insert(SealingKey { public: BASE64.encode(public), private: BASE64.encode(private) }).clone())
+            Ok(slot.insert(SealingKey { public: BASE64.encode(public), private: BASE64.encode(private), keeper }).clone())
         }
     }
 }
@@ -324,7 +338,8 @@ fn add(
     for old in saved.sign_ins.extract_if(.., |old| replaced(&old.about)) {
         forget_secret(&old)?;
     }
-    saved.sign_ins.push(Kept { about: new.clone(), sealed });
+    let keeper = sealed.as_ref().and_then(|_| fingerprint::keeper());
+    saved.sign_ins.push(Kept { about: new.clone(), sealed, keeper });
     Ok(new)
 }
 
@@ -357,12 +372,73 @@ pub async fn set_hands_free(id: &str, hands_free: bool, clicked: bool) -> Result
                 keychain::delete(&service(&updated.id), Some(&kept_as(&old.about)))?;
                 None
             };
-            saved.sign_ins[at] = Kept { about: updated.clone(), sealed: new_sealed };
+            let keeper = new_sealed.as_ref().and_then(|_| fingerprint::keeper());
+            saved.sign_ins[at] = Kept { about: updated.clone(), sealed: new_sealed, keeper };
             Ok(updated)
         })
     })
     .await
     .map_err(failed)
+}
+
+/// Lets agents use all of these without asking, after one yes for the list. Either all are changed or none.
+pub async fn grant_hands_free(ids: Vec<String>, clicked: bool) -> Result<Vec<SignIn>, NotOpened> {
+    let failed = |e: anyhow::Error| NotOpened::Failed(format!("{e:#}"));
+    if !fingerprint::is_available() {
+        let mut granted = Vec::new();
+        for id in ids {
+            granted.push(set_hands_free(&id, true, clicked).await?);
+        }
+        return Ok(granted);
+    }
+    let (chosen, request) = off_thread(move || {
+        change(|saved| {
+            let to = sealing_key(saved, true)?;
+            let chosen = ids.iter().map(|id| {
+                let kept = saved.sign_ins.iter().find(|kept| kept.about.id == *id).context("one of these sign-ins is no longer saved")?;
+                if !kept.opens_here(saved) || kept.about.hands_free {
+                    bail!("{} can't be changed here. Look at the list again", kept.about.site);
+                }
+                Ok(kept.clone())
+            });
+            let chosen = chosen.collect::<Result<Vec<Kept>>>()?;
+            let key = saved.key.as_ref().filter(|_| !chosen.is_empty()).context("there is nothing to allow")?;
+            let items: Vec<_> = chosen.iter().map(|kept| serde_json::json!({ "sealed": kept.sealed, "label": label(&kept.about) })).collect();
+            let request = serde_json::json!({ "key": key.private, "to": to.public, "items": items }).to_string();
+            Ok((chosen, request))
+        })
+    })
+    .await
+    .map_err(failed)?;
+    let sealed = fingerprint::grant(request).await.map_err(refused)?;
+    off_thread(move || {
+        let sealed: Vec<String> = serde_json::from_slice(&sealed).context("the Mac gave no usable answer")?;
+        if sealed.len() != chosen.len() {
+            bail!("the Mac did not answer for every sign-in");
+        }
+        change(|saved| {
+            let mut granted = Vec::new();
+            for (before, sealed) in chosen.iter().zip(sealed) {
+                let kept = saved.sign_ins.iter_mut().find(|kept| kept.about.id == before.about.id && kept.sealed == before.sealed);
+                let kept = kept.context("a sign-in was changed meanwhile, so nothing was allowed. Try again")?;
+                kept.about.hands_free = true;
+                kept.sealed = Some(sealed);
+                granted.push(kept.about.clone());
+            }
+            Ok(granted)
+        })
+    })
+    .await
+    .map_err(failed)
+}
+
+fn refused(why: fingerprint::Refused) -> NotOpened {
+    match why {
+        fingerprint::Refused::ByPerson => NotOpened::Refused,
+        fingerprint::Refused::ByMac(why) => {
+            NotOpened::Failed(format!("The Mac could not open the sign-in: {why}. If it was saved on another Mac, save it again here"))
+        }
+    }
 }
 
 fn service(id: &str) -> String {
@@ -414,15 +490,13 @@ async fn open_for(
     reason: impl FnOnce(&SignIn) -> String,
 ) -> Result<Secret, NotOpened> {
     let failed = |e: anyhow::Error| NotOpened::Failed(format!("{e:#}"));
-    let refused = |why| match why {
-        fingerprint::Refused::ByPerson => NotOpened::Refused,
-        fingerprint::Refused::ByMac(why) => {
-            NotOpened::Failed(format!("This Mac could not open the sign-in: {why}. If it was saved on another Mac, save it again here"))
-        }
-    };
     let saved = off_thread(load).await.map_err(failed)?;
     let kept = saved.sign_ins.iter().find(|kept| kept.about.id == id);
-    let Kept { about: one, sealed } = kept.ok_or(NotOpened::Failed("this sign-in is no longer saved".into()))?;
+    let kept = kept.ok_or(NotOpened::Failed("this sign-in is no longer saved".into()))?;
+    if kept.sealed.is_some() && !off_thread({ let kept = kept.clone(); let keys = Saved { sign_ins: Vec::new(), ..saved.clone() }; move || Ok(kept.opens_here(&keys)) }).await.map_err(failed)? {
+        return Err(NotOpened::Failed("this computer can't open this sign-in right now. If another one saved it, save it again here".into()));
+    }
+    let Kept { about: one, sealed, .. } = kept;
     let may_use = hands_free && opens_without_asking(one, at);
     let content = match (sealed, if one.hands_free { &saved.hands_free_key } else { &saved.key }) {
         (Some(sealed), Some(key)) => {
@@ -1010,7 +1084,7 @@ mod tests {
         let login = save("shop.example", "ada", &password("test only"), None).unwrap();
         change(|saved| {
             let entry = saved.sign_ins.iter_mut().find(|e| e.about.id == login.id).unwrap();
-            saved.hands_free_key = Some(SealingKey { public: "dummy".into(), private: "dummy".into() });
+            saved.hands_free_key = Some(SealingKey { public: "dummy".into(), private: "dummy".into(), keeper: None });
             entry.sealed = Some("invalid-test-envelope".into());
             entry.about.hands_free = true;
             Ok(())

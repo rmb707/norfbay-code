@@ -10,6 +10,7 @@ December 29, 2026 · Desktop preview
 
 - [Project Loops](docs/FEATURES.md#project-loops) keep the goal, task order, evidence and activity together across chats and restarts.
 - Dispatch independent tasks in parallel. Apply checked edits from isolated copies before dependent tasks run. A separate reviewer checks the goal.
+- A Linux server can leave the keys of saved website logins to a Mac of yours, which asks on its own screen. Approve a whole list of logins with one confirmation. [How it works](SECURITY.md#passwords-in-the-built-in-browser)
 - Schedule recurring read-only checks with a launch limit. The included templates start paused and need access to evidence in your project.
 
 ## 0.16.8
