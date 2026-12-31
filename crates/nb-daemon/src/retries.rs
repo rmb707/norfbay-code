@@ -27,13 +27,16 @@ pub const KIND: &str = "try_again";
 pub const WAITING: &str = "waiting";
 
 /// What the agent gets.
-pub const GO_ON: &str = "[System: The provider refused to go on for a while, or the connection was lost. NB Code tries again now. \
+pub const GO_ON: &str = "[System: The provider refused to go on for a while, the connection was lost, or your program ended. NB Code tries again now. \
 Go on with the task where it stopped, without repeating steps that are done.]";
 
 /// Minutes until the next try, by how often in a row nothing got done.
 const WAITS: [i64; 7] = [1, 2, 5, 10, 20, 30, 60];
 /// Then it is up to the person. With the waits above that takes a day and a half.
 const MOST_TRIES: u32 = 40;
+/// A reply that was cut off goes on at once. One whose program ends again and again needs a person.
+const MOST_CUT_OFF: u32 = 3;
+const AFTER_CUT_OFF: TimeDelta = TimeDelta::seconds(5);
 /// Threads that were refused together don't come back together. Only one starts in this time.
 const APART: Duration = Duration::from_secs(5);
 /// No plan takes longer until it resets, so a later time was misread.
@@ -70,14 +73,17 @@ pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
     let failure = refused.failure;
     let room_at = opens(state, refused.provider, refused.model, failure).await?;
     let before = state.store.retry(refused.whose.id()).ok().flatten().map(|retry| retry.why).unwrap_or_default();
-    if before.refused >= MOST_TRIES {
+    let is_cut_off = failure.cause == "cut_off";
+    if before.refused >= MOST_TRIES || (is_cut_off && before.cause == "cut_off" && before.refused >= MOST_CUT_OFF) {
         return None;
     }
     let in_a_row = if refused.got_on { 0 } else { before.in_a_row };
     let luck = std::hash::RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
     let taken: Vec<_> = state.store.waiting_retries().unwrap_or_default().into_iter().filter_map(|retry| retry.at).collect();
+    let now = Utc::now();
+    let at = if is_cut_off { apart(now + AFTER_CUT_OFF, &taken) } else { next_try(in_a_row, room_at, now, luck, &taken) };
     let retry = Retry {
-        at: Some(next_try(in_a_row, room_at, Utc::now(), luck, &taken)),
+        at: Some(at),
         why: RetryReason {
             cause: failure.cause.into(),
             reason: failure.what_happened().into(),
@@ -140,6 +146,10 @@ fn next_try(in_a_row: u32, room_at: Option<DateTime<Utc>>, now: DateTime<Utc>, l
         // The clocks differ a little, and everyone else waits for the same moment.
         at = at.max(room_at + TimeDelta::seconds(15 + (180.0 * luck) as i64));
     }
+    apart(at, taken)
+}
+
+fn apart(mut at: DateTime<Utc>, taken: &[DateTime<Utc>]) -> DateTime<Utc> {
     let apart = TimeDelta::from_std(APART).expect("a few seconds");
     while taken.iter().any(|other| (at - *other).abs() < apart) {
         at += apart;

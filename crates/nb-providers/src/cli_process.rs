@@ -955,6 +955,16 @@ impl CliProcess {
         }
     }
 
+    /// The number of the program, as long as it hasn't ended.
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// How it ended, such as `exit status: 143`. `None` while it runs.
+    pub(crate) fn how_it_ended(&self) -> Option<ExitStatus> {
+        self.exited
+    }
+
     pub(crate) fn end_input(&mut self) {
         self.input = None;
     }

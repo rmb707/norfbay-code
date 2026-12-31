@@ -727,6 +727,7 @@ impl SharedConn {
         mut shutdown_rx: oneshot::Receiver<()>,
     ) {
         let mut shut_down = false;
+        let pid = cli.id();
         loop {
             tokio::select! {
                 biased;
@@ -770,6 +771,16 @@ impl SharedConn {
         remove_conn_from_pool(&conn.key, conn.id);
         let (pending, sessions) = {
             let mut st = conn.lock_state();
+            // An agent can answer all its prompts before it ends, so what counts is who still listens to it.
+            let replies = st.sessions.values().filter(|slot| matches!(slot.state, SessionSlotState::Active { .. })).count();
+            let (agent, provider) = (&conn.key.driver, &conn.key.provider_id);
+            if unsolicited {
+                // 129, 130 and 143 are the signals HUP, INT and TERM. 0 is an agent that ended by itself or lost its input.
+                let how = cli.how_it_ended().map_or_else(|| "it closed its output".into(), |status| status.to_string());
+                tracing::warn!(conn_id = conn.id, ?pid, %agent, %provider, replies, %how, "a shared agent program ended, and NB Code did not ask for it");
+            } else {
+                tracing::info!(conn_id = conn.id, ?pid, %agent, %provider, replies, "NB Code ends a shared agent program");
+            }
             st.dead = true;
             st.draining = true;
             if unsolicited {
@@ -1244,6 +1255,11 @@ impl PooledHandle {
     /// so the next turn starts a brand-new shared process with fresh credentials.
     pub(crate) fn drain_connection(&self) {
         self.conn.drain_and_remove();
+    }
+
+    /// Whether the shared program ended without NB Code asking for it.
+    pub(crate) fn ended_from_outside(&self) -> bool {
+        self.conn.lock_state().unsolicited_exit
     }
 
     /// Confirms the shared process stays alive briefly after `session/prompt` returns so an
@@ -2004,6 +2020,19 @@ if (process.env.ANTIGRAVITY_SIGTERM === "1") {
       }
     }
     setTimeout(() => process.exit(0), 180);
+  });
+}
+
+if (process.env.GROK_SIGTERM === "1") {
+  // Matches real Grok 1.0.122 on SIGTERM: `cancelled` for every active prompt at once, then exit code 143 0.56 s later.
+  process.on("SIGTERM", () => {
+    for (const [, t] of turns.entries()) {
+      if (!t.answered) {
+        t.answered = true;
+        send({ id: t.msgId, result: { stopReason: "cancelled" } });
+      }
+    }
+    setTimeout(() => process.exit(143), 560);
   });
 }
 
@@ -3634,7 +3663,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         let res1 = task1.await.unwrap();
         let ev1 = events1.await.unwrap();
         let err1 = res1.expect_err("SIGTERM-killed turn must NOT look finished").to_string();
-        assert!(err1.contains("exited before it answered"), "expected interrupted exit error, got: {err1}");
+        assert!(err1.contains(crate::CUT_OFF), "expected interrupted exit error, got: {err1}");
         assert!(
             ev1.iter().any(|e| matches!(e, crate::StreamEvent::Error { code, retryable: true, .. } if code == "acp_error")),
             "must emit retryable acp_error for interrupted turn: {ev1:?}"
@@ -3659,6 +3688,18 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_shared_pool_interrupts_every_active_chat_once_and_normal_end_does_not_repeat() {
+        sigterm_under_three_replies(ProviderDriverKind::AntigravityAcp, "ANTIGRAVITY_SIGTERM").await;
+    }
+
+    /// Dec 31 2026: the shared Grok program got a signal twice, with three replies running each time, and all were lost.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grok_program_that_is_ended_from_outside_loses_no_reply() {
+        sigterm_under_three_replies(ProviderDriverKind::GrokAcp, "GROK_SIGTERM").await;
+    }
+
+    #[cfg(unix)]
+    async fn sigterm_under_three_replies(driver: ProviderDriverKind, mode: &str) {
         let _guard = POOL_TEST_LOCK.lock().await;
         let _env = EnvGuard::set(&[("NB_ACP_POOL", Some("1")), ("NB_ACP_POOL_IDLE_MS", Some("5000"))]);
 
@@ -3667,9 +3708,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         let node = nb_core::find_cli("node").expect("tests need node");
         let agent_js = state_dir.join("agent.js");
         std::fs::write(&agent_js, MULTI_SESSION_AGENT).unwrap();
-        let script =
-            format!("ANTIGRAVITY_SIGTERM=1 STATE_DIR='{}' exec '{}' '{}'", state_dir.display(), node.display(), agent_js.display());
-        let mut fake = Fake::new(ProviderDriverKind::AntigravityAcp, &script);
+        let script = format!("{mode}=1 STATE_DIR='{}' exec '{}' '{}'", state_dir.display(), node.display(), agent_js.display());
+        let mut fake = Fake::new(driver, &script);
         fake.provider.id = nb_core::new_id("sigterm-pool");
 
         let dir_z = make_dir("SIG_POOL_Z");
@@ -3686,7 +3726,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         assert_eq!(info_z["historyLen"], json!(1));
 
         // Start 3 active chats on the SAME shared process:
-        // - A and B emit `sleep 120` in_progress (has_output == true -> interrupted error)
+        // - A and B emit `sleep 120` in_progress (has_output == true -> cut off, and the daemon goes on with it)
         // - C emits nothing yet (has_output == false -> recovers once on a fresh shared process)
         let spawn_turn = |chat: &str, dir: &std::path::Path, prompt: &str| {
             let mut req = request(prompt);
@@ -3734,10 +3774,10 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         let (res_a, res_b, res_c) = tokio::join!(task_a, task_b, task_c);
         let (evs_a, evs_b, evs_c) = tokio::join!(ev_a, ev_b, ev_c);
 
-        // Both active tool-running chats A and B must report interrupted ("exited before it answered")!
+        // Both active tool-running chats A and B must say that they were cut off, which the daemon goes on with!
         for (name, res, evs) in [("A", res_a.unwrap(), evs_a.unwrap()), ("B", res_b.unwrap(), evs_b.unwrap())] {
             let err = res.expect_err(&format!("chat {name} must not look finished after SIGTERM")).to_string();
-            assert!(err.contains("exited before it answered"), "chat {name}: {err}");
+            assert!(err.contains(crate::CUT_OFF), "chat {name}: {err}");
             assert!(
                 evs.iter().any(|e| matches!(e, crate::StreamEvent::Error { code, retryable: true, .. } if code == "acp_error")),
                 "chat {name} must emit retryable acp_error: {evs:?}"

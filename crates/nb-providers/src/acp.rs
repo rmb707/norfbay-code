@@ -183,6 +183,13 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
 const UNSOLICITED_EXIT_CHECK: Duration = Duration::from_millis(500);
 const UNSOLICITED_EXIT_CHECK_WITH_RUNNING_TOOL: Duration = Duration::from_millis(2_000);
 
+/// Real Grok 1.0.122 answers `cancelled` for every prompt when it gets HUP, INT or TERM or loses its input, and exits 0.6
+/// seconds later. Only a reply that nobody cancelled waits for this, and that one is an error either way.
+const CANCELLED_EXIT_CHECK: Duration = Duration::from_secs(3);
+
+/// What a reply says that broke off because the agent's program ended from outside. NB Code goes on with it by itself.
+pub const CUT_OFF: &str = " was cut off, because its program ended.";
+
 fn unsolicited_exit_check(had_running_tools: bool) -> Duration {
     if let Ok(raw) = std::env::var("NB_ACP_EXIT_CHECK_MS")
         && let Ok(ms) = raw.trim().parse::<u64>()
@@ -458,7 +465,16 @@ pub(crate) async fn play_turn(
             acp.leave(false).await;
             continue;
         }
-        let (signed_out, message) = failure(&launch, &error, &notes);
+        let (signed_out, mut message) = failure(&launch, &error, &notes);
+        // Only of agents that are known to end in order. One that breaks down would do so again.
+        if !signed_out && pool::supports_pooling(&provider.driver) && acp.was_cut_off(&error) {
+            let last = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" The last thing it printed: {}", clip(&without_keys(&launch, &notes), 500))
+            };
+            message = format!("{}{CUT_OFF}{last}", launch.name);
+        }
         if acp.is_pooled() && signed_out {
             acp.drain_pooled_connection();
             if !auth_retried && !acp.outcome.has_output() {
@@ -685,6 +701,15 @@ impl<'a> Acp<'a> {
         matches!(self.transport, AcpTransport::Pooled(_))
     }
 
+    /// Whether the program ended under a reply that had begun, without NB Code asking for it.
+    fn was_cut_off(&self, error: &anyhow::Error) -> bool {
+        let ended = match &self.transport {
+            AcpTransport::Pooled(handle) => handle.ended_from_outside(),
+            AcpTransport::Dedicated(_) => true,
+        };
+        ended && self.outcome.has_output() && error.to_string().contains("exited before it answered")
+    }
+
     fn drain_pooled_connection(&self) {
         if let AcpTransport::Pooled(handle) = &self.transport {
             handle.drain_connection();
@@ -883,6 +908,10 @@ impl<'a> Acp<'a> {
         if provider.driver == ProviderDriverKind::AntigravityAcp && stop_reason != "cancelled" {
             let had_running_tools = self.calls.any_running_outside_workflows();
             self.confirm_still_alive(unsolicited_exit_check(had_running_tools)).await?;
+        }
+        // NB Code stops listening when it cancels, so this one came from somewhere else.
+        if provider.driver == ProviderDriverKind::GrokAcp && stop_reason == "cancelled" {
+            self.confirm_still_alive(CANCELLED_EXIT_CHECK).await?;
         }
         self.calls.finish_all(&mut self.outcome, self.tx).await;
         if let (Some(mut facts), true) = (facts, launch.added.is_some()) {

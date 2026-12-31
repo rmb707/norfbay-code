@@ -206,6 +206,33 @@ async fn what_was_queued_goes_out_after_the_work_before_it() {
 }
 
 #[tokio::test]
+async fn a_reply_that_was_cut_off_goes_on_at_once_and_not_for_ever() {
+    const CUT_OFF: &str = "Grok was cut off, because its program ended.";
+    let app = app().await;
+    app.model.refuse("The header is done.", CUT_OFF);
+    app.thread("send", json!({ "content": "Build the page" })).await;
+    app.until_idle().await;
+    let retry = app.retry(&app.thread_id).expect("it goes on by itself");
+    let wait = retry.at.unwrap() - Utc::now();
+    assert!(wait <= TimeDelta::seconds(5), "{wait}");
+    assert!(retry.why.cause == "cut_off" && retry.why.reason.ends_with(CUT_OFF), "{:?}", retry.why);
+
+    for refused in [2, 3] {
+        app.model.refuse("A little more.", CUT_OFF);
+        app.later().await;
+        app.until("it was cut off again", |a| a.retry(&a.thread_id).is_some_and(|retry| retry.why.refused == refused)).await;
+        app.until_idle().await;
+        assert!(app.prompt(refused as usize - 1).starts_with(GO_ON));
+    }
+    app.model.refuse("A little more.", CUT_OFF);
+    app.later().await;
+    app.until("a person has to look", |a| a.live().is_some_and(|(status, _)| status == "error")).await;
+    app.until_idle().await;
+    assert!(app.state.store.retry(&app.thread_id).unwrap().is_none());
+    assert_eq!(app.requests(), 4);
+}
+
+#[tokio::test]
 async fn the_wait_outlives_the_app() {
     let app = app_on_disk().await;
     let lane = app.helper("Report").await.unwrap();

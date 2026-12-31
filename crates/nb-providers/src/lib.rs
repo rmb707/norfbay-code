@@ -88,6 +88,7 @@ pub mod sandbox;
 pub mod seal;
 pub mod shell;
 pub mod shell_policy;
+pub use acp::CUT_OFF;
 pub use cli_bridges::{KeptWentOn, compact_claude_session, is_session_name};
 pub use http::says_too_long;
 pub use one_question::OPEN_QUESTIONS;

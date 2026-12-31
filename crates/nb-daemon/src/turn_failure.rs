@@ -9,7 +9,7 @@ const NEARLY_EMPTY: f64 = 10.0;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TurnFailure {
     /// `overloaded`, `rate_limit`, `usage_limit`, `spending_limit`, `sign_in`, `model_unavailable`, `context_full`,
-    /// `network`, `no_machine`, `project_settings`, `app_closed`, `connection_lost`, `place` or `unknown`.
+    /// `network`, `cut_off`, `no_machine`, `project_settings`, `app_closed`, `connection_lost`, `place` or `unknown`.
     pub cause: &'static str,
     pub reason: String,
     /// What the provider answered, word for word.
@@ -41,6 +41,7 @@ impl TurnFailure {
             "models can't be reached",
             OWN_LIMIT,
             USED_UP,
+            nb_providers::CUT_OFF,
         ]
         .iter()
         .any(|said| error.contains(said))
@@ -74,7 +75,7 @@ impl TurnFailure {
     /// isn't. A maker whose limit has a name here can mean a month or nothing but a payment: `retries::opens` asks when.
     pub fn passes(&self) -> bool {
         match self.cause {
-            "overloaded" | "rate_limit" | "network" | "no_machine" => true,
+            "overloaded" | "rate_limit" | "network" | "cut_off" | "no_machine" => true,
             "usage_limit" => !says_credit(&self.detail) && !self.detail.contains(USED_UP),
             _ => false,
         }
@@ -174,6 +175,10 @@ fn cause_of(code: &str, error: &str) -> &'static str {
 
     if code == "project_settings" {
         return "project_settings";
+    }
+    // Behind it stands what the program printed, which can be anything.
+    if error.contains(nb_providers::CUT_OFF) {
+        return "cut_off";
     }
     if error.contains(OWN_LIMIT) {
         return "spending_limit";
@@ -324,6 +329,8 @@ mod tests {
             ("", "Boat could not create: {\"error\": \"24 active VMs already (cap 20)\"}", "no_machine"),
             ("", "Boat could not create: {\"error\": \"no such size\"}", "unknown"),
             ("cursor_cli_failed", "exit status 3", "unknown"),
+            ("acp_error", "Grok exited before it answered.", "unknown"),
+            ("acp_error", "Grok was cut off, because its program ended. The last thing it printed: 401 unauthorized", "cut_off"),
         ] {
             assert_eq!(cause_of(code, error), cause, "{error}");
         }

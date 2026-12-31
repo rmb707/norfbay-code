@@ -3,7 +3,7 @@ import type { WorkNote, WorkToolStep } from "./workLog";
 import type { Guidance, PlanStepEntry, TurnMode } from "./types";
 
 export type TurnCause =
-  | "overloaded" | "rate_limit" | "usage_limit" | "spending_limit" | "sign_in" | "model_unavailable" | "context_full" | "network" | "no_machine" | "project_settings" | "makes_room" | "app_closed" | "connection_lost" | "place" | "unknown";
+  | "overloaded" | "rate_limit" | "usage_limit" | "spending_limit" | "sign_in" | "model_unavailable" | "context_full" | "network" | "cut_off" | "no_machine" | "project_settings" | "makes_room" | "app_closed" | "connection_lost" | "place" | "unknown";
 
 export interface TurnFailure {
   cause: TurnCause;
