@@ -534,7 +534,9 @@ impl Mirror {
             // Both sides come from this one, so Git finds it by itself. It can only be told since 2.40.
             let base = self.commit(&base, &head).await?;
             // Git writes the names it was given into the file, so these are readable ones instead of long numbers.
-            let there = self.away.label.to_uppercase();
+            // Outside of `refs/` Git makes nearly any name, and takes only those of capitals and `_` away again.
+            let label = self.away.label.to_ascii_uppercase();
+            let there: String = label.chars().map(|letter| if letter.is_ascii_uppercase() { letter } else { '_' }).collect();
             for (side, tree) in [("HERE", &ours), (&*there, &theirs)] {
                 git(folder, &["update-ref", side, &self.commit(tree, &base).await?], None, None).await?;
             }

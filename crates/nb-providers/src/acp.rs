@@ -470,12 +470,9 @@ pub(crate) async fn play_turn(
         let was_signed_in = !signed_out || acp.outcome.has_output();
         if was_signed_in && pool::supports_pooling(&provider.driver) && acp.was_cut_off(&error) {
             signed_out = false;
-            let last = if notes.is_empty() {
-                String::new()
-            } else {
-                format!(" The last thing it printed: {}", clip(&without_keys(&launch, &notes), 500))
-            };
-            message = format!("{}{CUT_OFF}{last}", launch.name);
+            // What it printed before has nothing to do with it, and can be of another chat.
+            tracing::info!("{}{CUT_OFF} The last thing it printed: {}", launch.name, clip(&without_keys(&launch, &notes), 500));
+            message = format!("{}{CUT_OFF}", launch.name);
         }
         if acp.is_pooled() && signed_out {
             acp.drain_pooled_connection();

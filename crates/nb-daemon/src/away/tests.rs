@@ -203,9 +203,20 @@ async fn both_folders_are_the_same_after_each_step() {
 
 #[tokio::test]
 async fn changes_on_both_sides_come_together() {
+    come_together("Boat", "BOAT").await;
+}
+
+/// Git refuses to take away what it had made for a name with a dash or a digit, so every such join failed.
+#[tokio::test]
+async fn changes_on_both_sides_come_together_on_a_computer_with_a_dash_in_its_name() {
+    come_together("build-box-4", "BUILD_BOX__").await;
+}
+
+async fn come_together(label: &str, shown: &str) {
     let two = Two::new();
     let (here, there) = (two.here(), two.there());
-    let mirror = two.mirror();
+    let mut mirror = two.mirror();
+    mirror.away.label = label.into();
     mirror.away.prepare().await.unwrap();
     mirror.sync().await.unwrap();
 
@@ -224,10 +235,16 @@ async fn changes_on_both_sides_come_together() {
     assert_eq!(mirror.take(true).await.unwrap(), Taken { conflicts: vec!["a.txt".into()], ..Taken::default() });
     let both = read(&here, "a.txt");
     assert!(
-        both.contains("<<<<<<< HERE\n") && both.contains(">>>>>>> BOAT\n") && both.contains("\nmine\n") && both.contains("\ntheirs\n"),
+        both.contains("<<<<<<< HERE\n")
+            && both.contains(&format!(">>>>>>> {shown}\n"))
+            && both.contains("\nmine\n")
+            && both.contains("\ntheirs\n"),
         "{both}"
     );
     assert_eq!(read(&here, "other.txt"), "other\n");
+    for side in ["HERE", shown] {
+        assert!(!here.join(".git").join(side).exists(), "{side} is left behind");
+    }
 
     two.write_in(&here, "a.txt", "settled\n");
     assert_eq!(mirror.sync().await.unwrap(), Taken::default());
