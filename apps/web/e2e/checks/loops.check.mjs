@@ -157,7 +157,7 @@ export default async function ({ sandbox, chrome, check }) {
 
   // Recreate the durable state of a crash before the reserved worker was inserted.
   const { loop: interrupted } = await api("POST", path, draft);
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   try {
     db.exec("PRAGMA busy_timeout=5000");
     db.prepare("UPDATE project_loops SET active=1,revision=revision+1,body=json_set(body,'$.status','running','$.used',1,'$.tasks[0].status','running','$.tasks[0].lane_id','lane_loop_interrupted') WHERE id=?").run(interrupted.id);

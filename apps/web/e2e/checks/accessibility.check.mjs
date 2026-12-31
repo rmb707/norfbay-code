@@ -95,7 +95,7 @@ export default async function ({ sandbox, chrome, check }) {
   await look("new project");
   await page.key("Escape");
   check("a dialog that starts in a field returns the focus too", await page.until("document.activeElement?.ariaLabel==='Add a project'"));
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000");
   db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run('```html-preview\n<title>Two layouts</title><button style="height:90px">Before and after</button>\n```', threads[1].id);
   db.close();

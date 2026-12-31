@@ -141,7 +141,7 @@ export async function startSandbox({ port = 7401, projects = 6, threads = 5, mes
 }
 
 function seedMessages(home, made, count) {
-  const db = new DatabaseSync(join(home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000; BEGIN");
   const add = db.prepare("INSERT INTO timeline_items (id, project_id, epoch_id, thread_id, role, content, metadata_json, tokens_in, tokens_out, provider_id, model, latency_ms, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)");
   const start = Date.parse("2026-01-05T09:00:00Z");

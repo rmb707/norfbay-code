@@ -12,7 +12,7 @@ export default async function ({ sandbox, chrome, check }) {
   const { project, threads: [thread] } = sandbox.projects[0];
   const clip = join(project.workspace_root, "clip.webm");
   writeFileSync(clip, Buffer.from(CLIP, "base64"));
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   const epoch = db.prepare("SELECT id FROM epochs WHERE project_id=? ORDER BY epoch_number DESC").get(project.id).id;
   const add = db.prepare("INSERT INTO timeline_items (id, project_id, epoch_id, thread_id, role, content, metadata_json, tokens_in, tokens_out, created_at) VALUES (?,?,?,?,?,?,'{}',0,0,?)");
   const start = Date.parse("2026-03-05T09:00:00Z");

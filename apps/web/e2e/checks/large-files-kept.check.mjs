@@ -18,7 +18,7 @@ export default async function ({ sandbox, chrome, check }) {
   writeFileSync(TWO, "export const two = 2;\n");
   writeFileSync(GONE, "export const gone = true;\n");
   writeFileSync(join(dir, "notes.md"), `# Notes\n\nThe word needle is here. See [the second file](${TWO}).\n`);
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000");
   db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run(
     "See [one](src/one.ts), [two](src/two.ts), [gone](src/gone.ts) and [the notes](notes.md).", threads[0].id);

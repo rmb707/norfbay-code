@@ -36,7 +36,7 @@ export default async function ({ sandbox, chrome, check }) {
   check("and names its cause for the page", failed.failure?.cause === "sign_in", failed.failure);
 
   // The database refuses what agents write, as a full disk does.
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000; CREATE TRIGGER full BEFORE INSERT ON timeline_items WHEN new.role = 'assistant' BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END");
   const unsaved = await open(threads[4]);
   const reply = "document.querySelector('article[aria-label^=Reply]')";

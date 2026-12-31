@@ -188,7 +188,7 @@ export default async function ({ sandbox, chrome, check }) {
   } finally {
     mcp.close();
   }
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   const reply = db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'");
   reply.run(markdown, thread.id);
   const own = join(dir, "bracket.glb");

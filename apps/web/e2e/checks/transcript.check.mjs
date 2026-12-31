@@ -57,7 +57,7 @@ const MARKDOWN = [
 const PARTIAL = "# Report\n\nThe **daily report** cuts `npm run x`, see [app.ts](src/app.ts:12), is ~~old~~.\n\n- item **bold** and *it*\n- two\n\n```ts\nconst a = 1;\n```\n\nEnd ![pic](a.png).";
 
 function seed(home, project, thread, rows) {
-  const db = new DatabaseSync(join(home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000; BEGIN");
   const epoch = db.prepare("SELECT id FROM epochs WHERE project_id=? ORDER BY epoch_number DESC").get(project.id).id;
   const add = db.prepare("INSERT INTO timeline_items (id, project_id, epoch_id, thread_id, role, content, metadata_json, tokens_in, tokens_out, provider_id, model, latency_ms, created_at) VALUES (?,?,?,?,?,?,?,0,0,'mock','mock-1',100,?)");

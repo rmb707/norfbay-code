@@ -21,7 +21,7 @@ const TALL = block(`<title>Long list</title><style>body{margin:0!important;paddi
 
 export default async function ({ sandbox, chrome, check }) {
   const { project, threads } = sandbox.projects[0];
-  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"), { timeout: 15_000 });
   db.exec("PRAGMA busy_timeout=5000");
   const reply = (thread, text) => db.prepare("UPDATE timeline_items SET content=? WHERE thread_id=? AND role='assistant'").run(text, thread.id);
   reply(threads[0], `Here is the opening. Try both times of day.\n\n${VALE}\n\nTell me what to change.`);

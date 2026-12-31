@@ -70,7 +70,7 @@ export default async function ({ sandbox, chrome, check }) {
   const settings = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(file, JSON.stringify({ ...settings, custom_providers: [...settings.custom_providers, ...PROVIDERS], admin_key_refs: { mistral: "env:MAKER_MISTRAL_ADMIN" } }));
   // One reply of this month with a price, and one without.
-  const db = new DatabaseSync(join(home, "nb-code.sqlite"));
+  const db = new DatabaseSync(join(home, "nb-code.sqlite"), { timeout: 15_000 });
   const hour = `${new Date().toLocaleDateString("sv")} 00`;
   const reply = db.prepare("INSERT INTO usage_log (turn_id, hour, provider_id, model, paid_by, tokens_in, price_usd) VALUES (?, ?, 'mistral-own', 'some-model', 'key', 1000, ?)");
   reply.run("priced", hour, 3.07);
