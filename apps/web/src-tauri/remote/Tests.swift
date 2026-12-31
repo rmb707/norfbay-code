@@ -1,0 +1,39 @@
+import AppKit
+import WebKit
+
+@main
+struct Tests {
+    @MainActor static func main() {
+        let server = Server("https://build.example.com:7337")!
+        for bad in ["", "http://build.example.com:7337", "https://localhost:7337", "https://127.0.0.1:7337",
+                    "https://user@build.example.com", "https://build.example.com/path", "https://build.example.com#secret",
+                    "https://build.example.com?x=1", "https://build.example.com:65536", "file:///tmp"] {
+            precondition(Server(bad) == nil, "unexpected server accepted")
+        }
+        precondition(server.allows(URL(string:"https://build.example.com:7337/?thread=example")!))
+        precondition(Server("https://build.example.com")!.allows(URL(string:"https://build.example.com:443/a")!))
+        for address in ["http://build.example.com:7337", "https://build.example.com", "https://build.example.com.other.example:7337",
+                        "https://other.example.com:7337", "https://build.example.com:7337@other.example.com", "file:///tmp"] {
+            precondition(!server.allows(URL(string:address)!))
+        }
+        print("Origin and URL validation passed")
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        let remote = Remote(server: Server("https://offline.invalid:7337")!)
+        remote.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        func waitForFailure() {
+            let until = Date().addingTimeInterval(25)
+            while remote.retry.isHidden && Date() < until {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            precondition(remote.page.isHidden && !remote.status.isHidden && !remote.retry.isHidden)
+            precondition(remote.message.stringValue == "OFFLINE doesn't answer")
+        }
+        waitForFailure()
+        remote.retry.performClick(nil)
+        precondition(remote.retry.isHidden && remote.message.stringValue == "Connecting to OFFLINE…")
+        waitForFailure()
+        print("WebKit offline state and Retry passed without a daemon")
+        remote.window.orderOut(nil)
+    }
+}
