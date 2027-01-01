@@ -392,10 +392,84 @@ async fn a_history_whose_end_arrived_last_is_whole() {
     let count = git(&two.store_there(), &format!("rev-list --count {}", git(&here, "rev-parse HEAD")));
     assert!((150..=200).contains(&count.parse().unwrap()), "{count} commits");
 
+    // It was ended while it had Git's lock, too.
+    let lock = two.store_there().join("shallow.lock");
+    std::fs::hard_link(two.store_there().join("shallow.nb"), &lock).unwrap();
     mirror.away.shell = usual;
     mirror.sync().await.unwrap();
     assert_eq!(files(&there), files(&here));
     git(&there, "fsck --connectivity-only");
+    assert!(!lock.exists(), "no agent could fetch any more");
+}
+
+#[tokio::test]
+async fn a_fetch_at_work_does_not_take_the_end_of_a_history_away() {
+    let two = Two::new();
+    let (here, there, mirror) = two.ready().await;
+    write_a_long_history(&here);
+    let store = two.store_there();
+    // What Git does: it writes its own list while it has the lock, and puts it in place at the end.
+    std::fs::write(store.join("shallow.lock"), "").unwrap();
+    let fetch = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::fs::rename(store.join("shallow.lock"), store.join("shallow")).unwrap();
+    });
+    mirror.sync().await.unwrap();
+    fetch.join().unwrap();
+    assert_eq!(files(&there), files(&here));
+    git(&there, "fsck --connectivity-only");
+}
+
+#[tokio::test]
+async fn what_the_other_computer_lost_is_sent_again() {
+    let two = Two::new();
+    let (here, there, mirror) = two.ready().await;
+    for what in ["one", "two", "three"] {
+        two.commit_more(&here, what);
+    }
+    mirror.sync().await.unwrap();
+    let store = two.store_there();
+    for pack in std::fs::read_dir(store.join("objects/pack")).unwrap().map(|file| file.unwrap().path()) {
+        let aside = two.root.join(pack.file_name().unwrap());
+        std::fs::rename(&pack, &aside).unwrap();
+        if aside.extension().is_some_and(|it| it == "pack") {
+            let pack = std::fs::File::open(&aside).unwrap();
+            let done = Command::new("git").args(["unpack-objects", "-q"]).current_dir(&store).stdin(pack).status().unwrap();
+            assert!(done.success());
+        }
+    }
+    for what in ["HEAD~1", "HEAD~1:two.txt"] {
+        let id = git(&here, &format!("rev-parse {what}"));
+        std::fs::remove_file(store.join("objects").join(&id[..2]).join(&id[2..])).unwrap();
+    }
+
+    // The person goes back to the commit that is missing there.
+    git(&here, "reset -q --hard HEAD~1");
+    mirror.sync().await.unwrap();
+    assert_eq!(files(&there), files(&here));
+    assert_eq!(git(&there, "log --format=%s"), "two\none\nfirst");
+    two.commit_more(&there, "four");
+    mirror.take(true).await.unwrap();
+    assert_eq!(git(&here, "log --format=%s"), "four\ntwo\none\nfirst");
+}
+
+#[tokio::test]
+async fn a_commit_that_cannot_be_read_for_a_while_still_comes() {
+    let two = Two::new();
+    let (here, there, mirror) = two.ready().await;
+    for what in ["one", "two", "three"] {
+        two.commit_more(&there, what);
+    }
+    let id = git(&there, "rev-parse HEAD~2");
+    let object = two.store_there().join("objects").join(&id[..2]).join(&id[2..]);
+    let aside = two.root.join("object");
+    std::fs::rename(&object, &aside).unwrap();
+    std::fs::write(&object, "").unwrap();
+    mirror.take(true).await.unwrap_err();
+
+    std::fs::rename(&aside, &object).unwrap();
+    mirror.take(true).await.unwrap();
+    assert_eq!(git(&here, "log --format=%s"), "three\ntwo\none\nfirst");
 }
 
 #[tokio::test]
@@ -420,6 +494,7 @@ async fn a_commit_without_its_history_stops_nobody() {
     git(&store, &format!("update-ref refs/heads/other {last}"));
     let walk = || Command::new("git").args(["rev-list", "--all", "--quiet"]).current_dir(&store).output().unwrap().status.success();
     assert!(!walk());
+    git(&here, "branch -q -D other");
 
     two.commit_more(&there, "there");
     mirror.take(true).await.unwrap();

@@ -363,30 +363,47 @@ def cut_off(store):
 
 def end_history_at(store, commits):
     """Lists commits that have no parents here. That has to happen before they arrive: this program can be ended at any
-    moment, and Git goes no further than a commit whose parents it can't find."""
+    moment, and Git goes no further than a commit whose parents it can't find. Whether any of them is new on the list.
+
+    Whoever calls this has the project for themselves, so of NB Code nobody else is here."""
     path = os.path.join(store, "shallow")
+    # Git's own lock, which it holds for as long as a fetch takes that changes the same list. Here it is a second name of
+    # `mine`, so one that this program left behind is known.
+    lock, mine, held, until = path + ".lock", path + ".nb", False, time.time() + 30
+    with contextlib.suppress(FileNotFoundError):
+        if os.path.samefile(mine, lock):
+            remove(lock)
     if set(commits) <= {*cut_off(store)}:
-        return
-    lock, until = None, time.time() + 5
-    while lock is None and time.time() < until:
+        return False
+    open(mine, "a").close()
+    while not held:
         try:
-            # Git's own. An agent that fetches writes the same list.
-            lock = os.open(path + ".lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.link(mine, lock)
+            held = True
         except FileExistsError:
+            # A fetch that was ended can leave it behind too. Then, or after a long wait, it goes without. Should that fetch
+            # still be at work, it puts its own list back, and `mend` finds what is missing the next time.
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() > min(until, os.path.getmtime(lock) + 600):
+                    break
             time.sleep(0.1)
+        except OSError:
+            # Not every disk knows second names.
+            break
     try:
-        # Without the lock too, which can be a leftover. What a fetch then takes off the list is found by `mend`.
         write(path, "".join(it + "\n" for it in sorted({*cut_off(store), *commits})))
     finally:
-        if lock is not None:
-            os.close(lock)
-            remove(path + ".lock")
+        if held:
+            remove(lock)
+    return True
 
 
-def is_whole(store, commits):
-    """Whether Git finds everything that came before these."""
+def is_whole(store, commits, files_of=()):
+    """Whether Git finds everything that came before these, and all files of `files_of`."""
     try:
         git(["rev-list", "--quiet", "--stdin"], store, data="".join(it + "\n" for it in commits).encode())
+        if files_of:
+            git(["rev-list", "--quiet", "--objects", "--no-walk", *files_of], store)
         return True
     except Problem:
         return False
@@ -394,31 +411,38 @@ def is_whole(store, commits):
 
 def mend(store, commits):
     """Ends the history at each commit whose parents aren't here, for `commits` and all branches. One such commit stops
-    everybody who works with this project here."""
+    everybody who works with this project here. Whether there was one."""
     places = glob.glob(os.path.join(glob.escape(store), "worktrees", "*", "HEAD"))
     heads = [head for head in (read_text(place).strip() for place in places) if not head.startswith("ref: ")]
     branches = git(["for-each-ref", "--format=%(objectname)"], store).decode().split()
     cut, parents, missing = {*cut_off(store)}, {}, set()
-    left = [*commits, *heads, *branches]
-    with subprocess.Popen([*GIT, "cat-file", "--batch"], cwd=store, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as git_says:
-        while left:
-            one = left.pop()
-            if one in parents or one in missing:
-                continue
-            git_says.stdin.write(one.encode() + b"\n")
-            git_says.stdin.flush()
-            about = git_says.stdout.readline().split()
-            if len(about) != 3:
-                missing.add(one)
-                continue
-            text = git_says.stdout.read(int(about[2]) + 1).split(b"\n\n", 1)[0].decode(errors="replace").splitlines()
-            before = [row.split()[1] for row in text if row.startswith("parent ")] if about[1] == b"commit" else []
-            parents[one] = [] if one in cut else before
-            # What a tag is about.
-            left += parents[one] + ([text[0].split()[1]] if about[1] == b"tag" else [])
-        git_says.stdin.close()
-    end_history_at(store, [one for one, before in parents.items() if not missing.isdisjoint(before)])
+    left = [it for it in (*commits, *heads, *branches) if it]
+    with tempfile.TemporaryFile() as trouble:
+        with subprocess.Popen([*GIT, "cat-file", "--batch"], cwd=store, env={**os.environ, "LC_ALL": "C"},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=trouble) as git_says:
+            while left:
+                one = left.pop()
+                if one in parents or one in missing:
+                    continue
+                git_says.stdin.write(one.encode() + b"\n")
+                git_says.stdin.flush()
+                about = git_says.stdout.readline().split()
+                if len(about) != 3:
+                    missing.add(one)
+                    continue
+                text = git_says.stdout.read(int(about[2]) + 1).split(b"\n\n", 1)[0].decode(errors="replace").splitlines()
+                before = [row.split()[1] for row in text if row.startswith("parent ")] if about[1] == b"commit" else []
+                parents[one] = [] if one in cut else before
+                # What a tag is about.
+                left += parents[one] + ([text[0].split()[1]] if about[1] == b"tag" else [])
+            git_says.stdin.close()
+        # Git also says that something is missing when it can't read it. That can pass, but the list stays.
+        trouble.seek(0)
+        said = [row for row in trouble.read().decode(errors="replace").splitlines() if row.startswith(("error:", "fatal:"))]
+    unread = [one for one in missing if os.path.lexists(os.path.join(store, "objects", one[:2], one[2:]))]
+    if said or unread:
+        raise Problem(said[0] if said else f"{unread[0]} can't be read")
+    return end_history_at(store, [one for one, before in parents.items() if not missing.isdisjoint(before)])
 
 
 def notes_of(session):
@@ -580,12 +604,13 @@ def give(_):
                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 if unpacked.returncode:
                     raise Problem("git index-pack: " + unpacked.stderr.decode(errors="replace").strip())
-            # Before a branch leads to it.
-            new = [it for it in (job["commit"], job["head"], *job["refs"].values()) if it] if job["pack"] else []
-            if new and not is_whole(store, new):
-                mend(store, new)
-                if not is_whole(store, new):
-                    raise Problem("a part of the history is missing")
+            # Before a branch leads to it. NB Code left out what it took to be here. Once the gap is on the list, it knows
+            # better and sends that too.
+            tips = [it for it in (job["commit"], job["head"]) if it]
+            if job["pack"] and not is_whole(store, [*tips, *job["refs"].values()], tips):
+                if mend(store, job["known"]):
+                    return {"changed": True}
+                raise Problem("a part of the history is missing")
         with alone("chat-" + chat.id):
             if job["commit"]:
                 now = chat.look()

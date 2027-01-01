@@ -972,6 +972,7 @@ impl Mirror {
         let about = json!({
             "chat": self.away.chat, "project": self.project, "folder": folder, "commit": (!same).then_some(&commit), "head": head,
             "branch": branch, "refs": refs, "expected": there.now.there.then_some(&there.now.commit), "cut": cut, "pack": news.is_some(),
+            "known": there.known,
             "parts": parts.iter().map(|(_, part)| part).collect::<Vec<_>>(), "settings": settings, "ignored": ignored,
         });
         let mut letter = tempfile()?;
