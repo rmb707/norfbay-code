@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Runs commands on this computer instead of in containers, for tests. A container has every path of this computer."""
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -39,6 +41,17 @@ def missing(name):
     sys.exit(1)
 
 
+def end_all(name):
+    """Nothing in a container outlives it."""
+    folder = os.path.join(ALL, name + ".works")
+    for pid in map(int, os.listdir(folder) if os.path.isdir(folder) else []):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 if job == "version":
     print("29.0.0")
 elif job == "build":
@@ -67,6 +80,8 @@ elif job in ("start", "stop"):
             command = file.read()
         os.remove(last)
         subprocess.run([sys.executable, __file__, "exec", args[-1], "sh", "-c", command], check=True)
+    if job == "stop":
+        end_all(args[-1])
     write(args[-1], read(args[-1])["args"], job == "start")
 elif job == "ps":
     wanted = args[args.index("--filter") + 1].removeprefix("label=")
@@ -80,7 +95,7 @@ elif job == "ps":
         if wanted in started["args"] and (started["runs"] or "-a" in args):
             print(file.removesuffix(".json"), label(started["args"], "nb-code.thread"))
 elif job == "rename":
-    for end in (".json", ".git"):
+    for end in (".json", ".git", ".works"):
         if os.path.exists(os.path.join(ALL, args[0] + end)):
             os.rename(os.path.join(ALL, args[0] + end), os.path.join(ALL, args[1] + end))
 elif job == "rm":
@@ -88,6 +103,7 @@ elif job == "rm":
     if os.path.exists(os.path.join(ALL, args[-1] + ".stuck")):
         sys.stderr.write("Error response from daemon: cannot remove container: device or resource busy\n")
         sys.exit(1)
+    end_all(args[-1])
     os.remove(about(args[-1]))
     shutil.rmtree(os.path.join(ALL, args[-1] + ".git"), ignore_errors=True)
 elif job == "exec":
@@ -123,4 +139,19 @@ elif job == "exec":
     # A login would set the path again.
     args = ["-c" if it == "-lc" else it for it in args]
     # Stopping `docker exec` doesn't stop what it started.
-    sys.exit(subprocess.Popen(args, cwd=folder if os.path.isdir(folder) else "/", env=env, start_new_session=True).wait())
+    work = subprocess.Popen(args, cwd=folder if os.path.isdir(folder) else "/", env=env, start_new_session=True)
+    if os.name == "nt":
+        sys.exit(work.wait())
+    note = os.path.join(ALL, name + ".works", str(work.pid))
+    os.makedirs(os.path.dirname(note), exist_ok=True)
+    open(note, "w").close()
+    code = work.wait()
+    try:
+        # What it left there goes on until the container ends.
+        os.killpg(work.pid, 0)
+    except ProcessLookupError:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(note)
+    except PermissionError:
+        pass
+    sys.exit(code)
