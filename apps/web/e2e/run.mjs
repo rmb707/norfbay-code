@@ -55,7 +55,9 @@ async function portFor(slot) {
 
 async function run(name, slot) {
   const lines = [];
+  let isOver = false; // what a check that ran out of time still finds out says nothing
   const check = (label, ok, detail = "") => {
+    if (isOver) return;
     if (!ok) failed++;
     lines.push(`  ${ok ? "ok  " : "FAIL"} ${label}${detail === "" ? "" : `  ${typeof detail === "string" ? detail : JSON.stringify(detail)}`}`);
   };
@@ -76,11 +78,17 @@ async function run(name, slot) {
     open.add((chrome = await launch({ models: name === "models" })));
     // One that waits for something that never comes would hold up all others, and nothing would say which one it is.
     let limit;
-    const stuck = new Promise((_, fail) => (limit = setTimeout(fail, LONGEST_MS, new Error(`not done after ${LONGEST_MS / 60_000} minutes`))));
+    const stuck = new Promise((_, fail) => (limit = setTimeout(() => {
+      const why = `not done after ${LONGEST_MS / 60_000} minutes`;
+      console.log(`${name} is ${why}`); // at once, as closing it can hang too
+      fail(new Error(why));
+    }, LONGEST_MS)));
     await Promise.race([body({ sandbox, chrome, check }), stuck]).finally(() => clearTimeout(limit));
   } catch (error) {
     // "fetch failed" alone says nothing; what went wrong is in its cause.
     check("ran to the end", false, `${String(error.stack ?? error).slice(0, 700)}${error.cause ? `\n    because: ${error.cause.stack ?? error.cause}`.slice(0, 700) : ""}`);
+    watched?.();
+    isOver = true;
   } finally {
     watched?.();
     await chrome?.close();
