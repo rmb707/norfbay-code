@@ -69,6 +69,11 @@ esac
       (await from("/api/sign-ins/"+row2.id,null,key,{},"DELETE")).status===200,[saved.status,saved.body]);
     check("an agent there cannot",(await from("/api/sign-ins/import","url,username,password\n",key,{"Content-Type":"text/csv","x-nb-asker":"helper"})).status===403);
     check("hooks and device administration stay on the computer",(await from("/api/hooks",{},key,{},"PUT")).status===403);
+    await sandbox.api("PUT","/api/devices/node3/programs",{allowed:true});
+    const table={"Content-Type":"text/csv"};
+    check("Programs alone does not reach saved sign-ins' settings",(await from("/api/sign-ins/import","url,username,password\n","f".repeat(64),table)).status===403);
+    check("the owner's browser still does",(await from("/api/sign-ins/import","url,username,password\nhttps://two.example.com,ada,not-real\n",key,table)).status===200);
+    await sandbox.api("PUT","/api/devices/node3/programs",{allowed:false});
     const programs=async allowed=>(await from("/api/device-requests/programs",{allowed},key,{},"PUT")).body?.own_programs;
     check("a trusted browser switches Programs on its own device",await programs(true)===true && await programs(false)===false);
     const db = new DatabaseSync(join(sandbox.home,"nb-code.sqlite"));

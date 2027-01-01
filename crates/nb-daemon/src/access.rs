@@ -810,6 +810,9 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
         };
         match device {
             Some(device) => {
+                if caller.is_remote() && web_pairing::computer_only(req.method(), &path) && !device.is_trusted_browser() {
+                    return Err(refuse("this can only be done on the computer that runs NB Code, or on its owner's own devices"));
+                }
                 req.extensions_mut().insert(device);
             }
             None if needs_no_key(req.method(), &path) => {

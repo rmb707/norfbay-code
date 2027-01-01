@@ -590,6 +590,18 @@ impl AllowedDevice {
         self.owner.is_some()
     }
 
+    /// Whether this browser was let in itself, on a device that the owner didn't exclude.
+    pub(crate) fn is_trusted_browser(&self) -> bool {
+        let saved = lock(&self.devices.saved);
+        !saved.damaged && !saved.excluded.contains_key(&self.id) && saved.devices.iter().any(|device| device.own_browser(self))
+    }
+
+    /// Whether only the owner's trust stands behind this browser, also while Programs lets it in.
+    pub(crate) fn from_owner_trust(&self) -> bool {
+        let saved = lock(&self.devices.saved);
+        self.owner_only() || saved.devices.iter().any(|device| device.own_browser(self) && device.browser(&self.by).is_none())
+    }
+
     pub async fn ended(&self) {
         if let Some(node) = &self.owner {
             let mut changes = self.devices.changes.subscribe();
