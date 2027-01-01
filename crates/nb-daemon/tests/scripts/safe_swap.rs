@@ -122,6 +122,9 @@ impl Machine {
     fn swap(&self, args: &[&str], refuse_to_sign: &str) -> Output {
         let mut command = Command::new(self.path("staging/scripts/safe-swap.sh"));
         without_settings(&mut command);
+        if self.path("home/.local/bin/systemctl").exists() {
+            command.env("NB_SYSTEMD_UNIT", "example.service");
+        }
         command
             .args(args)
             .env("HOME", self.path("home"))
@@ -242,6 +245,39 @@ fn a_build_that_does_not_start_or_cannot_be_signed_leaves_the_old_one_running() 
     assert_eq!(machine.running_build().as_deref(), Some("old"));
     assert!(!machine.path("live/target/release/nbd").exists(), "a failed build does not reach the live checkout");
     assert_eq!(machine.read("home/Applications/NB Code.app/Contents/MacOS/nb-code-desktop"), "old desktop");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_user_service_owns_the_daemon_through_an_idle_update_and_rollback() {
+    for broken in [false, true] {
+        let machine = Machine::new(if broken { "#!/bin/sh\nexit 1\n" } else { NBD });
+        write_program(
+            &machine.path("home/.local/bin/systemctl"),
+            r#"#!/bin/bash
+set -eu
+test "$1" = --user
+test "$3" = example.service
+case "$2" in
+  show) cat "$HOME/pid" ;;
+  stop) kill "$(cat "$HOME/pid")" 2>/dev/null || true ;;
+  start)
+    slot="$HOME/.nb-code/releases/current"
+    NB_CODE_BIND="127.0.0.1:$NB_LIVE_PORT" NB_CODE_WEB_DIST="$slot/dist" "$slot/nbd" >/dev/null 2>&1 </dev/null &
+    echo $! > "$HOME/pid" ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        write(&machine.path("home/pid"), &machine.old.id().to_string());
+        let out = machine.swap(&["--wait-idle"], "");
+        let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !broken, "{log}");
+        assert_eq!(machine.result()["rolled_back"], broken, "{log}");
+        assert_eq!(machine.running_build().as_deref(), Some(if broken { "old" } else { &machine.sha }), "{log}");
+        assert_eq!(machine.read("home/pid").trim(), machine.result()["pid"].to_string(), "{log}");
+        assert!(!machine.path("home/codesign.log").exists());
+    }
 }
 
 #[test]

@@ -29,6 +29,8 @@ DAEMON_LOG="${NB_DAEMON_LOG:-$LIVE_HOME/logs/nbd.log}"
 RESULT_FILE="${NB_SWAP_RESULT_FILE:-$LIVE_HOME/last-swap-result.json}"
 ENTITLEMENTS_PLIST="$STAGING_DIR/apps/web/src-tauri/Entitlements.plist"
 EXTRA_INFO_PLIST="$STAGING_DIR/apps/web/src-tauri/Info.plist"
+# When a Linux user service owns nbd, run this watcher outside that unit (systemd-run --user).
+SYSTEMD_UNIT="${NB_SYSTEMD_UNIT:-}"
 SKIP_SIGN="${NB_SKIP_SIGN:-0}"
 SKIP_GIT_FF="${NB_SKIP_GIT_FF:-0}"
 SKIP_LIVE_MIRROR="${NB_SKIP_LIVE_MIRROR:-0}"
@@ -215,6 +217,11 @@ if [ "$FRONTEND_ONLY" -eq 1 ] && [ "$ALLOW_SKEW_UNSAFE" -ne 1 ]; then
   exit 2
 fi
 
+if [ -n "$SYSTEMD_UNIT" ] && { [ "$(uname -s)" != Linux ] || [ "$SWAP_DESKTOP" -eq 1 ] || [ "$MODE" != swap ]; }; then
+  echo "A Linux service can be updated only with --wait-idle and without --desktop." >&2
+  exit 1
+fi
+
 # Isolation guardrail
 REAL_STAGING=$(cd "$STAGING_DIR" 2>/dev/null && pwd -P || echo "$STAGING_DIR")
 REAL_LIVE=$(cd "$LIVE_DIR" 2>/dev/null && pwd -P || echo "$LIVE_DIR")
@@ -317,7 +324,7 @@ trap cleanup_files EXIT
 echo "[$(ts)] safe-swap armed (mode=$MODE target_sha=$TARGET_SHA staging=$STAGING_DIR -> releases=$RELEASES_DIR port=:$LIVE_PORT desktop=$SWAP_DESKTOP timeout=${TIMEOUT_SECS}s)"
 
 TARGET_VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$STAGING_DIR/apps/web/src-tauri/tauri.conf.json")
-SIGN_ID=$(sign_identity)
+if [ -z "$SYSTEMD_UNIT" ]; then SIGN_ID=$(sign_identity); fi
 
 if [ "$MODE" = "checkpoint" ]; then
   # Give an in-flight API caller / assistant response a brief moment to flush; the actual
@@ -389,14 +396,21 @@ fi
 
 # Beside `nbd`, so that going back to the previous version takes its own along.
 SCREEN_APP="NB Code Screen.app"
-if ! "$STAGING_DIR/scripts/build-screen-helper.sh" "$STAGE_SLOT/$SCREEN_APP"; then
+if [ -n "$SYSTEMD_UNIT" ]; then
+  if ! cmp -s "$STAGING_DIR/target/release/nbd" "$STAGE_SLOT/nbd" || [ -z "$OLD_PID" ] ||
+      [ "$OLD_PID" != "$(systemctl --user show "$SYSTEMD_UNIT" -p MainPID --value)" ]; then
+    echo "The staged program changed or the service does not own the running daemon." >&2
+    rm -rf "$STAGE_SLOT"
+    exit 1
+  fi
+elif ! "$STAGING_DIR/scripts/build-screen-helper.sh" "$STAGE_SLOT/$SCREEN_APP"; then
   echo "[$(ts)] ERROR: $SCREEN_APP could not be built! Aborting BEFORE touching live." >&2
   rm -rf "$STAGE_SLOT"
   write_result "false" "$TARGET_SHA" "$OLD_SHA" "$OLD_PID" "false" "The part that sees the screen could not be built, so nothing was changed."
   exit 1
 fi
 
-if ! { sign_and_verify "$STAGE_SLOT/nbd" && sign_and_verify "$STAGE_SLOT/$SCREEN_APP"; }; then
+if [ -z "$SYSTEMD_UNIT" ] && ! { sign_and_verify "$STAGE_SLOT/nbd" && sign_and_verify "$STAGE_SLOT/$SCREEN_APP"; }; then
   echo "[$(ts)] ERROR: Code signing/verification failed on staged nbd! Aborting BEFORE touching live." >&2
   rm -rf "$STAGE_SLOT"
   write_result "false" "$TARGET_SHA" "$OLD_SHA" "$OLD_PID" "false" "The new version could not be signed, so nothing was changed."
@@ -492,6 +506,11 @@ is_running() {
 
 stop_daemon_on_port() {
   local target_pid="$1"
+  if [ -n "$SYSTEMD_UNIT" ]; then
+    # Killing the process directly would make its supervisor restart the old build.
+    systemctl --user stop "$SYSTEMD_UNIT"
+    return $?
+  fi
   local pids=()
   if [ -n "$target_pid" ] && kill -0 "$target_pid" 2>/dev/null; then
     pids+=("$target_pid")
@@ -553,6 +572,11 @@ launch_from_app() {
 
 launch_slot_daemon() {
   local slot="$1"
+  if [ -n "$SYSTEMD_UNIT" ]; then
+    systemctl --user start "$SYSTEMD_UNIT" || return 1
+    systemctl --user show "$SYSTEMD_UNIT" -p MainPID --value | grep -Ex '[1-9][0-9]*'
+    return $?
+  fi
   launch_from_app "$slot" && return 0
   python3 - "$slot/nbd" "$slot/dist" "$LIVE_PORT" "$DAEMON_LOG" "$LIVE_HOME" <<'PY'
 import os, subprocess, sys
@@ -635,7 +659,7 @@ verify_landing() {
     return 1
   fi
 
-  python3 - "$LIVE_PORT" "$expected_sha" "$old_pid" "$LIVE_HOME" <<'PY'
+  python3 - "$LIVE_PORT" "$expected_sha" "$old_pid" "$LIVE_HOME" <<'PY' || return 1
 import base64, json, os, pathlib, re, socket, sys, urllib.error, urllib.request
 
 port = int(sys.argv[1])
@@ -811,6 +835,16 @@ except Exception as e:
 PY
 )
   echo "[$(ts)] prepare-update-restart -> $PREP_RES"
+fi
+if [ -n "$SYSTEMD_UNIT" ]; then
+  # Staging and snapshotting took time. A new chat or a different daemon cancels the swap.
+  if [ "$HAVE_LKG" -ne 1 ] || ! NOW=$(check_idle) ||
+      [ "$OLD_PID" != "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("pid"))' "$NOW")" ] ||
+      [ "$OLD_PID" != "$(systemctl --user show "$SYSTEMD_UNIT" -p MainPID --value)" ]; then
+    rm -rf "$STAGE_SLOT"
+    write_result "false" "$TARGET_SHA" "$OLD_SHA" "$OLD_PID" "false" "The service changed, became busy or could not be backed up."
+    exit 1
+  fi
 fi
 echo "[$(ts)] Stopping previous nbd (PID=${OLD_PID:-none}) cleanly on :${LIVE_PORT}..."
 if ! stop_daemon_on_port "$OLD_PID"; then
