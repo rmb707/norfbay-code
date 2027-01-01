@@ -29,7 +29,7 @@ test("a plan is back when the last of its used-up limits is", () => {
   expect(quotaOf(of([hours, limit("monthly", null)]), "kimi")).toMatchObject({ text: "Used up", resets: "" });
   // Of several accounts the first one that is back as a whole.
   const account = (windows: QuotaWindowSummary[]) => ({ name: windows[0].resets_at_utc, on: true, left_percent: 0, windows });
-  const accounts = [account([hours, limit("weekly", null)]), account([hours, limit("weekly", "2026-12-31T20:00:00Z")])];
+  const accounts = [account([hours, limit("weekly", null)]), account([hours, limit("weekly", "2099-12-31T20:00:00Z")])];
   expect(quotaOf(of([hours, hours], { subscriptions: accounts, healthy_accounts: 0 }), "kimi")!.resets).toContain("Dec 31");
 });
 

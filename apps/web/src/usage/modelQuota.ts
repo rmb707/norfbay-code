@@ -1,6 +1,6 @@
 import type { QuotaWindowSummary, SystemStatusPayload } from "../types";
 import { backAt, money, percent, resetTime } from "./format";
-import { behindText, counts, totalOf } from "./total";
+import { behindText, countedText, counts, totalOf } from "./total";
 
 /** What the model picker says beside a provider or one of its models. */
 export interface ModelQuota {
@@ -49,16 +49,22 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
   const week = family ? (windows.find((w) => w.id === `${family}-weekly`) ?? windows[0]) : pool.weekly_window;
   // A model with a week of its own has whichever of the two is shorter.
   const main = windows.filter((w) => w.model && w.duration_minutes >= 1440).reduce((low, w) => (low && low.left_percent <= w.left_percent ? low : w), week ?? undefined);
-  const left = family ? main?.left_percent : (main?.left_percent ?? pool.left_percent);
+  const accounts = (pool.subscriptions ?? []).filter(counts);
+  const total = totalOf(accounts, model);
+  // The pool's own limits are those of one account, which may say less than the others.
+  const left = (family ? main?.left_percent : (main?.left_percent ?? pool.left_percent)) ?? total?.left;
   if (left == null) return null;
 
   const old = pool.status === "stale" ? " These are old figures." : "";
   const tone = left <= 15 || old ? "warn" : "quiet";
-  const accounts = (pool.subscriptions ?? []).filter(counts);
   if (accounts.length > 1) {
-    const active = pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
-    const total = totalOf(accounts, model);
-    if (active === 0 || total?.used_up) {
+    // The hub counts those that can go on with most models, which says nothing about one with limits of its own.
+    const active = total?.able ?? pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
+    if (active === 0 && total?.silent) {
+      const back = resetTime(total.back, null);
+      return say(`0% · ${total.known} of ${accounts.length} known`, "bad", `${countedText(total)} can't be used right now, and the rest doesn't say. ${behindText(total)}${old}`.trim(), back && `Back ${back}`, 0);
+    }
+    if (active === 0) {
       // The first account that is back is enough.
       const [first] = accounts.flatMap((one) => backOf(one.windows.filter((w) => !w.model)) ?? []).sort();
       const back = resetTime(total?.back ?? first, null);

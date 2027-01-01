@@ -460,6 +460,7 @@ pub(crate) fn frontier(catalog: Option<&Value>, status: &ClusterAndSubStatus, pr
     ];
     let offered = catalog.and_then(|catalog| catalog["frontierOptions"].as_array()).filter(|offered| !offered.is_empty());
     let mut options: Vec<Value> = Vec::new();
+    let mut used_up: Vec<String> = Vec::new();
     for offer in offered.map_or(&usual[..], Vec::as_slice) {
         let Some(id) = offer["pool"].as_str().or(offer["id"].as_str()).map(str::trim).filter(|id| !id.is_empty()) else { continue };
         let provider = offer["providerId"].as_str().unwrap_or(id);
@@ -484,6 +485,9 @@ pub(crate) fn frontier(catalog: Option<&Value>, status: &ClusterAndSubStatus, pr
             model
         };
         let pool = status.pool_of(provider).filter(|_| !auto);
+        if pool.is_some_and(|pool| pool.is_used_up(chrono::Utc::now())) {
+            used_up.push(id.to_string());
+        }
         let left = pool.and_then(|pool| pool.left_percent).map(|left| json!(left));
         let said = |pool: &PoolQuota| (!pool.status.is_empty() && pool.status != "unknown").then(|| json!(pool.status));
         options.push(json!({
@@ -503,7 +507,7 @@ pub(crate) fn frontier(catalog: Option<&Value>, status: &ClusterAndSubStatus, pr
     // It goes to the plan with the most left, so what holds for that one holds for it.
     let left = |option: &Value| option["remaining_percent"].as_f64().unwrap_or(-1.0);
     // One whose 5 hours are used up comes last, however much of its week is left.
-    let open = |option: &Value| option["status"] != "exhausted";
+    let open = |option: &Value| !used_up.iter().any(|id| option["id"] == id.as_str());
     let order = |a: &&Value, b: &&Value| open(a).cmp(&open(b)).then_with(|| left(a).total_cmp(&left(b)));
     let best = options.iter().filter(|option| option["id"] != "auto").max_by(order).cloned();
     if let (Some(auto), Some(best)) = (options.iter_mut().find(|option| option["id"] == "auto"), best) {
@@ -771,10 +775,15 @@ mod tests {
         // Auto has its figure from the best one and says so, but stays free to go anywhere.
         assert_eq!(of(&options, "auto")["quota_pool"], "antigravity");
         assert_eq!(of(&options, "antigravity")["preferred_pool"], "antigravity");
-        let mut waits = status.clone();
-        waits.pools[0].status = "exhausted".into();
-        let auto = of(&frontier(Some(&catalog), &waits, &[]), "auto").clone();
-        assert_eq!((&auto["remaining_percent"], &auto["quota_pool"]), (&json!(40), &Value::Null), "the used up one is not where it goes");
+        // Its 5 hours are used up, which an old reading doesn't say in its status.
+        for said in ["exhausted", "stale"] {
+            let mut waits = status.clone();
+            waits.pools[0].status = said.into();
+            let hours = json!([{ "label": "5-hour", "used_percent": 100.0, "left_percent": 0.0, "duration_minutes": 300, "will_deplete_before_reset": false, "pace_state": "exhausted" }]);
+            waits.pools[0].windows = serde_json::from_value(hours).unwrap();
+            let auto = of(&frontier(Some(&catalog), &waits, &[]), "auto").clone();
+            assert_eq!((&auto["remaining_percent"], &auto["quota_pool"]), (&json!(40), &Value::Null), "{said}");
+        }
         let said = json!({ "frontierOptions": [{ "id": "auto", "remainingPercent": 50 }, { "id": "cursor" }] });
         let own = frontier(Some(&said), &status, &[]);
         assert_eq!((&of(&own, "auto")["remaining_percent"], &of(&own, "auto")["quota_pool"]), (&json!(50), &Value::Null));
