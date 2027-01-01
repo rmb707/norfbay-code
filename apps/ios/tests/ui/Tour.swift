@@ -311,20 +311,26 @@ final class Tour: XCTestCase {
         try computer.ask("picture")
         XCTAssert(web.buttons["Approve and continue"].firstMatch.waitForExistence(timeout: 30))
         shot("1-approval")
-        says("See what changed").tap()
+        press("See what changed")
         XCTAssert(says("map.ts").waitForExistence(timeout: 30))
         shot("2-changes")
         app.launch()
         showThreads()
         shot("3-projects")
-        says("Elevation profile under the route").tap()
+        press("Elevation profile under the route")
         XCTAssert(says("in metres or in feet").waitForExistence(timeout: 30))
         shot("4-question")
         showThreads()
-        says("Bread Timer").tap()
-        says("Dark mode for the timer screen").tap()
+        press("Bread Timer")
+        press("Dark mode for the timer screen")
         XCTAssert(says("Contrast 12:1").waitForExistence(timeout: 30))
         shot("5-thread")
+    }
+
+    /// What is on the screen can be missing in the list that iOS has of it for a moment, above all after a start.
+    private func press(_ text: String) {
+        XCTAssert(says(text).waitForExistence(timeout: 30), "\(text) is there to press")
+        says(text).tap()
     }
 
     /// A narrow screen keeps the list of threads behind a button.
