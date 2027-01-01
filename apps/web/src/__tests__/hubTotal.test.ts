@@ -94,6 +94,15 @@ test("the picker says the total, and a second account never what the first has",
   const two = { cluster: { pools: [{ pool: "antigravity", status: "healthy", healthy_accounts: 2, left_percent: 90, windows: google.windows, subscriptions: [google, google] }] } } as unknown as SystemStatusPayload;
   expect(quotaOf(two, "antigravity", "claude-opus-4-6")).toMatchObject({ text: "0/2 active", tone: "bad", remaining: 0, title: "Nothing can be used right now. Apart from the short limits, 60% is left in total." });
   expect(quotaOf(two, "antigravity", "gemini-4-neon")!.text).toBe("2/2 active · 90%");
+  // The other way round Claude goes on, and one that doesn't say is not one that can't.
+  const pool = two.cluster!.pools[0];
+  const only = (subscriptions: unknown[], healthy_accounts: number) => ({ cluster: { pools: [{ ...pool, healthy_accounts, subscriptions }] } }) as unknown as SystemStatusPayload;
+  const open = { ...google, windows: [{ ...week(0), id: "gemini-5h", duration_minutes: 300 }, google.windows[0], google.windows[2]] };
+  expect(quotaOf(only([open, open], 0), "antigravity", "claude-opus-4-6")!.text).toBe("2/2 active · 60%");
+  expect(quotaOf(only([google, { ...google, windows: [google.windows[0]] }], 2), "antigravity", "claude-opus-4-6")).toMatchObject({ text: "0% · 1 of 2 known", tone: "bad" });
+  const silentFirst = only([{ ...google, windows: [google.windows[0]] }, google], 2);
+  silentFirst.cluster!.pools[0].windows = [google.windows[0]] as never;
+  expect(quotaOf(silentFirst, "antigravity", "claude-opus-4-6")!.text).toBe("0% · 1 of 2 known");
   expect(quotaOf(sys, "grok-work")!.text).toBe("Not reported");
 });
 
@@ -152,6 +161,8 @@ test("an Antigravity account that doesn't say what is left for Claude and GPT is
     expect(box(windows, "gemini-4-neon")).toContain("90% left");
   }
   expect(box([now("gemini-weekly", 90, 2), now("3p-weekly", 35, 2)], "claude-opus-4-6")).toContain("35% left");
+  // Their 5 hours say something without the week, and nothing else may stand in for it.
+  for (const more of [[], [now("3p-weekly", 80, -1)]]) expect(box([now("gemini-weekly", 90, 2), ...more, now("3p-5h", 70, 0.1)], "claude-opus-4-6")).toContain("70% left");
   // A hub that doesn't tell them apart has one week for all.
   expect(totalOf([account([limit("Weekly", 60, 2)]), account([limit("Weekly", 20, 2)])], "claude-opus-5-6")!.left).toBe(40);
 });

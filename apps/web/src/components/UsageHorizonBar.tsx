@@ -111,10 +111,10 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
     // Antigravity counts Google's own models and all others apart.
     const others = id === "antigravity" && /claude|opus|sonnet|gpt/i.test(picked?.model ?? model ?? "");
     const total = totalOf(pool.subscriptions, picked?.model ?? model);
-    // Without theirs nobody knows, and the week of Google's models says nothing about them.
-    const says = (w: { id: string; resets_at_utc?: string | null }) => w.id.startsWith("3p-") && (!w.resets_at_utc || Date.parse(w.resets_at_utc) > Date.now());
-    if (others && !total && pool.windows?.some((w) => w.id.startsWith("gemini-")) && !pool.windows.some(says)) return { kind: "unknown" };
-    const main = pool.windows?.find((w) => w.id === (others ? "3p-weekly" : "gemini-weekly")) ?? pool.weekly_window ?? null;
+    // Without limits of their own nobody knows, and the week of Google's models says nothing about them.
+    const theirs = others ? (pool.windows ?? []).filter((w) => w.id.startsWith("3p-") && (!w.resets_at_utc || Date.parse(w.resets_at_utc) > Date.now())) : [];
+    if (others && !total && theirs.length === 0 && pool.windows?.some((w) => w.id.startsWith("gemini-"))) return { kind: "unknown" };
+    const main = (others ? (theirs.find((w) => w.id === "3p-weekly") ?? theirs[0]) : pool.windows?.find((w) => w.id === "gemini-weekly")) ?? pool.weekly_window ?? null;
     return { kind: "quota", pool, main: pool.windows?.find((w) => w.id === main?.id && w.model === main?.model) ?? main, total };
   })();
 
@@ -140,7 +140,7 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
     const pace = paceOf(of).tone;
     const windows = source.pool.windows ?? [];
     const short =
-      windows.find((w) => w.id === (source.main?.id === "3p-weekly" ? "3p-5h" : "gemini-5h")) ??
+      windows.find((w) => w.id === (source.main?.id.startsWith("3p-") ? "3p-5h" : "gemini-5h")) ??
       windows.find((w) => w.id === "five_hour" || w.id === "muse-5h" || (!w.model && w.duration_minutes === 300 && !/^(gemini|3p)-/.test(w.id)));
     // A used-up 5 hours stops it, however much of the week is left.
     const spent = [of, short].filter((w) => w?.left_percent != null && w.left_percent <= 0);

@@ -25,6 +25,8 @@ export interface Total {
   /** What can be used of it right now: nothing while every one of them waits for a limit, such as its 5 hours. */
   now: number;
   used_up: boolean;
+  /** How many of them can go on. */
+  able: number;
   /** When the first of them can go on, while none can. */
   back: string | null;
   /** The most that a single one has left. */
@@ -85,12 +87,14 @@ export function totalOf(subscriptions: Shared[] | null | undefined, model = "", 
   if (mains.length === 0) return null;
   const left = mains.map((w) => Math.max(0, Math.min(100, w.left_percent)));
   const together = left.reduce((sum, n) => sum + n, 0) / left.length;
-  const used_up = mains.every((w) => w.waits);
+  const able = mains.filter((w) => !w.waits).length;
+  const used_up = able === 0;
   const first = (times: Array<string | null>) => times.filter((at) => at !== null).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
   return {
     left: together,
     now: used_up ? 0 : together,
     used_up,
+    able,
     back: used_up ? first(mains.map((w) => w.back)) : null,
     best: Math.max(...left),
     known: left.length,
