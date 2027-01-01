@@ -62,20 +62,32 @@ async function press(page, across, down, dx = 0) {
   await page.settled();
 }
 
+/** Whether two pictures show the same. Without a graphics card Chrome can go on changing a pixel by one colour step, for minutes
+ *  on a slow computer, which nobody sees. */
+const same = (page, one, other) => one === other || page.ev(`(async () => {
+  const [a, b] = await Promise.all(${JSON.stringify([one, other])}.map(async (png) => {
+    const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (letter) => letter.charCodeAt(0))], { type: "image/png" }));
+    const canvas = new OffscreenCanvas(picture.width, picture.height).getContext("2d");
+    canvas.drawImage(picture, 0, 0);
+    return canvas.getImageData(0, 0, picture.width, picture.height).data;
+  }));
+  return a.length === b.length && a.every((value, at) => Math.abs(value - b[at]) <= 1);
+})()`);
+
 /** The model as it is drawn, without the words over it. Chrome on Linux smooths those words differently while the model has the
- *  focus, and right after something moved it can hand out a picture that is one colour step off. So the words are hidden, and
- *  the picture counts once two in a row are equal. That one has to match exactly. */
+ *  focus, so they are hidden. The picture counts once two in a row are the same. */
 async function picture(page, clip) {
   await page.ev(`document.head.insertAdjacentHTML("beforeend", "<style id=wordless>${CARD} canvas ~ [role=status]{visibility:hidden}</style>")`);
-  let last, data;
+  let last, data, isStill = false;
   // Without a graphics card a single frame of the model can take longer than several pictures of the page.
-  for (const end = Date.now() + patient(20_000); Date.now() < end && (!data || data !== last); ) {
+  for (const end = Date.now() + patient(20_000); Date.now() < end && !isStill; ) {
     last = data;
     await page.settled();
     ({ data } = await page.send("Page.captureScreenshot", { format: "png", clip }));
+    isStill = !!last && await same(page, last, data);
   }
   await page.ev("document.getElementById('wordless').remove()");
-  if (data !== last) throw new Error("the picture of the model never stood still");
+  if (!isStill) throw new Error("the picture of the model never stood still");
   return data;
 }
 
@@ -112,9 +124,9 @@ async function points({ page, check, address, id, file }) {
   const pinned = await look(page);
   await press(page, 0.5, 0.5, 90);
   await page.click('[aria-label="Zoom out"]');
-  check("the view can move on", pinned !== await look(page));
+  check("the view can move on", !(await same(page, pinned, await look(page))));
   await page.click('[data-model-point="1"] button');
-  check("a point brings its view back", pinned === await look(page));
+  check("a point brings its view back", await same(page, pinned, await look(page)));
   check("going back changes no words", text === await page.ev(words));
 
   // Without a mouse.
@@ -131,7 +143,7 @@ async function points({ page, check, address, id, file }) {
 
   check("the point is there after a reload", await openModel(page, address) && await page.ev(`!!${row(1)} && !${row(1)}.querySelector('button').disabled && !!document.querySelector('[data-model-mark="1"]')`));
   await page.click('[data-model-point="1"] button');
-  check("and still brings its view back", pinned === await look(page));
+  check("and still brings its view back", await same(page, pinned, await look(page)));
 
   const before = readFileSync(file);
   const changed = Buffer.from(before);
@@ -213,14 +225,14 @@ export default async function ({ sandbox, chrome, check }) {
     await page.send("Input.dispatchMouseEvent", { type, button: "left", x: x + dx, y });
   }
   await page.settled();
-  check("dragging rotates the visible model", before !== await pixels());
+  check("dragging rotates the visible model", !(await same(page, before, await pixels())));
   await page.click('[data-inline-model] [aria-label="Reset view"]');
-  check("reset restores the same view", before === await pixels());
+  check("reset restores the same view", await same(page, before, await pixels()));
   await page.click('[data-inline-model] [aria-label="Zoom in"]');
-  check("zoom changes the visible model", before !== await pixels());
+  check("zoom changes the visible model", !(await same(page, before, await pixels())));
   await page.ev(`${canvas}.focus()`);
   await page.key("Home");
-  check("Home resets it from the keyboard", before === await pixels());
+  check("Home resets it from the keyboard", await same(page, before, await pixels()));
   if (process.env.E2E_SHOTS) await page.shot(join(process.env.E2E_SHOTS, "thread-model.jpg"));
 
   await page.ev(`(() => {
