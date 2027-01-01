@@ -329,8 +329,18 @@ final class Tour: XCTestCase {
 
     /// What is on the screen can be missing in the list that iOS has of it for a moment, above all after a start.
     private func press(_ text: String) {
-        XCTAssert(says(text).waitForExistence(timeout: 30), "\(text) is there to press")
+        let listed = says(text).waitForExistence(timeout: 30)
+        if !listed { keepWhatIsThere() }
+        XCTAssert(listed, "\(text) is there to press")
         says(text).tap()
+    }
+
+    /// Leaves the screen, and what iOS lists of it, beside the pictures. Every try keeps its own.
+    private func keepWhatIsThere() {
+        guard let folder = ProcessInfo.processInfo.environment["NBCODE_SHOTS"] else { return }
+        let file = URL(filePath: folder).appending(path: "failed-\(Int(Date.now.timeIntervalSince1970))")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: file.appendingPathExtension("png"))
+        try? app.debugDescription.write(to: file.appendingPathExtension("txt"), atomically: true, encoding: .utf8)
     }
 
     /// A narrow screen keeps the list of threads behind a button.
