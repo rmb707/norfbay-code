@@ -96,6 +96,36 @@ async fn a_reply_on_ones_own_computer_changes_the_files_here() {
 }
 
 #[tokio::test]
+async fn an_agent_on_another_computer_takes_no_place_for_a_program_here() {
+    let chat = Chat::new().await;
+    let store = &chat.app.state.store;
+    let mut project = store.get_project(&chat.app.project_id).unwrap().unwrap();
+    project.autonomy_policy = nb_core::AutonomyPolicy::FullBypass;
+    store.upsert_project(&project).unwrap();
+    // Here it is the stand-in too, with its own sign-in.
+    for claude in chat.app.state.providers.write().unwrap().iter_mut().filter(|p| p.id == "claude") {
+        claude.binary_path = Some(testing::folder().join("claude").display().to_string());
+        (claude.api_key_ref, claude.base_url) = (None, None);
+    }
+    let key = crate::governor::owner_key(None, Some(&chat.app.thread_id)).unwrap();
+    let mut held = Vec::new();
+    let mut folder = chat.here.clone();
+    for round in ["here", "there"] {
+        if round == "there" {
+            folder = chat.there(&chat.on_ssh().await);
+        }
+        let command = format!("run: touch began-{round}; while [ ! -e go-{round} ]; do sleep 0.05; done");
+        let (status, sent) = chat.app.thread("send", json!({ "content": command })).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+        chat.app.until("the agent is at work", |_| folder.join(format!("began-{round}")).exists()).await;
+        held.push(crate::governor::has_program_place(&key));
+        std::fs::write(folder.join(format!("go-{round}")), "").unwrap();
+        chat.app.until_idle().await;
+    }
+    assert_eq!(held, [true, false]);
+}
+
+#[tokio::test]
 async fn an_api_model_works_on_both_computers_at_once() {
     let chat = Chat::new().await;
     let host = chat.on_ssh().await;

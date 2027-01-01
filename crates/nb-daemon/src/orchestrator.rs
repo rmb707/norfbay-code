@@ -553,6 +553,25 @@ impl AppState {
         crate::organize::activity_changed(self, thread_id, before.as_ref().map(|(status, _)| status.as_str()), status, &detail);
     }
 
+    /// Puts back what a thread showed before `shown`, unless something else is shown by now: it was stopped, say.
+    pub fn put_back_thread_activity(&self, thread_id: &str, shown: &str, before: Option<(String, String)>) {
+        {
+            let mut live = self.live_threads.write().expect("live_threads lock");
+            if live.get(thread_id).is_none_or(|(_, detail)| detail != shown) {
+                return;
+            }
+            match &before {
+                Some(before) => live.insert(thread_id.to_string(), before.clone()),
+                None => live.remove(thread_id),
+            };
+            self.bump_ui_version();
+            self.tell_activity(thread_id, before.as_ref());
+        }
+        if let Some((status, detail)) = before {
+            crate::organize::activity_changed(self, thread_id, Some("working"), &status, &detail);
+        }
+    }
+
     /// Every window has all threads in its list. Call this while the lock is held, so that the last one told is what holds.
     fn tell_activity(&self, thread_id: &str, now: Option<&(String, String)>) {
         let (status, detail) = (now.map(|(status, _)| status), now.map(|(_, detail)| detail));
@@ -580,6 +599,24 @@ impl AppState {
         let detail = detail.into();
         self.store.set_live_lane_activity(lane_id, detail.clone());
         self.live_lane_activity.write().expect("live_lane_activity lock").insert(lane_id.to_string(), detail);
+    }
+
+    /// Like `put_back_thread_activity`, for a lane.
+    pub fn put_back_lane_activity(&self, lane_id: &str, shown: &str, before: Option<String>) {
+        let mut live = self.live_lane_activity.write().expect("live_lane_activity lock");
+        if live.get(lane_id).is_none_or(|detail| detail != shown) {
+            return;
+        }
+        match before {
+            Some(before) => {
+                self.store.set_live_lane_activity(lane_id, before.clone());
+                live.insert(lane_id.to_string(), before);
+            }
+            None => {
+                self.store.clear_live_lane_activity(lane_id);
+                live.remove(lane_id);
+            }
+        }
     }
 
     /// Removes in-memory live activity detail when a lane settles and wakes any waiting callers.
@@ -3008,14 +3045,7 @@ async fn execute_lane_background(
         let cost = crate::governor::turn_cost_for(&args.provider, false);
         let owner_key = crate::governor::owner_key(Some(&args.lane.id), args.lane.parent_thread_id.as_deref());
         let acquire = crate::governor::acquire_turn_for(cost, false, owner_key);
-        tokio::pin!(acquire);
-        Some(tokio::select! {
-            permit = &mut acquire => permit,
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                args.state.set_live_lane_activity(&args.lane.id, "Waiting for memory");
-                acquire.await
-            }
-        })
+        Some(crate::metering::shown_waiting(&args.state, Some(&args.lane.id), None, acquire).await)
     };
     Box::pin(execute_lane_body(args, lane_permit)).await;
 }
@@ -3286,7 +3316,7 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
             req.clone(),
             Some(tool_ctx.clone()),
             tx,
-            _lane_permit.as_ref(),
+            _lane_permit.is_some(),
         )
         .await
     };

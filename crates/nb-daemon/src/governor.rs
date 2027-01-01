@@ -43,7 +43,8 @@ impl Pressure {
 pub enum TurnCost {
     /// Spawning a brand-new standalone OS agent program (e.g. standalone Claude Code / Codex / ACP).
     NewProcess,
-    /// Running a session/turn inside an already-running shared agent program (pooled Codex / ACP).
+    /// Running a session/turn inside an already-running shared agent program (pooled Codex / ACP), or one on another computer,
+    /// of which only the way there is here.
     SharedProcess,
     /// Running a turn inside NB Code's own async HTTP/SSE loop (`OpenAiCompat` / `AnthropicApi`).
     InProcessLoop,
@@ -85,6 +86,8 @@ struct Gate {
     active: AtomicUsize,
     queued: AtomicUsize,
     queued_interactive: AtomicUsize,
+    /// How many of `active` are held by background turns.
+    background: AtomicUsize,
     notify: Notify,
     tracks_idle_trim: bool,
 }
@@ -95,6 +98,7 @@ impl Gate {
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             queued_interactive: AtomicUsize::new(0),
+            background: AtomicUsize::new(0),
             notify: Notify::const_new(),
             tracks_idle_trim,
         }
@@ -103,7 +107,7 @@ impl Gate {
     async fn acquire_with_owner(&'static self, is_interactive: bool, limit_fn: fn(bool) -> usize, owner_key: Option<String>) -> GatePermit {
         // Fast path: try immediate admission without incrementing queue counters when headroom exists.
         if self.try_claim(is_interactive, limit_fn) {
-            return GatePermit::new(self, owner_key);
+            return GatePermit::new(self, is_interactive, owner_key);
         }
         self.queued.fetch_add(1, Ordering::AcqRel);
         if is_interactive {
@@ -125,7 +129,7 @@ impl Gate {
         loop {
             let notified = self.notify.notified();
             if self.try_claim(is_interactive, limit_fn) {
-                return GatePermit::new(self, owner_key);
+                return GatePermit::new(self, is_interactive, owner_key);
             }
             // Wake either when a slot frees or on periodic pressure re-evaluation.
             let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
@@ -137,6 +141,38 @@ impl Gate {
     }
 
     fn try_claim(&self, is_interactive: bool, limit_fn: fn(bool) -> usize) -> bool {
+        if !(self.try_claim_kept(is_interactive) || self.try_claim_free(is_interactive, limit_fn)) {
+            return false;
+        }
+        if self.tracks_idle_trim {
+            let started = BURST_TURNS.fetch_add(1, Ordering::Relaxed) + 1;
+            if started >= IDLE_TRIM_MIN_BURST {
+                IDLE_TRIM_ARMED.store(true, Ordering::Release);
+            }
+        }
+        true
+    }
+
+    /// Takes one of the places for programs that chats can't take. Neither what is open in chats nor who waits there counts.
+    fn try_claim_kept(&self, is_interactive: bool) -> bool {
+        if is_interactive || !std::ptr::eq(self, &HEAVY_CLI) {
+            return false;
+        }
+        let kept = kept_for_background(heavy_cli_limit(false));
+        let mut held = self.background.load(Ordering::Acquire);
+        while held < kept {
+            match self.background.compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.active.fetch_add(1, Ordering::AcqRel);
+                    return true;
+                }
+                Err(actual) => held = actual,
+            }
+        }
+        false
+    }
+
+    fn try_claim_free(&self, is_interactive: bool, limit_fn: fn(bool) -> usize) -> bool {
         // Yield non-interactive subagents if an interactive user chat is waiting for a slot.
         if !is_interactive && self.queued_interactive.load(Ordering::Acquire) > 0 {
             return false;
@@ -152,11 +188,8 @@ impl Gate {
             }
             match self.active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    if self.tracks_idle_trim {
-                        let started = BURST_TURNS.fetch_add(1, Ordering::Relaxed) + 1;
-                        if started >= IDLE_TRIM_MIN_BURST {
-                            IDLE_TRIM_ARMED.store(true, Ordering::Release);
-                        }
+                    if !is_interactive {
+                        self.background.fetch_add(1, Ordering::AcqRel);
                     }
                     return true;
                 }
@@ -173,11 +206,20 @@ impl Gate {
                 IDLE_TRIM_ARMED.store(true, Ordering::Release);
             }
         }
-        GatePermit { gate: self, owner_lease: None }
+        GatePermit { gate: self, is_background: false, owner_lease: None }
     }
 
-    fn release(&self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+    /// Counts a place as taken or free again, without asking whether there is one.
+    fn count(&self, is_background: bool, taken: bool) {
+        let add = |count: &AtomicUsize| if taken { count.fetch_add(1, Ordering::AcqRel) } else { count.fetch_sub(1, Ordering::AcqRel) };
+        add(&self.active);
+        if is_background {
+            add(&self.background);
+        }
+    }
+
+    fn release(&self, is_background: bool) {
+        self.count(is_background, false);
         self.notify.notify_waiters();
         self.maybe_schedule_idle_relief();
     }
@@ -192,7 +234,7 @@ impl Gate {
 
 enum OwnerLeaseKind {
     /// Direct standalone `NewProcess` permit held on `HEAVY_CLI`.
-    Direct,
+    Direct { is_background: bool },
     /// Turn multiplexed onto a shared per-group server bucket in `SHARED_GROUPS`.
     SharedGroup { group: String },
 }
@@ -233,10 +275,10 @@ impl Drop for HelperWaitYield {
         {
             lease.yielded = false;
             match &lease.kind {
-                OwnerLeaseKind::Direct => {
+                OwnerLeaseKind::Direct { is_background } => {
                     // Re-claim WHILE holding `ACTIVE_OWNER_LEASES` so a concurrent `GatePermit::drop`
                     // cannot observe `yielded == false` before `HEAVY_CLI.active` is incremented.
-                    HEAVY_CLI.active.fetch_add(1, Ordering::AcqRel);
+                    HEAVY_CLI.count(*is_background, true);
                 }
                 OwnerLeaseKind::SharedGroup { group } => {
                     let mut groups = SHARED_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,10 +306,10 @@ pub fn yield_while_waiting_for_helpers(owner_key: &str) -> Option<HelperWaitYiel
         let lease = leases.iter_mut().rev().find(|l| !l.yielded)?;
         lease.yielded = true;
         match &lease.kind {
-            OwnerLeaseKind::Direct => {
+            OwnerLeaseKind::Direct { is_background } => {
                 // Decrement WHILE holding `ACTIVE_OWNER_LEASES` so a concurrent `GatePermit::drop`
                 // or `HelperWaitYield::drop` sees consistent `yielded` and `HEAVY_CLI.active`.
-                HEAVY_CLI.active.fetch_sub(1, Ordering::AcqRel);
+                HEAVY_CLI.count(*is_background, false);
                 notify_heavy = true;
             }
             OwnerLeaseKind::SharedGroup { group } => {
@@ -332,6 +374,12 @@ fn is_in_shared_group(owner_key: &str) -> bool {
     leases.get(owner_key).is_some_and(|leases| leases.iter().any(|lease| matches!(lease.kind, OwnerLeaseKind::SharedGroup { .. })))
 }
 
+/// Whether this turn holds a place for a program of its own at the moment.
+pub fn has_program_place(owner_key: &str) -> bool {
+    let leases = ACTIVE_OWNER_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    leases.get(owner_key).is_some_and(|leases| leases.iter().any(|l| !l.yielded && matches!(l.kind, OwnerLeaseKind::Direct { .. })))
+}
+
 /// Where a helper that was counted as one in a shared program waits before it starts a program of its own. `None` when it was
 /// counted with one from the start.
 async fn room_for_own_program(lane_id: String) -> Option<Box<dyn Send + Sync>> {
@@ -345,25 +393,27 @@ async fn room_for_own_program(lane_id: String) -> Option<Box<dyn Send + Sync>> {
 /// RAII execution permit; automatically releases the slot even if the owning task is aborted/cancelled.
 pub struct GatePermit {
     gate: &'static Gate,
+    is_background: bool,
     owner_lease: Option<(String, u64)>,
 }
 
 impl GatePermit {
-    fn new(gate: &'static Gate, owner_key: Option<String>) -> Self {
+    fn new(gate: &'static Gate, is_interactive: bool, owner_key: Option<String>) -> Self {
+        let is_background = !is_interactive;
         let owner_lease = if std::ptr::eq(gate, &HEAVY_CLI)
             && let Some(key) = owner_key
         {
             let lease_id = OWNER_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
             ACTIVE_OWNER_LEASES.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().push(OwnerLease {
                 lease_id,
-                kind: OwnerLeaseKind::Direct,
+                kind: OwnerLeaseKind::Direct { is_background },
                 yielded: false,
             });
             Some((key, lease_id))
         } else {
             None
         };
-        Self { gate, owner_lease }
+        Self { gate, is_background, owner_lease }
     }
 }
 
@@ -384,13 +434,13 @@ impl Drop for GatePermit {
                 if !was_yielded {
                     // Decrement WHILE holding `ACTIVE_OWNER_LEASES` so a concurrent `HelperWaitYield::drop`
                     // cannot race between toggling `yielded` and updating `HEAVY_CLI.active`.
-                    self.gate.active.fetch_sub(1, Ordering::AcqRel);
+                    self.gate.count(self.is_background, false);
                 }
             }
             self.gate.notify.notify_waiters();
             self.gate.maybe_schedule_idle_relief();
         } else {
-            self.gate.release();
+            self.gate.release(self.is_background);
         }
     }
 }
@@ -600,7 +650,8 @@ pub fn pressure_from_os(vm_pressure_level: u32, free_bytes: Option<u64>, all_byt
 /// Standalone OS agent-process limit sized by host RAM & cores.
 /// - Interactive chats are unlimited at `Normal` pressure (matching 0.15.6) and keep at least 4 slots
 ///   under `Elevated`/`High`/`Critical`.
-/// - Background helpers are bounded by RAM/cores and keep at least 1 slot even at `Critical` so work never stalls forever.
+/// - Background helpers are bounded by RAM/cores. `kept_for_background` of them get a slot also when chats have taken all, at least
+///   1 even at `Critical`, so work never stalls forever.
 /// - CPU load NEVER limits chats or helpers.
 fn new_process_limit_for(ram_gb: u64, cores: usize, pressure: Pressure, is_interactive: bool) -> usize {
     let base = ((ram_gb as usize) / 2).clamp(4, 28).min((cores * 2).clamp(4, 28));
@@ -617,6 +668,12 @@ fn new_process_limit_for(ram_gb: u64, cores: usize, pressure: Pressure, is_inter
         Pressure::High => (base / 4).max(1),
         Pressure::Critical => 1,
     }
+}
+
+/// How many places for programs of their own helpers always have, however many chats are open, out of the `limit` for them.
+/// Chats have no limit at `Normal` pressure, so without these the helpers behind them would not get on for as long as those run.
+fn kept_for_background(limit: usize) -> usize {
+    (limit / 4).max(1)
 }
 
 /// What agents may take of the free memory. The rest is for everything else on the computer.
@@ -752,12 +809,12 @@ fn build_limit(_is_interactive: bool) -> usize {
 }
 
 /// Classifies a turn's real execution cost.
-/// External providers that multiplex onto an already-running shared server (`shares_process = true`)
-/// take a lightweight `SharedProcess` slot instead of consuming a scarce standalone OS-process slot.
-pub fn turn_cost_for(provider: &nb_core::ProviderInstanceConfig, shares_process: bool) -> TurnCost {
+/// External providers that start no program here (`no_program_here = true`: they multiplex onto an already-running shared
+/// server, or work on another computer) take a lightweight `SharedProcess` slot instead of a scarce standalone OS-process slot.
+pub fn turn_cost_for(provider: &nb_core::ProviderInstanceConfig, no_program_here: bool) -> TurnCost {
     if provider.driver.runs_in_nb_code() {
         TurnCost::InProcessLoop
-    } else if shares_process {
+    } else if no_program_here {
         TurnCost::SharedProcess
     } else {
         TurnCost::NewProcess
@@ -1401,5 +1458,86 @@ mod tests {
 
         let _own = acquire_new_process_for(false, Some("lane:lane-x".into())).await;
         assert!(room_for_own_program("lane-x".into()).await.is_none(), "it has its place already");
+    }
+
+    /// Back to a computer with room, however a test ends.
+    struct Roomy;
+    impl Drop for Roomy {
+        fn drop(&mut self) {
+            record_sample(Some(8 * GIB), 16 * GIB, 1, Some(0.5));
+        }
+    }
+
+    async fn gets_in(place: impl std::future::Future<Output = GatePermit>) -> GatePermit {
+        tokio::time::timeout(Duration::from_secs(20), place).await.expect("it has to get in")
+    }
+
+    /// Takes places until one has to wait, with what tests beside this one may hold.
+    async fn all_places(is_interactive: bool) -> Vec<GatePermit> {
+        let mut places = Vec::new();
+        while let Ok(place) = tokio::time::timeout(Duration::from_millis(300), acquire_new_process(is_interactive)).await {
+            places.push(place);
+            assert!(places.len() <= 64, "there is no end to them");
+        }
+        places
+    }
+
+    async fn stays_out(place: impl std::future::Future<Output = GatePermit>) {
+        assert!(tokio::time::timeout(Duration::from_millis(300), place).await.is_err(), "it has to wait");
+    }
+
+    #[tokio::test]
+    async fn helpers_have_places_of_their_own_however_many_chats_run() {
+        let _guard = TEST_SERIAL.lock().await;
+        let _roomy = Roomy;
+        record_sample(Some(8 * GIB), 16 * GIB, 1, Some(0.5));
+        let limit = heavy_cli_limit(false);
+        let mut chats = Vec::new();
+        for _ in 0..limit + 3 {
+            chats.push(gets_in(acquire_new_process(true)).await);
+        }
+
+        let owner = owner_key(Some("lane_kept"), None).unwrap();
+        let first = gets_in(acquire_new_process_for(false, Some(owner.clone()))).await;
+        let helpers = all_places(false).await;
+        assert!(helpers.len() < kept_for_background(limit), "{} more than the first", helpers.len());
+
+        // A helper that waits for its own helpers gives its place to one of them, and has it back afterwards.
+        let waits = yield_while_waiting_for_helpers(&owner).expect("it holds a place");
+        assert!(!has_program_place(&owner));
+        let child = gets_in(acquire_new_process(false)).await;
+        drop(waits);
+        assert!(has_program_place(&owner));
+        stays_out(acquire_new_process(false)).await;
+
+        drop((chats, first, helpers, child));
+        settles("nothing is held or queued", |now| {
+            (now.active_heavy_cli, now.queued_heavy_cli, HEAVY_CLI.background.load(Ordering::Acquire)) == (0, 0, 0)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn at_critical_pressure_one_helper_gets_on_and_no_more() {
+        let _guard = TEST_SERIAL.lock().await;
+        let _roomy = Roomy;
+        record_sample(Some(GIB / 4), 16 * GIB, 4, Some(0.5));
+        let chats = all_places(true).await;
+        let next_chat = tokio::spawn(acquire_new_process(true));
+        settles("a chat waits", |now| now.queued_heavy_cli >= 1).await;
+
+        let helper = gets_in(acquire_new_process(false)).await;
+        stays_out(acquire_new_process(false)).await;
+        drop(helper);
+        let helper = gets_in(acquire_new_process(false)).await;
+
+        // Who stops waiting leaves nothing behind.
+        next_chat.abort();
+        assert!(next_chat.await.is_err_and(|e| e.is_cancelled()));
+        drop((chats, helper));
+        settles("nothing is held or queued", |now| {
+            (now.active_heavy_cli, now.queued_heavy_cli, HEAVY_CLI.background.load(Ordering::Acquire)) == (0, 0, 0)
+        })
+        .await;
     }
 }

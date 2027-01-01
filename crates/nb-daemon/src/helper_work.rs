@@ -7,7 +7,7 @@ use crate::checkpoints::quick_tree;
 use crate::evidence::{self, Sources};
 use crate::failed_first::{self, Measured, Shown};
 use crate::git_diff::{DIFF, git_read};
-use crate::metering::{Whose, run_metered};
+use crate::metering::{Whose, place_for, run_metered_with_permit};
 use crate::orchestrator::{AppState, finish_drain, spawn_lane_stream_drain, stop_helpers_of};
 use crate::project_actions::{Place, agreed};
 use crate::thread_worktrees::top_level;
@@ -37,6 +37,8 @@ const LINES_WORTH_A_LOOK: usize = 12;
 const MOST_OF_CHANGE: usize = 60_000;
 /// A first build of a large project takes minutes.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a finished answer waits for the place of a second agent. The look is not worth holding it back any longer.
+const SECOND_LOOK_PATIENCE: Duration = Duration::from_secs(3 * 60);
 /// How long all of it may take for one task: every check, every repair and the second look.
 const LONGEST_PROOF: Duration = Duration::from_secs(60 * 60);
 /// How much of a failed check's output the helper gets back to repair it.
@@ -132,6 +134,20 @@ fn longest_proof(_lane_id: &str) -> Duration {
     LONGEST_PROOF
 }
 
+/// For a test that can't wait that long either: a helper, how long its second look waits for a place, and whether none comes
+/// free for it.
+#[cfg(test)]
+pub static SECOND_LOOK_TEST: std::sync::Mutex<Option<(String, Duration, bool)>> = std::sync::Mutex::new(None);
+
+/// How long the second look of a helper waits for its place.
+fn second_look_patience(_lane_id: &str) -> Duration {
+    #[cfg(test)]
+    if let Some((_, patience, _)) = SECOND_LOOK_TEST.lock().unwrap().as_ref().filter(|(id, ..)| id == _lane_id) {
+        return *patience;
+    }
+    SECOND_LOOK_PATIENCE
+}
+
 /// Whether the work holds up, and what says so.
 pub struct Proof {
     pub passed: bool,
@@ -140,14 +156,25 @@ pub struct Proof {
 }
 
 impl Work {
+    fn whose(&self) -> Whose<'_> {
+        Whose { project_id: &self.project.id, thread_id: self.lane.parent_thread_id.as_deref(), lane_id: Some(&self.lane.id) }
+    }
+
     /// Asks an agent and waits for all of its answer. `label` goes in front of what the helper is shown to do meanwhile.
-    pub async fn ask(&self, request: ModelRequest, tools: ToolContext, label: Option<String>, keep_session: bool) -> Result<TurnOutcome> {
+    /// `has_place` when the caller holds the place this turn runs in.
+    pub async fn ask(
+        &self,
+        request: ModelRequest,
+        tools: ToolContext,
+        label: Option<String>,
+        keep_session: bool,
+        has_place: bool,
+    ) -> Result<TurnOutcome> {
         let (tx, rx) = mpsc::channel::<StreamEvent>(128);
         let driver = keep_session.then(|| crate::api::provider_driver_tag(&self.provider));
         let queued_after = crate::local_models::queued_after(&self.provider.id, &request.model);
         let drain = spawn_lane_stream_drain(self.state.clone(), &self.lane, label, driver, queued_after, None, rx);
-        let whose = Whose { project_id: &self.project.id, thread_id: self.lane.parent_thread_id.as_deref(), lane_id: Some(&self.lane.id) };
-        let outcome = run_metered(&self.state, whose, &self.provider, request, Some(tools), tx).await;
+        let outcome = run_metered_with_permit(&self.state, self.whose(), &self.provider, request, Some(tools), tx, has_place).await;
         finish_drain(drain).await;
         outcome
     }
@@ -158,7 +185,7 @@ impl Work {
         self.request.messages.push(said("assistant", self.outcome.assistant_text.clone()));
         self.request.messages.push(said("user", message));
         self.request.resume_session_id = self.outcome.provider_session_id.clone();
-        let more = self.ask(self.request.clone(), self.tools.clone(), Some(format!("{label} · ")), true).await?;
+        let more = self.ask(self.request.clone(), self.tools.clone(), Some(format!("{label} · ")), true, false).await?;
         self.add(more);
         Ok(())
     }
@@ -531,9 +558,22 @@ impl Work {
             resume_session_id: None,
             ..self.request.clone()
         };
+        // Only the wait for its place is cut short. What the second agent does there has the time of all checks.
+        let place = async {
+            #[cfg(test)]
+            if SECOND_LOOK_TEST.lock().unwrap().as_ref().is_some_and(|(id, _, never)| *never && *id == self.lane.id) {
+                std::future::pending::<()>().await;
+            }
+            place_for(&self.state, &self.whose(), &self.provider, &request, Some(&tools)).await
+        };
+        let patience = second_look_patience(&self.lane.id);
+        let Ok(_place) = tokio::time::timeout(patience, place).await else {
+            let why = format!("no place for a second agent came free in {} minutes", patience.as_secs() / 60);
+            return (Some(Checked::still_due(what, why)), None);
+        };
         // It may build and try things in this copy, but what it leaves there is not part of the work.
         let lent = if self.lane.worktree_path.is_some() { failed_first::lend(&self.folder(), &self.lane.id).await.ok() } else { None };
-        let seen = self.ask(request, tools, Some("Second look · ".into()), false).await;
+        let seen = self.ask(request, tools, Some("Second look · ".into()), false, true).await;
         drop(lent);
         // A look that can't be had is no reason to hold back the work, but it is said.
         let seen = match seen {
