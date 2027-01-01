@@ -21,7 +21,11 @@ export default onSites({ "/stay": form('onsubmit="return false"') }, ({ sandbox,
     await new Promise((opened, failed) => ((line.onopen = opened), (line.onerror = failed)));
     const waiting = [];
     line.onmessage = ({ data }) => (({ id, result }) => waiting[id]?.(result))(JSON.parse(data));
-    const send = (method, params) => new Promise((done) => line.send(JSON.stringify({ id: waiting.push(done) - 1, method, params })));
+    // Chrome can lose a question while it takes the page away. Whoever asked goes on then, and may ask again.
+    const send = (method, params) => new Promise((done) => {
+      line.send(JSON.stringify({ id: waiting.push(done) - 1, method, params }));
+      setTimeout(done, 5000);
+    });
     const read = async (script) => (await send("Runtime.evaluate", { expression: script, returnByValue: true }))?.result?.value;
     const click = async () => {
       const [x, y] = await read("(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('[type=password]').getBoundingClientRect())");

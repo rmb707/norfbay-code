@@ -22,6 +22,7 @@ if (unknown.length) {
 const firstPort = Number(process.env.E2E_PORT ?? 7401);
 /** For the app, its model and the servers a check starts itself, from `sandbox.port + 10`. */
 const PORTS = 20;
+const LONGEST_MS = Number(process.env.E2E_LONGEST_MS ?? 15 * 60_000);
 const open = new Set();
 let failed = 0;
 const leftOut = [];
@@ -73,7 +74,10 @@ async function run(name, slot) {
     watched = () => told || ((told = true), unwatch());
     sandbox.close = () => (watched(), close());
     open.add((chrome = await launch({ models: name === "models" })));
-    await body({ sandbox, chrome, check });
+    // One that waits for something that never comes would hold up all others, and nothing would say which one it is.
+    let limit;
+    const stuck = new Promise((_, fail) => (limit = setTimeout(fail, LONGEST_MS, new Error(`not done after ${LONGEST_MS / 60_000} minutes`))));
+    await Promise.race([body({ sandbox, chrome, check }), stuck]).finally(() => clearTimeout(limit));
   } catch (error) {
     // "fetch failed" alone says nothing; what went wrong is in its cause.
     check("ran to the end", false, `${String(error.stack ?? error).slice(0, 700)}${error.cause ? `\n    because: ${error.cause.stack ?? error.cause}`.slice(0, 700) : ""}`);

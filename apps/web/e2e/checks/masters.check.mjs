@@ -156,8 +156,14 @@ export default async function ({ sandbox, chrome, check }) {
   check("nothing went wrong in the page", !page.errors.length && !phone.errors.length, [...page.errors, ...phone.errors]);
 
   async function act(id, what) {
-    await page.click(`[data-led-menu="${id}"]`);
-    await page.click(`[data-led-item="${what}"]`);
+    const menu = `[data-led-menu="${id}"]`, item = `[data-led-item="${what}"]`;
+    await page.click(menu);
+    // A list that moved right before the press takes the click beside the menu, which closes it.
+    await page.click(item).catch(async (error) => {
+      if (await page.ev(`!!document.querySelector(${JSON.stringify(item)})`)) throw error;
+      await page.click(menu);
+      await page.click(item);
+    });
   }
 
   /** What can be done with a thread from its row, and with several at once. */
