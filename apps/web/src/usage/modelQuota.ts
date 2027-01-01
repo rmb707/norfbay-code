@@ -1,6 +1,6 @@
 import type { QuotaWindowSummary, SystemStatusPayload } from "../types";
 import { backAt, money, percent, resetTime } from "./format";
-import { counts, totalOf } from "./total";
+import { behindText, counts, totalOf } from "./total";
 
 /** What the model picker says beside a provider or one of its models. */
 export interface ModelQuota {
@@ -57,21 +57,22 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
   const accounts = (pool.subscriptions ?? []).filter(counts);
   if (accounts.length > 1) {
     const active = pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
-    if (active === 0) {
+    const total = totalOf(accounts, model);
+    if (active === 0 || total?.used_up) {
       // The first account that is back is enough.
       const [first] = accounts.flatMap((one) => backOf(one.windows.filter((w) => !w.model)) ?? []).sort();
-      const back = resetTime(first, null);
-      return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`, 0);
+      const back = resetTime(total?.back ?? first, null);
+      const behind = total && behindText(total);
+      return say(`0/${accounts.length} active`, "bad", `${behind ? `Nothing can be used right now. ${behind}` : "Every subscription is used up."}${old}`, back && `Back ${back}`, 0);
     }
-    const total = totalOf(accounts, model);
     if (total) {
-      const resets = resetTime(total.used_up ? total.back : total.next_reset, null);
+      const resets = resetTime(total.next_reset, null);
       return say(
-        `${active}/${accounts.length} active · ${percent(total.now)}`,
-        total.now <= 15 || old ? "warn" : "quiet",
-        `${percent(total.now)} left in total. ${active} of ${accounts.length} subscriptions have something left, the most ${percent(total.best)}.${old}`,
-        resets && `${total.used_up ? "Back" : "Next reset"} ${resets}`,
-        total.now,
+        `${active}/${accounts.length} active · ${percent(total.left)}`,
+        total.left <= 15 || old ? "warn" : "quiet",
+        `${percent(total.left)} left in total. ${active} of ${accounts.length} subscriptions have something left, the most ${percent(total.best)}.${old}`,
+        resets && `Next reset ${resets}`,
+        total.left,
       );
     }
     const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);

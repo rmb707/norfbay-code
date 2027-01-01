@@ -110,8 +110,12 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
     if (!pool) return { kind: "unknown" };
     // Antigravity counts Google's own models and all others apart.
     const others = id === "antigravity" && /claude|opus|sonnet|gpt/i.test(picked?.model ?? model ?? "");
+    const total = totalOf(pool.subscriptions, picked?.model ?? model);
+    // Without theirs nobody knows, and the week of Google's models says nothing about them.
+    const says = (w: { id: string; resets_at_utc?: string | null }) => w.id.startsWith("3p-") && (!w.resets_at_utc || Date.parse(w.resets_at_utc) > Date.now());
+    if (others && !total && pool.windows?.some((w) => w.id.startsWith("gemini-")) && !pool.windows.some(says)) return { kind: "unknown" };
     const main = pool.windows?.find((w) => w.id === (others ? "3p-weekly" : "gemini-weekly")) ?? pool.weekly_window ?? null;
-    return { kind: "quota", pool, main: pool.windows?.find((w) => w.id === main?.id && w.model === main?.model) ?? main, total: totalOf(pool.subscriptions, picked?.model ?? model) };
+    return { kind: "quota", pool, main: pool.windows?.find((w) => w.id === main?.id && w.model === main?.model) ?? main, total };
   })();
 
   const total = source.kind === "quota" ? source.total : null;

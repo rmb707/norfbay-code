@@ -131,7 +131,9 @@ export function headroomFromPlans(plans: Plan[]): ProviderHeadroom[] {
   const own = plans.filter((plan) => (plan.kind ?? "plan") === "plan" && plan.status !== "signed_out");
   return own.map((plan) => {
     const windows = plan.windows.map((window) => ({ label: window.label, remaining_pct: window.left_percent, reset_at: window.resets_at }));
-    const tightest = [...windows].sort((a, b) => a.remaining_pct - b.remaining_pct)[0];
+    // The limit of a single model doesn't stop the others.
+    const general = plan.windows.flatMap((window, i) => (window.model ? [] : windows[i]));
+    const tightest = general.sort((a, b) => a.remaining_pct - b.remaining_pct)[0];
     const left = tightest?.remaining_pct ?? null;
     return { provider_id: plan.id, name: plan.name ?? plan.id, status: statusOf(left), remaining_pct: left, reset_at: tightest?.reset_at, windows, subscriptions: plan.subscriptions };
   });

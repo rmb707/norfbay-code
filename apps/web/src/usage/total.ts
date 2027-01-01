@@ -75,9 +75,10 @@ export function totalOf(subscriptions: Shared[] | null | undefined, model = "", 
     const holding = holdingFor(windows, model);
     const limit = limitOf(holding);
     if (limit) {
-      // Less than half a percent shows as nothing. Work goes on once the last of them is back.
+      // Less than half a percent shows as nothing. Work goes on once the last of them is back, or the hub ends its pause.
       const spent = holding.filter((w) => w.left_percent <= 0.5);
-      return [{ ...limit, waits: !one.on || spent.length > 0, back: backAt(spent.map((w) => w.resets_at)) ?? whole }];
+      const back = backAt(spent.map((w) => w.resets_at)) ?? null;
+      return [{ ...limit, waits: !one.on || spent.length > 0, back: one.on ? (back ?? whole) : (whole ?? back) }];
     }
     return !one.on && one.windows.length === 0 && isOpen(one.resets_at) ? [{ left_percent: 0, resets_at: whole, waits: true, back: whole }] : [];
   });

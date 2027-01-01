@@ -502,7 +502,10 @@ pub(crate) fn frontier(catalog: Option<&Value>, status: &ClusterAndSubStatus, pr
     }
     // It goes to the plan with the most left, so what holds for that one holds for it.
     let left = |option: &Value| option["remaining_percent"].as_f64().unwrap_or(-1.0);
-    let best = options.iter().filter(|option| option["id"] != "auto").max_by(|a, b| left(a).total_cmp(&left(b))).cloned();
+    // One whose 5 hours are used up comes last, however much of its week is left.
+    let open = |option: &Value| option["status"] != "exhausted";
+    let order = |a: &&Value, b: &&Value| open(a).cmp(&open(b)).then_with(|| left(a).total_cmp(&left(b)));
+    let best = options.iter().filter(|option| option["id"] != "auto").max_by(order).cloned();
     if let (Some(auto), Some(best)) = (options.iter_mut().find(|option| option["id"] == "auto"), best) {
         // Whoever shows the figure has to know whose it is. Nothing is routed by this.
         if auto["remaining_percent"].is_null() {
@@ -768,6 +771,10 @@ mod tests {
         // Auto has its figure from the best one and says so, but stays free to go anywhere.
         assert_eq!(of(&options, "auto")["quota_pool"], "antigravity");
         assert_eq!(of(&options, "antigravity")["preferred_pool"], "antigravity");
+        let mut waits = status.clone();
+        waits.pools[0].status = "exhausted".into();
+        let auto = of(&frontier(Some(&catalog), &waits, &[]), "auto").clone();
+        assert_eq!((&auto["remaining_percent"], &auto["quota_pool"]), (&json!(40), &Value::Null), "the used up one is not where it goes");
         let said = json!({ "frontierOptions": [{ "id": "auto", "remainingPercent": 50 }, { "id": "cursor" }] });
         let own = frontier(Some(&said), &status, &[]);
         assert_eq!((&of(&own, "auto")["remaining_percent"], &of(&own, "auto")["quota_pool"]), (&json!(50), &Value::Null));

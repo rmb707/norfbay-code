@@ -159,7 +159,7 @@ NB Code asks each agent how much of its plan is left. If you have more accounts 
 
 | Field | Meaning |
 | --- | --- |
-| `accounts` | A list of accounts: `hub` (the id of the provider or plan they belong to), `email`, `enabled`, `leftPercent`, `windows`, and if there is one `disabledReason`, `resetsAt` or `error`. An account that is not `enabled` is left out of what a hub has left in total. Only with `"disabledReason": "quota_exhausted"`, exactly so, it counts as empty: your program paused it because it is used up. |
+| `accounts` | A list of accounts: `hub` (the id of the provider or plan they belong to), `email`, `enabled`, `leftPercent`, `windows`, and if there is one `disabledReason`, `resetsAt` or `error`. An account that is not `enabled` is left out of what a hub has left in total. Only with `"disabledReason": "quota_exhausted"`, exactly so, it still counts: your program paused it because it is used up. It is then empty, unless its `windows` say that a longer limit has something left. |
 | `pools` | Optional: what is known about each `hub` as a whole, by any key. `providerInstanceId` is its id. With `healthyAccounts`, `totalAccounts`, `bestLeftPercent`, `avgLeftPercent`, `status`, `error`. |
 | `directProviders` | Plans with one account, by their id: `windows`, and optional `status` (such as `available`, `expired`, `unavailable`), `stale`, `error`. |
 | Any other name | Rented computing time, if the object has `remainingHours` or `includedHours`. Also `activeHosts` and `periodEnd`. Several can be together under `hours`. |

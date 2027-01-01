@@ -89,6 +89,11 @@ test("the picker says the total, and a second account never what the first has",
   const sys = { cluster: { pools } } as unknown as SystemStatusPayload;
   expect(quotaOf(sys, "team-hub")).toMatchObject({ text: "2/3 active · 9%", tone: "warn" });
   expect(quotaOf(sys, "grok")!.text).toBe("46%");
+  // Claude's 5 hours are used up in both, which the hub doesn't count as one that can't work.
+  const google = { on: true, left_percent: 90, windows: [{ ...week(90), id: "gemini-weekly" }, { ...week(0), id: "3p-5h", model: "Claude/GPT", duration_minutes: 300 }, { ...week(60), id: "3p-weekly", model: "Claude/GPT" }] };
+  const two = { cluster: { pools: [{ pool: "antigravity", status: "healthy", healthy_accounts: 2, left_percent: 90, windows: google.windows, subscriptions: [google, google] }] } } as unknown as SystemStatusPayload;
+  expect(quotaOf(two, "antigravity", "claude-opus-4-6")).toMatchObject({ text: "0/2 active", tone: "bad", remaining: 0, title: "Nothing can be used right now. Apart from the short limits, 60% is left in total." });
+  expect(quotaOf(two, "antigravity", "gemini-4-neon")!.text).toBe("2/2 active · 90%");
   expect(quotaOf(sys, "grok-work")!.text).toBe("Not reported");
 });
 
@@ -100,6 +105,10 @@ test("while every subscription is out of its 5 hours nothing can be used, and it
   expect(leftOf({ status: "exhausted", hours: null, windows: [], subscriptions: two } as unknown as Plan)).toBe(0);
   // One that waits for its week as well is not back with its 5 hours.
   expect(totalOf([account([limit("5-hour", 0, 0.1), limit("Weekly", 0, 3)]), two[0]])!.back).toBe(two[0].windows[0].resets_at);
+  // One that the hub paused is back when the hub says so.
+  const paused = account([limit("5-hour", 0, 0.05), limit("Weekly", 70, 5)], { on: false, disabled_reason: "quota_exhausted", resets_at: inDays(3) });
+  expect(totalOf([paused, two[0]])!.back).toBe(two[0].windows[0].resets_at);
+  expect(totalOf([paused, paused])!.back).toBe(paused.resets_at);
   // One that can still work is enough.
   expect(totalOf([two[0], account([limit("5-hour", 5, 0.1), limit("Weekly", 50, 6)])])).toMatchObject({ left: 60, now: 60, used_up: false, back: null });
 });
@@ -132,6 +141,17 @@ test("an Antigravity account that doesn't say what is left for Claude and GPT is
     expect(totalOf([silent, silent], "claude-opus-4-6")).toBeNull();
     expect(totalOf([says, silent], "gemini-4-neon")).toMatchObject({ left: 90, known: 2 });
   }
+  // The message box then says that nobody knows, instead of the week of Google's own models.
+  const now = (id: string, left_percent: number, days: number) => ({ id, label: id, left_percent, duration_minutes: 10080, model: id.startsWith("3p-") ? "Claude/GPT" : null, resets_at_utc: inDays(days) });
+  const box = (windows: ReturnType<typeof now>[], model: string) => {
+    const pool = { pool: "antigravity", status: "healthy", left_percent: 90, weekly_window: now("gemini-weekly", 90, 2), windows };
+    return renderToStaticMarkup(createElement(UsageHorizonBar, { sys: { cluster: { pools: [pool], local_nodes: [] } } as unknown as SystemStatusPayload, providers: [], providerId: "antigravity", model, effort: "", onRouteChange: () => {} }));
+  };
+  for (const windows of [[now("gemini-weekly", 90, 2)], [now("gemini-weekly", 90, 2), now("3p-weekly", 80, -1)]]) {
+    expect(box(windows, "claude-opus-4-6")).not.toMatch(/\d+%/);
+    expect(box(windows, "gemini-4-neon")).toContain("90% left");
+  }
+  expect(box([now("gemini-weekly", 90, 2), now("3p-weekly", 35, 2)], "claude-opus-4-6")).toContain("35% left");
   // A hub that doesn't tell them apart has one week for all.
   expect(totalOf([account([limit("Weekly", 60, 2)]), account([limit("Weekly", 20, 2)])], "claude-opus-5-6")!.left).toBe(40);
 });
@@ -150,6 +170,9 @@ test("the plans of a master show a hub's total too, from a new server and from a
     // Only what is shown differs.
     expect(providers[0].remaining_pct).toBe(50);
   }
+  // The limit of one model doesn't empty the hub on an older server either.
+  const fable = [{ ...limit("Weekly (Fable)", 0, 2, "Fable") }, limit("Weekly", 60, 2)];
+  expect(asShown(headroomFromPlans([plan("hub", fable, [account(fable), account([limit("Weekly", 20, 2)])])])[0])).toMatchObject({ status: "available", remaining_pct: 40 });
   const waiting = [3, 5].map((hours) => account([limit("5-hour", 0, hours / 24), limit("Weekly", 60, 5)]));
   expect(asShown({ ...newer[0], subscriptions: waiting })).toMatchObject({ status: "exhausted", remaining_pct: 0, reset_at: waiting[0].windows[0].resets_at });
 });
