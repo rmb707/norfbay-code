@@ -6,6 +6,8 @@ struct WelcomeView: View {
     @StateObject private var nearby = Nearby()
     @Environment(\.scenePhase) private var scenePhase
     @State private var isConnecting = false
+    /// Who types an address has one in mind, whatever is found meanwhile.
+    @State private var hasTyped = false
     /// A second one may answer a little later, and then the person chooses.
     private static var patience: Duration {
         #if DEBUG
@@ -45,7 +47,10 @@ struct WelcomeView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
-                AddressForm(typing: { isConnecting = false }) { studio.connect(to: $0) }
+                AddressForm(typing: {
+                    hasTyped = true
+                    isConnecting = false
+                }) { studio.connect(to: $0) }
                 TailscaleStatus()
                 Divider()
                 VStack(spacing: 8) {
@@ -65,7 +70,7 @@ struct WelcomeView: View {
         .onDisappear(perform: nearby.stop)
         .onChange(of: scenePhase) { if scenePhase == .active { nearby.again() } }
         .task(id: nearby.computers) {
-            isConnecting = nearby.computers.count == 1 && HostStore.shared.isNew
+            isConnecting = nearby.computers.count == 1 && HostStore.shared.isNew && !hasTyped
             guard isConnecting, (try? await Task.sleep(for: Self.patience)) != nil else { return }
             // Not under a scanner or a question that came up meanwhile.
             if isConnecting, HostStore.shared.isNew, !studio.isChoosing, let only = nearby.computers.first { studio.connect(to: only.address) }

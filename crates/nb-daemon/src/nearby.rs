@@ -39,7 +39,7 @@ pub fn spawn() {
                 None => false,
             };
             if !goes_on {
-                // The one before ends first: both have the same name.
+                // The one before is told to end first, because both have the same name.
                 drop(told.take());
                 told = now.and_then(|what| match Announcement::new(&what) {
                     Ok(saying) => Some((what, saying)),

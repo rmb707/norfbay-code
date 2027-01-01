@@ -26,11 +26,20 @@ enum Tailscale {
     /// through its tunnel, whose number that is. It answers from its own list of this tailnet's computers.
     static func leads(to address: HostAddress) async -> Bool {
         guard let tunnel, let name = address.open.host(percentEncoded: false)?.lowercased() else { return false }
-        return await Task.detached {
-            let all = numbers(of: name)
-            return !all.isEmpty && all.allSatisfy { isOwnAddress($0) && owner(of: $0, through: tunnel) == name }
-        }.value
+        return await withCheckedContinuation { done in
+            questions.addOperation {
+                let all = numbers(of: name)
+                done.resume(returning: !all.isEmpty && all.allSatisfy { isOwnAddress($0) && owner(of: $0, through: tunnel) == name })
+            }
+        }
     }
+
+    /// They wait for their answers, and nothing else of the app may wait with them.
+    private static let questions: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
 
     /// The name that Tailscale has for a number. Its resolver is at the same address in every tailnet.
     private static func owner(of number: String, through tunnel: String) -> String? {
@@ -39,7 +48,7 @@ enum Tailscale {
         defer { close(connection) }
         // Never through the Wi-Fi, where anybody could answer.
         var way = if_nametoindex(tunnel)
-        var patience = timeval(tv_sec: 3, tv_usec: 0)
+        var patience = timeval(tv_sec: 1, tv_usec: 0)
         var resolver = sockaddr_in()
         resolver.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         resolver.sin_family = sa_family_t(AF_INET)
@@ -53,10 +62,14 @@ enum Tailscale {
         else { return nil }
         let id = UInt16.random(in: .min ... .max)
         let question = OwnerQuestion(id: id, number: number)
-        guard send(connection, question.bytes, question.bytes.count, 0) == question.bytes.count else { return nil }
-        var answer = [UInt8](repeating: 0, count: 1500)
-        let length = recv(connection, &answer, answer.count, 0)
-        return length > 0 ? question.name(in: Array(answer.prefix(length))) : nil
+        // The first one can get lost while the tunnel wakes up.
+        for _ in 0..<3 {
+            guard send(connection, question.bytes, question.bytes.count, 0) == question.bytes.count else { return nil }
+            var answer = [UInt8](repeating: 0, count: 1500)
+            let length = recv(connection, &answer, answer.count, 0)
+            if length > 0 { return question.name(in: Array(answer.prefix(length))) }
+        }
+        return nil
     }
 
     private static func numbers(of name: String) -> [String] {
