@@ -28,8 +28,10 @@ const profile = process.argv.find((one) => one.startsWith("--user-data-dir=")).s
 /** The programs that draw pages stand still, also the one that starts for the next page. */
 function standsStill(ms) {
   const still = new Set();
-  const stops = setInterval(() => drawing(profile).filter((pid) => !still.has(pid)).forEach((pid) => (process.kill(pid, "SIGSTOP"), still.add(pid))), 20);
-  setTimeout(() => (clearInterval(stops), still.forEach((pid) => process.kill(pid, "SIGCONT"))), ms);
+  // Chrome can end one of them at any time. An error here would end this program, and Chrome with it.
+  const tell = (pid, signal) => { try { process.kill(pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; } };
+  const stops = setInterval(() => drawing(profile).filter((pid) => !still.has(pid)).forEach((pid) => (tell(pid, "SIGSTOP"), still.add(pid))), 20);
+  setTimeout(() => (clearInterval(stops), still.forEach((pid) => tell(pid, "SIGCONT"))), ms);
 }
 
 messages(createReadStream(null, { fd: 3 }).on("end", () => chrome.stdio[3].end()), (message) => {

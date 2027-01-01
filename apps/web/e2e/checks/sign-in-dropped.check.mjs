@@ -26,7 +26,12 @@ export default onSites({ "/stay": form('onsubmit="return false"') }, ({ sandbox,
       line.send(JSON.stringify({ id: waiting.push(done) - 1, method, params }));
       setTimeout(done, 5000);
     });
-    const read = async (script) => (await send("Runtime.evaluate", { expression: script, returnByValue: true }))?.result?.value;
+    const read = async (script) => {
+      for (let again = 2; ; again--) {
+        const answer = await send("Runtime.evaluate", { expression: script, returnByValue: true });
+        if (answer?.result || !again) return answer?.result?.value;
+      }
+    };
     const click = async () => {
       const [x, y] = await read("(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('[type=password]').getBoundingClientRect())");
       for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
@@ -39,7 +44,7 @@ export default onSites({ "/stay": form('onsubmit="return false"') }, ({ sandbox,
       await click();
       for (const key of "test pass 5") for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key, ...(type === "keyDown" && { text: key }) });
       const typed = await read("[document.querySelector('[type=password]').value, localStorage.heard ?? '']");
-      check("and only the page gets what is typed", typed?.join() === "test pass 5,", typed);
+      check("and only the page gets what is typed", typed?.join() === "test pass 5,", typed ?? "Chrome did not answer");
     }
     line.close();
     await agent.call("computer_close", { session_id: session });
