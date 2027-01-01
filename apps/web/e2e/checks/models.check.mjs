@@ -35,6 +35,8 @@ function fixtures(dir) {
   return { file, obj: new OBJExporter().parse(mesh) };
 }
 
+/** How long a model may take to appear. Without a graphics card a single frame can take many seconds. */
+const DRAWS = 20_000;
 const CARD = "[data-inline-model]";
 const CANVAS = `document.querySelector("${CARD} canvas")`;
 const POINT = '[aria-label="Comment on a point"]';
@@ -45,7 +47,7 @@ const row = (number) => `document.querySelector('[data-model-point="${number}"]'
 /** A model on the page of a thread, ready to be turned. */
 async function openModel(page, address) {
   await page.goto(address);
-  const ready = await page.until(`${CANVAS}?.tabIndex === 0`, 15000);
+  const ready = await page.until(`${CANVAS}?.tabIndex === 0`, DRAWS);
   await page.ev(`${CANVAS}.scrollIntoView({block:'center'})`);
   await page.settled();
   return ready;
@@ -213,7 +215,7 @@ export default async function ({ sandbox, chrome, check }) {
   const at = (id) => `/?project=${project.id}&thread=${id}`;
   const canvas = 'document.querySelector("[data-inline-model] canvas")';
   await page.goto(at(thread.id));
-  check("the reply is interactive", await page.until(`${canvas}?.tabIndex === 0`, 15000), page.errors);
+  check("the reply is interactive", await page.until(`${canvas}?.tabIndex === 0`, DRAWS), page.errors);
   await page.ev(`${canvas}.scrollIntoView({block:'center'})`);
   await page.settled();
   // Compare the rendered pixels inside the rounded corners and focus ring. A keyboard reset leaves the ring visible.
@@ -244,19 +246,19 @@ export default async function ({ sandbox, chrome, check }) {
   })()`);
   check("the composer accepts OBJ", await page.until("document.querySelector('[data-composer-attachment]:not([aria-busy])')"));
   await page.click("[data-send-button]");
-  check("the sent attachment renders", await page.until("document.querySelector('[data-inline-model][data-file-link$=\".obj\"] canvas')?.tabIndex === 0"));
+  check("the sent attachment renders", await page.until("document.querySelector('[data-inline-model][data-file-link$=\".obj\"] canvas')?.tabIndex === 0", DRAWS));
 
   await page.goto(at(other.id));
   for (const [file, expected] of [["shape.stl", "Drag to rotate"], ["embedded.gltf", "Drag to rotate"], ["outside.gltf", "other files"], ["broken.glb", "Try again"]]) {
     const card = `document.querySelector('[data-inline-model][data-file-link$="${file}"]')`;
     await page.ev(`${card}?.scrollIntoView({block:'center'})`);
-    check(file, await page.until(`${card}?.innerText.includes("${expected}")`), await page.ev(`${card}?.innerText`));
+    check(file, await page.until(`${card}?.innerText.includes("${expected}")`, DRAWS), await page.ev(`${card}?.innerText`));
   }
   copyFileSync(file, join(dir, "broken.glb"));
   const broken = '[data-inline-model][data-file-link$="broken.glb"]';
   await page.ev(`document.querySelector('${broken}').scrollIntoView({block:'center'})`);
   await page.click(`${broken} [role=status] button`);
-  check("retry reads the repaired file", await page.until(`document.querySelector('${broken} canvas')?.tabIndex === 0`));
+  check("retry reads the repaired file", await page.until(`document.querySelector('${broken} canvas')?.tabIndex === 0`, DRAWS));
   check("remote models stay links", await page.ev("!!document.querySelector('a[data-remote-media]')"));
   check("no external resources are requested", !page.requests.some(({ url }) => /should-never-load|example\.invalid/.test(url)));
 
