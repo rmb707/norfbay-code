@@ -5068,6 +5068,25 @@ async fn until_there(mut events: mpsc::UnboundedReceiver<Value>) {
     }
 }
 
+/// The same for a page that Chrome named in its answer. Now and then it never says that this one is there, so it is asked as
+/// well, and only when it takes longer than usual.
+async fn until_shown(cdp: &CdpClient, events: mpsc::UnboundedReceiver<Value>, page: &Value) {
+    let asks = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Chrome can forget to answer as well.
+            let shown = tokio::time::timeout(Duration::from_secs(2), cdp.shows(None)).await;
+            if shown.is_ok_and(|shown| shown.is_ok_and(|shown| shown == *page)) {
+                return tracing::debug!("a page was there before Chrome said so");
+            }
+        }
+    };
+    tokio::select! {
+        () = until_there(events) => {}
+        () = asks => {}
+    }
+}
+
 async fn navigate_session(s: &mut ManagedBrowserSession, raw_url: &str) -> Result<()> {
     open_in_session(s, raw_url, true).await
 }
@@ -5104,7 +5123,7 @@ async fn open_in_session(s: &mut ManagedBrowserSession, raw_url: &str, stops: bo
         // Also aborted when the person stops it. Then nothing comes, unless another page took its place.
         let within = if reply["errorText"] == "net::ERR_ABORTED" { Duration::from_secs(1) } else { ARRIVES_WITHIN };
         tokio::select! {
-            _ = tokio::time::timeout(within, until_there(events)) => {}
+            _ = tokio::time::timeout(within, until_shown(&s.cdp, events, &reply["loaderId"])) => {}
             () = s.cdp.until_asks_person() => {}
         }
     }
@@ -5871,6 +5890,21 @@ mod tests {
             let answer = tokio::time::timeout(Duration::from_secs(2), told).await.unwrap_or_else(|_| panic!("it waits {when}"));
             assert_eq!(answer.unwrap_err().to_string(), PAGE_GONE);
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_is_there_although_chrome_never_says_so() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let page = test_page_that(move |_| {
+            let shows = if count.fetch_add(1, Ordering::SeqCst) < 2 { "before" } else { "next" };
+            json!({ "result": { "frameTree": { "frame": { "loaderId": shows } } } })
+        })
+        .await;
+        let next = json!("next");
+        let shown = until_shown(&page.cdp, page.cdp.events(), &next);
+        tokio::time::timeout(Duration::from_secs(5), shown).await.expect("Chrome is asked");
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "the page before doesn't count");
     }
 
     #[tokio::test]

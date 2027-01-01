@@ -6,7 +6,8 @@
 // NB_BROWSER_DEAD_TAB the first tab that is to be filmed never answers that. With NB_BROWSER_FORGETS_PICTURES the first page
 // that someone looks at never sends one, as when it is asked just while the next page arrives. With NB_BROWSER_HELPS_AFTER
 // that many milliseconds pass until NB Code can ask a page anything. With NB_BROWSER_LOSES_PICTURES a picture that was asked
-// for less than half a second before the next page opens in the same tab never comes.
+// for less than half a second before the next page opens in the same tab never comes. With NB_BROWSER_KEEPS_ARRIVALS no
+// connection hears that the first website it opens is there.
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -23,6 +24,7 @@ const asked = process.env.NB_BROWSER_LOSES_PICTURES && new Map(); // pictures th
 const tabs = new Map(); // of connections
 const helpsAfter = Number(process.env.NB_BROWSER_HELPS_AFTER ?? 0);
 let late = Number(process.env.NB_BROWSER_ARRIVES_AFTER ?? 0), wasEmpty = false, isComing = false;
+const keeps = process.env.NB_BROWSER_KEEPS_ARRIVALS && new Set(); // connections that missed theirs
 const profile = process.argv.find((one) => one.startsWith("--user-data-dir=")).split("=")[1];
 
 /** The programs that draw pages stand still, also the one that starts for the next page. */
@@ -70,6 +72,10 @@ messages(chrome.stdio[4], (message) => {
   if (asked && message.includes('"Target.attachedToTarget"')) {
     const { params } = JSON.parse(message);
     tabs.set(params.sessionId, params.targetInfo.targetId);
+  }
+  if (keeps && message.includes('"Page.frameNavigated"')) {
+    const { params: { frame }, sessionId } = JSON.parse(message);
+    if (!frame.parentId && frame.url.startsWith("http") && !keeps.has(sessionId)) return void keeps.add(sessionId);
   }
   if (isComing && message.includes('"Page.frameNavigated"') && !message.includes('"about:blank"')) {
     standsStill(late);
