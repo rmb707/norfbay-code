@@ -68,6 +68,11 @@ const steps = {
     return {};
   },
   ask: ({ id }) => ({ id: computer.askToRun(id) }),
+  /** No request waits any more, as before a test that is tried again. */
+  clear() {
+    database((db) => db.exec("DELETE FROM approvals"));
+    return {};
+  },
   /** How the request stands, and how often the agent was told to go on. */
   async approval({ id }) {
     const status = database((db) => db.prepare("SELECT status FROM approvals WHERE id=?").get(id)?.status ?? "none");

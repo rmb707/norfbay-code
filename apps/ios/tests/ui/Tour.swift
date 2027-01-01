@@ -304,6 +304,7 @@ final class Tour: XCTestCase {
     func testPictures() throws {
         try XCTSkipIf(ProcessInfo.processInfo.environment["NBCODE_SHOTS"] == nil, "no folder for pictures")
         let computer = try Computer()
+        _ = try computer.get("clear")
         app.launchArguments = [try computer.get("link")["address"] as! String]
         app.launch()
         XCTAssert(web.textViews.firstMatch.waitForExistence(timeout: connecting))
