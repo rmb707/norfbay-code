@@ -74,6 +74,19 @@ export default async function ({ sandbox, chrome, check }) {
     saved.close();
   }
   check("the card goes away", await phone.until(`!${decision}`));
+  await sandbox.api("PATCH", `/api/threads/${thread.id}`, { mode: "lead" });
+  await phone.goto(at);
+  await phone.ev("document.documentElement.style.setProperty('--nb-reading', '1.25')");
+  for (const width of [390, 320]) {
+    await phone.send("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: true, deviceScaleFactor: 2 });
+    await phone.until("document.querySelector('[data-feed]') && document.querySelector('[data-composer-diff-strip]')");
+    await phone.settled();
+    check(`${width}: the feed controls and Review have room or wrap`, await phone.ev(`(() => {
+      const feed = document.querySelector('[data-feed]').getBoundingClientRect();
+      const review = document.querySelector('[data-composer-diff-strip]').getBoundingClientRect();
+      return (feed.bottom <= review.top || feed.right + 12 <= review.left) && review.right <= innerWidth;
+    })()`));
+  }
   const desktop = await chrome.page(sandbox.base);
   await desktop.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
   await desktop.goto(at);

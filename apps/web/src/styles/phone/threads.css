@@ -34,7 +34,7 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
-    gap: 4px;
+    gap: 0 12px;
     padding: 0 12px;
     background: var(--glass-toolbar);
     border-bottom: 1px solid var(--border);
@@ -56,11 +56,18 @@
     font-size: 13px;
   }
   [data-phone-context] [data-led-panel="folded"] > div { padding: 0; }
+  /* Keep all feed choices together. Review wraps below when the two no longer fit. */
+  [data-phone-context] [data-led-panel="folded"]:has([data-feed]) {
+    flex: none;
+    overflow-x: auto;
+    border-radius: 0;
+  }
+  [data-phone-context] [data-composer-diff-strip] { flex: none; max-width: 100%; flex-wrap: wrap; min-height: 44px; gap: 7px; }
   [data-phone-context] [data-led-fold] { padding-inline: 2px; font-size: 13px; }
   [data-phone-context] [data-led-panel="over"] { flex-basis: 100%; }
   [data-phone-context]:has([data-led-panel], [data-jump-bottom]) [data-composer-diff-strip] > svg { display: none; }
   [data-phone-context] [data-jump-bottom] { min-width: 44px; }
-  [data-phone-context] [data-composer-diff-strip] { min-height: 44px; gap: 7px; }
+
   [data-phone-context] [data-composer-diff-strip] > span:last-child { color: var(--accent); font-size: 13px; }
   [data-phone-context]:not(:has([data-led-panel], [data-jump-bottom])) [data-composer-diff-strip] { width: 100%; }
   [data-phone-context]:not(:has([data-led-panel], [data-jump-bottom])) [data-composer-diff-strip] > span:last-child { margin-left: auto; }
