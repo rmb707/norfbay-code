@@ -1275,7 +1275,8 @@ done"#,
             assert_eq!(ticket["NB_CODE_THREAD_ID"], chat);
             codex_server::end_codex_server(&chat).await;
         }
-        std::fs::remove_dir_all(work).unwrap();
+        // Its programs were told to end, and can still write there for a moment.
+        assert!(eventually(|| std::fs::remove_dir_all(&work).is_ok()).await);
     }
 
     #[tokio::test]
