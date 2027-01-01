@@ -493,7 +493,7 @@ pub(crate) fn frontier(catalog: Option<&Value>, status: &ClusterAndSubStatus, pr
             "reasoning_efforts": nb_core::model_catalog::ALL_EFFORTS,
             "supports_vision": true,
             "preferred_pool": (!auto).then_some(id),
-            "provider_id": (!auto).then_some(provider),
+            "quota_pool": pool.map(|pool| &pool.pool),
             "remaining_percent": left.unwrap_or_else(|| offer["remainingPercent"].clone()),
             "status": pool.and_then(said).or_else(|| offer["status"].as_str().map(|status| json!(status))).unwrap_or(json!("unknown")),
             "routed_via_harness": offer["routedViaHarness"].as_bool().unwrap_or(false),

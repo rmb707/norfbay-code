@@ -123,8 +123,8 @@ export interface DiscoveredModel {
   default_max_tokens?: number | null;
   preferred_pool?: string | null;
   remaining_percent?: number | null;
-  /** The provider an option of the orchestrator stands for. */
-  provider_id?: string | null;
+  /** The pool that `remaining_percent` is from, for an option of the orchestrator. */
+  quota_pool?: string | null;
   status?: string | null;
   routed_via_harness?: boolean;
   protocol?: string | null;
