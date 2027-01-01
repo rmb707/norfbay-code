@@ -61,6 +61,9 @@ sealed class Connect : TitleWindow
         home.CoreWebView2.Settings.IsWebMessageEnabled = true;
         home.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
         home.CoreWebView2.NavigationStarting += (_, e) => e.Cancel = ready;
+        home.CoreWebView2.ProcessFailed += (_, e) => {
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) BeginInvoke(Restart);
+        };
         home.CoreWebView2.NewWindowRequested += (_, e) => e.Handled = true;
         home.CoreWebView2.WebMessageReceived += async (_, e) => {
             using var said = JsonDocument.Parse(e.WebMessageAsJson);
@@ -176,7 +179,7 @@ sealed class Connect : TitleWindow
 
     async Task Open(Destination to)
     {
-        if (to.Origin == current?.Origin && to.Initial == to.Origin) { Back(); return; }
+        if (to.Origin == current?.Origin && !to.IsLink) { Back(); return; }
         current = null;
         StopTrying();
         target = to;
@@ -210,7 +213,21 @@ sealed class Connect : TitleWindow
             // The page can't be taken away while it reports.
             BeginInvoke(new Action(async () => { if (page == browser) await Arrived(to, e.IsSuccess, e.HttpStatusCode); }));
         };
+        web.ProcessFailed += (_, e) => {
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) BeginInvoke(() => { if (page == browser) web.Reload(); });
+        };
         web.Navigate(to.Initial.AbsoluteUri);
+    }
+
+    /// Every page ends with Edge's process, the start page too. Asking first keeps a crash that repeats from going round.
+    void Restart()
+    {
+        ready = false;
+        current = null;
+        StopTrying();
+        if (MessageBox.Show(this, "The part of Microsoft Edge that shows NB Code stopped. Your work goes on, on the other computer.", "NB Code",
+                            MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) == DialogResult.Retry) Application.Restart();
+        else Close();
     }
 
     async Task Arrived(Destination at, bool success, int status)
@@ -245,8 +262,9 @@ sealed class Connect : TitleWindow
     /// The title bar takes the color of the theme that is chosen in the page.
     async Task TakeColor()
     {
-        if (current == null || page?.CoreWebView2 is not { } web) return;
+        if (current == null) return;
         try {
+            if (page?.CoreWebView2 is not { } web) return;
             var said = await web.ExecuteScriptAsync("document.querySelector('meta[name=\"theme-color\"]')?.content");
             if (Regex.Match(said, "^\"(#[0-9a-fA-F]{6})\"$") is { Success: true } color && !IsDisposed) Recolor(ColorTranslator.FromHtml(color.Groups[1].Value));
         } catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException) { }
@@ -370,7 +388,7 @@ sealed class Connect : TitleWindow
         var host = "https://build.example.com:7337";
         var pair = host + "/#allow=" + new string('a', 32);
         var link = Destination.Parse(pair);
-        if (link == null || link.Origin.Fragment != "" || link.Initial.AbsoluteUri != pair || link.Name != "build" || Destination.Parse("https://build.example.com:7400")?.Name != "build:7400" ||
+        if (link == null || link.Origin.Fragment != "" || link.Initial.AbsoluteUri != pair || !link.IsLink || Destination.Parse(host)!.IsLink || link.Name != "build" || Destination.Parse("https://build.example.com:7400")?.Name != "build:7400" ||
             !link.Allows(new Uri(host + "/?thread=one")) || link.Allows(new Uri("https://build.example.com")) ||
             link.Allows(new Uri("https://build.example.com.other.test:7337"))) return 1;
         foreach (var bad in new[] { "http://host.example", "https://127.0.0.1", host + "/bad", host + "/#allow=1234",
