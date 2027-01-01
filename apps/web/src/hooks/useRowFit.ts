@@ -33,7 +33,7 @@ export function useRowFit<T extends HTMLElement>() {
     const fit = () => {
       row.dataset.fit = "";
       // The compact phone row has fixed controls and gives all remaining space to text.
-      if (row.hasAttribute("data-one-line") && getComputedStyle(row).display === "flex") return;
+      if (row.hasAttribute("data-one-line") && getComputedStyle(row).display === "contents") return;
       for (let step = 1; step <= STEPS; step++) {
         if (!cut()) return;
         row.dataset.fit += ` ${step}`;

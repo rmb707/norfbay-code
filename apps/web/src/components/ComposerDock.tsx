@@ -1449,7 +1449,8 @@ export const ComposerDock = memo(function ComposerDock({
           <p role="status" className="sr-only">
             {recall.place > 0 && `Earlier message ${recall.place}. Escape empties the box.`}
           </p>
-          {!phone && field}
+          <div data-compose-row className="contents">
+          {field}
           {speaking && <DictationBar dictation={dictation} elsewhere={dictation.draftKey !== effectiveKey} onDone={focusBox} />}
           <RikuMaterializeOverlay draftKey={effectiveKey} textareaRef={textareaRef} />
           <div
@@ -1465,7 +1466,6 @@ export const ComposerDock = memo(function ComposerDock({
             className="relative flex items-center gap-x-0.5 px-2.5 pb-2.5"
           >
             <ComposerMoreMenu items={moreItems} onOpen={() => (askForCustomAgents(), show.refresh())} faster={speeds.find((one) => one.id === speed)} />
-            {phone && field}
             <ModelPicker
               providers={providers}
               modelsByProvider={modelsByProvider}
@@ -1624,6 +1624,7 @@ export const ComposerDock = memo(function ComposerDock({
                 </Tooltip>
               )}
             </div>
+          </div>
           </div>
         </div>
       </div>

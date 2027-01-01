@@ -21,7 +21,7 @@
   }
   [data-phone-dock] .nb-model-group { justify-self: start; }
   [data-phone-dock] .nb-model-group > div > .nb-composer-pick { min-width: 44px; }
-  [data-phone-dock] [data-message-field] { order: -1; grid-column: 1 / -1; min-width: 0; }
+  [data-phone-dock] [data-message-field] { margin-inline: 8px; }
   [data-phone-dock] :is(.nb-composer-input,[data-mention-layer]) {
     display: block;
     padding-inline: 8px;
@@ -32,15 +32,17 @@
 
 @media (hover: none) and (min-width: 350px) and (max-width: 639px) {
   /* Only an empty, unfocused field shares a row. Keep warnings and balances visible. */
-  [data-phone-dock] [data-one-line]:not([hidden]):not(:has(.nb-composer-input:focus,[data-usage-kind="quota"],[data-usage-kind="balance"],[data-usage-alert],[data-reply-limit])) {
+  [data-phone-dock] [data-compose-row]:has(> [data-one-line]:not([hidden])):not(:has(.nb-composer-input:focus,[data-usage-kind="quota"],[data-usage-kind="balance"],[data-usage-alert],[data-reply-limit])) {
+    position: relative;
     display: flex;
     flex-wrap: nowrap;
     padding: 5px;
     gap: 1px;
-    & [data-message-field] { order: 0; flex: 1 0 calc(100px * var(--nb-text, 1)); }
+    & [data-composer-toolbar] { display: contents; }
+    & [data-composer-toolbar] > div:first-child { order: -1; }
+    & [data-message-field] { margin: 0; min-width: 0; flex: 1 0 calc(100px * var(--nb-text, 1)); }
     & .nb-composer-input { padding-block: 0; line-height: 46px; }
     & .nb-composer-input::placeholder { font-size: 14px; }
-    & > div:last-child { gap: 0; }
     & :is(.nb-composer-input,[data-mention-layer]) { padding-inline: 1px; min-height: 44px; white-space: pre-wrap; }
     & .nb-model-group { flex: 0 1 auto; max-width: 45%; }
     & [data-model-picker-trigger] { padding-inline: 6px; gap: 4px; }
@@ -52,7 +54,7 @@
     & [data-mode-control] > span { display: none; }
     & [data-model-picker-trigger] .nb-c-hide-4 { display: none; }
     & .nb-model-group > div:not(:first-child):not(:has([data-mode-control]:not([data-mode-control="build"]))) { display: none; }
-    & > div:last-child { padding-left: 0; margin: 0; }
+    & [data-composer-toolbar] > div:last-child { gap: 0; padding-left: 0; margin: 0; }
     & :is([data-composer-integrations-btn],[data-voice-mic-btn],[data-composer-autonomy-btn]) { display: none; }
     & :is([data-context-bar],[data-usage-horizon]) { display: none; }
     & [data-speed-sign] { display: block; }

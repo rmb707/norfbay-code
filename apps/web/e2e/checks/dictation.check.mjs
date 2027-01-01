@@ -162,8 +162,23 @@ export default async function ({ sandbox, chrome, check }) {
   await press("Discard");
   check("the row goes for good", await page.until(`!${kept}`));
 
-  await page.ev(`navigator.mediaDevices.getUserMedia=()=>Promise.reject(new DOMException("","NotAllowedError"))`);
+  await page.ev(`window.mic = navigator.mediaDevices.getUserMedia; navigator.mediaDevices.getUserMedia=()=>Promise.reject(new DOMException("","NotAllowedError"))`);
   await page.click("[data-voice-mic-btn]");
   check("a refused microphone is explained", await page.until("document.body.innerText.includes(\"can't use the microphone\")") && !(await page.ev("!!document.querySelector('[data-dictation]')")));
+  await page.ev("navigator.mediaDevices.getUserMedia = window.mic");
+
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await page.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 });
+  await page.until("document.querySelector('[data-phone-dock]')");
+  await page.click(".nb-composer-input");
+  await page.type("Keep this draft");
+  await page.click("[data-composer-more]");
+  await page.click("[data-more-item=dictate]");
+  const visible = `${box}.offsetHeight >= 44`;
+  check("phone dictation leaves the draft visible", await page.until(`${bar("recording")} && ${visible} && ${box}.value.includes("Keep this draft")`));
+  await page.click("[data-show-sidebar-btn]");
+  await page.click(`[data-thread-id='${first.id}'] [data-nav-row]`);
+  check("even another thread keeps its own field", await page.until(`location.search.includes('${first.id}') && ${bar("recording")} && ${visible} && !${box}.value.includes("Keep this draft")`));
+  await page.click('[aria-label="Discard the dictation"]');
   check("no errors in the page", page.errors.length === 0, page.errors.slice(0, 3));
 }
