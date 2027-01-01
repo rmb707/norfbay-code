@@ -504,6 +504,10 @@ pub(crate) fn frontier(catalog: Option<&Value>, status: &ClusterAndSubStatus, pr
     let left = |option: &Value| option["remaining_percent"].as_f64().unwrap_or(-1.0);
     let best = options.iter().filter(|option| option["id"] != "auto").max_by(|a, b| left(a).total_cmp(&left(b))).cloned();
     if let (Some(auto), Some(best)) = (options.iter_mut().find(|option| option["id"] == "auto"), best) {
+        // Whoever shows the figure has to know whose it is. Nothing is routed by this.
+        if auto["remaining_percent"].is_null() {
+            auto["quota_pool"] = best["quota_pool"].clone();
+        }
         for field in ["context_window", "remaining_percent"] {
             if auto[field].is_null() {
                 auto[field] = best[field].clone();
@@ -761,6 +765,12 @@ mod tests {
         }
         let options = frontier(Some(&catalog), &status, &[]);
         assert_eq!((&of(&options, "auto")["context_window"], &of(&options, "auto")["preferred_pool"]), (&json!(1_000_000), &Value::Null));
+        // Auto has its figure from the best one and says so, but stays free to go anywhere.
+        assert_eq!(of(&options, "auto")["quota_pool"], "antigravity");
+        assert_eq!(of(&options, "antigravity")["preferred_pool"], "antigravity");
+        let said = json!({ "frontierOptions": [{ "id": "auto", "remainingPercent": 50 }, { "id": "cursor" }] });
+        let own = frontier(Some(&said), &status, &[]);
+        assert_eq!((&of(&own, "auto")["remaining_percent"], &of(&own, "auto")["quota_pool"]), (&json!(50), &Value::Null));
         assert_eq!(of(&options, "cursor")["name"], "Cursor · Grok 4.7 High");
         assert_eq!(of(&options, "cursor")["context_window"], 256_000);
     }

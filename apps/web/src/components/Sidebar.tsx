@@ -535,7 +535,7 @@ export const Sidebar = memo(function Sidebar({
     .reduce((count, pool) => count + (pool.subscriptions?.length ? (pool.healthy_accounts ?? 0) : 1), 0);
   const sources = [localModels > 0 && `${localModels} local`, subscriptions > 0 && `${subscriptions} subscription${subscriptions === 1 ? "" : "s"}`].filter(Boolean);
   const reportingPools = planPools.flatMap((pool) => {
-    const left = totalOf(pool.subscriptions)?.left ?? pool.left_percent;
+    const left = totalOf(pool.subscriptions)?.now ?? pool.left_percent;
     return left == null ? [] : [{ pool: pool.pool, status: pool.status, left }];
   });
   const lowestHealthy = reportingPools

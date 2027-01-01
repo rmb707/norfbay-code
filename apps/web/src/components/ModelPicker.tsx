@@ -551,7 +551,7 @@ function ModelDialog({
             const quota = provider.id === ORCHESTRATOR || m.remaining_percent != null ? null : quotaOf(sys, provider.id, m.id);
             // For a hub it is the most that one subscription has, which is not what all of them have.
             const hub = m.quota_pool ? sys?.cluster?.pools.find((pool) => pool.pool === m.quota_pool) : undefined;
-            const own = totalOf(hub?.subscriptions)?.left ?? m.remaining_percent;
+            const own = totalOf(hub?.subscriptions)?.now ?? m.remaining_percent;
             const favorite = isFavorite(choice);
             const trained = ownModel(m.id);
             const limit = replyLimit(sys?.model_governance, provider.id, m.id);

@@ -248,7 +248,7 @@ export function broadcastTargets(all: ThreadBranch[], picked: ReadonlySet<string
 const HEADROOM_ORDER: Record<ProviderHeadroom["status"], number> = { available: 0, low: 1, unknown: 2, exhausted: 3 };
 
 /** The plans to pick from first: those with the most left. */
-export function byHeadroom(providers: ProviderHeadroom[]): ProviderHeadroom[] {
+export function byHeadroom<T extends ProviderHeadroom>(providers: T[]): T[] {
   return [...providers].sort((a, b) => HEADROOM_ORDER[a.status] - HEADROOM_ORDER[b.status] || (b.remaining_pct ?? -1) - (a.remaining_pct ?? -1));
 }
 

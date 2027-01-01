@@ -1,3 +1,4 @@
+import { backAt, percent } from "./format";
 import type { PlanWindow } from "./usage";
 
 type Limit = Pick<PlanWindow, "id" | "label" | "model" | "left_percent"> & { resets_at?: string | null; resets_at_utc?: string | null };
@@ -21,6 +22,11 @@ export interface Shared {
 export interface Total {
   /** What all of them have left together, in percent of all of them. */
   left: number;
+  /** What can be used of it right now: nothing while every one of them waits for a limit, such as its 5 hours. */
+  now: number;
+  used_up: boolean;
+  /** When the first of them can go on, while none can. */
+  back: string | null;
   /** The most that a single one has left. */
   best: number;
   /** How many of them say what they have left, and how many don't. */
@@ -33,13 +39,20 @@ export interface Total {
 /** Claude and GPT models have limits of their own on Antigravity, and Gemini's don't hold for them. */
 const IS_OTHERS = /claude|opus|sonnet|haiku|gpt/i;
 
-/** What an account has left for a model, or for most of them when none is named. */
-function limitFor(windows: PlanWindow[], model: string): PlanWindow | undefined {
-  const others = windows.filter((w) => w.id.startsWith("3p-"));
-  if (others.length > 0 && IS_OTHERS.test(model)) return others.find((w) => w.id === "3p-weekly") ?? others[0];
-  const whole = mainWindow(windows.filter((w) => !w.model && !w.id.startsWith("3p-")));
-  const ofModel = windows.filter((w) => w.model && !w.id.startsWith("3p-") && model.toLowerCase().includes(w.model.toLowerCase()));
-  return whole && ofModel.reduce((low, w) => (w.left_percent < low.left_percent ? w : low), whole);
+const isOthers = (w: PlanWindow) => w.id.startsWith("3p-");
+
+/** The limits of an account that hold for a model, or for most of them when none is named. None when it doesn't say. */
+function holdingFor(windows: PlanWindow[], model: string): PlanWindow[] {
+  if (IS_OTHERS.test(model) && windows.some((w) => isOthers(w) || w.id.startsWith("gemini-"))) return windows.filter(isOthers);
+  return windows.filter((w) => !isOthers(w) && (!w.model || model.toLowerCase().includes(w.model.toLowerCase())));
+}
+
+/** The one of these limits that says how much is left. */
+function limitOf(holding: PlanWindow[]): PlanWindow | undefined {
+  const others = holding.filter(isOthers);
+  if (others.length > 0) return others.find((w) => w.id === "3p-weekly") ?? others[0];
+  const whole = mainWindow(holding.filter((w) => !w.model));
+  return whole && holding.filter((w) => w.model).reduce((low, w) => (w.left_percent < low.left_percent ? w : low), whole);
 }
 
 /** Someone who switched one off doesn't count on it. One that the hub itself paused because it is used up is only empty. */
@@ -52,26 +65,41 @@ export const counts = (one: Pick<Shared, "on" | "disabled_reason">) => one.on ||
 export function totalOf(subscriptions: Shared[] | null | undefined, model = "", now = Date.now()): Total | null {
   const own = (subscriptions ?? []).filter(counts);
   if (own.length < 2) return null;
-  const mains = own.flatMap((one): Array<{ left_percent: number; resets_at: string | null }> => {
+  const mains = own.flatMap((one): Array<{ left_percent: number; resets_at: string | null; waits: boolean; back: string | null }> => {
     const isOpen = (at?: string | null) => !at || Date.parse(at) > now;
     const windows = one.windows
       .map((w) => ({ ...w, resets_at: w.resets_at ?? w.resets_at_utc ?? null, runs_out_at: null, pace: null }))
       // What was left before a reset says nothing about what is left after it.
       .filter((w) => isOpen(w.resets_at));
-    const limit = limitFor(windows, model);
-    if (limit) return [limit];
-    return !one.on && one.windows.length === 0 && isOpen(one.resets_at) ? [{ left_percent: 0, resets_at: one.resets_at ?? null }] : [];
+    const whole = (isOpen(one.resets_at) && one.resets_at) || null;
+    const holding = holdingFor(windows, model);
+    const limit = limitOf(holding);
+    if (limit) {
+      // Less than half a percent shows as nothing. Work goes on once the last of them is back.
+      const spent = holding.filter((w) => w.left_percent <= 0.5);
+      return [{ ...limit, waits: !one.on || spent.length > 0, back: backAt(spent.map((w) => w.resets_at)) ?? whole }];
+    }
+    return !one.on && one.windows.length === 0 && isOpen(one.resets_at) ? [{ left_percent: 0, resets_at: whole, waits: true, back: whole }] : [];
   });
   if (mains.length === 0) return null;
   const left = mains.map((w) => Math.max(0, Math.min(100, w.left_percent)));
+  const together = left.reduce((sum, n) => sum + n, 0) / left.length;
+  const used_up = mains.every((w) => w.waits);
+  const first = (times: Array<string | null>) => times.filter((at) => at !== null).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
   return {
-    left: left.reduce((sum, n) => sum + n, 0) / left.length,
+    left: together,
+    now: used_up ? 0 : together,
+    used_up,
+    back: used_up ? first(mains.map((w) => w.back)) : null,
     best: Math.max(...left),
     known: left.length,
     silent: own.length - left.length,
-    next_reset: mains.flatMap((w) => (w.left_percent < 100 && w.resets_at) || []).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null,
+    next_reset: first(mains.map((w) => (w.left_percent < 100 ? w.resets_at : null))),
   };
 }
 
 /** "5 subscriptions", or "3 of 5 subscriptions" when the others don't say. */
 export const countedText = ({ known, silent }: Total) => `${silent ? `${known} of ${known + silent}` : known} subscriptions`;
+
+/** What is left behind the short limits while those are used up in every one of them. */
+export const behindText = ({ used_up, left }: Total) => (used_up && left > 0.5 ? `Apart from the short limits, ${percent(left)} is left in total.` : "");

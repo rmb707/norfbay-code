@@ -4,7 +4,7 @@ import type { ProviderBalance, QuotaWindowSummary, SystemStatusPayload, ThreadUs
 import { duration, money, percent, resetTime, tokens } from "./format";
 import { ACTION, Headline, Meter, POPOVER, SECTION, TONE, type Tone } from "./Meter";
 import { Subscriptions } from "./Subscriptions";
-import { countedText, type Total } from "./total";
+import { behindText, countedText, type Total } from "./total";
 import { grouped, PlanLine, planName, RefreshButton } from "./PlanSummaryRow";
 import { asOf, usePlans } from "./usePlans";
 
@@ -30,25 +30,29 @@ export function paceOf({ left_percent, pace_state, will_deplete_before_reset }: 
   return { tone: "good", word: "" };
 }
 
-function Quota({ pool, main, total }: { pool: Pool; main: QuotaWindowSummary | null; total: Total | null }) {
+export function Quota({ pool, main, total }: { pool: Pool; main: QuotaWindowSummary | null; total: Total | null }) {
   const of = main ?? pool;
   const { tone, word } = paceOf(of);
   const resets = resetTime(of.resets_at_utc, main?.resets_at_pacific ?? pool.reset_pacific);
   const ends = of.projected_depletion_secs;
   const shared = pool.subscriptions ?? [];
   if (total) {
-    const { tone, word } = paceOf({ left_percent: total.left, pace_state: pool.status === "exhausted" ? "exhausted" : undefined });
+    const { tone, word } = paceOf({ left_percent: total.now });
     return (
       <>
         <Headline
-          value={percent(total.left)}
-          says={`left in total · ${countedText(total)}`}
+          value={percent(total.now)}
+          says={`left ${total.used_up ? "right now" : "in total"} · ${countedText(total)}`}
           aside={word && <span className="font-medium" style={{ color: TONE[tone] }}>{word}</span>}
         />
         <span className="block py-1">
-          <Meter thick parts={[{ width: total.left, color: TONE[tone] }]} />
+          <Meter thick parts={[{ width: total.now, color: TONE[tone] }]} />
         </span>
-        {total.next_reset && <p className="tabular-nums text-[var(--fg-muted)]">The next one resets {resetTime(total.next_reset, null)}.</p>}
+        {total.used_up
+          ? (total.back || behindText(total)) && (
+              <p className="tabular-nums text-[var(--fg-muted)]">{[total.back && `The first one is back ${resetTime(total.back, null)}.`, behindText(total)].filter(Boolean).join(" ")}</p>
+            )
+          : total.next_reset && <p className="tabular-nums text-[var(--fg-muted)]">The next one resets {resetTime(total.next_reset, null)}.</p>}
         <Subscriptions all={shared} />
       </>
     );

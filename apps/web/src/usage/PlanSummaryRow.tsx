@@ -2,7 +2,7 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 import { formatProviderName } from "../modelLabels";
 import { ago, backAt, clamp, moment, money, percent } from "./format";
 import { Meter, TONE, type Tone } from "./Meter";
-import { countedText, counts, mainWindow, totalOf } from "./total";
+import { behindText, countedText, counts, mainWindow, totalOf } from "./total";
 import type { Plan, PlanAccount, PlanWindow } from "./usage";
 
 export { mainWindow };
@@ -44,27 +44,29 @@ export const spentText = ({ amount, currency, partial }: NonNullable<Plan["spent
 
 const whole = (n: number) => Math.round(n).toLocaleString();
 
-/** How many percent a row says are left: of all subscriptions of a hub together, or else of the limit that says most. */
+/** How many percent a row says can be used: of all subscriptions of a hub together, or else of the limit that says most. */
 export function leftOf(plan: Plan): number | null {
   if (plan.hours?.used_percent != null) return 100 - plan.hours.used_percent;
   if (plan.status === "not_reported") return null;
-  return totalOf(plan.subscriptions)?.left ?? mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows)?.left_percent ?? null;
+  return totalOf(plan.subscriptions)?.now ?? mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows)?.left_percent ?? null;
 }
 
 /** All subscriptions of a hub as one. */
 function Together({ plan }: { plan: Plan }) {
   const total = totalOf(plan.subscriptions);
   if (!total) return null;
-  const tone: Tone = total.left <= 0 ? "bad" : total.left <= 15 ? "warn" : "good";
+  const tone: Tone = total.now <= 0 ? "bad" : total.now <= 15 ? "warn" : "good";
   return (
-    <div data-plan-total={Math.round(total.left)} className="mt-1 text-[11px] text-[var(--fg-muted)]">
+    <div data-plan-total={Math.round(total.now)} className="mt-1 text-[11px] text-[var(--fg-muted)]">
       <p className="tabular-nums">
-        <span className="text-[15px] font-semibold text-[var(--fg)]">{percent(total.left)}</span> left in total, over {countedText(total)}
+        <span className="text-[15px] font-semibold text-[var(--fg)]">{percent(total.now)}</span> left {total.used_up ? "right now" : "in total"}, over {countedText(total)}
       </p>
       <span className="my-1.5 block">
-        <Meter parts={[{ width: clamp(total.left), color: TONE[tone] }]} />
+        <Meter parts={[{ width: clamp(total.now), color: TONE[tone] }]} />
       </span>
-      {total.next_reset && <p>The next one resets {moment(total.next_reset)}.</p>}
+      {total.used_up
+        ? (total.back || behindText(total)) && <p>{[total.back && `The first one is back ${moment(total.back)}.`, behindText(total)].filter(Boolean).join(" ")}</p>
+        : total.next_reset && <p>The next one resets {moment(total.next_reset)}.</p>}
     </div>
   );
 }

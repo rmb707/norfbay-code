@@ -21,7 +21,7 @@ use tokio::process::Command;
 /// The pool that stands for the program that reads the accounts when it fails, so that whoever shows the pools can say so.
 pub const ACCOUNT_PROGRAM: &str = "account-program";
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct QuotaWindowSummary {
     /// The same from one reading to the next, and no other window of the account has it.
     #[serde(default)]
@@ -44,7 +44,7 @@ pub struct QuotaWindowSummary {
 }
 
 /// One of the accounts behind a server of your own.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subscription {
     /// The account it belongs to.
     pub name: String,

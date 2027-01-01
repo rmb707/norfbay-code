@@ -1,9 +1,18 @@
 // @ts-ignore Bun provides this module when it runs the tests; the app itself doesn't install Bun's types.
 import { expect, test } from "bun:test";
-import type { SystemStatusPayload } from "../types";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { asShown } from "../components/master/Headroom";
+import { UsageHorizonBar } from "../components/UsageHorizonBar";
+import { byHeadroom } from "../led";
+import { headroomFromPlans } from "../masterApi";
+import type { ProviderHeadroom, ProviderInstanceConfig, SystemStatusPayload } from "../types";
+import { resetTime } from "../usage/format";
 import { quotaOf } from "../usage/modelQuota";
 import { leftOf } from "../usage/PlanSummaryRow";
-import { countedText, totalOf } from "../usage/total";
+import { Subscriptions } from "../usage/Subscriptions";
+import { behindText, countedText, totalOf } from "../usage/total";
+import { Quota, type Pool } from "../usage/UsagePopover";
 import type { Plan, PlanAccount } from "../usage/usage";
 
 const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
@@ -81,4 +90,66 @@ test("the picker says the total, and a second account never what the first has",
   expect(quotaOf(sys, "team-hub")).toMatchObject({ text: "2/3 active · 9%", tone: "warn" });
   expect(quotaOf(sys, "grok")!.text).toBe("46%");
   expect(quotaOf(sys, "grok-work")!.text).toBe("Not reported");
+});
+
+test("while every subscription is out of its 5 hours nothing can be used, and it says when the first is back", () => {
+  const two = [account([limit("5-hour", 0, 0.2), limit("Weekly", 70, 5)]), account([limit("5-hour", 0, 0.1), limit("Weekly", 50, 6)])];
+  const total = totalOf(two)!;
+  expect(total).toMatchObject({ left: 60, now: 0, used_up: true, back: two[1].windows[0].resets_at });
+  expect(behindText(total)).toBe("Apart from the short limits, 60% is left in total.");
+  expect(leftOf({ status: "exhausted", hours: null, windows: [], subscriptions: two } as unknown as Plan)).toBe(0);
+  // One that waits for its week as well is not back with its 5 hours.
+  expect(totalOf([account([limit("5-hour", 0, 0.1), limit("Weekly", 0, 3)]), two[0]])!.back).toBe(two[0].windows[0].resets_at);
+  // One that can still work is enough.
+  expect(totalOf([two[0], account([limit("5-hour", 5, 0.1), limit("Weekly", 50, 6)])])).toMatchObject({ left: 60, now: 60, used_up: false, back: null });
+});
+
+test("the message box and its window then don't offer the week", () => {
+  const limitNow = (label: string, left_percent: number, days: number, duration_minutes: number) => ({ id: label, label, left_percent, duration_minutes, model: null, resets_at_utc: inDays(days) });
+  const one = (name: string, hours: number, left: number) => ({ name, on: true, left_percent: left, windows: [limitNow("5-hour", 0, hours / 24, 300), limitNow("Weekly", left, 5, 10080)] });
+  const subscriptions = [one("a", 2, 70), one("b", 4, 50)];
+  const [hours, week] = subscriptions[0].windows;
+  const pool = { pool: "team-hub", status: "exhausted", left_percent: 70, healthy_accounts: 0, resets_at_utc: hours.resets_at_utc, weekly_window: week, windows: [hours, week], subscriptions } as unknown as Pool;
+  const sys = { cluster: { pools: [pool], local_nodes: [] } } as unknown as SystemStatusPayload;
+  const back = resetTime(hours.resets_at_utc, null);
+
+  const bar = renderToStaticMarkup(createElement(UsageHorizonBar, { sys, providers: [{ id: "team-hub", display_name: "Team Hub", enabled: true } as ProviderInstanceConfig], providerId: "team-hub", effort: "", onRouteChange: () => {} }));
+  expect(bar).toContain("0% left right now over 2 subscriptions");
+  expect(bar).not.toContain("60%");
+  const quota = renderToStaticMarkup(createElement(Quota, { pool, main: week as never, total: totalOf(subscriptions) }));
+  expect(quota).toContain(`The first one is back ${back}. Apart from the short limits, 60% is left in total.`);
+  expect(quota).not.toContain("The next one resets");
+  expect(quota).toMatch(/>0%<.*left right now · 2 subscriptions/);
+  expect(renderToStaticMarkup(createElement(Subscriptions, { all: subscriptions as never }))).toContain(`5-hour used up, back ${back}`);
+});
+
+test("an Antigravity account that doesn't say what is left for Claude and GPT is silent for them", () => {
+  const gemini = { ...limit("Weekly (Gemini)", 90, 2), id: "gemini-weekly" };
+  const others = (left: number, days: number) => ({ ...limit("Weekly (Claude/GPT)", left, days, "Claude/GPT"), id: "3p-weekly" });
+  const says = account([gemini, others(10, 2)]);
+  for (const silent of [account([gemini]), account([gemini, others(80, -1)])]) {
+    expect(totalOf([says, silent], "claude-opus-4-6")).toMatchObject({ left: 10, known: 1, silent: 1 });
+    expect(totalOf([silent, silent], "claude-opus-4-6")).toBeNull();
+    expect(totalOf([says, silent], "gemini-4-neon")).toMatchObject({ left: 90, known: 2 });
+  }
+  // A hub that doesn't tell them apart has one week for all.
+  expect(totalOf([account([limit("Weekly", 60, 2)]), account([limit("Weekly", 20, 2)])], "claude-opus-5-6")!.left).toBe(40);
+});
+
+test("the plans of a master show a hub's total too, from a new server and from an older one", () => {
+  const five = [87, 0, 0, 0, 0].map((left, i) => account([limit("5-hour", 50, 0.1), limit("Weekly", left, 7 - i)]));
+  const plan = (id: string, windows: PlanAccount["windows"], subscriptions: PlanAccount[]) => ({ id, name: id, kind: "plan", status: "ok", windows, subscriptions }) as unknown as Plan;
+  const older = headroomFromPlans([plan("hub", five[0].windows, five), plan("one", [limit("Weekly", 40, 2)], [])]);
+  const newer: ProviderHeadroom[] = [
+    { provider_id: "hub", name: "hub", status: "available", remaining_pct: 50, windows: [], subscriptions: five },
+    { provider_id: "one", name: "one", status: "available", remaining_pct: 40, windows: [] },
+  ];
+  for (const providers of [older, newer]) {
+    const shown = byHeadroom(providers.map(asShown));
+    expect(shown.map((of) => [of.provider_id, of.status, Math.round(of.remaining_pct!)])).toEqual([["one", "available", 40], ["hub", "available", 17]]);
+    // Only what is shown differs.
+    expect(providers[0].remaining_pct).toBe(50);
+  }
+  const waiting = [3, 5].map((hours) => account([limit("5-hour", 0, hours / 24), limit("Weekly", 60, 5)]));
+  expect(asShown({ ...newer[0], subscriptions: waiting })).toMatchObject({ status: "exhausted", remaining_pct: 0, reset_at: waiting[0].windows[0].resets_at });
 });

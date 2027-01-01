@@ -65,13 +65,13 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
     }
     const total = totalOf(accounts, model);
     if (total) {
-      const resets = resetTime(total.next_reset, null);
+      const resets = resetTime(total.used_up ? total.back : total.next_reset, null);
       return say(
-        `${active}/${accounts.length} active · ${percent(total.left)}`,
-        total.left <= 15 || old ? "warn" : "quiet",
-        `${percent(total.left)} left in total. ${active} of ${accounts.length} subscriptions have something left, the most ${percent(total.best)}.${old}`,
-        resets && `Next reset ${resets}`,
-        total.left,
+        `${active}/${accounts.length} active · ${percent(total.now)}`,
+        total.now <= 15 || old ? "warn" : "quiet",
+        `${percent(total.now)} left in total. ${active} of ${accounts.length} subscriptions have something left, the most ${percent(total.best)}.${old}`,
+        resets && `${total.used_up ? "Back" : "Next reset"} ${resets}`,
+        total.now,
       );
     }
     const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);

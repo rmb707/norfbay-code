@@ -7,7 +7,7 @@ use chrono::{DateTime, Local, Utc};
 use nb_core::{ModelGovernanceConfig, ProviderInstanceConfig, load_user_settings};
 use nb_providers::switchyard::first_model_with_quota;
 use nb_providers::usage::{USED_UP_PERCENT, bucket_covers};
-use nb_providers::{ClusterAndSubStatus, candidate_models_for};
+use nb_providers::{ClusterAndSubStatus, Subscription, candidate_models_for};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +41,10 @@ pub struct ProviderHeadroom {
     pub reset_at: Option<String>,
     pub windows: Vec<HeadroomWindow>,
     pub recommended_model: Option<String>,
+    /// Every account of a hub, only so that the page can show what all of them have left. Work goes by the figures above,
+    /// which are those of the best one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<Subscription>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -130,6 +134,7 @@ fn headroom_of(
             })
             .collect(),
         recommended_model: first_model_with_quota(provider, gov, pool, now),
+        subscriptions: pool.map(|pool| pool.subscriptions.clone()).unwrap_or_default(),
     }
 }
 
@@ -316,6 +321,21 @@ mod tests {
         let shown: Vec<_> = report.providers.iter().map(|of| (of.status, of.remaining_pct)).collect();
         assert_eq!(shown, [("available", Some(94.0)), ("available", Some(40.0)), ("exhausted", Some(2.0))]);
         assert!(!report.providers.iter().any(|of| of.provider_id == "off" || of.provider_id == "fleet-local"));
+    }
+
+    #[test]
+    fn a_hub_names_all_its_accounts_and_still_goes_by_the_best_one() {
+        let account = |name: &str, left| json!({ "name": name, "on": true, "left_percent": left, "windows": week(left) });
+        let mut limits = limits(vec![("one", week(87.0)), ("two", week(60.0))]);
+        limits.pools[0].subscriptions = serde_json::from_value(json!([account("a", 87.0), account("b", 0.0)])).unwrap();
+        let report = rank(&limits, &Accounts::default(), &ModelGovernanceConfig::default());
+        let hub = &report.providers[0];
+        assert_eq!((hub.provider_id.as_str(), hub.status, hub.remaining_pct), ("one", "available", Some(87.0)));
+        assert_eq!(report.recommended_order, ["one", "two", "three"]);
+        let said = serde_json::to_value(&report).unwrap();
+        let names: Vec<_> = said["providers"][0]["subscriptions"].as_array().unwrap().iter().map(|one| &one["name"]).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(said["providers"][1].get("subscriptions").is_none());
     }
 
     #[test]
