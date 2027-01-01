@@ -18,7 +18,14 @@ export function Subscriptions({ all }: { all: Account[] }) {
         const left = one.on && week ? (one.left_percent ?? week.left_percent) : null;
         const usedUp = left != null && left <= 0;
         const resets = resetTime(week?.resets_at_utc, week?.resets_at_pacific);
-        const others = one.windows.filter((window) => window !== week).map((window) => `${window.model ?? window.label} ${percent(window.left_percent)}`);
+        // A used-up short limit holds all of it up until then, however much of the week is left.
+        const held = one.on && one.windows.some((window) => window !== week && !window.model && window.left_percent <= 0);
+        const others = one.windows
+          .filter((window) => window !== week)
+          .map((window) => {
+            const again = window.left_percent <= 0 && resetTime(window.resets_at_utc, window.resets_at_pacific);
+            return `${window.model ?? window.label} ${again ? `used up, back ${again}` : percent(window.left_percent)}`;
+          });
         const back = resetTime(one.resets_at ?? week?.resets_at_utc, null);
         const about = !one.on
           ? ["Switched off in the hub", one.disabled_reason, back && `back ${back}`].filter(Boolean).join(" · ")
@@ -32,7 +39,7 @@ export function Subscriptions({ all }: { all: Account[] }) {
               {left != null && (
                 <>
                   <span className="w-24 shrink-0">
-                    <Meter parts={[{ width: left, color: TONE[usedUp ? "bad" : left <= 15 ? "warn" : "good"] }]} />
+                    <Meter parts={[{ width: left, color: TONE[usedUp || held ? "bad" : left <= 15 ? "warn" : "good"] }]} />
                   </span>
                   <span className="w-11 shrink-0 text-end text-[var(--fg-muted)]">{percent(left)}</span>
                 </>

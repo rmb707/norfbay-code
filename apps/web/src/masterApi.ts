@@ -121,7 +121,7 @@ export function agentOutput(projectId: string, laneId: string): Promise<AgentOut
 }
 
 /** Below this share of a plan, it is running low. */
-const LOW = 15;
+export const LOW = 15;
 
 const statusOf = (left: number | null): ProviderHeadroom["status"] => (left === null ? "unknown" : left <= 0 ? "exhausted" : left < LOW ? "low" : "available");
 
@@ -133,7 +133,7 @@ export function headroomFromPlans(plans: Plan[]): ProviderHeadroom[] {
     const windows = plan.windows.map((window) => ({ label: window.label, remaining_pct: window.left_percent, reset_at: window.resets_at }));
     const tightest = [...windows].sort((a, b) => a.remaining_pct - b.remaining_pct)[0];
     const left = tightest?.remaining_pct ?? null;
-    return { provider_id: plan.id, name: plan.name ?? plan.id, status: statusOf(left), remaining_pct: left, reset_at: tightest?.reset_at, windows };
+    return { provider_id: plan.id, name: plan.name ?? plan.id, status: statusOf(left), remaining_pct: left, reset_at: tightest?.reset_at, windows, subscriptions: plan.subscriptions };
   });
 }
 

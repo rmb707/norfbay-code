@@ -111,7 +111,8 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     const limited = issues > 0 ? [`${issues} rate-limited`] : [];
     const total = totalOf(plan.subscriptions);
     if (total) {
-      const reset = plan.status === "exhausted" ? soonestBack && `Back ${shortWhen(soonestBack)}` : total.next_reset && `Next reset ${shortWhen(total.next_reset)}`;
+      const back = total.back ?? soonestBack;
+      const reset = total.used_up ? back && `Back ${shortWhen(back)}` : total.next_reset && `Next reset ${shortWhen(total.next_reset)}`;
       return { text: [`Total of ${countedText(total)}`, reset, ...limited].filter(Boolean).join(" · ") };
     }
     const parts: string[] = [];

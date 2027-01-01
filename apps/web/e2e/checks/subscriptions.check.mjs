@@ -10,6 +10,7 @@ export const options = { projects: 1, threads: 1, messages: 0 };
 const inDays = (days) => new Date(Date.now() + days * 86_400_000).toISOString();
 const limit = (id, left, days, model = null) => ({ id, model, usedPercent: 100 - left, leftPercent: left, resetsAt: inDays(days) });
 const week = (left, days, model = null) => ({ ...limit("seven_day", left, days, model), durationMinutes: 10080 });
+const fiveHours = (days) => ({ ...limit("five_hour", 0, days), durationMinutes: 300 });
 const account = (hub, email, left, windows, more = {}) => ({ provider: hub.split("-")[0], hub, email, enabled: true, leftPercent: left, windows, ...more });
 const REPORT = {
   pools: {},
@@ -17,6 +18,8 @@ const REPORT = {
     account("team-hub", "empty@example.com", 0, [week(0, 1), week(54, 1, "Fable")]),
     account("team-hub", "a.rather.long.name.for.one.account@example.com", 22, [week(22, 4), week(43, 4, "Fable")]),
     account("team-hub", "low@example.com", 4, [week(4, 5), week(54, 5, "Fable")]),
+    account("waiting-hub", "first@example.com", 70, [fiveHours(0.1), week(70, 5)]),
+    account("waiting-hub", "second@example.com", 50, [fiveHours(0.15), week(50, 6)]),
     account("codex-team", "off@example.com", null, [limit("primary", 0, 3)], { enabled: false, disabled_reason: "weekly limit", resetsAt: inDays(3) }),
     account("codex-team", "codex@example.com", 61, [limit("primary", 61, 2)]),
   ],
@@ -30,7 +33,7 @@ const REPORT = {
   "compute-hours": { remainingHours: 1531, includedHours: 2917, activeHosts: 58, periodEnd: inDays(9) },
 };
 const ORDER = ["a.rather.long.name.for.one.account@example.com", "low@example.com", "empty@example.com"];
-const EVERYONE = ["antigravity", "compute-hours", "team-hub", "codex-team", "cursor", "fleet-local", "grok", "grok-work", "grok-home", "extra-hub", "near"];
+const EVERYONE = ["antigravity", "compute-hours", "team-hub", "waiting-hub", "codex-team", "cursor", "fleet-local", "grok", "grok-work", "grok-home", "extra-hub", "near"];
 
 export default async function ({ sandbox, chrome, check }) {
   const { api, home, base } = sandbox;
@@ -57,6 +60,7 @@ export default async function ({ sandbox, chrome, check }) {
 
   // A clean runner may have no subscription CLIs installed. Give it a known plan.
   await api("POST", "/api/settings/providers", { id: "team-hub", display_name: "Team Hub", driver: "claude_cli", enabled: true, default_model: "claude-opus-5-6", allowed_models: ["claude-opus-5-6"] });
+  await api("POST", "/api/settings/providers", { id: "waiting-hub", display_name: "Waiting Hub", driver: "claude_cli", enabled: true, default_model: "claude-opus-5-6", allowed_models: ["claude-opus-5-6"] });
   // Most people have no such program.
   for (const usage_command of [undefined, "  "]) {
     settings({ usage_command });
@@ -88,6 +92,7 @@ export default async function ({ sandbox, chrome, check }) {
   const made = await api("POST", `/api/projects/${project.id}/threads`, { title: "On the hub", provider_id: "team-hub", model: "claude-opus-5-6" });
   const thread = made.thread ?? made;
   const at = `/?project=${project.id}&thread=${thread.id}`;
+  const held = await api("POST", `/api/projects/${project.id}/threads`, { title: "On the one that waits", provider_id: "waiting-hub", model: "claude-opus-5-6" });
 
   const pick = (page, what) => page.until(`(()=>{const it=${what};it?.click();return !!it})()`, 10_000);
   /** Each subscription in a window: whose it is, and everything it says. */
@@ -134,12 +139,24 @@ export default async function ({ sandbox, chrome, check }) {
     check(`${size}: Grok by its name`, /^Grok Active/.test(plans.grok?.text), plans.grok);
     check(`${size}: every account of Grok has figures of its own, or none`, plans.grok?.text.includes("88%") && plans["grok-work"]?.text.includes("31%") && plans["grok-home"]?.status === "not_reported" && !plans["grok-home"].text.includes("%"), [plans["grok-work"], plans["grok-home"]]);
     check(`${size}: a hub's total is over its subscriptions`, /9% left in total, over 3 subscriptions/.test(plans["team-hub"]?.text), plans["team-hub"]);
+    check(`${size}: nothing right now when all of them wait`, /0% left right now, over 2 subscriptions The first one is back /.test(plans["waiting-hub"]?.text) && !/60% left/.test(plans["waiting-hub"].text), plans["waiting-hub"]);
     check(`${size}: and one with a single subscription in use has none`, !/in total/.test(plans["codex-team"]?.text), plans["codex-team"]);
     check(`${size}: one that is no provider here by its label, or else by its id`, /^Spare accounts Active/.test(plans["extra-hub"]?.text) && /^Codex Team Active/.test(plans["codex-team"]?.text), [plans["extra-hub"], plans["codex-team"]]);
     check(`${size}: the computers`, plans["fleet-local"]?.text.includes("1 of 1 online") && plans["fleet-local"].text.includes("Test Tower"), plans["fleet-local"]);
     check(`${size}: and says how old it is`, /As of \d/.test(await page.ev("document.querySelector('[data-as-of]')?.innerText ?? ''")) && plans["compute-hours"].text.includes("Updated "));
     check(`${size}: nothing sticks out there`, await fits(page, '[data-setting="What is left"]'));
     await shot("page");
+
+    await page.goto(`/?project=${project.id}&thread=${(held.thread ?? held).id}`);
+    check(`${size}: a hub whose accounts all wait for their 5 hours has nothing left right now`, await page.until("/Waiting Hub, 0% left right now over 2 subscriptions/.test(document.querySelector('[data-usage-horizon]')?.getAttribute('aria-label') ?? '')", 10_000), await page.ev("document.querySelector('[data-usage-horizon]')?.getAttribute('aria-label')"));
+    await page.click("[data-usage-horizon]");
+    await page.until("document.querySelector('[data-usage-popover] [data-subscription]')", 10_000);
+    await page.settled();
+    const waits = await page.ev("document.querySelector('[data-usage-popover]').innerText.replace(/\\s+/g, ' ')");
+    check(`${size}: and says when the first is back, not when a week resets`, /0% left right now · 2 subscriptions Used up The first one is back .+ Apart from the short limits, 60% is left in total\./.test(waits) && !waits.includes("The next one resets"), waits);
+    check(`${size}: and so does each account`, (await listed(page, "[data-usage-popover]")).every(([, text]) => /5-hour used up, back /.test(text)), await listed(page, "[data-usage-popover]"));
+    check(`${size}: and nothing sticks out of it`, await fits(page, "[data-usage-popover]"));
+    await shot("waiting");
 
     await page.goto("/?settings=usage&tab=plans");
     check(`${size}: a link leads to Plans and limits`, await page.until(plansTab, 10_000));

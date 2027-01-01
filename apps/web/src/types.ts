@@ -1,5 +1,6 @@
 import type { PageLook } from "./browser/SizeMenu";
 import type { OwnModels } from "./modelLabels";
+import type { Shared } from "./usage/total";
 import type { WorkNote } from "./workLog";
 export type AutonomyPolicy = "manual" | "propose" | "auto_bounded" | "full_bypass";
 export type SandboxMode = "off" | "workspace_write" | "workspace_write_offline";
@@ -2069,6 +2070,8 @@ export interface ProviderHeadroom {
   remaining_pct: number | null;
   reset_at?: string | null;
   windows: HeadroomWindow[];
+  /** Every account of a hub, for what all of them have left. The figures above are those of the best one. */
+  subscriptions?: Shared[];
 }
 
 /** What became of one message or change of model to many threads. */
