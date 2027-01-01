@@ -45,7 +45,7 @@ pub enum DownloadState {
 
 /// Where a hidden browser puts files under a number, until the session they belong to takes them. It has one such place
 /// for all sessions, and what was left there goes at the next start.
-fn arriving() -> PathBuf {
+pub(crate) fn arriving() -> PathBuf {
     nb_core::nb_home_dir().join("browser-sessions").join("arriving")
 }
 

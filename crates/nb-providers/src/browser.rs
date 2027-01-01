@@ -1749,6 +1749,26 @@ pub(crate) fn delete_left_folder(folder: PathBuf) {
     });
 }
 
+/// Deletes what an earlier daemon left. After a crash its browsers can run and write a moment longer, which keeps a folder
+/// or puts it back. Some hold a copy of an account, so this looks 20 times, `pause` apart, and not only at the next start.
+async fn delete_abandoned_folders(mut folders: Vec<PathBuf>, pause: Duration) {
+    for round in 0..20 {
+        if round > 0 {
+            tokio::time::sleep(pause).await;
+        }
+        for folder in folders.iter().filter(|folder| folder.exists() && !is_singleton_lock_alive(folder)) {
+            if let Err(e) = tokio::fs::remove_dir_all(folder).await {
+                tracing::debug!("could not delete {} yet: {e}", folder.display());
+            }
+        }
+        // The only one without a name of its own: the browsers of this daemon use it too.
+        folders.retain(|folder| *folder != crate::browser_save::arriving());
+    }
+    for folder in folders.iter().filter(|folder| folder.exists()) {
+        tracing::warn!("could not delete {}, which an earlier daemon left", folder.display());
+    }
+}
+
 /// Pure native Rust NOCA-grade Multi-Profile Browser Controller using Chrome DevTools Protocol (CDP).
 /// Supports shared multi-tab persistent profiles, real headed Chrome sign-in handoff,
 /// Set-of-Marks DOM indexing, SHA-256 observation-bound `state_id`
@@ -2883,21 +2903,8 @@ impl BrowserController {
         }
         let root = nb_core::nb_home_dir().join("browser-sessions");
         let left = [root, nb_core::nb_home_dir().join(GIVEN)];
-        let folders: Vec<PathBuf> = left
-            .iter()
-            .flat_map(std::fs::read_dir)
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|dir| !is_singleton_lock_alive(dir))
-            .collect();
-        tokio::spawn(async move {
-            for folder in folders {
-                if let Err(e) = tokio::fs::remove_dir_all(&folder).await {
-                    tracing::warn!("could not delete {}: {e}", folder.display());
-                }
-            }
-        });
+        let folders: Vec<PathBuf> = left.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|e| e.path()).collect();
+        tokio::spawn(delete_abandoned_folders(folders, Duration::from_millis(500)));
     }
 
     /// NB Code quits, and every Chrome with it.
@@ -5917,6 +5924,31 @@ mod tests {
         let mut command = if cfg!(windows) { Command::new("ping") } else { Command::new("/bin/sleep") };
         command.args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"] }).stdout(Stdio::null()).kill_on_drop(true);
         command
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_crash_left_goes_once_its_browser_has_ended() {
+        let root = nb_core::files::Temporary::at(std::env::temp_dir().join(new_id("left")));
+        let (locked, written) = (root.join("copy_locked"), root.join("copy_written"));
+        for folder in [&locked, &written] {
+            std::fs::create_dir_all(folder.join("Default")).unwrap();
+        }
+        let mut browser = a_program_that_waits().spawn().unwrap();
+        std::os::unix::fs::symlink(format!("host-{}", browser.id().unwrap()), locked.join("SingletonLock")).unwrap();
+        let deleting = tokio::spawn(delete_abandoned_folders(vec![locked.clone(), written.clone()], Duration::from_millis(50)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while written.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a folder that nobody uses goes at once");
+        assert!(locked.exists(), "a browser that still runs keeps its folder");
+        std::fs::create_dir_all(written.join("Default")).unwrap(); // a helper that writes for a moment longer
+        browser.kill().await.unwrap();
+        deleting.await.unwrap();
+        assert!(!locked.exists() && !written.exists());
     }
 
     /// Windows soon gives the number of a browser that ended to any other program.
