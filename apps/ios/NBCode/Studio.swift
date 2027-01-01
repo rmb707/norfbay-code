@@ -103,6 +103,8 @@ final class Studio: NSObject, ObservableObject {
     }
 
     private var scannedAddress: HostAddress?
+    /// Whether the person is busy with another computer, or with a question about one.
+    var isChoosing: Bool { sheet != nil || proposed != nil || scannedAddress != nil }
 
     /// Anybody can print a code, so one for a computer that isn't known asks like a link does.
     func scanned(_ address: HostAddress) {

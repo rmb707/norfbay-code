@@ -4,6 +4,7 @@ import SwiftUI
 struct WelcomeView: View {
     let studio: Studio
     @StateObject private var nearby = Nearby()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isConnecting = false
     /// A second one may answer a little later, and then the person chooses.
     private static var patience: Duration {
@@ -30,7 +31,10 @@ struct WelcomeView: View {
                             HStack {
                                 ProgressView()
                                 Text("Connecting by itself…").foregroundStyle(.secondary)
-                                Button("Cancel") { isConnecting = false }
+                                Button("Cancel") {
+                                    isConnecting = false
+                                    HostStore.shared.decline()
+                                }
                             }
                             .font(.footnote)
                         }
@@ -41,7 +45,7 @@ struct WelcomeView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
-                AddressForm { studio.connect(to: $0) }
+                AddressForm(typing: { isConnecting = false }) { studio.connect(to: $0) }
                 TailscaleStatus()
                 Divider()
                 VStack(spacing: 8) {
@@ -59,11 +63,12 @@ struct WelcomeView: View {
         .defaultScrollAnchor(.center)
         .onAppear(perform: nearby.look)
         .onDisappear(perform: nearby.stop)
+        .onChange(of: scenePhase) { if scenePhase == .active { nearby.again() } }
         .task(id: nearby.computers) {
             isConnecting = nearby.computers.count == 1 && HostStore.shared.isNew
             guard isConnecting, (try? await Task.sleep(for: Self.patience)) != nil else { return }
             // Not under a scanner or a question that came up meanwhile.
-            if isConnecting, studio.sheet == nil, studio.proposed == nil, let only = nearby.computers.first { studio.connect(to: only.address) }
+            if isConnecting, HostStore.shared.isNew, !studio.isChoosing, let only = nearby.computers.first { studio.connect(to: only.address) }
             isConnecting = false
         }
     }
@@ -81,6 +86,7 @@ private struct NearbyButton: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(computer.name).font(.headline)
                     Text("Found in your network").font(.footnote).foregroundStyle(.secondary)
+                    Text(computer.address.short).font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
                 Text("Connect").font(.subheadline.weight(.semibold))
@@ -95,6 +101,7 @@ private struct NearbyButton: View {
 
 /// An address by hand. It is asked before it is kept.
 struct AddressForm: View {
+    var typing: () -> Void = {}
     let connect: (HostAddress) -> Void
     @State private var text = ""
     @State private var problem: String?
@@ -104,6 +111,7 @@ struct AddressForm: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 TextField("https://computer.tailnet.ts.net:7337", text: $text)
+                    .onChange(of: text) { typing() }
                     .textFieldStyle(.roundedBorder)
                     .keyboardType(.URL)
                     .textContentType(.URL)
@@ -154,6 +162,7 @@ struct ComputersView: View {
     @State private var health: [String: Health] = [:]
     @State private var edited: Host?
     @StateObject private var nearby = Nearby()
+    @Environment(\.scenePhase) private var scenePhase
 
     private var others: [Nearby.Computer] { nearby.computers.filter { store.host($0.address.origin) == nil } }
 
@@ -180,7 +189,7 @@ struct ComputersView: View {
                         Button { studio.connect(to: one.address) } label: {
                             Label {
                                 Text(one.name)
-                                Text("Found in your network").font(.footnote).foregroundStyle(.secondary)
+                                Text("Found in your network, \(one.address.short)").font(.footnote).foregroundStyle(.secondary)
                             } icon: { Image(systemName: "desktopcomputer") }
                         }
                     }
@@ -207,6 +216,7 @@ struct ComputersView: View {
             .sheet(item: $edited) { EditComputerView(host: $0) }
             .onAppear(perform: nearby.look)
             .onDisappear(perform: nearby.stop)
+            .onChange(of: scenePhase) { if scenePhase == .active { nearby.again() } }
             .task(id: store.hosts.map(\.origin)) {
                 await withTaskGroup(of: (String, Health).self) { group in
                     for host in store.hosts { group.addTask { (host.origin, await Health.check(host.origin)) } }

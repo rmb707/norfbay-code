@@ -171,7 +171,7 @@ Install [Tailscale](https://tailscale.com) on both devices, then open **Settings
 
 ### Found at home
 
-While that private address is on, a Mac or Linux computer tells your home network its name and the address, and nothing else. The iPhone and iPad app lists it as **Found in your network**. An app that never had a computer connects by itself when it finds exactly one. The app only uses an https address that leads into the Tailscale network it is in, and where NB Code answers. Finding a computer lets nobody in: the rules below decide that. Windows computers are not announced yet, so scan their code. To announce nothing, start NB Code with `NB_CODE_NEARBY=off`.
+While that private address is on, a Mac or Linux computer tells every local network it is in its name, that address and, like any device that announces something, its numbers in that network. The iPhone and iPad app lists it as **Found in your network**. An app that never had a computer connects by itself when it finds exactly one. **Cancel** stops that for good. The app only uses an https address that Tailscale itself confirms as a computer of your Tailscale network, and where NB Code answers. In a Tailscale network that you share with others, look at the address below the name: one of their computers can announce itself too. Finding a computer lets nobody in: the rules below decide that. Windows computers are not announced yet, so scan their code. To announce nothing, start NB Code with `NB_CODE_NEARBY=off`.
 
 ### Trusted by owner
 

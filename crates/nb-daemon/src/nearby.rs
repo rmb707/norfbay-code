@@ -25,7 +25,8 @@ pub fn changed() {
 /// Starts telling. Only the NB Code that a person uses does, not one that tests or tries something.
 pub fn spawn() {
     let is_live = std::env::var("NB_CODE_ROLE").map_or(true, |role| role == "live");
-    let is_off = std::env::var("NB_CODE_NEARBY").is_ok_and(|it| it == "off");
+    let is_off =
+        std::env::var("NB_CODE_NEARBY").is_ok_and(|it| ["off", "0", "false", "no"].contains(&it.trim().to_ascii_lowercase().as_str()));
     if !is_live || is_off || cfg!(not(any(target_os = "linux", target_os = "macos"))) {
         return;
     }
@@ -33,7 +34,10 @@ pub fn spawn() {
         let mut told: Option<(phone::Shared, Announcement)> = None;
         loop {
             let now = phone::shared().await;
-            let goes_on = told.as_mut().is_some_and(|(what, saying)| now.as_ref() == Some(what) && saying.is_there());
+            let goes_on = match &mut told {
+                Some((what, saying)) => now.as_ref() == Some(what) && saying.is_there().await,
+                None => false,
+            };
             if !goes_on {
                 // The one before ends first: both have the same name.
                 drop(told.take());
@@ -64,8 +68,11 @@ impl Announcement {
         Ok(this)
     }
 
-    fn is_there(&mut self) -> bool {
-        self.0.status().is_ok()
+    async fn is_there(&mut self) -> bool {
+        // One that ended still answers, and says so.
+        let Ok(answer) = self.0.status() else { return false };
+        let said = tokio::time::timeout(Duration::from_secs(5), answer.recv_async()).await;
+        matches!(said, Ok(Ok(mdns_sd::DaemonStatus::Running(_))))
     }
 }
 
@@ -85,6 +92,20 @@ fn service(what: &phone::Shared) -> Result<mdns_sd::ServiceInfo> {
     Ok(mdns_sd::ServiceInfo::new(&format!("{KIND}.local."), &what.computer, &host, "", port, &about[..])?.enable_addr_auto())
 }
 
+/// Starts a program that ends with this one, however that ends. A shell holds the other end of a pipe and sees it close.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn as_long_as_we_run(command: &[&str]) -> std::io::Result<tokio::process::Child> {
+    use std::process::Stdio;
+    tokio::process::Command::new("/bin/sh")
+        .args(["-c", r#"exec 3<&0; "$@" 3<&- & it=$!; (read _ <&3; kill $it) & watcher=$!; wait $it; kill $watcher"#, "sh"])
+        .args(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+}
+
 /// macOS answers for its programs itself. Its own `dns-sd` tells it for as long as that runs.
 #[cfg(target_os = "macos")]
 struct Announcement(tokio::process::Child);
@@ -93,17 +114,11 @@ struct Announcement(tokio::process::Child);
 impl Announcement {
     fn new(what: &phone::Shared) -> Result<Self> {
         let port = what.address.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).unwrap_or(443);
-        let child = tokio::process::Command::new("/usr/bin/dns-sd")
-            .args(["-R", &what.computer, KIND, "local", &port.to_string(), &format!("url={}", what.address)])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        Ok(Self(child))
+        let (port, about) = (port.to_string(), format!("url={}", what.address));
+        Ok(Self(as_long_as_we_run(&["/usr/bin/dns-sd", "-R", &what.computer, KIND, "local", &port, &about])?))
     }
 
-    fn is_there(&mut self) -> bool {
+    async fn is_there(&mut self) -> bool {
         matches!(self.0.try_wait(), Ok(None))
     }
 }
@@ -117,7 +132,7 @@ impl Announcement {
         anyhow::bail!("not on this system")
     }
 
-    fn is_there(&mut self) -> bool {
+    async fn is_there(&mut self) -> bool {
         false
     }
 }
@@ -125,6 +140,35 @@ impl Announcement {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_announcement_that_ended_is_noticed() {
+        let mut saying = Announcement(mdns_sd::ServiceDaemon::new().unwrap());
+        assert!(saying.is_there().await);
+        saying.0.shutdown().unwrap().recv_async().await.unwrap();
+        assert!(!saying.is_there().await);
+    }
+
+    #[tokio::test]
+    async fn what_was_started_ends_when_its_pipe_closes() {
+        let note = std::env::temp_dir().join(nb_core::new_id("nearby-test"));
+        let mut shell = as_long_as_we_run(&["/bin/sh", "-c", "echo $$ > \"$0\"; exec sleep 300", &note.to_string_lossy()]).unwrap();
+        let wait = |until: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while !until() && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            until()
+        };
+        let pid = || std::fs::read_to_string(&note).ok().and_then(|text| text.trim().parse::<u32>().ok());
+        assert!(wait(&|| pid().is_some()));
+        let started = format!("/proc/{}", pid().unwrap());
+        assert!(std::path::Path::new(&started).exists());
+        // As when this program is gone: nobody kills the shell, only the pipe closes.
+        drop(shell.stdin.take());
+        assert!(wait(&|| std::fs::read_to_string(format!("{started}/stat")).map_or(true, |stat| stat.contains(") Z "))));
+        std::fs::remove_file(note).unwrap();
+    }
 
     #[test]
     fn only_the_name_and_the_address_are_told() {

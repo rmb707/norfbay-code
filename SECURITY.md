@@ -30,7 +30,7 @@ These are known limits, not holes:
 - In such a copy, agents also ask before they use anything outside of it through NB Code, such as other chats, automations or pull requests. That stops an agent that was talked into something, not a program made to get around it: programs there still run as you. One that detaches itself and hides where it came from can use NB Code like your own programs, also through the address Tailscale gives it, and one that writes to `~/.nb-code` can change what NB Code has saved there, such as what you allowed.
 - A browser or device you allow can do what you can do at the computer: it can open a terminal there. Removing it shuts it out, but doesn't undo what was run from it.
 - NB Code believes what `tailscale serve` says about who is asking when it arrives on the private path NB Code gave `tailscale serve`. Don't expose that path through another proxy or forwarded port.
-- While your private Tailscale address is on, a Mac or Linux computer tells everyone in the same local network its name and that address. The address works only inside your Tailscale network. `NB_CODE_NEARBY=off` turns this off.
+- While your private Tailscale address is on, a Mac or Linux computer tells everyone in the same local network its name, that address and its numbers in that network. The address works only inside your Tailscale network. `NB_CODE_NEARBY=off` turns this off.
 - An update has to match the checksum published with the release. If the app you have is signed by a registered Apple developer, the new one has to be signed by the same one. Otherwise, whoever can publish a release of NB Code can replace your app.
 - Agents such as Claude Code and Codex have their own security. Report problems in them to their makers.
 

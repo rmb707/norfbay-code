@@ -30,6 +30,9 @@ final class HostStore: ObservableObject {
     /// Whether this device never had a computer. Somebody who removed theirs is not connected to it again without asking.
     var isNew: Bool { hosts.isEmpty && !defaults.bool(forKey: Self.hadKey) }
 
+    /// The person doesn't want the one that was found.
+    func decline() { defaults.set(true, forKey: Self.hadKey) }
+
     func host(_ origin: String) -> Host? { hosts.first { $0.origin == origin } }
 
     /// Adds a computer, or brings the one that is there to the top.
@@ -69,4 +72,9 @@ final class HostStore: ObservableObject {
     private func save() {
         defaults.set(try? JSONEncoder().encode(hosts), forKey: Self.key)
     }
+}
+
+extension HostAddress {
+    /// The address without what is the same for all.
+    var short: String { origin.replacingOccurrences(of: "https://", with: "") }
 }
