@@ -5936,7 +5936,7 @@ mod tests {
         }
         let mut browser = a_program_that_waits().spawn().unwrap();
         std::os::unix::fs::symlink(format!("host-{}", browser.id().unwrap()), locked.join("SingletonLock")).unwrap();
-        let deleting = tokio::spawn(delete_abandoned_folders(vec![locked.clone(), written.clone()], Duration::from_millis(50)));
+        let deleting = tokio::spawn(delete_abandoned_folders(vec![locked.clone(), written.clone()], Duration::from_millis(200)));
         tokio::time::timeout(Duration::from_secs(5), async {
             while written.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
