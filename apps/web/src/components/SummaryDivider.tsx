@@ -5,9 +5,11 @@ import { MarkdownView } from "./MarkdownView";
 /** Marks where the model stops reading the thread itself and starts from a summary of it. */
 export function SummaryDivider({
   text,
+  projectHandoff,
   revealed,
 }: {
   text: string;
+  projectHandoff?: boolean;
   /** A search landed inside the summary. */
   revealed?: boolean;
 }) {
@@ -24,7 +26,7 @@ export function SummaryDivider({
           className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] text-[var(--fg-subtle)] transition touch:min-h-11 hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
         >
           <ChevronRight className={`h-3 w-3 transition-transform duration-150 ${shown ? "rotate-90" : ""}`} />
-          Earlier messages summarized
+          {projectHandoff ? "Fresh context · Project handoff" : "Earlier messages summarized"}
         </button>
         <div className="h-px flex-1 bg-[var(--border)]" />
       </div>

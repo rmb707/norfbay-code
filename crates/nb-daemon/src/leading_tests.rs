@@ -1035,7 +1035,7 @@ async fn mission_summary_replaces_routine_reports_and_a_new_chat_can_recover() {
     app.model.say("Finished my part");
     app.until_asked(3).await;
     let digest = app.prompt(2);
-    assert!(digest.contains("Mission Control") && !digest.contains(&"long worker output ".repeat(12)));
+    assert!(digest.contains("Vision & Tracker") && !digest.contains(&"long worker output ".repeat(12)));
     app.model.say("[quiet]");
     let (status, new) = app.post(&format!("{root}/threads"), json!({"title":"Fresh","provider_id":"scripted","model":"m"})).await;
     assert_eq!(status, StatusCode::OK);

@@ -74,6 +74,7 @@ import { useUpdateNote } from "./app/useUpdateNote";
 import { useWorktreeBar } from "./app/useWorktreeBar";
 import { useSidebarElement } from "./app/useSidebarElement";
 import { Toolbar } from "./app/Toolbar";
+import { ProjectTabs } from "./components/ProjectTabs";
 import { MasterHeader } from "./app/MasterHeader";
 import { Conversation } from "./app/Conversation";
 import { OpeningStage } from "./app/OpeningStage";
@@ -498,6 +499,12 @@ export default function App() {
           >
             {splitShown.length > 0 && worktreeBar}
           <div className="nb-stage-cq relative flex min-h-0 min-w-0 flex-1 flex-col">
+            <ProjectTabs projectId={activeState?.project.id ?? ""} chat={activeState && activeThread && isMasterView && !PANE ? {
+              id: activeThread.id, title: activeState.project.title, goal, busy: turnRunning, assign: handleDispatchThread,
+              needsYou: !!questionFor(activeThread) || !!goal?.waiting || activeThreadTreeNode?.live_status === "input" ||
+                activeThreadTreeNode?.live_status === "approval" ||
+                pendingApprovals.some(a => a.project_id === activeState.project.id && (!a.thread_id || a.thread_id === activeThread.id)),
+            } : undefined}>
             <ErrorBoundary scope="panel" label="This view" resetKey={activeStageKey}>
             {loopView && activeState?.project.id === loopView.projectId && (
               <Suspense fallback={<div className="p-3 text-xs">Opening loop…</div>}>
@@ -540,6 +547,7 @@ export default function App() {
               <NoProjectStage first={tree.length === 0} onAddProject={setAddProject} onSearch={() => setShowCmdK(true)} onSetUp={() => setShowOnboarding(true)} onAsk={() => void handleNewThread(NO_PROJECT)} />
             )}
             </ErrorBoundary>
+            </ProjectTabs>
           </div>
           </SplitView>
 

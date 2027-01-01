@@ -716,3 +716,45 @@ async fn a_goal_that_waited_for_room_goes_on_long_after_nb_code_was_closed() {
     let status = |app: &App| app.state.store.goal(&old).unwrap().unwrap().status;
     app.until("the old goal is met", |app| status(app) == GoalStatus::Met).await;
 }
+
+#[tokio::test]
+async fn tracker_goal_rejects_a_false_finish_and_waits_for_the_worker_return() {
+    let app = app().await;
+    app.state.store.set_project_master(&app.project_id, Some(&app.thread_id)).unwrap();
+    app.state
+        .store
+        .set_mission(
+            &app.project_id,
+            &json!({
+                "action":"start","vision":"Shared world","milestone":"Arrival","acceptance":"Two clients can join","revision":0,"capacity":1
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let m = app.state.store.mission(&app.project_id).unwrap().unwrap();
+    app.state
+        .store
+        .swarm_tool(
+            &app.project_id,
+            &nb_core::SwarmCaller::default(),
+            "nb_swarm_claim",
+            &json!({"action":"create_subtask","title":"Connect","verify_cmd":"Join"}),
+        )
+        .unwrap()
+        .unwrap();
+    app.state.store.reserve_mission(&app.project_id, Some(&app.thread_id), "Connect").unwrap().unwrap().bind("lane_town").unwrap();
+    app.model.say("Finished.");
+    app.model.say(MET);
+    let command = format!("/goal {}", m["work_goal"].as_str().unwrap());
+    let (status, _) = app.thread("send", json!({"content":command})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    app.until("waiting for a return", |a| {
+        a.state.live_threads.read().unwrap().get(&a.thread_id).is_some_and(|(_, s)| s == "Waiting for project work")
+    })
+    .await;
+    assert_eq!(app.goal().status, GoalStatus::Active);
+    let provider = crate::goals::run_for_agent(&app.state, &app.goal(), &command);
+    assert!(!(provider.go_on)("Still waiting for the worker"));
+    assert_eq!(app.goal().turns, 1);
+    assert_eq!(app.model.prompts.lock().unwrap().len(), 2);
+}

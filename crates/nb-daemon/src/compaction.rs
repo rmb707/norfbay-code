@@ -656,6 +656,90 @@ async fn end_background_for_new_session(state: &AppState, thread_id: &str) {
     state.say(thread_id, &text, json!({ "kind": "background_stopped" }));
 }
 
+/// A project already has an owner-written brief and a durable queue. Only carry forward
+/// the latest steering and decision here. Re-read assignments and evidence on the next turn.
+fn checkpoint_project(state: &Arc<AppState>, thread: &Thread, items: &[TimelineItem], revision: i64, mode: CompactMode) -> Result<usize> {
+    let _hold = ThreadHold::take(state, &thread.id).ok_or(CompactSkipped("The chat is busy."))?;
+    if !nb_providers::can_retire_session(&thread.id) {
+        return Err(CompactSkipped("Background work is still running.").into());
+    }
+    let last = items.last().ok_or(CompactSkipped("No messages to carry forward."))?;
+    if last.role == "summary"
+        || is_stopped(state, &thread.id)
+        || state.stop_was_asked(&thread.id)
+        || has_open_approval_or_question(state, &thread.id)
+        // At the hard limit the interrupted turn must resume before the normal queue pump can run.
+        || (mode==CompactMode::Auto && !state.store.list_queued_thoughts_for_thread(&thread.project_id,&thread.id)?.is_empty())
+    {
+        return Err(CompactSkipped("The project is waiting for a reply.").into());
+    }
+    let mut summary = String::from(
+        "The project continues in this chat. The current vision, acceptance test and task states are on Vision & Tracker. Read nb_swarm_read before dispatching. Check existing assignments before repeating work.",
+    );
+    let recent = items.iter().rev().take_while(|item| item.role != "summary");
+    // Carry the original request and recent corrections independently from agent chatter.
+    // Never recursively include an entire previous checkpoint.
+    let mut requests: Vec<String> = items
+        .iter()
+        .rev()
+        .find(|i| i.role == "summary")
+        .and_then(|i| serde_json::from_str::<Value>(&i.metadata_json).ok())
+        .filter(|m| m["kind"] == "project_handoff" && m["revision"] == revision)
+        .and_then(|m| serde_json::from_value(m["requests"].clone()).ok())
+        .unwrap_or_default();
+    let mut additions: Vec<_> = recent
+        .clone()
+        .filter(|item| {
+            item.role == "user"
+                && !item.content.starts_with("[From ")
+                && !item.content.starts_with("[System:")
+                && serde_json::from_str::<Value>(&item.metadata_json)
+                    .ok()
+                    .is_none_or(|meta| meta["kind"].is_null() && meta["by_agent"] != true)
+        })
+        .collect();
+    additions.reverse();
+    for item in additions {
+        let words = nb_core::clip(&nb_core::redact_text(&item.told()), 800);
+        if !words.trim().is_empty() && requests.last() != Some(&words) {
+            requests.push(words);
+        }
+    }
+    if requests.len() > 6 {
+        requests.drain(1..requests.len() - 5);
+    }
+    if !requests.is_empty() {
+        summary.push_str("\n\n**Project requests, oldest first**\n");
+        summary.push_str(&requests.join("\n\n"));
+    }
+    if let Some(item) = recent.clone().find(|item| item.role == "assistant" && !nb_core::is_quiet_reply(&item.content)) {
+        summary.push_str(&format!("\n\n**Last report**\n{}", nb_core::clip(&nb_core::redact_text(&item.told()), 1200)));
+    }
+    let checkpoint = TimelineItem {
+        id: new_id("msg"),
+        project_id: thread.project_id.clone(),
+        thread_id: Some(thread.id.clone()),
+        epoch_id: state.store.get_active_epoch(&thread.project_id)?.id,
+        lane_id: None,
+        role: "summary".into(),
+        metadata_json: json!({"kind":"project_handoff","revision":revision,"requests":requests,"compacted_messages":items.len()})
+            .to_string(),
+        tokens_in: 0,
+        tokens_out: 0,
+        cached_tokens: 0,
+        provider_id: None,
+        model: None,
+        node: None,
+        latency_ms: None,
+        content: summary,
+        created_at: Utc::now(),
+    };
+    state.store.checkpoint_project_chat(thread, &last.id, revision, &checkpoint)?;
+    nb_providers::release_idle_chat(&thread.id);
+    state.emit_ws_event(&thread.id, &thread.project_id, json!({"type":"thread_compacted"}));
+    Ok(checkpoint.content.chars().count())
+}
+
 /// Returns `(summary length, messages it replaces)`. With `AtAnyCost` an agent that can't shorten its own session
 /// gets a new one that starts with the summary.
 async fn compact(state: &Arc<AppState>, thread: &Thread, mode: CompactMode) -> Result<(usize, usize)> {
@@ -664,6 +748,16 @@ async fn compact(state: &Arc<AppState>, thread: &Thread, mode: CompactMode) -> R
     }
     let items = state.store.list_thread_context(&thread.id, MAX_ROWS)?;
     let messages = items.iter().filter(|i| is_message(i) && i.role != "summary").count();
+    if mode != CompactMode::Manual
+        && thread.kind == nb_core::ThreadKind::Master
+        && nb_providers::can_retire_session(&thread.id)
+        && let Some(m) = state.store.mission(&thread.project_id)?
+        && m["accepted"].is_null()
+        && let Some(revision) = m["revision"].as_i64()
+    {
+        let size = checkpoint_project(state, thread, &items, revision, mode)?;
+        return Ok((size, messages));
+    }
     // A single message can keep an agent busy until its session is full.
     match compact_own_session(state, thread, &items).await {
         Ok(true) => return Ok((0, messages)),

@@ -1,5 +1,6 @@
+import type { ProjectChat } from "./ProjectTabs";
 import { MissionControl } from "./MissionControl";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { CheckCircle2, ListChecks, Lock, Megaphone, Plus, RefreshCw, StickyNote, X } from "lucide-react";
 import { api, errorText } from "../api";
 import type { SwarmReview, SwarmSnapshot } from "../types";
@@ -73,20 +74,26 @@ function Verdict({ verdict, reviewer, review }: SwarmReview) {
 }
 
 /** What the agents of a project tell each other, so two of them don't do the same work. */
-export function SwarmBoardPanel({ projectId, assign }: { projectId: string; assign?: (task: string, id: string) => Promise<void> }) {
+export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: string; chat?: ProjectChat; openChat?: () => void }) {
   const [board, setBoard] = useState<SwarmSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // A worker return and a local action can both refresh the tracker.
+  const request = useRef(0);
   const load = useCallback(async () => {
+    const current = ++request.current;
     setLoading(true);
     try {
-      setBoard(await api.swarmSnapshot(projectId));
+      const snapshot = await api.swarmSnapshot(projectId);
+      if (request.current !== current) return;
+      setBoard(snapshot);
       setError(null);
     } catch (err) {
+      if (request.current !== current) return;
       setError(`The board could not be loaded: ${errorText(err)}`);
     } finally {
-      setLoading(false);
+      if (request.current === current) setLoading(false);
     }
   }, [projectId]);
 
@@ -118,7 +125,7 @@ export function SwarmBoardPanel({ projectId, assign }: { projectId: string; assi
 
   if (!board && !error) return <div role="status" className="py-6 text-center text-xs text-[var(--fg-subtle)]">Loading the board…</div>;
 
-  if (assign && board) return <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} assign={assign} loadError={error} />;
+  if (chat && openChat && board) return <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} chat={chat} openChat={openChat} loadError={error} />;
 
   const row = "rounded-lg bg-[var(--bg)] px-2 py-1";
   return (

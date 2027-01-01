@@ -114,7 +114,7 @@ export function MasterBoardStrip({
   /** Applies a change to the board as it is now. False when it could not be saved. */
   onChangeBoard: (change: (board: BoardContent) => BoardContent) => Promise<boolean>;
 }) {
-  const [view, setView] = useState<"board" | "shared" | "mission">("board");
+  const [view, setView] = useState<"board" | "shared">("board");
   const [editingFocus, setEditingFocus] = useState(false);
   const focus = board?.focus.trim() ?? "";
 
@@ -123,12 +123,12 @@ export function MasterBoardStrip({
   const remove = (list: ListName) => (entry: string) => void onChangeBoard((now) => ({ ...now, [list]: without(now[list], entry) }));
 
   return (
-    <div className={`@container ${view === "mission" ? "max-h-[68vh]" : "max-h-[42vh]"} min-w-0 shrink-0 overflow-y-auto border-b border-[var(--border)] bg-[var(--surface)]/75 px-5 py-3.5 backdrop-blur-sm`}>
+    <div className="@container max-h-[42vh] min-w-0 shrink-0 overflow-y-auto border-b border-[var(--border)] bg-[var(--surface)]/75 px-5 py-3.5 backdrop-blur-sm">
       <div className="mx-auto max-w-[48rem] space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 basis-64 items-center gap-2">
             <div role="group" aria-label="Board view" className="inline-flex max-w-full flex-wrap items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11px]">
-              {([["board", "Board"], ["mission", "Mission Control"], ["shared", "Shared by agents"]] as const).map(([id, label]) => (
+              {([["board", "Board"], ["shared", "Shared by agents"]] as const).map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
@@ -180,7 +180,7 @@ export function MasterBoardStrip({
         </div>
 
         {view !== "board" ? (
-          <SwarmBoardPanel key={view} projectId={projectId} assign={view === "mission" ? onDispatchThread : undefined} />
+          <SwarmBoardPanel key={view} projectId={projectId} />
         ) : (
           <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-3">
             <BoardList

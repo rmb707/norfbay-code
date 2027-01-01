@@ -3633,7 +3633,7 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
                     lane_id: receipt_home.lane_id,
                     role: "receipt".into(),
                     content: if managed {
-                        format!("{} · {final_status}. See Mission Control.", lane.title)
+                        format!("{} · {final_status}. See Vision & Tracker.", lane.title)
                     } else if member.is_some() {
                         persisted_assistant_text
                     } else {

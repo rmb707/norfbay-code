@@ -996,7 +996,6 @@ fn make_room(waiting: &mut HashMap<String, Waiting>) {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn works(chat: &str) -> Option<bool> {
     waiting().get(chat).map(|waiting| waiting.works)
 }
@@ -1008,6 +1007,15 @@ fn note_work(chat: &str, generation: u64, works: bool) {
         waiting.works = works;
     }
     make_room(&mut waiting);
+}
+
+/// Release only this chat's idle server. Dropping its request channel ends the idle task.
+/// The generation check in idle keeps a later session independent.
+pub(crate) fn release_idle_chat(chat: &str) {
+    let mut kept = waiting();
+    if kept.get(chat).is_some_and(|entry| !entry.works) {
+        kept.remove(chat);
+    }
 }
 
 /// Evicts idle kept Codex app-servers under host memory pressure.

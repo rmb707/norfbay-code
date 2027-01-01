@@ -312,10 +312,21 @@ pub async fn begin_again(state: &Arc<AppState>, goal: &Goal) -> Result<()> {
 /// What a thread's agent needs to check the goal itself. `message` is what started the turn.
 pub fn run_for_agent(state: &Arc<AppState>, goal: &Goal, message: &str) -> GoalRun {
     let (state, thread_id, id) = (state.clone(), goal.thread_id.clone(), goal.id.clone());
+    let project = state
+        .store
+        .get_thread(&thread_id)
+        .ok()
+        .flatten()
+        .filter(|t| t.kind == nb_core::ThreadKind::Master)
+        .and_then(|t| state.store.mission(&t.project_id).ok().flatten().filter(|m| m["work_goal"] == goal.text).map(|_| t.project_id));
     GoalRun {
         text: goal.text.clone(),
         only_goal: is_work(message),
         go_on: Arc::new(move |reason| {
+            // Claude and Codex can request another iteration before the daemon sees the reply.
+            if project.as_ref().is_some_and(|id| state.store.mission_busy(id)) {
+                return false;
+            }
             let counted = edit(&state, &thread_id, |goal| {
                 let may = goal.id == id && goal.status == GoalStatus::Active && goal.limit_reached(goal.turns + 1, Utc::now()).is_none();
                 if may {
@@ -362,6 +373,17 @@ pub async fn after_turn(state: &Arc<AppState>, turn: Turn) {
             check = judge(state, &goal) => Some(check),
             () = taken_over(state, &thread_id, &id) => None,
         },
+    };
+    // Only the goal started from the tracker has to satisfy its evidence gate.
+    // Ordinary goals in the same conversation may have a different definition of done.
+    let tracker = state.store.mission(&project_id).ok().flatten().filter(|m| m["work_goal"] == goal.text);
+    let check = match (&tracker, check) {
+        (Some(m), Some(Ok(GoalCheck::Met(_))))
+            if m["tasks"].as_array().is_none_or(|tasks| tasks.is_empty() || tasks.iter().any(|t| t["status"] != "done")) =>
+        {
+            Some(Ok(GoalCheck::NotMet("The tracker still needs verified work. Check the queue before assigning anything else.".into())))
+        }
+        (_, other) => other,
     };
     let goal = edit(state, &thread_id, |goal| {
         let current = goal.id == id && goal.status == GoalStatus::Active;
@@ -410,6 +432,14 @@ pub async fn after_turn(state: &Arc<AppState>, turn: Turn) {
             }
             if active(state, &thread_id).is_none_or(|goal| goal.id != id) {
                 return done("done", "Reply ready".into());
+            }
+            // The last worker's normal return wakes the chat. Don't use the goal's
+            // remaining turns asking the model to poll a batch that's already running.
+            if tracker.is_some()
+                && state.store.mission_busy(&project_id)
+                && state.store.mission_master(&project_id).as_deref() == Some(thread_id.as_str())
+            {
+                return done("done", "Waiting for project work".into());
             }
             let shown = if note.is_empty() { "Not met yet".into() } else { format!("Not met yet: {note}") };
             let details = json!({ "kind": "goal_check", "turn": goal.turns });

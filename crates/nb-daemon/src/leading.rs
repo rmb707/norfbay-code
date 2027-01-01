@@ -187,9 +187,9 @@ pub(crate) async fn pass_on(state: &Arc<AppState>, mut ids: Vec<String>) {
                     continue;
                 }
                 let summary = if blocked {
-                    format!("[From Mission Control] Worker {} needs attention. Read its blocker on the shared board.", thread.id)
+                    format!("[From Vision & Tracker] Worker {} needs attention. Read its blocker on the shared board.", thread.id)
                 } else {
-                    "[From Mission Control] Work returned. Review and integrate the current milestone on the shared board.".into()
+                    "[From Vision & Tracker] Work returned. Review and integrate the current milestone on the shared board.".into()
                 };
                 let events = news.entry(leader.id).or_default();
                 if !events.iter().any(|(_, s, _)| s == &summary) {

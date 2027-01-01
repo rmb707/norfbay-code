@@ -1,4 +1,6 @@
 // A new conversation can open the same mission, even at phone width.
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { poll } from "../helpers.mjs";
 
@@ -10,26 +12,28 @@ export default async function ({ sandbox, chrome, check }) {
   const { thread } = await sandbox.api("POST", `${root}/master/enable`, {});
   const open = async (page, id) => {
     await page.goto(`/?project=${project.id}&thread=${id}`);
-    for (const label of ["Board|Focus", "Mission Control"]) {
-      const button = `[...document.querySelectorAll("button")].find((b) => /^(${label})$/.test(b.textContent.trim()))`;
-      if (!await page.until(button, 10000)) throw new Error("Missing " + label);
-      await page.ev(`${button}.click()`);
-    }
-    check("Mission Control opens on the shared board", await page.until("document.querySelector('.nb-mission')"));
+    check("project opens in chat", await page.until("document.querySelector('.nb-project-tabs [aria-selected=true]')?.textContent==='Chat'"));
+    await page.click(".nb-project-tabs button:last-child");
+    check("Vision & Tracker opens directly", await page.until("document.querySelector('.nb-mission')"));
   };
   const desktop = await chrome.page(sandbox.base, "desktop");
   await open(desktop, thread.id);
-  await desktop.click(".nb-mission summary");
+  await desktop.key("ArrowLeft");
+  check("keyboard returns to the same chat", await desktop.until("document.querySelector('.nb-project-tabs [aria-selected=true]').textContent==='Chat'"));
+  await desktop.click("[data-composer-shell] textarea");
+  await desktop.type("Keep the evacuation sequence");
+  await desktop.click(".nb-project-tabs button:last-child");
   const fill = async (name, text) => {
     await desktop.click(`.nb-mission [name="${name}"]`);
     await desktop.type(text);
   };
-  await fill("vision", "Two people can play together from their first sign-in.");
-  await fill("milestone", "Meet in the first town");
-  await fill("acceptance", "Join from two accounts and verify both players can see one another.");
+  await fill("vision", "Two strangers log in, make a person each, take a name, experience the evacuation and begin in different towns.");
+  await fill("milestone", "The first hour together");
+  await fill("acceptance", "Start two new pilots in different towns. Cover the third town on the next pairing.");
   await desktop.click(".nb-mission button");
   check("owner sets the milestone", await desktop.until("document.querySelector('.nb-mission [name=title]')"));
-  await fill("title", "Connect the second player from another account in the same town");
+  await desktop.click(".nb-mission .add-task summary");
+  await fill("title", "Connect the second player from another account in a different town");
   await fill("check", "Join the shared session from a fresh account");
   await desktop.click(".nb-mission form button");
   const queued = "document.querySelector('.nb-mission .work')?.innerText.includes('Connect the second player')";
@@ -42,17 +46,23 @@ export default async function ({ sandbox, chrome, check }) {
     check("cannot mark a task done without evidence", String(e).includes("409") && String(e).includes("evidence"), String(e));
   }
   await desktop.click(".nb-mission .work summary");
-  await desktop.ev("document.querySelector('.nb-mission').scrollIntoView({block:'center'})");
+  await desktop.ev("document.querySelector('.nb-mission').closest('[role=tabpanel]').scrollTop=0");
   if (process.env.MISSION_CAPTURE) await desktop.shot(process.env.MISSION_CAPTURE);
+  await desktop.click(".nb-mission .launch .primary");
+  check("work starts in the project chat", await desktop.until("document.querySelector('[data-goal-line]')?.innerText.includes('Prepare milestone')"));
+  check("switching tabs kept the draft", await desktop.ev("document.querySelector('[data-composer-shell] textarea').value === 'Keep the evacuation sequence'"));
+  await desktop.click("[aria-label='Pause the goal']");
+  check("the same goal can be paused", await desktop.until("document.querySelector('[data-goal-line]')?.dataset.goalLine==='paused'"));
   await sandbox.api("POST", `${root}/master`, { thread_id: threads[1].id });
   const phone = await chrome.page(sandbox.base, "phone");
   await open(phone, threads[1].id);
   check("fresh master sees the same task", await phone.until(queued));
   check("board fits a narrow display", await phone.ev("document.querySelector('.nb-mission').scrollWidth <= document.querySelector('.nb-mission').clientWidth + 1"));
   check("no page errors", !desktop.errors.length && !phone.errors.length, [...desktop.errors, ...phone.errors].join("; "));
+  if (process.env.VISION_PHONE) await phone.shot(process.env.VISION_PHONE);
   await phone.click(".nb-mission .work summary");
   await phone.click(".nb-mission .work button");
-  check("assigning a worker occupies a slot", await phone.until("document.querySelector('.nb-mission .numbers')?.textContent.includes('1 of 4 slots in use')", 15000));
+  check("assigning a worker occupies a slot", await phone.until("document.querySelector('.nb-mission .capacity')?.textContent.includes('1 of 4 slots in use')", 15000));
   const assigned = (await sandbox.api("GET", `${root}/swarm`)).mission.tasks[0];
   check("worker is linked by task ID", assigned.id === mission.tasks[0].id && assigned.worker?.startsWith("thr_"));
   const snapshot = async () => (await sandbox.api("GET", `${root}/swarm`)).mission;
@@ -70,12 +80,24 @@ export default async function ({ sandbox, chrome, check }) {
   const task_id = assigned.id;
   await tool("review", threads[0].id, { id: landed.id, task_id, verdict: "confirmed", reason: "Sandbox review" });
   await tool("claim", threads[1].id, { action: "update_subtask", status: "done", task_id, landed_id: landed.id });
-  check("the reviewed commit releases capacity", await phone.until("document.querySelector('.nb-mission [name=proof]') && document.querySelector('.nb-mission .numbers').textContent.includes('0 of 4 slots')"));
+  check("the reviewed commit releases capacity", await phone.until("document.querySelector('.nb-mission [name=proof]') && document.querySelector('.nb-mission .capacity').textContent.includes('0 of 4 slots')"));
   await phone.click(".nb-mission [name=proof]");
   await phone.type("Scripted acceptance result");
   await phone.click(".nb-mission form:has([name=proof]) button");
   check("only acceptance finishes the milestone", await phone.until("document.querySelector('.nb-mission p.done')?.textContent.includes('Scripted acceptance result')"));
   check("no errors after assignment and acceptance", phone.errors.length === 0, phone.errors.join("; "));
+  // The project chat stays mounted even when the tracker covers its question cards.
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  try {
+    db.prepare("INSERT INTO approvals (id, project_id, thread_id, tool_name, canonical_args_json, call_digest, reason, status, created_at) VALUES (?,?,?,'run_command','{}',?,'Check the project','pending',?)")
+      .run("vision_permission", project.id, threads[1].id, "vision_check", new Date().toISOString());
+  } finally { db.close(); }
+  await phone.goto(`/?project=${project.id}&thread=${threads[1].id}`);
+  check("a pending approval marks the Chat tab", await phone.until("document.querySelector('.nb-project-tabs button')?.innerText.includes('Needs you')"));
+  await phone.click(".nb-project-tabs button:last-child");
+  check("the tracker shows the outstanding decision", await phone.until("document.querySelector('[role=tabpanel]:not([hidden]) [role=status] button')?.innerText === 'Open chat'"));
+  await phone.click("[role=tabpanel]:not([hidden]) [role=status] button");
+  check("the prompt is accessible in the same chat", await phone.until("document.querySelector('[data-inline-approvals]')?.getBoundingClientRect().height > 0"));
   await phone.close();
   await desktop.close();
 }

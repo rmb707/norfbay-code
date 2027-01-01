@@ -935,3 +935,121 @@ rl.on("line", async (line) => {
     let (_, state) = get_json(&app, &format!("/api/threads/{}/state", app.thread_id)).await;
     assert_eq!(state["compact_pending"], json!(false));
 }
+
+async fn project_chat() -> App {
+    let app = app().await;
+    app.state.store.set_project_master(&app.project_id, Some(&app.thread_id)).unwrap();
+    app.state
+        .store
+        .set_mission(
+            &app.project_id,
+            &json!({
+                "action":"start","vision":"Two strangers play together","milestone":"First arrival",
+                "acceptance":"Players must start in different towns","revision":0,"capacity":2
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    app
+}
+
+#[tokio::test]
+async fn project_chat_changes_context_and_the_goal_goes_on_in_the_same_thread() {
+    let _lock = lock_settings().await;
+    let app = project_chat().await;
+    set_auto_compact(&app, true, 70).await;
+    let epoch = app.state.store.get_active_epoch(&app.project_id).unwrap();
+    let old: Vec<_> = (0..crate::compaction::AUTO_ROWS)
+        .map(|n| TimelineItem {
+            id: nb_core::new_id("msg"),
+            project_id: app.project_id.clone(),
+            thread_id: Some(app.thread_id.clone()),
+            epoch_id: epoch.id.clone(),
+            lane_id: None,
+            role: "assistant".into(),
+            content: format!("old-worker-payload-{n}"),
+            metadata_json: "{}".into(),
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            provider_id: None,
+            model: None,
+            node: None,
+            latency_ms: None,
+            created_at: chrono::Utc::now(),
+        })
+        .collect();
+    app.state.store.append_together(&old).unwrap();
+    app.state.store.set_thread_provider_session(&app.thread_id, "prior", Some("scripted")).unwrap();
+    app.model.say("First arrival needs a second account.");
+    app.model.say(r#"{"result":"not_met","reason":"Check the second account"}"#);
+    let (status, _) = app.thread("send", json!({"content":"/goal Verify both arrivals"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    app.until_asked(3).await;
+    let model = app.model.conversation.lock().unwrap().clone();
+    assert!(!model.contains("old-worker-payload-"));
+    assert!(model.contains("different towns") && model.contains("Verify both arrivals") && model.contains("second account"));
+    let thread = app.state.store.get_thread(&app.thread_id).unwrap().unwrap();
+    assert!(thread.provider_session_id.is_none());
+    assert_eq!(app.state.store.mission_master(&app.project_id).as_deref(), Some(app.thread_id.as_str()));
+    let context = app.state.store.list_thread_context(&app.thread_id, 400).unwrap();
+    assert_eq!(context[0].role, "summary");
+    assert_eq!(context.iter().filter(|i| i.role == "summary").count(), 1);
+    assert!(app.state.store.list_thread_timeline(&app.thread_id, 400).unwrap().iter().any(|i| i.id == old[0].id));
+    app.model.say("Both arrivals checked.");
+    app.model.say(r#"{"result":"met","reason":"Both arrived"}"#);
+    app.until("same goal completed", |a| {
+        a.state.store.goal(&a.thread_id).unwrap().is_some_and(|g| g.status == nb_core::goals::GoalStatus::Met && g.turns == 2)
+    })
+    .await;
+    app.until_idle().await;
+}
+
+#[tokio::test]
+async fn project_chat_rolls_back_a_stale_handoff_without_losing_the_session() {
+    let app = project_chat().await;
+    app.state.store.set_thread_provider_session(&app.thread_id, "prior", Some("scripted")).unwrap();
+    let thread = app.state.store.get_thread(&app.thread_id).unwrap().unwrap();
+    app.state.say(&app.thread_id, "Keep the second town", json!({}));
+    let mut item = app.state.store.list_thread_timeline(&app.thread_id, 1).unwrap().pop().unwrap();
+    item.id = nb_core::new_id("msg");
+    item.role = "summary".into();
+    item.created_at = chrono::Utc::now();
+    assert!(app.state.store.checkpoint_project_chat(&thread, "stale", 1, &item).is_err());
+    assert_eq!(app.state.store.get_thread(&app.thread_id).unwrap().unwrap().provider_session_id.as_deref(), Some("prior"));
+    assert_eq!(app.state.store.list_thread_timeline(&app.thread_id, 1).unwrap()[0].content, "Keep the second town");
+}
+
+#[tokio::test]
+async fn project_chat_recovers_the_queue_and_keeps_earlier_directions_across_two_handoffs() {
+    let app = project_chat().await;
+    app.model.say("Got it.");
+    app.thread("send", json!({"content":"Keep the existing sign-in flow."})).await;
+    app.until_asked(1).await;
+    app.until_idle().await;
+    for turn in 0..2 {
+        let queued = format!("Continue with pairing {turn}");
+        app.state.store.enqueue_thought(&app.project_id, &app.thread_id, &queued).unwrap();
+        let interrupted = crate::orchestrator::PendingResumeThread {
+            thread_id: app.thread_id.clone(),
+            project_id: app.project_id.clone(),
+            provider_id: "scripted".into(),
+            model: "m".into(),
+            effort: "high".into(),
+            max_output_tokens: None,
+            original_prompt: "Verify the town pairing".into(),
+            progress_summary: "First player signed in".into(),
+            completed_tools: 1,
+        };
+        crate::compaction::make_room_and_go_on(app.state.clone(), interrupted, None);
+        app.until_asked(2 + turn * 2).await;
+        assert!(app.model.conversation.lock().unwrap().contains("Keep the existing sign-in flow."));
+        app.model.say("Recovered the interrupted work.");
+        app.until_asked(3 + turn * 2).await;
+        assert!(app.prompt(2 + turn * 2).contains(&queued));
+        app.model.say("Pairing checked.");
+        app.until_idle().await;
+    }
+    assert_eq!(app.timeline().iter().filter(|i| i.role == "summary").count(), 2);
+    assert!(app.state.store.list_queued_thoughts_for_thread(&app.project_id, &app.thread_id).unwrap().is_empty());
+}

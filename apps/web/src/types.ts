@@ -777,6 +777,7 @@ export interface SwarmLandedEntry extends SwarmReview {
 }
 
 export interface ProjectMission {
+  work_goal: string;
   revision: number;
   vision: string;
   milestone: string;

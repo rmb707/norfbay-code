@@ -140,7 +140,7 @@ function MessageRow({
   }
 
   if (item.role === "summary") {
-    return <SummaryDivider text={item.content} revealed={isActiveFindMatch} />;
+    return <SummaryDivider projectHandoff={meta.kind === "project_handoff"} text={item.content} revealed={isActiveFindMatch} />;
   }
 
   if (item.role === "reasoning") {

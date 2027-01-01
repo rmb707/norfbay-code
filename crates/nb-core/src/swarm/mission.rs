@@ -128,6 +128,12 @@ impl Store {
             _ => 5,
         });
         m["tasks"] = Value::Array(ordered);
+        m["work_goal"] = json!(format!(
+            "Prepare milestone {} for acceptance. {}\n\nCheck: {}\nUse Vision & Tracker. Create any missing tasks, integrate and verify each result, then show the integrated evidence. Leave final acceptance to the owner.",
+            m["revision"],
+            text(&m, "milestone"),
+            text(&m, "acceptance")
+        ));
         Ok(Some(m))
     }
 
@@ -135,7 +141,7 @@ impl Store {
         let Some(m) = self.mission(project)? else { return Ok(String::new()) };
         let all = m["tasks"].as_array().unwrap();
         let mut brief = format!(
-            "\n\n## Mission Control · revision {}\nVision: {}\nMilestone: {}\nAcceptance: {}\n{}/{} verified. {}/{} slots in use. {}\n",
+            "\n\n## Vision & Tracker · revision {}\nVision: {}\nMilestone: {}\nAcceptance: {}\n{}/{} verified. {}/{} slots in use. {}\n",
             m["revision"],
             text(&m, "vision"),
             text(&m, "milestone"),
@@ -204,7 +210,7 @@ impl Store {
         let db = self.connection();
         anyhow::ensure!(
             !db.query_row("SELECT EXISTS(SELECT 1 FROM mission_retired WHERE worker=?1)", [worker], |r| r.get::<_, bool>(0))?,
-            "This worker's task has returned to the queue. Start it from Mission Control."
+            "This worker's task has returned to the queue. Start it from Vision & Tracker."
         );
         Ok(db.execute(
             "UPDATE mission_tasks SET stage='active',result='' WHERE worker=?1 AND stage IN ('assigned','review','blocked')",
@@ -382,5 +388,48 @@ impl Store {
         self.read_conn()
             .query_row("SELECT id FROM threads WHERE project_id=?1 AND kind='master' AND status='active' LIMIT 1", [project], |r| r.get(0))
             .ok()
+    }
+}
+
+impl Store {
+    /// The old provider session and the old model history must retire together.
+    /// The person keeps the same thread, complete timeline, active goal and queued messages.
+    pub fn checkpoint_project_chat(
+        &self,
+        thread: &crate::Thread,
+        previous: &str,
+        revision: i64,
+        summary: &crate::TimelineItem,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            summary.role == "summary"
+                && summary.thread_id.as_deref() == Some(&thread.id)
+                && summary.project_id == thread.project_id
+                && summary.lane_id.is_none(),
+            "Mismatched project checkpoint"
+        );
+        self.append_with(std::slice::from_ref(summary), |tx| {
+            let latest = rows(
+                tx,
+                &format!(
+                    "SELECT id FROM timeline_items WHERE thread_id=?1 AND lane_id IS NULL ORDER BY {} LIMIT 2",
+                    crate::store::LAST_FIRST
+                ),
+                [&thread.id],
+            )?;
+            anyhow::ensure!(
+                latest.len() == 2 && latest[0]["id"] == summary.id && latest[1]["id"] == previous,
+                "A newer message arrived. Keep this session."
+            );
+            let m = current(tx, &thread.project_id)?.ok_or_else(|| anyhow::anyhow!("The vision changed."))?;
+            anyhow::ensure!(m["revision"] == revision && m["accepted"].is_null(), "The milestone changed.");
+            let changed = tx.execute(
+                "UPDATE threads SET provider_session_id=NULL,provider_session_driver=NULL
+                WHERE id=?1 AND project_id=?2 AND kind='master' AND status='active' AND provider_session_id IS ?3 AND stopped_by_person=0",
+                params![thread.id, thread.project_id, thread.provider_session_id],
+            )?;
+            anyhow::ensure!(changed == 1, "The project chat changed while saving its place.");
+            Ok(())
+        })
     }
 }

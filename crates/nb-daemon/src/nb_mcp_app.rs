@@ -54,7 +54,7 @@ pub fn definitions() -> Vec<Value> {
                 "properties": {
                     "project_id": { "type": "string", "description": "Project ID or name, or no-project for a question that needs no folder" },
                     "title": { "type": "string", "description": "Thread title" },
-                    "task_id": { "type": "string", "description": "Open Mission Control task to reserve for this worker" },
+                    "task_id": { "type": "string", "description": "Open Vision & Tracker task to reserve for this worker" },
                     "prompt": { "type": "string", "description": "First message to send" },
                     "provider_id": { "type": "string", "description": "Provider ID from nb_models_list, or `auto` for the subscription with the most left (default: what your thread runs on, or the project's latest choice when it is independent)" },
                     "model": { "type": "string", "description": "Model ID from nb_models_list" },

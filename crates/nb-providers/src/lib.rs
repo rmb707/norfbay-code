@@ -133,6 +133,16 @@ pub fn threads_with_background_work() -> Vec<String> {
     threads.extend(acp_kept::threads_with_background_work());
     threads
 }
+/// Kept background jobs must finish before their provider session can be replaced.
+pub fn can_retire_session(thread_id: &str) -> bool {
+    codex_server::works(thread_id) != Some(true) && !claude_kept::is_waiting(thread_id) && !acp_kept::is_waiting(thread_id)
+}
+
+/// An idle server must not reattach to a retired provider session.
+pub fn release_idle_chat(thread_id: &str) {
+    codex_server::release_idle_chat(thread_id);
+}
+
 pub use cli_process::{all_ended, end_group, keep_notes};
 #[cfg(windows)]
 pub use cli_process::{groups, start_group};
