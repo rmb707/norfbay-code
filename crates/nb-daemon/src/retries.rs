@@ -63,6 +63,8 @@ pub struct Refused<'a> {
     pub failure: &'a TurnFailure,
     /// It took steps before that.
     pub got_on: bool,
+    /// It said something or took steps, so it got the message.
+    pub has_answered: bool,
     pub task: &'a str,
     pub max_output_tokens: Option<u32>,
     pub goal: Option<String>,
@@ -77,6 +79,8 @@ pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
     if before.refused >= MOST_TRIES || (is_cut_off && before.cut_off >= MOST_CUT_OFF) {
         return None;
     }
+    let is_same_task = before.refused > 0 && before.task == refused.task;
+    let unheard = !refused.has_answered && if is_same_task { before.unheard } else { is_cut_off };
     let in_a_row = if refused.got_on { 0 } else { before.in_a_row };
     let luck = std::hash::RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
     let taken: Vec<_> = state.store.waiting_retries().unwrap_or_default().into_iter().filter_map(|retry| retry.at).collect();
@@ -90,6 +94,7 @@ pub async fn wait(state: &AppState, refused: Refused<'_>) -> Option<Retry> {
             refused: before.refused + 1,
             in_a_row: in_a_row + 1,
             cut_off: if is_cut_off { before.cut_off + 1 } else { 0 },
+            unheard,
             task: refused.task.into(),
             max_output_tokens: refused.max_output_tokens,
             goal: refused.goal,
@@ -311,9 +316,9 @@ async fn start_thread(state: &Arc<AppState>, thread_id: &str, why: &RetryReason)
         return false;
     }
     let mut content = GO_ON.to_string();
-    // An agent that goes on with its own conversation remembers the task.
+    // An agent that goes on with its own conversation remembers the task, when it got it.
     let resumes = state.find_provider(&thread.provider_id).is_some_and(|provider| resumable_session(&thread, &provider).is_some());
-    if !resumes && !why.task.trim().is_empty() {
+    if (!resumes || why.unheard) && !why.task.trim().is_empty() {
         content.push_str(&format!("\n\nOriginal request:\n{}", why.task.trim()));
     }
     // On the model the thread has now: the person may have chosen another one meanwhile.

@@ -246,6 +246,11 @@ impl ActiveRunSnapshot {
         self.older_steps.len() + self.tools.len()
     }
 
+    /// Whether the agent said or did anything. What NB Code noted itself doesn't count.
+    pub fn has_answered(&self) -> bool {
+        !self.text.trim().is_empty() || self.steps() > 0
+    }
+
     /// Whether there is anything to keep when it ends here.
     pub fn has_begun(&self) -> bool {
         !self.text.trim().is_empty() || !self.notes.is_empty() || self.steps() > 0
@@ -3752,6 +3757,7 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
                 model: &active_model,
                 failure: &failure,
                 got_on: work.steps() > 0,
+                has_answered: work.has_answered(),
                 task: &lane.prompt,
                 max_output_tokens: None,
                 goal: None,

@@ -358,6 +358,34 @@ echo '{"type":"result","is_error":false,"result":"All done","session_id":"sessio
 }
 
 #[tokio::test]
+async fn a_message_that_may_never_have_arrived_is_sent_again() {
+    let app = app().await;
+    let script = r#"read -r line; echo "$line" > prompt.$n
+echo '{"type":"system","subtype":"init","session_id":"session-1"}'
+if [ $n = 3 ]; then
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"The header is done."}]},"session_id":"session-1"}'
+fi
+if [ $n -le 3 ]; then
+    echo '{"type":"result","is_error":true,"result":"Claude was cut off, because its program ended.","session_id":"session-1"}'; exit 1
+fi
+echo '{"type":"result","is_error":false,"result":"All done","session_id":"session-1"}'"#;
+    let agent = Agent::install(&app, "claude", "claude_cli", script);
+    app.thread("send", json!({ "content": "Build the page" })).await;
+    for refused in 1..=3 {
+        app.until("it was cut off", |a| a.retry(&a.thread_id).is_some_and(|retry| retry.why.refused == refused)).await;
+        app.until_idle().await;
+        app.later().await;
+    }
+    app.until("it is done", |a| a.said().last().is_some_and(|last| last == "All done")).await;
+    for (at, sent_again) in [(2, true), (3, true), (4, false)] {
+        assert!(agent.saw(&format!("args.{at}")).contains("session-1"), "it goes on in its own conversation");
+        let prompt = agent.saw(&format!("prompt.{at}"));
+        assert!(prompt.contains("Go on with the task where it stopped"), "{prompt}");
+        assert_eq!(prompt.contains("Build the page"), sent_again, "{at}: {prompt}");
+    }
+}
+
+#[tokio::test]
 async fn a_refused_helper_waits_goes_on_and_then_reports() {
     let app = app().await;
     let lane = app.helper("Report").await.unwrap();
