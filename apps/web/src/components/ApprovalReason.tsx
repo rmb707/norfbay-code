@@ -5,11 +5,16 @@ const CHANGE = /^(Wants to change [\s\S]*? It needs your approval because [^\n]*
 
 /** Why an agent waits, with the command or tool it names shown as code. A command can have backticks of its own. */
 export function ApprovalReason({ text, command }: { text: string; command?: string }) {
-  if (command && text.endsWith(command)) {
+  if (command) {
+    // Match the exact command, even when it contains backticks or the words of the explanation.
+    const prefix = `Wants to run \`${command}\`.`;
+    const shell = text.startsWith(prefix);
+    const label = text.endsWith(command) ? text.slice(0, -command.length).trimEnd().replace(/:$/, "") : text;
     return (
       <>
-        <span className="block font-semibold">{text.slice(0, -command.length).trimEnd().replace(/:$/, "")}</span>
-        <code className="mt-1 block whitespace-pre-wrap text-[13px] text-[var(--fg-muted)]">{command}</code>
+        <span className="block font-semibold">{shell ? "Wants to run" : label}</span>
+        <code className="my-1 block whitespace-pre-wrap text-[13px] text-[var(--fg)]">{command}</code>
+        {shell && <span className="block whitespace-pre-wrap">{text.slice(prefix.length).trimStart()}</span>}
       </>
     );
   }

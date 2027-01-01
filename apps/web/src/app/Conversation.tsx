@@ -52,16 +52,16 @@ import type { useQuestions } from "./useQuestions";
 import type { useLedAndGoal } from "./useLedAndGoal";
 
 function commandOf(approval: ApprovalRequest): string | undefined {
-  if (approval.tool_name !== "run_command") return;
   try {
-    const command = JSON.parse(approval.canonical_args_json).command;
-    if (typeof command === "string") return command;
+    // Shell requests carry the exact line. ACP helpers may pass an argument vector instead.
+    const { command, args } = JSON.parse(approval.canonical_args_json);
+    if (Array.isArray(command)) return JSON.stringify(command);
+    if (typeof command === "string") return Array.isArray(args) && args.length ? JSON.stringify([command, ...args]) : command;
   } catch {
     // The full reason is still shown when an older server sends different arguments.
   }
 }
 
-/** The messages of the open thread and the message box. */
 /** The messages of the open thread and the message box. */
 export function Conversation({
   loopReplyRef,
@@ -167,9 +167,10 @@ export function Conversation({
             <div className="min-w-0 flex-1">
               <div className="font-semibold text-[var(--warning)]">Approval needed</div>
               <div className="mt-1 break-words tabular-nums text-[11px] text-[var(--fg)]">
-                <ApprovalReason text={a.reason} command={pinned ? commandOf(a) : undefined} />
+                <ApprovalReason text={a.reason} command={phone ? commandOf(a) : undefined} />
               </div>
-              <div className="mt-2.5 flex items-center gap-2">
+              {/* A blur would fold the empty composer and move this decision before click. */}
+              <div className="mt-2.5 flex items-center gap-2" onMouseDown={pinned ? (e) => e.preventDefault() : undefined}>
                 <button
                   type="button"
                   data-approve-resume={a.id}

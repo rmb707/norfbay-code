@@ -7,13 +7,15 @@ export const options = { projects: 1, threads: 30, messages: 4 };
 
 export default async function ({ sandbox, chrome, check }) {
   const { project, threads } = sandbox.projects[0];
-  const thread = threads[0], command = "npm run build:tiles -- --offline";
+  const thread = threads[0], command = "rm -r build/tiles\nnpm run build:tiles -- --offline";
   const title = "Dark mode for the timer screen";
   await sandbox.api("PATCH", `/api/threads/${thread.id}`, { title });
+  await sandbox.api("POST", `/api/threads/${thread.id}/send`, { content: `[[tool run_shell ${JSON.stringify({ command })}]]` });
+  const pending = async () => (await sandbox.api("GET", "/api/approvals")).approvals.find(a => a.thread_id === thread.id);
+  check("the shell call needs a real decision", await poll(pending));
+  const request = await pending();
   const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
   db.exec("PRAGMA busy_timeout=5000");
-  db.prepare("INSERT INTO approvals (id, project_id, thread_id, tool_name, canonical_args_json, call_digest, reason, status, created_at) VALUES (?,?,?,'run_command',?,?,?,'pending',?)")
-    .run("appr_tiles", project.id, thread.id, JSON.stringify({ command }), "tile_index", "Build the tile index: " + command, new Date().toISOString());
   db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(new Date(Date.now() - 2 * 3600_000).toISOString(), thread.id);
   db.close();
   await sandbox.restart("SIGTERM");
@@ -31,7 +33,12 @@ export default async function ({ sandbox, chrome, check }) {
     return t?.innerText === ${JSON.stringify(title)} && t.scrollWidth <= t.clientWidth && t.scrollHeight <= t.clientHeight + 1
       && document.querySelector("header").innerText.includes(${JSON.stringify(project.title)});
   })()`));
-  check("the exact command is visible before approval", await phone.ev(`${decision}.querySelector('code')?.innerText === ${JSON.stringify(command)}`));
+  check("the exact command is visible before approval", await phone.ev(`${decision}.querySelector('code')?.textContent === ${JSON.stringify(command)}`));
+  check("line breaks and the whole reason survive", await phone.ev(`(() => {
+    const card = ${decision}, code = card.querySelector("code");
+    return code && getComputedStyle(code).whiteSpace === "pre-wrap" && code.scrollWidth <= code.clientWidth &&
+      card.innerText.includes(${JSON.stringify(request.reason.split("because ").at(-1))});
+  })()`));
   const position = `(() => {
     const rect = s => document.querySelector(s).getBoundingClientRect();
     const box = rect('[data-composer-shell]'), card = rect('[data-inline-approval-card]');
@@ -65,11 +72,12 @@ export default async function ({ sandbox, chrome, check }) {
   await phone.click(row);
   check("selecting it opens the thread and leaves its neighbor's approval alone", await phone.until(`location.search.includes('${other.id}') && !${decision}`));
   await phone.goto(at);
+  await phone.click(".nb-composer-input");
   await phone.click("[data-deny-approval]");
   const saved = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
   try {
-    const state = saved.prepare("SELECT status FROM approvals WHERE id='appr_tiles'");
-    check("denial reaches the computer", await poll(() => state.get()?.status === "denied"));
+    const state = saved.prepare("SELECT status FROM approvals WHERE id=?");
+    check("the first tap on Deny with the keyboard up reaches the computer", await poll(() => state.get(request.id)?.status === "denied"));
   } finally {
     saved.close();
   }

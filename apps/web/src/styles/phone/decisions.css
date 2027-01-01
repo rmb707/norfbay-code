@@ -1,7 +1,7 @@
 @media (hover: none) and (max-width: 639px) {
   .nb-stage-cq > [data-inline-approvals] {
     margin-inline: 12px;
-    max-height: min(38dvh, max(102px, calc(100dvh - var(--nb-keyboard,0px) - 230px)));
+    max-height: min(45dvh, max(102px, calc(100dvh - var(--nb-keyboard,0px) - 230px)));
     overflow-y: auto;
     flex-shrink: 0;
     overscroll-behavior: contain;
