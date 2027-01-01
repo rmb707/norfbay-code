@@ -158,6 +158,7 @@ export default async function ({ sandbox, chrome, check }) {
   async function act(id, what) {
     const menu = `[data-led-menu="${id}"]`, item = `[data-led-item="${what}"]`, isThere = `!!document.querySelector(${JSON.stringify(item)})`;
     await page.click(menu);
+    if (!(await page.until(isThere, 2_000))) await page.click(menu); // the press on the menu can miss too
     if (!(await page.until(isThere))) throw new Error(`the menu has no ${what}`);
     // A list that moved right before the press takes the click beside the menu, which closes it.
     await page.click(item).catch(async (error) => {

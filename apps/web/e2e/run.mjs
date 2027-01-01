@@ -62,6 +62,7 @@ async function run(name, slot) {
     lines.push(`  ${ok ? "ok  " : "FAIL"} ${label}${detail === "" ? "" : `  ${typeof detail === "string" ? detail : JSON.stringify(detail)}`}`);
   };
   check.leftOut = (why) => {
+    if (isOver) return;
     leftOut.push(name);
     lines.push(`  LEFT OUT ${why}`);
   };
