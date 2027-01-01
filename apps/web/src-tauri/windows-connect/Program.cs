@@ -272,6 +272,7 @@ sealed class Connect : TitleWindow
         current = new Destination(at.Origin, at.Origin);
         known = Computers.Remember(known, current);
         switcher.Text = current.Name;
+        switcher.AccessibleName = $"{current.Name}, switch computer";
         Back();
         await TakeColor();
     }
@@ -374,15 +375,17 @@ sealed class Connect : TitleWindow
         return info;
     }
 
-    /// The workspace on this PC is a program with a window of its own. It isn't opened by itself next time,
-    /// because that window has no way back to the other computers.
+    /// The workspace on this PC is a program with a window of its own, which has no way back to the other computers.
+    /// So it isn't opened by itself next time, and this window waits in the taskbar.
     void StartLocal()
     {
         try {
             var info = LocalCommand();
             if (!File.Exists(Path.Combine(info.WorkingDirectory, "nbd.exe"))) throw new FileNotFoundException();
             using var launched = Process.Start(info) ?? throw new InvalidOperationException();
-            if (current == null) Close();
+            if (current != null) return;
+            Choose();
+            WindowState = FormWindowState.Minimized;
         } catch (Exception) { Choose("The workspace on this PC didn’t start. Install NB Code Connect again."); }
     }
 

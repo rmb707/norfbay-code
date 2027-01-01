@@ -32,5 +32,5 @@ To build, supply a complete signed local app. The Mac connection CI job verifies
 
 - It opens the computer that was used last. While that one doesn't answer, it keeps asking and opens it as soon as it does.
 - The computer's name in the title bar opens the list of computers: those used before, and those on the owner's own Tailscale account where NB Code answers on port 7337. **Add a computer** takes an address or a one-time link. Only addresses are remembered.
-- **This PC** starts the bundled desktop app with its own data and port 7348, in a window of its own. Nothing starts it but a click.
+- **This PC** starts the bundled desktop app with its own data and port 7348, in a window of its own. The list of computers stays in the taskbar. Nothing starts it but a click.
 - The start page is part of the program and may talk to the window. The page of a computer may not.
