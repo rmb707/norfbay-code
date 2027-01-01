@@ -1,5 +1,6 @@
 //! Counts what every request to a model uses, and holds those that cost money to the user's limits.
 use crate::code_review::instead_for_question;
+use crate::governor::{Pressure, TurnCost, TurnPermit};
 use crate::orchestrator::AppState;
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -30,11 +31,11 @@ pub async fn run_metered(
     tool_ctx: Option<ToolContext>,
     tx: mpsc::Sender<StreamEvent>,
 ) -> Result<TurnOutcome> {
-    run_metered_with_permit(state, whose, provider, req, tool_ctx, tx, None).await
+    run_metered_with_permit(state, whose, provider, req, tool_ctx, tx, false).await
 }
 
-/// Same as `run_metered`, accepting a pre-acquired governor permit (used by `execute_lane_background`
-/// so waiting subagents park BEFORE allocating prompts, tool schemas, or channels).
+/// Same as `run_metered`, for a caller that holds the turn's governor permit already (`execute_lane_background`, so waiting
+/// subagents park BEFORE allocating prompts, tool schemas, or channels, and a second look that waited for its place first).
 pub async fn run_metered_with_permit(
     state: &Arc<AppState>,
     whose: Whose<'_>,
@@ -42,7 +43,7 @@ pub async fn run_metered_with_permit(
     mut req: ModelRequest,
     tool_ctx: Option<ToolContext>,
     tx: mpsc::Sender<StreamEvent>,
-    pre_permit: Option<&crate::governor::GatePermit>,
+    has_place: bool,
 ) -> Result<TurnOutcome> {
     if let Some(closed) = crate::company::closed() {
         bail!(closed);
@@ -90,38 +91,7 @@ pub async fn run_metered_with_permit(
         last_look: Instant::now(),
         stop: None,
     };
-    // Adaptive host resource governor: keeps OS process count, RAM, and CPU load bounded even with
-    // 200 concurrent chats + 2,000 subagents, prioritizing interactive chats over background subagents.
-    // Turns that share a program of Codex, Claude Code or an ACP agent charge ONE `NewProcess` permit for as many as work in one, plus a
-    // lightweight `SharedProcess` permit for the turn itself.
-    let _governor_permit: Option<crate::governor::TurnPermit> = if pre_permit.is_some() {
-        None
-    } else {
-        let is_interactive = whose.lane_id.is_none();
-        let owner_key = crate::governor::owner_key(whose.lane_id, whose.thread_id);
-        let group = nb_providers::share_group(provider, &req, tool_ctx.as_ref()).await;
-        let acquire = async {
-            if let Some((group, most)) = group {
-                let permit = crate::governor::acquire_shared_group_turn_for(group, most, is_interactive, owner_key).await;
-                crate::governor::TurnPermit::SharedGroup(permit)
-            } else {
-                let cost = crate::governor::turn_cost_for(provider, false);
-                crate::governor::TurnPermit::Single(crate::governor::acquire_turn_for(cost, is_interactive, owner_key).await)
-            }
-        };
-        tokio::pin!(acquire);
-        Some(tokio::select! {
-            permit = &mut acquire => permit,
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                if let Some(lane_id) = whose.lane_id {
-                    state.set_live_lane_activity(lane_id, "Waiting for memory");
-                } else if let Some(thread_id) = whose.thread_id {
-                    state.set_thread_activity(thread_id, "working", "Waiting for memory");
-                }
-                acquire.await
-            }
-        })
-    };
+    let _governor_permit = if has_place { None } else { place_for(state, &whose, provider, &req, tool_ctx.as_ref()).await };
 
     // What runs elsewhere is nothing of this computer.
     let is_heeded = !asks_for_commands(provider, tool_ctx.as_ref()) && tool_ctx.as_ref().is_none_or(|ctx| ctx.away.is_none());
@@ -171,6 +141,96 @@ pub async fn run_metered_with_permit(
         outcome.model = outcome.model.or_else(|| instead.as_ref().map(|(_, model)| model.clone()));
         outcome
     })
+}
+
+/// Waits for a turn's place on this computer, and says so while that takes a moment. `None` when it needs none of its own.
+///
+/// Adaptive host resource governor: keeps OS process count, RAM, and CPU load bounded even with 200 concurrent chats + 2,000
+/// subagents, prioritizing interactive chats over background subagents. Turns that share a program of Codex, Claude Code or an
+/// ACP agent charge ONE `NewProcess` permit for as many as work in one, plus a lightweight `SharedProcess` permit for the turn.
+pub async fn place_for(
+    state: &AppState,
+    whose: &Whose<'_>,
+    provider: &ProviderInstanceConfig,
+    req: &ModelRequest,
+    tool_ctx: Option<&ToolContext>,
+) -> Option<TurnPermit> {
+    let is_interactive = whose.lane_id.is_none();
+    let owner_key = crate::governor::owner_key(whose.lane_id, whose.thread_id);
+    let group = nb_providers::share_group(provider, req, tool_ctx).await;
+    // An agent on another computer is no program of this one. One in a container is.
+    let is_elsewhere = tool_ctx.and_then(|ctx| ctx.away.as_ref()).is_some_and(|away| !away.is_container());
+    let cost = crate::governor::turn_cost_for(provider, is_elsewhere);
+    // A helper that was given a place for its program repairs its work and is read in that one. Were each to wait for a second
+    // one with the first in hand, all of them could end up waiting for each other.
+    if group.is_none()
+        && cost == TurnCost::NewProcess
+        && !is_interactive
+        && owner_key.as_deref().is_some_and(crate::governor::has_program_place)
+    {
+        return None;
+    }
+    let acquire = async {
+        if let Some((group, most)) = group {
+            let permit = crate::governor::acquire_shared_group_turn_for(group, most, is_interactive, owner_key).await;
+            TurnPermit::SharedGroup(permit)
+        } else {
+            TurnPermit::Single(crate::governor::acquire_turn_for(cost, is_interactive, owner_key).await)
+        }
+    };
+    Some(shown_waiting(state, whose.lane_id, whose.thread_id, acquire).await)
+}
+
+/// Waits for a place. A wait that takes a moment is shown, and what was shown before comes back when it is over, however it
+/// ends.
+pub async fn shown_waiting<T>(state: &AppState, lane_id: Option<&str>, thread_id: Option<&str>, place: impl Future<Output = T>) -> T {
+    tokio::pin!(place);
+    tokio::select! {
+        place = &mut place => place,
+        _ = tokio::time::sleep(Duration::from_millis(200)) => {
+            let _shown = Waiting::show(state, lane_id, thread_id);
+            place.await
+        }
+    }
+}
+
+/// Says what a turn waits for, until it is dropped.
+struct Waiting<'a> {
+    state: &'a AppState,
+    doing: &'static str,
+    /// Whose words were replaced, and what they were.
+    lane: Option<(&'a str, Option<String>)>,
+    thread: Option<(&'a str, Option<(String, String)>)>,
+}
+
+impl<'a> Waiting<'a> {
+    fn show(state: &'a AppState, lane_id: Option<&'a str>, thread_id: Option<&'a str>) -> Self {
+        // While the system is not short of memory, it is the number of programs that is full.
+        let doing = match crate::governor::current_pressure() {
+            Pressure::Normal => "Waiting for a free place",
+            _ => "Waiting for memory",
+        };
+        let (mut lane, mut thread) = (None, None);
+        if let Some(id) = lane_id {
+            lane = Some((id, state.live_lane_activity.read().expect("live_lane_activity lock").get(id).cloned()));
+            state.set_live_lane_activity(id, doing);
+        } else if let Some(id) = thread_id {
+            thread = Some((id, state.live_threads.read().expect("live_threads lock").get(id).cloned()));
+            state.set_thread_activity(id, "working", doing);
+        }
+        Self { state, doing, lane, thread }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some((id, before)) = self.lane.take() {
+            self.state.put_back_lane_activity(id, self.doing, before);
+        }
+        if let Some((id, before)) = self.thread.take() {
+            self.state.put_back_thread_activity(id, self.doing, before);
+        }
+    }
 }
 
 struct Meter {
@@ -469,5 +529,92 @@ mod tests {
             let cost = cost(&calls);
             assert!((cost - times).abs() < 1e-6, "{what}: {cost} instead of {times}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_a_place_is_said_and_taken_back() {
+        // Nothing beside this one may say that the computer is short of memory meanwhile.
+        let _alone = crate::governor::lock_for_test().await;
+        crate::governor::record_sample(Some(8 << 30), 16 << 30, 1, None);
+        let (state, _, thread) = crate::orchestrator::tests::make_test_state();
+        let of_thread = || state.live_threads.read().unwrap().get(&thread.id).cloned();
+        let of_lane = || state.live_lane_activity.read().unwrap().get("lane").cloned();
+        let working = |detail: &str| Some(("working".to_string(), detail.to_string()));
+        const WAITS: &str = "Waiting for a free place";
+        let is_said = || of_lane().as_deref() == Some(WAITS) || of_thread() == working(WAITS);
+        // A wait that ends when it is told to. It is said once it has taken a moment.
+        let wait = async |lane: Option<&'static str>| {
+            let (free, place) = tokio::sync::oneshot::channel::<()>();
+            let (state, thread) = (state.clone(), thread.id.clone());
+            let waiting = tokio::spawn(async move { shown_waiting(&state, lane, Some(&thread), place).await });
+            for _ in 0..1000 {
+                if is_said() {
+                    return (free, waiting);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("nothing said that it waits");
+        };
+
+        state.set_thread_activity(&thread.id, "working", "Reading a.txt");
+        let (free, waiting) = wait(None).await;
+        free.send(()).unwrap();
+        waiting.await.unwrap().unwrap();
+        assert_eq!(of_thread(), working("Reading a.txt"));
+
+        // One that was stopped meanwhile stays stopped.
+        let (free, waiting) = wait(None).await;
+        state.clear_thread_activity(&thread.id);
+        free.send(()).unwrap();
+        waiting.await.unwrap().unwrap();
+        assert_eq!(of_thread(), None);
+
+        // What is asked beside a turn leaves an idle thread idle.
+        let (free, waiting) = wait(None).await;
+        free.send(()).unwrap();
+        waiting.await.unwrap().unwrap();
+        assert_eq!(of_thread(), None);
+
+        // A helper that is stopped while it waits leaves nothing of the wait.
+        state.set_live_lane_activity("lane", "A second agent looks at it…");
+        let (_free, waiting) = wait(Some("lane")).await;
+        waiting.abort();
+        assert!(waiting.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(of_lane().as_deref(), Some("A second agent looks at it…"));
+    }
+
+    #[tokio::test]
+    async fn a_helper_with_a_place_for_its_program_needs_no_second_one() {
+        let (state, project, thread) = crate::orchestrator::tests::make_test_state();
+        let mut provider = crate::orchestrator::tests::make_mock_provider("claude", "m", None, true);
+        provider.driver = nb_core::ProviderDriverKind::ClaudeCli;
+        let lane = new_id("lane");
+        let request = ModelRequest {
+            project_id: project.id.clone(),
+            epoch_id: String::new(),
+            lane_id: Some(lane.clone()),
+            cwd: std::env::temp_dir().display().to_string(),
+            model: "m".into(),
+            effort: String::new(),
+            mode: Default::default(),
+            speed: String::new(),
+            agent_mode: String::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            extra_body: None,
+            max_output_tokens: None,
+            context_window_override: None,
+            resume_session_id: None,
+            steering_inbox: None,
+            goal: None,
+            goes_on: false,
+        };
+        let whose = Whose { project_id: &project.id, thread_id: Some(&thread.id), lane_id: Some(&lane) };
+        let first = place_for(&state, &whose, &provider, &request, None).await;
+        assert!(first.is_some(), "it has none yet");
+        assert!(place_for(&state, &whose, &provider, &request, None).await.is_none(), "it has one");
+        drop(first);
+        assert!(place_for(&state, &whose, &provider, &request, None).await.is_some(), "it was given back");
     }
 }

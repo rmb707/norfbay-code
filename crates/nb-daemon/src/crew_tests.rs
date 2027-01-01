@@ -1082,6 +1082,41 @@ async fn a_second_look_that_could_not_finish_is_had_another_time() {
 }
 
 #[tokio::test]
+async fn an_answer_does_not_wait_for_a_place_for_its_second_look() {
+    use crate::helper_work::SECOND_LOOK_TEST;
+    const SHORT: Duration = Duration::from_millis(200);
+    let app = app().await;
+    let worktrees = app.repository().await;
+    with_test_worktrees_root(worktrees, async {
+        let (task, own) = fixing(&app, "/build a list of forty things").await;
+        std::fs::write(own.join("list.txt"), "thing\n".repeat(40)).unwrap();
+        // No place comes free for its second agent.
+        *SECOND_LOOK_TEST.lock().unwrap() = Some((task.id.clone(), SHORT, true));
+        app.model.say("Here it is.\n\n```proof\ntest -s list.txt\n```");
+        app.until_lane(&task.id, "completed").await;
+        let answer = app.answers().pop().unwrap();
+        assert_eq!(answer.content, "Here it is.");
+        let said = details(&answer)["checks"].to_string();
+        assert!(said.contains("Read by a second agent") && said.contains("no place for a second agent came free"), "{said}");
+        assert_eq!(app.model.prompts.lock().unwrap().len(), 1, "nobody else was asked");
+
+        // With a place, the second agent may take longer than the wait for one could have.
+        let again = app.call_agent("/build say if that is all of them").await;
+        app.until_asked(2).await;
+        *SECOND_LOOK_TEST.lock().unwrap() = Some((again.id.clone(), SHORT, false));
+        app.model.say("Yes.\n\n```proof\ntest -s list.txt\n```");
+        app.until_asked(3).await;
+        tokio::time::sleep(SHORT * 3).await;
+        app.model.say("Nothing is missing.\nVERDICT: PASS");
+        app.until("it answers", |a| a.answers().len() == 2).await;
+        let said = details(&app.answers()[1])["checks"].to_string();
+        assert!(said.contains("Nothing is missing") && !said.contains("came free"), "{said}");
+        *SECOND_LOOK_TEST.lock().unwrap() = None;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_queued_call_that_nb_code_closed_on_is_in_the_queue_again() {
     let app = app().await;
     let worktrees = app.repository().await;
