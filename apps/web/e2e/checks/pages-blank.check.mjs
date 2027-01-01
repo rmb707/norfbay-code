@@ -22,9 +22,15 @@ export default async function ({ sandbox, chrome, check }) {
     await page.key("Enter");
     check("a page is seen although Chrome forgot the first request for its picture", await picture("Shop"));
     const [{ session_id: id }] = (await sandbox.api("GET", "/api/browser/sessions")).sessions;
+    // The page gets the panel's size a moment later. Until its picture has that shape too, a press is ignored on purpose: it was meant for what was there before.
+    const seen = `(one=>[one.width/one.height,one.parentElement.getBoundingClientRect(),one.parentElement.parentElement.getBoundingClientRect()].map((it)=>it.width?it.width/it.height:it))(document.querySelector('canvas[aria-label="Page: Shop"]'))`;
+    const fits = `(([picture,page,panel])=>Math.abs(picture-panel)<.01&&Math.abs(page-panel)<.01)(${seen})`;
+    check("which soon has the shape of the panel", await page.until(fits, 8000), await page.ev(seen));
     const [x, y] = await page.ev(`(b=>[b.x+b.width/2,b.y+100])(document.querySelector('canvas[aria-label^="Page: "]').getBoundingClientRect())`);
     for (const type of ["mousePressed", "mouseReleased"]) await page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
-    check("and a click reaches it", await poll(async () => (await sandbox.api("POST", `/api/browser/sessions/${id}/evaluate`, { script: "document.querySelector('button').textContent" })).result.value === "Bought"));
+    let said;
+    const isBought = await poll(async () => (said = (await sandbox.api("POST", `/api/browser/sessions/${id}/evaluate`, { script: "document.querySelector('button').textContent" })).result).value === "Bought");
+    check("and a click reaches it", isBought, isBought ? "" : { said, pressed: [x, y], now: await page.ev(`(b=>[b.x,b.y,b.width,b.height])(document.querySelector('canvas[aria-label^="Page: "]').getBoundingClientRect())`) });
     await page.click('button[aria-label="New tab"]');
     await page.until(`document.activeElement?.getAttribute("aria-label") === "Address"`);
     await page.type(`${site}/lamp`);
