@@ -56,7 +56,8 @@ export default async function ({ sandbox, chrome, check }) {
   check("the outgoing draft does not follow",await page.ev("document.querySelector('.nb-composer-input').value === ''"));
   await page.click(`[data-thread-id="${before}"] [data-nav-row]`);
   check("returning restores the original draft", await page.until(
-    `document.querySelector('.nb-composer-input')?.value === 'Keep my draft in this project'`));
+    `document.querySelector('.nb-composer-input')?.value === 'Keep my draft in this project'`),
+    await page.ev(`({ back: ${place} === '${before}', box: document.querySelector('.nb-composer-input')?.value, kept: localStorage.getItem('nb-code-drafts:v1') })`));
   await page.click("[data-find-project]");
   await page.type(target.project.title);
   await page.key("n",process.platform === "darwin" ? "m" : "c");
