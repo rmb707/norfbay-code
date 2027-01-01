@@ -52,6 +52,8 @@ export async function farAway(sandbox, port) {
       }
       response.writeHead(answer.statusCode, answer.headers);
       answer.pipe(response);
+      // When the daemon ends in the middle of its answer, the page would wait for the rest.
+      answer.on("error", () => response.destroy());
     });
     there.on("error", () => response.destroy());
     request.pipe(there);
