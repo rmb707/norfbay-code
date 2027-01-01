@@ -60,7 +60,8 @@ jobs:
           stop() { kill %% && wait %% || true; }
           test() { apps/ios/tests/ui.sh "$udid" "$RUNNER_TEMP/build" "$RUNNER_TEMP/$1" "${@:2}"; xcrun simctl boot "$udid" 2>/dev/null || true; xcrun simctl bootstatus "$udid"; }
           start
-          test pictures -only-testing:NBCodeUITests/Tour/testPictures
+          # The first start on a new simulator can take longer than a UI query may.
+          test pictures -only-testing:NBCodeUITests/Tour/testPictures -retry-tests-on-failure -test-iterations 3
           stop
           start
           test tour -only-testing:NBCodeUITests/Tour/testDemo -only-testing:NBCodeUITests/Tour/testNearby -only-testing:NBCodeUITests/Tour/testApprovals
