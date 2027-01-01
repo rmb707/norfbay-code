@@ -541,6 +541,163 @@ def tree_of(root):
     return found
 
 
+def left_behind(parents, ours):
+    """Of `ours`, what a shell left that was ended from outside, and what that started. `parents` has every program that
+    Cygwin knows, with its parent.
+
+    A Cygwin shell that ends by itself hands its programs to number 1, also those that are meant to stay. One that is
+    ended the way Windows ends a program, which is how an agent stops a command there, can't do that: its programs go on
+    naming it. Windows doesn't count them as its own, so the agent never reaches them.
+    """
+    found = {pid for pid in ours if parents[pid] > 1 and parents[pid] not in parents}
+    while more := {pid for pid in ours if parents[pid] in found} - found:
+        found |= more
+    return found
+
+
+def has_hung_up():
+    """On Windows, whether the connection is gone. Cygwin doesn't tell when nobody reads the output any more: only writing
+    there fails then. A connection that other calls share leaves one more trace, the end of the input, so only after that
+    is a blank line written, which NB Code passes over."""
+    if not select.select([0], [], [], 0)[0]:
+        return False
+    try:
+        os.write(1, b"\n")
+    except OSError:
+        return True
+    return False
+
+
+def number_in(path):
+    with open(path) as file:
+        return int(file.read())
+
+
+def in_order(pids):
+    """Who reads a pipe goes before who fills it, and `xargs` before all: with half of its input, `xargs kill` would end
+    programs by numbers that others can have by now."""
+    def is_xargs(pid):
+        with contextlib.suppress(OSError), open(f"/proc/{pid}/exename") as file:
+            return "/xargs" in file.read()
+        return False
+
+    return sorted(pids, key=lambda pid: (not is_xargs(pid), -pid))
+
+
+class Job:
+    """On Windows: everything an agent starts, however it does that. Cygwin doesn't know this by itself, because the agent
+    is a Windows program, and the shells it starts count as started by nobody.
+
+    This program joins the job before it starts the agent, and the job takes along whatever is started from inside it.
+    """
+
+    def __init__(self):
+        self.windows = ctypes.CDLL("kernel32.dll")
+        handle, number, yes = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+        for name, result, arguments in (
+                ("CreateJobObjectW", handle, [handle, handle]), ("GetCurrentProcess", handle, []),
+                ("GetCurrentProcessId", number, []), ("AssignProcessToJobObject", yes, [handle, handle]),
+                ("QueryInformationJobObject", yes, [handle, yes, handle, number, handle]),
+                ("OpenProcess", handle, [number, yes, number]), ("IsProcessInJob", yes, [handle, handle, handle]),
+                ("TerminateProcess", yes, [handle, number]), ("CloseHandle", yes, [handle]),
+                ("GetProcessTimes", yes, [handle] * 5), ("CreateToolhelp32Snapshot", handle, [number, number]),
+                ("Process32First", yes, [handle, handle]), ("Process32Next", yes, [handle, handle])):
+            function = getattr(self.windows, name)
+            function.restype, function.argtypes = result, arguments
+        self.job = self.windows.CreateJobObjectW(None, None)
+        if not (self.job and self.windows.AssignProcessToJobObject(self.job, self.windows.GetCurrentProcess())):
+            raise Problem("Windows would not keep track of what the agent starts")
+
+    def members(self):
+        """Their Windows numbers, without this program."""
+        class List(ctypes.Structure):
+            _fields_ = [("assigned", ctypes.c_uint32), ("listed", ctypes.c_uint32), ("numbers", ctypes.c_size_t * 4096)]
+
+        found = List()
+        # 3: JobObjectBasicProcessIdList
+        self.windows.QueryInformationJobObject(self.job, 3, ctypes.byref(found), ctypes.sizeof(found), None)
+        return set(found.numbers[:found.listed]) - {self.windows.GetCurrentProcessId()}
+
+    def look(self):
+        """Every program that Cygwin knows with its parent, and those in the job with their Windows numbers."""
+        members, parents, ours = self.members(), {}, {}
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            pid = int(name)
+            with contextlib.suppress(OSError, ValueError):
+                parents[pid] = number_in(f"/proc/{pid}/ppid")
+                windows = number_in(f"/proc/{pid}/winpid")
+                if windows in members:
+                    ours[pid] = windows
+        return parents, ours
+
+    def born(self, windows):
+        """When the program with this Windows number started, or 0 when it is gone."""
+        times = (ctypes.c_uint64 * 4)()
+        # PROCESS_QUERY_LIMITED_INFORMATION
+        process = self.windows.OpenProcess(0x1000, False, windows)
+        if process:
+            self.windows.GetProcessTimes(process, *(ctypes.byref(times, at) for at in (0, 8, 16, 24)))
+            self.windows.CloseHandle(process)
+        return times[0]
+
+    def below(self, numbers):
+        """`numbers`, and the Windows programs that those started. Cygwin has no number for those."""
+        class Entry(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_uint32), ("usage", ctypes.c_uint32), ("number", ctypes.c_uint32),
+                        ("heap", ctypes.c_size_t), ("module", ctypes.c_uint32), ("threads", ctypes.c_uint32),
+                        ("parent", ctypes.c_uint32), ("priority", ctypes.c_int32), ("flags", ctypes.c_uint32),
+                        ("name", ctypes.c_char * 260)]
+
+        entry, parents = Entry(size=ctypes.sizeof(Entry)), {}
+        # TH32CS_SNAPPROCESS
+        listed = self.windows.CreateToolhelp32Snapshot(2, 0)
+        more = self.windows.Process32First(listed, ctypes.byref(entry))
+        while more:
+            parents[entry.number] = entry.parent
+            more = self.windows.Process32Next(listed, ctypes.byref(entry))
+        self.windows.CloseHandle(listed)
+        found, members = set(numbers), self.members()
+        # Windows gives the number of a parent that is gone to another program, which is younger than the child.
+        while more := {it for it in members - found
+                       if parents.get(it) in found and self.born(parents[it]) <= self.born(it)}:
+            found |= more
+        return found
+
+    def terminate(self, windows):
+        # While it is open no other program gets the number, and the job says that it is still one of this agent's.
+        # PROCESS_TERMINATE and PROCESS_QUERY_LIMITED_INFORMATION
+        process = self.windows.OpenProcess(0x1001, False, windows)
+        if process:
+            inside = ctypes.c_int()
+            if self.windows.IsProcessInJob(process, self.job, ctypes.byref(inside)) and inside.value:
+                self.windows.TerminateProcess(process, 1)
+            self.windows.CloseHandle(process)
+
+    def sweep(self, seen):
+        """Ends what was left behind, if it was so the last time too: a program that is just ending can look like that for
+        a moment. Returns what it saw this time."""
+        parents, ours = self.look()
+        left = {pid: ours[pid] for pid in left_behind(parents, ours)}
+        due = [left[pid] for pid in in_order(pid for pid in left if seen.get(pid) == left[pid])]
+        if due:
+            # Looked up while all of them are there.
+            for windows in [*due, *(self.below(due) - set(due))]:
+                self.terminate(windows)
+        return left
+
+    def end(self, agent):
+        """As `end` does. The agent gets no signal, because Windows has none that only asks, and its input closes with the
+        connection."""
+        for pid in in_order(set(self.look()[1]) - {agent}):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+        until = time.time() + 5
+        while time.time() < until and self.members():
+            time.sleep(0.05)
+        for windows in self.members():
+            self.terminate(windows)
+
+
 def end():
     """Ends everything this program started. It first gets a moment to save what it has."""
     everything = tree_of(os.getpid())[1:]
@@ -617,29 +774,44 @@ def run(job):
     with contextlib.suppress(AttributeError):
         # PR_SET_CHILD_SUBREAPER: what the agent started stays below this program when the agent ends first.
         ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+    # Before the agent starts, so that it is in there from its first moment.
+    job_there = Job() if sys.platform == "cygwin" else None
     agent = subprocess.Popen(job["args"], cwd=ROOT + job["folder"], env=env, start_new_session=True)
     ending = []
 
     def leave(*_):
         # Once: a second signal would cut short what they do about the first one.
         if not ending:
-            ending.append(threading.Thread(target=end))
+            ending.append(threading.Thread(target=job_there.end, args=(agent.pid,)) if job_there
+                          else threading.Thread(target=end))
             ending[0].start()
 
     def is_unheard(patience=0):
         """Whether nobody reads any more what the agent prints."""
+        if job_there:
+            time.sleep(patience / 1000)
+            return has_hung_up()
         listener = select.poll()
         listener.register(1, 0)
         return bool(listener.poll(patience))
 
     def watch():
-        while not is_unheard(1000):
+        while not is_unheard(5000 if job_there else 1000):
             pass
         leave()
 
+    def tidy():
+        """An agent stops a command at any time, and goes on. This has a thread of its own, because on Windows a look at
+        the input, which `watch` takes, waits as long as the agent is reading it."""
+        seen = {}
+        while True:
+            time.sleep(5)
+            seen = job_there.sweep(seen)
+
     signal.signal(signal.SIGTERM, leave)
     signal.signal(signal.SIGHUP, leave)
-    threading.Thread(target=watch, daemon=True).start()
+    for each in (watch, tidy) if job_there else (watch,):
+        threading.Thread(target=each, daemon=True).start()
     code = wait_for(agent)
     # The agent itself can notice first that the connection is gone.
     if not ending and (code < 0 or is_unheard()):
@@ -647,6 +819,11 @@ def run(job):
     # What it started can still be saving something.
     for one in ending:
         one.join()
+    if job_there and not ending:
+        # The agent stopped its commands when it left.
+        seen = job_there.sweep({})
+        time.sleep(0.5)
+        job_there.sweep(seen)
     seat.close()
     sys.stdout = None
     os._exit(code if code >= 0 else 128 - code)
