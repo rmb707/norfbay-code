@@ -36,7 +36,7 @@ esac
     return async (path,body,key,headers={},method=body?"POST":"GET") => {
       const result=await fetch(proxy.base+path,{method,
         headers:{"Content-Type":"application/json",...(key?{"x-nb-key":key}:{}),...headers},
-        body:body?JSON.stringify(body):undefined});
+        body:typeof body==="string"?body:body?JSON.stringify(body):undefined});
       return {status:result.status,body:await result.json().catch(()=>null)};
     };
   };
@@ -63,6 +63,12 @@ esac
       check("an identified agent gets no owner trust for "+path,(await from(path,null,key,{"x-nb-asker":"helper"})).status===401);
     }
     check("no second approval to change connectors",(await from(`/api/projects/${project.id}/connectors`,{},key,{},"PATCH")).body?.code!=="explicit_grant_required");
+    const saved=await from("/api/sign-ins/import","url,username,password\nhttps://shop.example.com,ada,not-a-real-one\n",key,{"Content-Type":"text/csv"});
+    const row2=(await from("/api/sign-ins",null,key)).body?.sign_ins?.find(s=>s.account==="ada");
+    check("the owner imports and deletes a saved sign-in from their own device",saved.status===200 && !!row2 &&
+      (await from("/api/sign-ins/"+row2.id,null,key,{},"DELETE")).status===200,[saved.status,saved.body]);
+    check("an agent there cannot",(await from("/api/sign-ins/import","url,username,password\n",key,{"Content-Type":"text/csv","x-nb-asker":"helper"})).status===403);
+    check("hooks and device administration stay on the computer",(await from("/api/hooks",{},key,{},"PUT")).status===403);
     const programs=async allowed=>(await from("/api/device-requests/programs",{allowed},key,{},"PUT")).body?.own_programs;
     check("a trusted browser switches Programs on its own device",await programs(true)===true && await programs(false)===false);
     const db = new DatabaseSync(join(sandbox.home,"nb-code.sqlite"));
@@ -133,6 +139,7 @@ exec "$0.ok" "$@"
     check("a configured secondary login still requires human approval",asked.body?.state==="waiting");
     const pending=(await sandbox.api("GET","/api/devices")).waiting.find(w=>w.number===asked.body?.number && w.address===ip(4));
     await sandbox.api("POST","/api/devices/"+pending.id+"/allow");
+    check("but it cannot change the owner's sign-ins",(await extra("/api/sign-ins/import","url,username,password\n",asked.body.key,{"Content-Type":"text/csv"})).status===403);
     check("the secondary login's explicit grant still works",(await extra("/api/projects",null,asked.body.key)).status===200);
     check("an identified agent cannot change Programs from an approved browser",
       (await extra("/api/device-requests/programs",{allowed:true},asked.body.key,{"x-nb-asker":"helper"},"PUT")).status===403);
@@ -143,10 +150,12 @@ exec "$0.ok" "$@"
     const fresh=await source(8);
     check("agent tool gets no owner trust",(await fresh(ask,{},null,{"x-nb-asker":"helper"})).body?.state!=="allowed");
     check("Funnel gets no automatic access",(await fresh(ask,{},null,{"tailscale-funnel-request":"true"})).body?.state!=="allowed");
+    await from("/api/device-requests/programs",{allowed:true},key,{},"PUT");
     await sandbox.api("PUT","/api/devices/node3/owner",{allowed:false});
     check("upgraded desktop keeps notifications after exclusion",
       (await sandbox.api("GET","/api/alerts")).devices.some(d=>d.id==="desktop-upgrade"));
     check("exclusion cuts off the earlier browser",(await from("/api/projects",null,key)).status===401 && (await from(ask,{})).body?.state!=="allowed");
+    check("and the Programs switch it had turned on",!(await sandbox.api("GET","/api/devices")).devices.find(d=>d.id==="node3").programs);
     await sandbox.api("PUT","/api/devices/node3/owner",{allowed:true});
     check("restoring owner trust works", (await from(ask,{})).body?.state==="allowed");
     await sandbox.api("DELETE","/api/devices/node3");

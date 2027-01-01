@@ -413,6 +413,12 @@ pub fn computer_only(method: &Method, path: &str) -> bool {
             .any(|managed| path.starts_with(managed))
 }
 
+/// Of those, what the owner may also do on a device that Tailscale confirms is theirs: say which passwords are saved.
+/// What asks for a fingerprint or a yes in front of the computer stays there.
+pub fn owner_may_elsewhere(path: &str) -> bool {
+    path.starts_with("/api/sign-ins") && !path.starts_with("/api/sign-ins/keychain") && path != "/api/sign-ins/autofill"
+}
+
 /// A website gets less than the owner's other devices: nothing under `/api/tailscale/`, which
 /// carries project and MCP settings between them, except the two status reads, and not the button that opens
 /// this computer to those devices. The desktop app's own question stays open for a while, so it would still be

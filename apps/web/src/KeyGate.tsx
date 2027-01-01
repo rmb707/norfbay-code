@@ -49,11 +49,11 @@ const post = <T,>(path: string, body: object = {}) => jsonFetch<T>(path, { metho
 
 let taking: Promise<boolean> | undefined;
 
-/** A Programs grant admits the app but does not approve this browser. */
+/** A Programs grant admits the app, but nobody approved this browser itself. */
 async function admittedByPrograms() {
   try {
-    const review = await jsonFetch<{ own_programs?: boolean | null }>("/api/device-requests", { cache: "no-store" });
-    return review.own_programs === null;
+    const review = await jsonFetch<{ approved?: boolean }>("/api/device-requests", { cache: "no-store" });
+    return review.approved === false;
   } catch (e) {
     // The local owner window does not have a remote browser grant.
     if (e instanceof ApiError && (e.status === 403 || e.status === 404)) return false;

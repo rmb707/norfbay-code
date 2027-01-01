@@ -96,7 +96,11 @@ impl Devices {
             }
             waiting.sort_by_key(|w| w["id"].to_string());
         }
-        let programs = lock(&self.saved).devices.iter().find(|d| d.own_browser(client)).map(|d| d.programs);
+        let (programs, approved) = {
+            let saved = lock(&self.saved);
+            let own = saved.devices.iter().find(|d| d.own_browser(client));
+            (own.map(|d| d.programs), own.is_some_and(|d| d.browser(&client.by).is_some()))
+        };
         // A client such as an MCP app may only try once. Use the same lifetime
         // as the host's Programs request, and never expose other nodes here.
         let program_request = (programs == Some(false))
@@ -107,7 +111,7 @@ impl Devices {
                     .map(|w| w.node.name.clone())
             })
             .flatten();
-        json!({"enrolled":enrolled, "waiting":waiting, "own_programs":programs, "program_request":program_request})
+        json!({"enrolled":enrolled, "waiting":waiting, "own_programs":programs, "approved":approved, "program_request":program_request})
     }
 
     fn decide_remote(&self, client: &AllowedDevice, id: &str, decision: Decision) -> Result<()> {
@@ -249,8 +253,16 @@ mod tests {
         assert!(devices.change_programs("pc", true, Some(&phone)).is_err());
         assert_eq!(devices.review_list(&automatic)["program_request"], "pc", "the owner's browser needs no second approval");
         devices.change_programs("pc", true, Some(&automatic)).unwrap();
-        devices.change_programs("pc", false, Some(&automatic)).unwrap();
+        let pc = Node { id: "pc".into(), name: "pc".into(), address: "100.64.0.3".parse().unwrap() };
+        let through_programs = devices.pass(&pc, By::browser("automatic")).unwrap();
+        assert!(!through_programs.owner_only());
+        let list = devices.review_list(&through_programs);
+        assert_eq!((&list["own_programs"], &list["approved"]), (&json!(true), &json!(false)));
+        devices.change_programs("pc", false, Some(&through_programs)).unwrap();
+        devices.change_programs("pc", true, Some(&automatic)).unwrap();
         devices.owner_setting("pc", false).unwrap();
+        assert!(devices.pass(&pc, By::browser("automatic")).is_none() && devices.pass(&pc, By::Program).is_none());
+        assert!(devices.pass(&pc, By::browser("pc")).is_some(), "one that a person approved stays");
         assert!(devices.change_programs("pc", true, Some(&automatic)).is_err(), "after automatic access is off");
     }
 
