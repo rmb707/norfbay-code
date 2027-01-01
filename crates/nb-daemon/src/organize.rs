@@ -1,6 +1,7 @@
 //! Keeping many threads in order: the changes a person makes to one or several of them, how each is
 //! taken back, and snoozed threads that return.
 
+use crate::access::ByAgent;
 use crate::api::fail;
 use crate::in_sandbox::Asker;
 use crate::orchestrator::AppState;
@@ -161,10 +162,27 @@ async fn for_each<T: Send + 'static, U: Serialize + Send + 'static>(
     }
 }
 
-async fn organize_api(State(state): State<Arc<AppState>>, asker: Asker, Json(req): Json<OrganizeReq>) -> Response {
+/// Archiving or restoring the Master also turns the project's Master agent off or on.
+pub(crate) fn refuse_agent_master_change(state: &AppState, id: &str) -> Option<Response> {
+    match state.store.get_thread(id) {
+        Ok(Some(thread)) if thread.kind == nb_core::ThreadKind::Master => {
+            Some(fail(StatusCode::FORBIDDEN, "Only a person can turn a project's Master on or off."))
+        }
+        Err(e) => Some(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
+        _ => None,
+    }
+}
+
+async fn organize_api(State(state): State<Arc<AppState>>, asker: Asker, ByAgent(agent): ByAgent, Json(req): Json<OrganizeReq>) -> Response {
     let project_of = |thread: &String| state.store.get_thread(thread).ok().flatten().map(|thread| thread.project_id);
     if let Err(refused) = req.thread_ids.iter().filter_map(project_of).try_for_each(|project| asker.stays_in(&project)) {
         return refused.into_response();
+    }
+    if agent
+        && req.change == Organize::Archive
+        && let Some(refused) = req.thread_ids.iter().find_map(|id| refuse_agent_master_change(&state, id))
+    {
+        return refused;
     }
     if let Organize::Move { project_id } = &req.change
         && let Err(refused) = req.thread_ids.iter().try_for_each(|thread| asker.may_use(&state, project_id, Some(thread)))
@@ -179,7 +197,10 @@ async fn organize_api(State(state): State<Arc<AppState>>, asker: Asker, Json(req
     for_each(state, ids, |id| id, move |state, id| organize(state, id, &req.change)).await
 }
 
-async fn put_back_api(State(state): State<Arc<AppState>>, Json(req): Json<PutBackReq>) -> Response {
+async fn put_back_api(State(state): State<Arc<AppState>>, ByAgent(agent): ByAgent, Json(req): Json<PutBackReq>) -> Response {
+    if agent && let Some(refused) = req.before.iter().find_map(|undo| refuse_agent_master_change(&state, &undo.before.id)) {
+        return refused;
+    }
     for_each(state, req.before, |undo| &undo.before.id, move |state, undo| put_back(state, undo, &req.change)).await
 }
 
@@ -360,8 +381,13 @@ mod tests {
         let (busy, free) = (thread(&state, &project), thread(&state, &project));
         state.begin_run(&busy, "p", "m").unwrap();
         let ids = vec![busy.clone(), master.id.clone(), "gone".into(), free.clone()];
-        let answer =
-            organize_api(State(state.clone()), Asker::FREE, Json(OrganizeReq { thread_ids: ids, change: Organize::Archive })).await;
+        let answer = organize_api(
+            State(state.clone()),
+            Asker::FREE,
+            ByAgent(false),
+            Json(OrganizeReq { thread_ids: ids, change: Organize::Archive }),
+        )
+        .await;
         let body: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(body["before"].as_array().unwrap().len(), 2);
         assert_eq!(body["before"][0]["id"], master.id);
@@ -374,7 +400,7 @@ mod tests {
         assert_eq!(state.store.get_thread(&busy).unwrap().unwrap().status, "active");
         // What the page sends back is what it was given.
         let back: PutBackReq = serde_json::from_value(json!({ "before": body["before"], "action": "archive" })).unwrap();
-        put_back_api(State(state.clone()), Json(back)).await;
+        put_back_api(State(state.clone()), ByAgent(false), Json(back)).await;
         assert_eq!(state.store.get_thread(&free).unwrap().unwrap().status, "active");
         assert_eq!(state.store.get_thread(&master.id).unwrap().unwrap().status, "active");
         assert!(state.store.get_project(&project.id).unwrap().unwrap().master_enabled);

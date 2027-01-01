@@ -287,6 +287,12 @@ pub(super) async fn update_thread_api(
     by: ByAgent,
     Json(req): Json<UpdateThreadReq>,
 ) -> impl IntoResponse {
+    if by.0
+        && req.status.is_some()
+        && let Some(refused) = crate::organize::refuse_agent_master_change(&state, &thread_id)
+    {
+        return refused;
+    }
     if by.0 && req.runs_on.is_some() {
         return fail(StatusCode::FORBIDDEN, "Only a person can move a chat, in their own window.");
     }

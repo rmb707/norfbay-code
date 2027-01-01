@@ -746,6 +746,26 @@ async fn a_new_thread_goes_on_with_the_model_of_its_leader() {
 }
 
 #[tokio::test]
+async fn only_the_person_can_restore_an_archived_master() {
+    let app = app().await;
+    let master = app.state.store.enable_project_master(&app.project_id).unwrap();
+    let (_, archived) = app.post("/api/threads/organize", json!({ "action": "archive", "thread_ids": [master.id] })).await;
+    assert_eq!(archived["before"][0]["id"], master.id);
+    let path = format!("{}/api/threads/{}", app.base, master.id);
+    let client = own_client();
+    for request in [
+        client.patch(&path).json(&json!({ "status": "active" })),
+        client.delete(&path),
+        client.post(format!("{}/api/threads/put-back", app.base)).json(&json!({ "action": "archive", "before": archived["before"] })),
+    ] {
+        let response = request.header(crate::nb_mcp::ASKER_HEADER, &app.thread_id).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!app.state.store.get_project(&app.project_id).unwrap().unwrap().master_enabled);
+        assert_eq!(app.state.store.get_thread(&master.id).unwrap().unwrap().status, "archived");
+    }
+}
+
+#[tokio::test]
 async fn any_thread_of_a_project_can_become_its_master() {
     let app = app().await;
     let path = format!("/api/projects/{}/master", app.project_id);
