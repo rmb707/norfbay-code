@@ -13,6 +13,8 @@ export function mainWindow(windows: PlanWindow[]): PlanWindow | undefined {
 export interface Shared {
   on: boolean;
   disabled_reason?: string | null;
+  /** When the whole of it is back, if the hub says. */
+  resets_at?: string | null;
   windows: Limit[];
 }
 
@@ -28,6 +30,18 @@ export interface Total {
   next_reset: string | null;
 }
 
+/** Claude and GPT models have limits of their own on Antigravity, and Gemini's don't hold for them. */
+const IS_OTHERS = /claude|opus|sonnet|haiku|gpt/i;
+
+/** What an account has left for a model, or for most of them when none is named. */
+function limitFor(windows: PlanWindow[], model: string): PlanWindow | undefined {
+  const others = windows.filter((w) => w.id.startsWith("3p-"));
+  if (others.length > 0 && IS_OTHERS.test(model)) return others.find((w) => w.id === "3p-weekly") ?? others[0];
+  const whole = mainWindow(windows.filter((w) => !w.model && !w.id.startsWith("3p-")));
+  const ofModel = windows.filter((w) => w.model && !w.id.startsWith("3p-") && model.toLowerCase().includes(w.model.toLowerCase()));
+  return whole && ofModel.reduce((low, w) => (w.left_percent < low.left_percent ? w : low), whole);
+}
+
 /** Someone who switched one off doesn't count on it. One that the hub itself paused because it is used up is only empty. */
 export const counts = (one: Pick<Shared, "on" | "disabled_reason">) => one.on || one.disabled_reason === "quota_exhausted";
 
@@ -39,14 +53,14 @@ export function totalOf(subscriptions: Shared[] | null | undefined, model = "", 
   const own = (subscriptions ?? []).filter(counts);
   if (own.length < 2) return null;
   const mains = own.flatMap((one): Array<{ left_percent: number; resets_at: string | null }> => {
+    const isOpen = (at?: string | null) => !at || Date.parse(at) > now;
     const windows = one.windows
       .map((w) => ({ ...w, resets_at: w.resets_at ?? w.resets_at_utc ?? null, runs_out_at: null, pace: null }))
       // What was left before a reset says nothing about what is left after it.
-      .filter((w) => !w.resets_at || Date.parse(w.resets_at) > now);
-    const whole = mainWindow(windows.filter((w) => !w.model));
-    const ofModel = windows.filter((w) => w.model && model.toLowerCase().includes(w.model.toLowerCase()));
-    if (whole) return [ofModel.reduce((low, w) => (w.left_percent < low.left_percent ? w : low), whole)];
-    return !one.on && one.windows.length === 0 ? [{ left_percent: 0, resets_at: null }] : [];
+      .filter((w) => isOpen(w.resets_at));
+    const limit = limitFor(windows, model);
+    if (limit) return [limit];
+    return !one.on && one.windows.length === 0 && isOpen(one.resets_at) ? [{ left_percent: 0, resets_at: one.resets_at ?? null }] : [];
   });
   if (mains.length === 0) return null;
   const left = mains.map((w) => Math.max(0, Math.min(100, w.left_percent)));

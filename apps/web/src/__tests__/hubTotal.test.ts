@@ -32,6 +32,25 @@ test("one that the hub paused because it is used up counts as empty", () => {
   expect(totalOf([account([limit("Weekly", 60, 2)]), paused])).toMatchObject({ left: 30, known: 2 });
 });
 
+test("one that is paused counts for the next reset, and no longer once it is back", () => {
+  const paused = (days: number) => account([], { on: false, disabled_reason: "quota_exhausted", resets_at: inDays(days) });
+  const other = account([limit("Weekly", 60, 2)]);
+  const soon = paused(1);
+  expect(totalOf([other, soon])!.next_reset).toBe(soon.resets_at);
+  expect(totalOf([other, paused(-1)])).toMatchObject({ left: 60, known: 1, silent: 1 });
+});
+
+test("on Antigravity each family of models has its own limits", () => {
+  const google = (gemini: number, others: number) => account([
+    { ...limit("Weekly (Gemini)", gemini, 2), id: "gemini-weekly" }, { ...limit("5-hour (Gemini)", 5, 0.1), id: "gemini-5h" },
+    { ...limit("5-hour (Claude/GPT)", 70, 0.1, "Claude/GPT"), id: "3p-5h" }, { ...limit("Weekly (Claude/GPT)", others, 2, "Claude/GPT"), id: "3p-weekly" },
+  ]);
+  const two = [google(90, 0), google(70, 10)];
+  expect(totalOf(two, "gemini-4-neon")!.left).toBe(80);
+  expect(totalOf(two, "claude-opus-4-6")!.left).toBe(5);
+  expect(totalOf(two)!.left).toBe(80);
+});
+
 test("what was left before a reset no longer counts", () => {
   expect(totalOf([account([limit("Weekly", 60, 2)]), account([limit("Weekly", 0, -1)])])).toMatchObject({ left: 60, known: 1, silent: 1 });
 });

@@ -111,10 +111,10 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
     // Antigravity counts Google's own models and all others apart.
     const others = id === "antigravity" && /claude|opus|sonnet|gpt/i.test(picked?.model ?? model ?? "");
     const main = pool.windows?.find((w) => w.id === (others ? "3p-weekly" : "gemini-weekly")) ?? pool.weekly_window ?? null;
-    return { kind: "quota", pool, main: pool.windows?.find((w) => w.id === main?.id && w.model === main?.model) ?? main };
+    return { kind: "quota", pool, main: pool.windows?.find((w) => w.id === main?.id && w.model === main?.model) ?? main, total: totalOf(pool.subscriptions, picked?.model ?? model) };
   })();
 
-  const total = source.kind === "quota" ? totalOf(source.pool.subscriptions) : null;
+  const total = source.kind === "quota" ? source.total : null;
   let left = "";
   let tone: "warn" | "bad" | "" = "";
   let more = "";

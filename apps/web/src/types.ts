@@ -123,6 +123,8 @@ export interface DiscoveredModel {
   default_max_tokens?: number | null;
   preferred_pool?: string | null;
   remaining_percent?: number | null;
+  /** The provider an option of the orchestrator stands for. */
+  provider_id?: string | null;
   status?: string | null;
   routed_via_harness?: boolean;
   protocol?: string | null;
@@ -859,8 +861,9 @@ export interface Subscription {
   on: boolean;
   left_percent?: number | null;
   windows: QuotaWindowSummary[];
-  /** Why it is off, as the hub says it. */
+  /** Why it is off, and when it is back, as the hub says it. */
   disabled_reason?: string | null;
+  resets_at?: string | null;
 }
 
 export interface ProviderBalance {
