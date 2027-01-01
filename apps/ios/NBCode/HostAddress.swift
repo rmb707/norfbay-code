@@ -36,6 +36,13 @@ struct HostAddress: Equatable {
         self.open = open
     }
 
+    /// One that a computer tells the network. It can only be one of a tailnet, and nothing but the address is taken from it.
+    init?(announced text: String) {
+        guard text.hasPrefix("https://"), let whole = HostAddress(text), let host = whole.open.host(percentEncoded: false), host.hasSuffix(".ts.net"),
+              let bare = HostAddress(whole.origin) else { return nil }
+        self = bare
+    }
+
     /// The same text for the same server, however it was written.
     static func origin(of url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(), let host = url.host(percentEncoded: false)?.lowercased(), !host.isEmpty else { return nil }

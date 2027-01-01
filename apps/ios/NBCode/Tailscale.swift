@@ -16,6 +16,27 @@ enum Tailscale {
         }
     }
 
+    /// Whether an address is one of the tailnet this device is in. Tailscale says the numbers of its computers only to them.
+    static func leads(to address: HostAddress) async -> Bool {
+        guard isConnected, let name = address.open.host(percentEncoded: false) else { return false }
+        return await Task.detached { let all = numbers(of: name); return !all.isEmpty && all.allSatisfy(isOwnAddress) }.value
+    }
+
+    private static func numbers(of name: String) -> [String] {
+        var wanted = addrinfo()
+        wanted.ai_family = AF_INET
+        wanted.ai_socktype = SOCK_STREAM
+        var first: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(name, nil, &wanted, &first) == 0 else { return [] }
+        defer { freeaddrinfo(first) }
+        return sequence(first: first, next: { $0?.pointee.ai_next }).compactMap { entry in
+            guard let entry = entry?.pointee else { return nil }
+            var text = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            getnameinfo(entry.ai_addr, entry.ai_addrlen, &text, socklen_t(text.count), nil, 0, NI_NUMERICHOST)
+            return String(decoding: text.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+        }
+    }
+
     /// 100.64.0.0/10
     static func isOwnAddress(_ text: String) -> Bool {
         let parts = text.split(separator: ".").compactMap { UInt8($0) }

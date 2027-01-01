@@ -49,6 +49,30 @@ final class Tour: XCTestCase {
         try approvals(computer)
     }
 
+    /// A device that never had a computer connects to the only one it finds. With two, or after a Cancel, the person chooses.
+    func testNearby() throws {
+        let computer = try Computer()
+        let connects = app.staticTexts["Connecting by itself…"]
+        let new = ["-hosts", "", "-hadComputer", "NO", "-nearby"]
+        app.launchArguments = new + ["Studio Mac=127.0.0.1:7440,Laptop=127.0.0.1:7449"]
+        app.launch()
+        XCTAssert(says("Laptop", in: app).waitForExistence(timeout: 20))
+        XCTAssertFalse(connects.waitForExistence(timeout: 4), "with two it waits for a tap")
+        app.terminate()
+        app.launchArguments = new + ["Studio Mac=127.0.0.1:7440"]
+        app.launch()
+        XCTAssert(connects.waitForExistence(timeout: 20))
+        app.buttons["Cancel"].tap()
+        XCTAssertFalse(web.waitForExistence(timeout: 4), "after a Cancel it stays")
+        shot("nearby")
+        app.terminate()
+        app.launch()
+        XCTAssert(web.waitForExistence(timeout: 30), "it connects without a tap")
+        sleep(3)
+        _ = try computer.get("allow")
+        XCTAssert(web.textViews.firstMatch.waitForExistence(timeout: connecting), "the computer still decides who gets in")
+    }
+
     /// The names of a home router work over plain HTTP, which iOS refuses for them unless the app says so.
     func testHomeNames() {
         for name in ["nas.lan", "nas.home.arpa", "nas.internal"] {
@@ -310,8 +334,10 @@ final class Tour: XCTestCase {
 
     // MARK: -
 
-    private func says(_ text: String) -> XCUIElement {
-        web.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", text, text)).firstMatch
+    private func says(_ text: String) -> XCUIElement { says(text, in: web) }
+
+    private func says(_ text: String, in place: XCUIElement) -> XCUIElement {
+        place.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", text, text)).firstMatch
     }
 
     /// The demo shows one notice, and iOS asks first.
