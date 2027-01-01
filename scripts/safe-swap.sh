@@ -123,6 +123,8 @@ PY
 }
 
 MODE="checkpoint"
+# A supervised service waits for idle unless the caller explicitly requests a checkpoint.
+if [ -n "$SYSTEMD_UNIT" ]; then MODE="swap"; fi
 DETACH=0
 SWAP_DESKTOP=0
 FRONTEND_ONLY=0
@@ -217,8 +219,8 @@ if [ "$FRONTEND_ONLY" -eq 1 ] && [ "$ALLOW_SKEW_UNSAFE" -ne 1 ]; then
   exit 2
 fi
 
-if [ -n "$SYSTEMD_UNIT" ] && { [ "$(uname -s)" != Linux ] || [ "$SWAP_DESKTOP" -eq 1 ] || [ "$MODE" != swap ]; }; then
-  echo "A Linux service can be updated only with --wait-idle and without --desktop." >&2
+if [ -n "$SYSTEMD_UNIT" ] && { [ "$(uname -s)" != Linux ] || [ "$SWAP_DESKTOP" -eq 1 ]; }; then
+  echo "A user service requires Linux and cannot update the desktop app." >&2
   exit 1
 fi
 
@@ -805,10 +807,22 @@ rollback_to_lkg() {
 }
 
 # --- Execute deterministic checkpoint -> stop -> atomic promote -> launch -> full landing gate ---
+if [ -n "$SYSTEMD_UNIT" ]; then
+  # Recheck the service and rollback copy before pausing any work.
+  NOW="$LAST_STATUS"
+  if [ "$MODE" = swap ] && ! NOW=$(check_idle); then NOW='{}'; fi
+  if [ "$HAVE_LKG" -ne 1 ] ||
+      [ "$OLD_PID" != "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("pid"))' "$NOW")" ] ||
+      [ "$OLD_PID" != "$(systemctl --user show "$SYSTEMD_UNIT" -p MainPID --value)" ]; then
+    rm -rf "$STAGE_SLOT"
+    write_result "false" "$TARGET_SHA" "$OLD_SHA" "$OLD_PID" "false" "The service changed, became busy or could not be backed up."
+    exit 1
+  fi
+fi
 if [ "$MODE" = "checkpoint" ]; then
-  PREP_RES=$(python3 - "$LIVE_PORT" "$TARGET_VER" "$LIVE_HOME" <<'PY'
+  PREP_RES=$(python3 - "$LIVE_PORT" "$TARGET_VER" "$LIVE_HOME" "$SYSTEMD_UNIT" <<'PY'
 import json, pathlib, sys, urllib.error, urllib.request
-port, ver, home = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+port, ver, home, service = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4]
 headers = {"Content-Type": "application/json"}
 try:
     key = json.loads((home / "access-key.json").read_text())
@@ -827,9 +841,23 @@ def post(path, payload):
     with urllib.request.urlopen(req, timeout=180) as r:
         return r.read().decode("utf-8", "replace").strip()
 try:
-    print(f"OK:{post('/api/system/prepare-update-restart', {'target_version': ver})}")
+    manifest = home / "pending-update-resume.json"
+    def saved():
+        return manifest.stat().st_ino if manifest.exists() and manifest.stat().st_size else None
+    before = saved() if service else None
+    reply = post("/api/system/prepare-update-restart", {"target_version": ver})
+    if service:
+        result = json.loads(reply)
+        if result.get("ok") is not True:
+            raise ValueError("The daemon did not confirm the checkpoint.")
+        if result["checkpointed_threads"] or result["checkpointed_lanes"]:
+            # The daemon atomically replaces this file. Never print or read the chat contents.
+            after = saved()
+            if not after or before == after:
+                raise ValueError("The restart checkpoint was not saved.")
+    print(f"OK:{reply}")
 except urllib.error.HTTPError as e:
-    if e.code == 404:
+    if e.code == 404 and not service:
         try:
             print(f"OK_FALLBACK:{post('/api/system/prepare-aqua-respawn', {'reason': f'upgrade_to_v{ver}'})}")
         except Exception as e2:
@@ -841,14 +869,10 @@ except Exception as e:
 PY
 )
   echo "[$(ts)] prepare-update-restart -> $PREP_RES"
-fi
-if [ -n "$SYSTEMD_UNIT" ]; then
-  # Staging and snapshotting took time. A new chat or a different daemon cancels the swap.
-  if [ "$HAVE_LKG" -ne 1 ] || ! NOW=$(check_idle) ||
-      [ "$OLD_PID" != "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("pid"))' "$NOW")" ] ||
-      [ "$OLD_PID" != "$(systemctl --user show "$SYSTEMD_UNIT" -p MainPID --value)" ]; then
+  if [ -n "$SYSTEMD_UNIT" ] && { [[ "$PREP_RES" != OK:* ]] ||
+      [ "$OLD_PID" != "$(systemctl --user show "$SYSTEMD_UNIT" -p MainPID --value)" ]; }; then
     rm -rf "$STAGE_SLOT"
-    write_result "false" "$TARGET_SHA" "$OLD_SHA" "$OLD_PID" "false" "The service changed, became busy or could not be backed up."
+    write_result "false" "$TARGET_SHA" "$OLD_SHA" "$OLD_PID" "false" "The checkpoint failed or the service changed. The daemon was not restarted."
     exit 1
   fi
 fi

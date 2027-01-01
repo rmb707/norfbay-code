@@ -56,6 +56,10 @@ impl Machine {
 
     /// With this Info.plist in the new app.
     fn with_app(new_nbd: &str, plist: &str) -> Self {
+        Self::with_daemons(NBD, new_nbd, plist)
+    }
+
+    fn with_daemons(old_nbd: &str, new_nbd: &str, plist: &str) -> Self {
         let root = std::env::temp_dir().canonicalize().unwrap().join(nb_core::new_id("nb safe swap"));
         let (live, staging, home) = (root.join("live"), root.join("staging"), root.join("home"));
         write_program(&live.join("scripts/safe-swap.sh"), include_str!("../../../../scripts/safe-swap.sh"));
@@ -73,7 +77,7 @@ impl Machine {
         write(&staging.join("apps/web/src-tauri/target/release/nb-code-desktop"), "new desktop");
 
         let current = home.join(".nb-code/releases/current");
-        write_build(&current, &current.join("dist"), NBD, "old");
+        write_build(&current, &current.join("dist"), old_nbd, "old");
         write_program(&home.join(".local/bin/codesign"), CODESIGN);
         write_program(&home.join(".local/bin/xcrun"), "#!/bin/bash\necho screen > \"${@: -1}\"\n");
         write_program(&home.join(".local/bin/open"), OPEN);
@@ -248,13 +252,10 @@ fn a_build_that_does_not_start_or_cannot_be_signed_leaves_the_old_one_running() 
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn a_user_service_owns_the_daemon_through_an_idle_update_and_rollback() {
-    for broken in [false, true] {
-        let machine = Machine::new(if broken { "#!/bin/sh\nexit 1\n" } else { NBD });
-        write_program(
-            &machine.path("home/.local/bin/systemctl"),
-            r#"#!/bin/bash
+fn user_service(machine: &Machine) {
+    write_program(
+        &machine.path("home/.local/bin/systemctl"),
+        r#"#!/bin/bash
 set -eu
 test "$1" = --user
 test "$3" = example.service
@@ -268,8 +269,38 @@ case "$2" in
   *) exit 1 ;;
 esac
 "#,
-        );
-        write(&machine.path("home/pid"), &machine.old.id().to_string());
+    );
+    write(&machine.path("home/pid"), &machine.old.id().to_string());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_service_needs_an_explicit_restart_and_a_saved_checkpoint() {
+    for save in [false, true] {
+        let mut reply = String::new();
+        if save {
+            reply.push_str("open(os.path.join(dist, '../../../pending-update-resume.json'), 'w').write('{}'); ");
+        }
+        reply.push_str(r#"self.answer(200, b'{"ok":true,"checkpointed_threads":1,"checkpointed_lanes":0}')"#);
+        let busy = NBD.replace(r#""safe_to_swap": True"#, r#""safe_to_swap": False"#).replace(r#"self.answer(200, b"{}")"#, &reply);
+        let machine = Machine::with_daemons(&busy, NBD, PLIST);
+        user_service(&machine);
+        let idle = machine.swap(&["--timeout", "0"], "");
+        assert!(!idle.status.success());
+        assert_eq!(machine.running_build().as_deref(), Some("old"));
+        let out = machine.swap(&["--checkpoint-resume"], "");
+        let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), save, "{log}");
+        assert_eq!(machine.running_build().as_deref(), Some(if save { &machine.sha } else { "old" }), "{log}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_user_service_owns_the_daemon_through_an_idle_update_and_rollback() {
+    for broken in [false, true] {
+        let machine = Machine::new(if broken { "#!/bin/sh\nexit 1\n" } else { NBD });
+        user_service(&machine);
         let out = machine.swap(&["--wait-idle"], "");
         let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.success(), !broken, "{log}");
