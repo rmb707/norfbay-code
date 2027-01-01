@@ -59,7 +59,7 @@ struct HostAddress: Equatable {
     static func inArguments(_ arguments: [String]) -> HostAddress? {
         arguments.lazy
             .filter { $0.range(of: "^(https?|nbcode)://", options: [.regularExpression, .caseInsensitive]) != nil }
-            .compactMap(HostAddress.init)
+            .compactMap { HostAddress($0) }
             .first
     }
 
