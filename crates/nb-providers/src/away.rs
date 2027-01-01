@@ -525,4 +525,117 @@ os.dup2(out, 1)
 print(said, came == data, len(asked))";
         assert_eq!(python(asks), "[False, True] True 1");
     }
+
+    #[test]
+    fn what_stays_behind_on_windows_gets_its_output_through_and_outlives_the_connection() {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+        let folder = std::env::temp_dir().join(nb_core::new_id("nb-away-run"));
+        let _removed = nb_core::files::Temporary::at(folder.clone());
+        std::fs::create_dir_all(folder.join("work")).unwrap();
+        // Stands in for Windows. The watching thread learns of a lost connection before the main one does.
+        let stand_ins = r#"
+sys.platform = "cygwin"
+seen = []
+class Job:
+    def sweep(self, seen):
+        if threading.current_thread() is threading.main_thread():
+            write(ROOT + "/winding-down", "")
+        return {}
+    def end(self, agent):
+        os.kill(number_in(ROOT + "/work/stays"), signal.SIGKILL)
+        write(ROOT + "/ended", "")
+def has_hung_up():
+    gone = select.poll()
+    gone.register(1, 0)
+    if not gone.poll(0):
+        return False
+    if threading.current_thread() is threading.main_thread():
+        return bool(seen) and time.time() - seen[0] > 0.5
+    seen.append(time.time())
+    return True
+"#;
+        // Leaves a program behind that holds its output.
+        let agent = "yes 0123456789 | head -c 3000000; sleep 60 2>/dev/null & echo $! > stays; exit 7";
+        let job = serde_json::json!({ "name": "chat", "folder": "/work", "args": ["sh", "-c", agent], "env": {} });
+        let code = format!("__name__ = 'away'\n{HELPER}\n{stand_ins}\nrun(json.loads(sys.argv[1]))");
+        let mut helper = std::process::Command::new("python3")
+            .args(["-I", "-c", &code, &job.to_string()])
+            .env("HOME", &folder)
+            .env("NB_AWAY_ROOT", &folder)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = helper.stdout.take().unwrap();
+        let (came, comes) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = vec![0; 3_000_000];
+            came.send(output.read_exact(&mut bytes).map(|()| (bytes, output))).ok();
+        });
+        let came = comes.recv_timeout(Duration::from_secs(30));
+        let until = Instant::now() + Duration::from_secs(30);
+        while came.is_ok() && !folder.join("winding-down").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let wound_down = folder.join("winding-down").exists();
+        let (whole, output) = match came {
+            Ok(Ok((bytes, output))) => (bytes.iter().eq(b"0123456789\n".iter().cycle().take(3_000_000)), Some(output)),
+            _ => (false, None),
+        };
+        // The connection is lost.
+        drop(output);
+        let mut status = None;
+        let until = Instant::now() + Duration::from_secs(30);
+        while status.is_none() && Instant::now() < until {
+            status = helper.try_wait().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let stays = std::fs::read_to_string(folder.join("work/stays")).unwrap_or_default();
+        let alive = std::process::Command::new("kill").args(["-0", stays.trim()]).status().unwrap().success();
+        std::process::Command::new("kill").arg(stays.trim()).status().ok();
+        helper.kill().ok();
+        helper.wait().ok();
+        assert!(whole, "output is missing, or changed on the way");
+        assert!(wound_down, "the helper didn't get there");
+        assert_eq!(status.expect("the helper stayed").code(), Some(7));
+        assert!(alive && !folder.join("ended").exists(), "what was told to stay was ended");
+    }
+
+    #[test]
+    fn only_a_broken_pipe_ends_the_copy_on_windows_without_a_note() {
+        let asks = "
+noted = []
+note_failure = lambda: noted.append(1)
+def copy(data, into):
+    source, feed = os.pipe()
+    os.write(feed, data)
+    os.close(feed)
+    out = os.dup(1)
+    os.dup2(into, 1)
+    Output().copy(os.fdopen(source, 'rb'))
+    os.dup2(out, 1)
+read, write = os.pipe()
+os.set_blocking(write, False)
+filled = 0
+with contextlib.suppress(BlockingIOError):
+    while True:
+        filled += os.write(write, b'-' * 4096)
+came = []
+def take():
+    time.sleep(0.2)
+    while sum(map(len, came)) < filled + 5:
+        came.append(os.read(read, 65536))
+taking = threading.Thread(target=take)
+taking.start()
+copy(b'words', write)
+taking.join(10)
+said = [b''.join(came)[filled:], len(noted)]
+os.close(read)
+copy(b'words', write)
+said.append(len(noted))
+copy(b'words', os.open(os.devnull, os.O_RDONLY))
+said.append(len(noted))
+print(said)";
+        assert_eq!(python(asks), "[b'words', 0, 0, 1]");
+    }
 }

@@ -588,12 +588,24 @@ class Output:
 
     def copy(self, source):
         """Until nothing holds `source` any more, or nobody reads. Closing it tells those who still write."""
-        with source, contextlib.suppress(OSError):
-            while data := os.read(source.fileno(), 65536):
-                rest = memoryview(data)
-                while rest:
-                    with self.writing:
-                        rest = rest[os.write(1, rest):]
+        with source:
+            try:
+                while data := os.read(source.fileno(), 65536):
+                    self.send(data)
+            except BrokenPipeError:
+                pass
+            except OSError:
+                note_failure()
+
+    def send(self, data):
+        rest = memoryview(data)
+        while rest:
+            try:
+                with self.writing:
+                    rest = rest[os.write(1, rest):]
+            except BlockingIOError:
+                # Full, on a connection that doesn't make a write wait.
+                time.sleep(0.01)
 
     def is_unheard(self):
         # A write that waits is a reader that is slow. One that is gone makes it fail.
@@ -864,7 +876,7 @@ def run(job):
     copying = output and threading.Thread(target=output.copy, args=(agent.stdout,), daemon=True)
     if copying:
         copying.start()
-    ending = []
+    ending, winding_down, deciding = [], threading.Event(), threading.RLock()
 
     def end_job():
         try:
@@ -876,9 +888,10 @@ def run(job):
 
     def leave(*_):
         # Once: a second signal would cut short what they do about the first one.
-        if not ending:
-            ending.append(threading.Thread(target=end_job if job_there else end))
-            ending[0].start()
+        with deciding:
+            if not ending and not winding_down.is_set():
+                ending.append(threading.Thread(target=end_job if job_there else end))
+                ending[0].start()
 
     def is_unheard(patience=0):
         """Whether nobody reads any more what the agent prints."""
@@ -919,6 +932,9 @@ def run(job):
     # The agent itself can notice first that the connection is gone.
     if not ending and (code < 0 or is_unheard()):
         leave()
+    # What still holds the output from here on was told to stay. A connection that is lost now ends nothing.
+    with deciding:
+        winding_down.set()
     # What it started can still be saving something.
     for one in ending:
         one.join()
