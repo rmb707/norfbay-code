@@ -3,6 +3,7 @@
 
 use crate::access::ByAgent;
 use crate::api::{MasterMessageReq, fail};
+use crate::git_diff::Use;
 use crate::in_sandbox::Asker;
 use crate::leading::{Need, led_below, needs};
 use crate::orchestrator::AppState;
@@ -169,7 +170,16 @@ async fn node(
     };
     // Nobody knows which of several threads in the project's own folder made its changes.
     let changed = match thread.worktree_path.as_deref().filter(|folder| !folder.is_empty()) {
-        Some(folder) => crate::git_diff::cached_diff_stats(std::path::Path::new(folder), live_status == "working", None).await,
+        Some(folder) => {
+            let used = if state.alerts.on_screen().contains(&thread.id) {
+                Use::Open
+            } else if live_status == "working" {
+                Use::Working
+            } else {
+                Use::Nobody
+            };
+            crate::git_diff::cached_diff_stats(std::path::Path::new(folder), used, None).await
+        }
         None => Default::default(),
     };
 

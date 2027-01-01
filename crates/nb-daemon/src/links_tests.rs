@@ -590,7 +590,7 @@ async fn a_folder_that_became_a_link_is_not_listed_or_counted(planted: Planted) 
     planted.replace_folder();
     let listed = planted.get(&format!("/api/fs/list?files=true&path={}", planted.here.display())).await;
     assert!(!listed.0.is_success() && !listed.1.contains("secret"), "{listed:?}");
-    crate::git_diff::cached_diff_stats(&planted.here, true, None).await;
+    crate::git_diff::cached_diff_stats(&planted.here, crate::git_diff::Use::Open, None).await;
     assert!(!crate::git_diff::is_counted(&planted.here), "Git was asked about the home folder");
     let found = planted.get(&format!("/api/fs/search?root={}&q=secret", planted.here.display())).await;
     assert_eq!(found.0, StatusCode::BAD_REQUEST, "{}", found.1);
@@ -719,7 +719,7 @@ async fn a_name_alone_leads_to_no_other_computer() {
             // An agent can write another folder into this file.
             "times" => {
                 std::fs::write(planted.copy.join(".git"), format!("gitdir: //{far}/.git\n")).unwrap();
-                crate::git_diff::cached_diff_stats(&planted.copy, true, None).await;
+                crate::git_diff::cached_diff_stats(&planted.copy, crate::git_diff::Use::Open, None).await;
             }
             _ => {
                 std::fs::write(planted.copy.join(".git"), format!("gitdir: //{far}/.git\n")).unwrap();

@@ -2670,29 +2670,32 @@ async fn the_list_counts_changed_lines_only_where_something_goes_on() {
     app.state.begin_run(busy, "scripted", "m").unwrap();
     app.state.begin_run(&app.thread_id, "scripted", "m").unwrap();
 
-    /// The folders that one look at the list counts, a while after the last one.
-    async fn counted(app: &App, threads: &[(String, crate::git_diff::tests::TempGitRepo)]) -> Vec<usize> {
+    /// The folders that one look at the list counts, `after` the look before it.
+    async fn counted(app: &App, threads: &[(String, crate::git_diff::tests::TempGitRepo)], after: u64) -> Vec<usize> {
+        let after = Duration::from_secs(after);
         let known = threads.iter().all(|(_, repo)| age(&repo.path).is_some());
         if known {
-            threads.iter().for_each(|(_, repo)| later(&repo.path, Duration::from_secs(20)));
+            threads.iter().for_each(|(_, repo)| later(&repo.path, after));
         }
         let tree = own_client().get(format!("{}/api/workspace/tree", app.base)).send().await.unwrap();
         assert!(tree.status().is_success());
         app.until("everything is counted", |_| !threads.iter().any(|(_, repo)| is_counting(&repo.path))).await;
-        let is_new = |repo: &crate::git_diff::tests::TempGitRepo| age(&repo.path).unwrap() < Duration::from_secs(20);
+        let is_new = |repo: &crate::git_diff::tests::TempGitRepo| age(&repo.path).unwrap() < after;
         threads.iter().enumerate().filter(|(_, (_, repo))| is_new(repo)).map(|(at, _)| at).collect()
     }
-    assert_eq!(counted(&app, &threads).await, [0, 1, 2, 3, 4], "nothing was known yet");
+    assert_eq!(counted(&app, &threads, 20).await, [0, 1, 2, 3, 4], "nothing was known yet");
     for _ in 0..3 {
-        assert_eq!(counted(&app, &threads).await, [0, 1, 4], "on screen, at work, and shared with one at work");
+        assert_eq!(counted(&app, &threads, 20).await, [0], "on screen");
+        assert_eq!(counted(&app, &threads, 40).await, [0, 1, 4], "a minute on, also at work, and shared with one at work");
     }
 
     app.state.stop_run(busy).unwrap();
     says(2, hidden, false);
-    assert_eq!(counted(&app, &threads).await, [0, 1, 2, 3, 4], "a window came back: every folder, also those not on screen");
-    assert_eq!(counted(&app, &threads).await, [0, 2, 4], "once");
+    assert_eq!(counted(&app, &threads, 20).await, [0, 1, 2, 3, 4], "a window came back: every folder, also those not on screen");
+    assert_eq!(counted(&app, &threads, 20).await, [0, 2], "once");
+    assert_eq!(counted(&app, &threads, 40).await, [0, 2, 4]);
     says(1, shown, false);
-    assert_eq!(counted(&app, &threads).await, [0, 2, 4], "a window that was in view all along did not come back");
+    assert_eq!(counted(&app, &threads, 20).await, [0, 2], "a window that was in view all along did not come back");
 }
 
 #[tokio::test]
@@ -2977,3 +2980,35 @@ mod slack;
 mod stopped;
 #[path = "writing_tests.rs"]
 mod writing;
+
+#[tokio::test]
+async fn a_thread_that_any_window_has_open_is_counted_as_often_as_before() {
+    use crate::git_diff::tests::{age, is_counting, later};
+    use crate::git_diff::{SOON, UNSEEN};
+    let app = app().await;
+    app.repository().await;
+    app.thread("send", json!({ "content": "go on" })).await;
+    app.until_asked(1).await;
+    let root = app.workspace.clone();
+    // Whether asking for the list of threads after `by` counts the folder again.
+    let counts = async |by: Duration| {
+        later(&root, by);
+        let list = own_client().get(format!("{}/api/workspace/tree", app.base)).send().await.unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        while is_counting(&root) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        age(&root).unwrap() < by
+    };
+    app.state.alerts.window_said(1, &json!({ "window": "w1", "device": "laptop", "threads": [app.thread_id] }).to_string());
+    app.state.alerts.window_said(2, r#"{ "window": "w2", "device": "phone" }"#);
+    own_client().get(format!("{}/api/workspace/tree", app.base)).send().await.unwrap();
+    app.until("the folder is counted", |_| age(&root).is_some() && !is_counting(&root)).await;
+
+    assert!(counts(SOON).await, "the window that looked last has something else, the first still has the thread");
+    app.state.alerts.window_closed(1);
+    assert!(!counts(SOON).await, "now only its agent is there");
+    assert!(counts(UNSEEN - SOON).await);
+    app.model.say("done");
+    app.until_idle().await;
+}

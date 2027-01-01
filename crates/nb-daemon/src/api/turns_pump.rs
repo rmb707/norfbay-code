@@ -128,7 +128,7 @@ pub(super) async fn pump_turn_events(
                         // A step may have changed files. Only refresh live diff stats for threads currently visible on screen
                         // so 199 background concurrent chats do not spawn git diff storms on every tool call.
                         if matches!(other, StreamEvent::ToolResult { .. }) && pump_state.alerts.on_screen().contains(&pump_tid) {
-                            let _ = cached_diff_stats(&folder, true, None).await;
+                            let _ = cached_diff_stats(&folder, Use::Open, None).await;
                         }
                         match &other {
                             StreamEvent::ToolResult { name, .. } if nb_core::changes_board(name) => pump_state.board_changed(&pump_pid),
@@ -495,7 +495,7 @@ pub(super) async fn finish_thread_turn(
     // Refresh sidebar code-change badge immediately after each agent turn finishes!
     let workspace = std::path::Path::new(&run.effective_workspace_root);
     crate::git_diff::invalidate_diff_cache(workspace);
-    let _ = crate::git_diff::cached_diff_stats(workspace, false, None).await;
+    let _ = crate::git_diff::cached_diff_stats(workspace, Use::Nobody, None).await;
 
     let compact_waits = !awaiting_approval
         && retry.is_none()

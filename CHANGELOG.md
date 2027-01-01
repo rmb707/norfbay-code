@@ -7,6 +7,7 @@
 ## Unreleased
 
 - NB Code starts far fewer Git and GitHub programs in the background, so they take less of the processor from your agents and your other work.
+- Where an agent works in a chat that no window or phone has open, its count of changed lines can now be a minute behind instead of 15 seconds. Open chats, finished replies, commits and a window you come back to are as quick as before.
 
 ## 0.16.9 beta
 

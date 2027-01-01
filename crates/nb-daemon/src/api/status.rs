@@ -579,14 +579,19 @@ pub(super) async fn workspace_tree(State(state): State<Arc<AppState>>, asker: As
                 .map(|(tid, _)| tid.clone())
                 .collect();
             for target in &cached.targets {
-                let active = target.has_live_inline_lane
-                    || target.thread_ids.iter().any(|tid| {
-                        on_screen.contains(tid)
-                            || at_work.contains(tid)
-                            || working_threads.contains(tid)
-                            || !nb_providers::left_running(tid).is_empty()
-                    });
-                let _ = cached_diff_stats(std::path::Path::new(&target.root), active, returned).await;
+                let works = target.has_live_inline_lane
+                    || target
+                        .thread_ids
+                        .iter()
+                        .any(|tid| at_work.contains(tid) || working_threads.contains(tid) || !nb_providers::left_running(tid).is_empty());
+                let used = if target.thread_ids.iter().any(|tid| on_screen.contains(tid)) {
+                    Use::Open
+                } else if works {
+                    Use::Working
+                } else {
+                    Use::Nobody
+                };
+                let _ = cached_diff_stats(std::path::Path::new(&target.root), used, returned).await;
             }
             if cached.payload.answers(asked, state.read_version()) {
                 return crate::delivery::cached_json_if_changed(&headers, cached.payload.bytes, &cached.payload.etag);
@@ -637,7 +642,7 @@ pub(super) async fn workspace_tree(State(state): State<Arc<AppState>>, asker: As
             // The counts of changed lines are for the folders used last, always the same ones, so that an unchanged list stays unchanged.
             let mut roots_to_scan: Vec<(chrono::DateTime<Utc>, &String)> = Vec::new();
             let (on_screen, at_work) = (state.alerts.on_screen(), state.active_run_thread_ids());
-            let mut in_use = std::collections::HashSet::new();
+            let mut in_use = std::collections::HashMap::new();
             let mut root_targets_map: std::collections::HashMap<String, (Vec<String>, bool)> = std::collections::HashMap::new();
             let returned = cached_returned.unwrap_or_else(|| state.alerts.came_into_view());
             for node in nodes.iter().filter(|node| node.project.id != nb_core::organize::NO_PROJECT) {
@@ -659,8 +664,11 @@ pub(super) async fn workspace_tree(State(state): State<Arc<AppState>>, asker: As
                         }
                     }
                     let works = helped || tn.live_status == "working" || !tn.left_running.is_empty() || at_work.contains(&tn.thread.id);
-                    if works || on_screen.contains(&tn.thread.id) {
-                        in_use.insert(root_for_thread.clone());
+                    // Open in one of its threads counts for the folder, whatever the others do.
+                    if on_screen.contains(&tn.thread.id) {
+                        in_use.insert(root_for_thread.clone(), Use::Open);
+                    } else if works {
+                        in_use.entry(root_for_thread.clone()).or_insert(Use::Working);
                     }
                 }
             }
@@ -681,8 +689,8 @@ pub(super) async fn workspace_tree(State(state): State<Arc<AppState>>, asker: As
             // so calling it directly avoids allocating & polling 48 Tokio JoinSet tasks per request.
             let mut stats_by_root = std::collections::HashMap::<String, DiffStatSummary>::with_capacity(roots_to_scan.len());
             for root in roots_to_scan {
-                let active = in_use.contains(&root);
-                let summary = cached_diff_stats(std::path::Path::new(&root), active, returned).await;
+                let used = in_use.get(&root).copied().unwrap_or(Use::Nobody);
+                let summary = cached_diff_stats(std::path::Path::new(&root), used, returned).await;
                 stats_by_root.insert(root, summary);
             }
 

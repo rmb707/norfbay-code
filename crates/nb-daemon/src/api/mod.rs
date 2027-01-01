@@ -1,7 +1,7 @@
 use crate::access::{AgentBrowser, ByAgent, SOCKET_PROTOCOL, Stranger};
 use crate::environments::{Environment, Leaving, container};
 use crate::fleet_harness;
-use crate::git_diff::{DiffStatSummary, cached_diff_stats, collect_workspace_diff};
+use crate::git_diff::{DiffStatSummary, Use, cached_diff_stats, collect_workspace_diff};
 use crate::in_sandbox::{Asker, of_project};
 use crate::metering::{Whose, run_metered};
 use crate::new_threads::{NewThread, Opener};

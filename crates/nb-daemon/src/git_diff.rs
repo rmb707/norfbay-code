@@ -40,11 +40,23 @@ type GitTimes = [Option<SystemTime>; 3];
 /// Counting reads every file's date, so where nobody is at work it is done seldom. An edit from another program shows there
 /// within this time, and a commit with the next look.
 const SELDOM: Duration = Duration::from_secs(300);
-const SOON: Duration = Duration::from_secs(15);
+pub(crate) const SOON: Duration = Duration::from_secs(15);
+/// Where an agent works in a thread that nobody has open. Only a number in the list of threads is behind.
+pub(crate) const UNSEEN: Duration = Duration::from_secs(60);
 /// For a folder that is on screen when a window comes back into view. It is counted once then, so this only holds back
 /// someone who goes to and fro.
 const AT_ONCE: Duration = Duration::from_secs(2);
 const MAX_COUNTED_FOLDERS: usize = 256;
+
+/// Who has a use for the numbers of a folder now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Nobody,
+    /// An agent works there.
+    Working,
+    /// A thread of it is open in a window, here or on a phone.
+    Open,
+}
 
 static COUNTED: LazyLock<Mutex<HashMap<String, Counted>>> = LazyLock::new(Mutex::default);
 static DIFF_EVENT_TX: OnceLock<tokio::sync::broadcast::Sender<Arc<serde_json::Value>>> = OnceLock::new();
@@ -170,9 +182,9 @@ async fn count(root: PathBuf, key: String, began: Instant) {
 }
 
 /// The changed lines in a folder as they were counted last, at once. Where they may have changed since, they are counted
-/// again in the background. `in_use`: someone has the folder on screen, or an agent works there. `returned`: when a window
-/// last came into view. Whoever looks at it expects what was changed while it was away, in every folder.
-pub async fn cached_diff_stats(root: &Path, in_use: bool, returned: Option<Instant>) -> DiffStatSummary {
+/// again in the background. `returned`: when a window last came into view. Whoever looks at it expects what was changed
+/// while it was away, in every folder.
+pub async fn cached_diff_stats(root: &Path, used: Use, returned: Option<Instant>) -> DiffStatSummary {
     if !inside::is_dir(root) || !inside::exists(&root.join(".git")) {
         return DiffStatSummary::default();
     }
@@ -187,11 +199,14 @@ pub async fn cached_diff_stats(root: &Path, in_use: bool, returned: Option<Insta
     }
     let folder = folders.entry(key.clone()).or_default();
     // Kept until the next count, so that there is one more after the work has ended.
+    let in_use = used != Use::Nobody;
     folder.moving |= in_use;
+    let pace = if used == Use::Working { UNSEEN } else { SOON };
     let is_due = folder.at.is_none_or(|at| {
         let age = at.elapsed();
         let is_from_before = folder.read < returned;
-        let soon = age >= SOON && (folder.moving || folder.git != git || is_from_before);
+        // A commit and a window that came back don't wait for the slower pace.
+        let soon = folder.moving && age >= pace || age >= SOON && (folder.git != git || is_from_before);
         age >= SELDOM || soon || age >= AT_ONCE && in_use && is_from_before
     });
     if is_due && folder.counting.is_none() {
@@ -1267,18 +1282,18 @@ pub(crate) mod tests {
     }
 
     /// What a look after `by` starts: the numbers once they are counted again, or `None` when nothing is counted.
-    async fn look(root: &Path, by: Duration, in_use: bool) -> Option<(usize, usize, usize)> {
+    async fn look(root: &Path, by: Duration, used: Use) -> Option<(usize, usize, usize)> {
         if age(root).is_some() {
             later(root, by);
         }
-        cached_diff_stats(root, in_use, None).await;
+        cached_diff_stats(root, used, None).await;
         if !is_counting(root) {
             return None;
         }
         while is_counting(root) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let stats = cached_diff_stats(root, false, None).await;
+        let stats = cached_diff_stats(root, Use::Nobody, None).await;
         Some((stats.additions, stats.deletions, stats.files))
     }
 
@@ -1309,33 +1324,55 @@ pub(crate) mod tests {
         repo.run_git(&["worktree", "add", "-q", "-b", "copy", copy.path.to_str().unwrap()]);
         for root in [&repo.path, &copy.path] {
             write_old(root, "one\ntwo\n");
-            assert_eq!(look(root, NOW, false).await, Some((1, 0, 1)), "nothing was known yet");
+            assert_eq!(look(root, NOW, Use::Nobody).await, Some((1, 0, 1)), "nothing was known yet");
             // Git may have written down what it learned by looking.
-            look(root, SOON, false).await;
+            look(root, SOON, Use::Nobody).await;
             for _ in 0..3 {
-                assert_eq!(look(root, SOON, false).await, None, "nobody is at work there");
+                assert_eq!(look(root, SOON, Use::Nobody).await, None, "nobody is at work there");
             }
 
             write_old(root, "one\ntwo\nthree\n");
-            assert_eq!(look(root, SOON, true).await, Some((2, 0, 1)), "someone looks at it");
-            assert_eq!(look(root, NOW, true).await, None, "but not at every look");
+            assert_eq!(look(root, SOON, Use::Open).await, Some((2, 0, 1)), "someone looks at it");
+            assert_eq!(look(root, NOW, Use::Open).await, None, "but not at every look");
             write_old(root, "one\n2\n3\n4\n");
-            assert_eq!(look(root, SOON, false).await, Some((3, 0, 1)), "what was done last before they left");
-            assert_eq!(look(root, SOON, false).await, Some((3, 0, 1)), "the numbers had just changed");
-            assert_eq!(look(root, SOON, false).await, None);
+            assert_eq!(look(root, SOON, Use::Nobody).await, Some((3, 0, 1)), "what was done last before they left");
+            assert_eq!(look(root, SOON, Use::Nobody).await, Some((3, 0, 1)), "the numbers had just changed");
+            assert_eq!(look(root, SOON, Use::Nobody).await, None);
 
             write_old(root, "2\n");
-            assert_eq!(look(root, SOON, false).await, None, "an edit from outside, where nobody looks");
-            assert_eq!(look(root, SELDOM, false).await, Some((1, 1, 1)), "shows within the time that is promised");
-            assert_eq!(look(root, SOON, false).await, Some((1, 1, 1)));
+            assert_eq!(look(root, SOON, Use::Nobody).await, None, "an edit from outside, where nobody looks");
+            assert_eq!(look(root, SELDOM, Use::Nobody).await, Some((1, 1, 1)), "shows within the time that is promised");
+            assert_eq!(look(root, SOON, Use::Nobody).await, Some((1, 1, 1)));
 
             let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(root).status().unwrap().success());
             git(&["commit", "-qam", "from a terminal"]);
-            assert_eq!(look(root, SOON, false).await, Some((0, 0, 0)), "a commit shows with the next look");
-            look(root, SOON, false).await;
-            assert_eq!(look(root, SOON, false).await, None);
+            assert_eq!(look(root, SOON, Use::Nobody).await, Some((0, 0, 0)), "a commit shows with the next look");
+            look(root, SOON, Use::Nobody).await;
+            assert_eq!(look(root, SOON, Use::Nobody).await, None);
             git(&["reset", "-q", "--soft", "HEAD^"]);
-            assert_eq!(look(root, SOON, false).await, Some((1, 1, 1)), "and so does taking it back");
+            assert_eq!(look(root, SOON, Use::Nobody).await, Some((1, 1, 1)), "and so does taking it back");
+        }
+    }
+
+    #[tokio::test]
+    async fn where_nobody_has_the_thread_open_an_agent_is_counted_every_minute() {
+        let repo = settled_repo("unseen");
+        let root = &repo.path;
+        assert_eq!(look(root, NOW, Use::Working).await, Some((0, 0, 0)));
+        write_old(root, "one\ntwo\n");
+        for _ in 0..3 {
+            assert_eq!(look(root, SOON, Use::Working).await, None, "nobody waits for this number");
+        }
+        assert_eq!(look(root, SOON, Use::Working).await, Some((1, 0, 1)), "a minute after the last count");
+        write_old(root, "one\ntwo\nthree\n");
+        assert_eq!(look(root, SOON, Use::Open).await, Some((2, 0, 1)), "somebody has opened it");
+        repo.run_git(&["commit", "-qam", "from a terminal"]);
+        assert_eq!(look(root, SOON, Use::Working).await, Some((0, 0, 0)), "a commit doesn't wait");
+        later(root, SOON);
+        cached_diff_stats(root, Use::Working, Some(Instant::now())).await;
+        assert!(is_counting(root), "and neither does a window that comes back");
+        while is_counting(root) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -1376,23 +1413,23 @@ pub(crate) mod tests {
         let repo = settled_repo("back");
         let root = &repo.path;
         write_old(root, "one\ntwo\n");
-        assert_eq!(look(root, NOW, true).await, Some((1, 0, 1)));
+        assert_eq!(look(root, NOW, Use::Open).await, Some((1, 0, 1)));
         write_old(root, "one\ntwo\nthree\n");
         let back = Some(Instant::now());
-        cached_diff_stats(root, true, back).await;
+        cached_diff_stats(root, Use::Open, back).await;
         assert!(!is_counting(root), "it was counted a moment ago");
         later(root, AT_ONCE);
-        cached_diff_stats(root, false, back).await;
+        cached_diff_stats(root, Use::Nobody, back).await;
         assert!(!is_counting(root), "a folder that nobody sees can wait");
-        cached_diff_stats(root, true, None).await;
+        cached_diff_stats(root, Use::Open, None).await;
         assert!(!is_counting(root), "and so can one that was on screen all the time");
-        cached_diff_stats(root, true, back).await;
+        cached_diff_stats(root, Use::Open, back).await;
         assert!(is_counting(root), "whoever comes back sees what was done meanwhile");
         while is_counting(root) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         later(root, AT_ONCE);
-        assert_eq!(cached_diff_stats(root, true, back).await.additions, 2);
+        assert_eq!(cached_diff_stats(root, Use::Open, back).await.additions, 2);
         assert!(!is_counting(root), "once for each time");
     }
 
@@ -1400,14 +1437,14 @@ pub(crate) mod tests {
     async fn a_count_from_before_a_change_is_not_kept() {
         let repo = settled_repo("overtaken");
         let key = repo.path.to_string_lossy().into_owned();
-        cached_diff_stats(&repo.path, false, None).await;
+        cached_diff_stats(&repo.path, Use::Nobody, None).await;
         let began = COUNTED.lock().unwrap()[&key].counting.unwrap();
         // A turn ends while the count is under way.
         invalidate_diff_cache(&repo.path);
         count(repo.path.clone(), key.clone(), began).await;
         assert!(age(&repo.path).is_none(), "the numbers are from before");
         write_old(&repo.path, "one\ntwo\n");
-        assert_eq!(look(&repo.path, NOW, false).await, Some((1, 0, 1)));
+        assert_eq!(look(&repo.path, NOW, Use::Nobody).await, Some((1, 0, 1)));
         count(repo.path.clone(), key, began).await;
         assert!(!is_counting(&repo.path) && age(&repo.path).is_some());
     }
@@ -1416,13 +1453,13 @@ pub(crate) mod tests {
     async fn numbers_stay_when_git_can_not_answer() {
         let repo = settled_repo("broken");
         write_old(&repo.path, "one\ntwo\n");
-        assert_eq!(look(&repo.path, NOW, false).await, Some((1, 0, 1)));
+        assert_eq!(look(&repo.path, NOW, Use::Nobody).await, Some((1, 0, 1)));
         std::fs::rename(repo.path.join(".git/HEAD"), repo.path.join(".git/HEAD.away")).unwrap();
-        assert_eq!(look(&repo.path, SELDOM, false).await, Some((1, 0, 1)));
-        assert_eq!(look(&repo.path, NOW, false).await, None, "it isn't asked at every look");
+        assert_eq!(look(&repo.path, SELDOM, Use::Nobody).await, Some((1, 0, 1)));
+        assert_eq!(look(&repo.path, NOW, Use::Nobody).await, None, "it isn't asked at every look");
         std::fs::rename(repo.path.join(".git/HEAD.away"), repo.path.join(".git/HEAD")).unwrap();
         write_old(&repo.path, "one\ntwo\nthree\n");
-        assert_eq!(look(&repo.path, SOON, false).await, Some((2, 0, 1)));
+        assert_eq!(look(&repo.path, SOON, Use::Nobody).await, Some((2, 0, 1)));
     }
 
     #[test]
