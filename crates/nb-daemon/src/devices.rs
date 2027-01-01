@@ -102,8 +102,11 @@ impl Device {
 
     /// Whether this is a browser that was let in itself, by an answer or as the owner's, and not through Programs.
     fn own_browser(&self, client: &AllowedDevice) -> bool {
-        let list = if client.owner_only() { &self.owner_browsers } else { &self.browsers };
-        self.id != HERE && self.id == client.id && matches!(client.by, By::Browser(_)) && Self::matching(list, &client.by).is_some()
+        // With Programs on, the owner's browser comes in through that, so its own entry has to be looked for.
+        self.id != HERE
+            && self.id == client.id
+            && matches!(client.by, By::Browser(_))
+            && [&self.browsers, &self.owner_browsers].into_iter().any(|list| Self::matching(list, &client.by).is_some())
     }
 
     fn lets_in(&self, by: &By) -> bool {
@@ -323,6 +326,8 @@ impl Devices {
         } else {
             let device = next.devices.iter_mut().find(|d| d.id == id && id != HERE).context("Choose a remote device.")?;
             device.owner_browsers.clear();
+            // That device may have switched it on itself, and it would let the same browsers in again.
+            device.programs = false;
             next.excluded.insert(id.to_owned(), device.name.clone());
         }
         self.save(&next)?;

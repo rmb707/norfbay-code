@@ -737,7 +737,8 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             tracing::warn!("refused tailnet caller {login} ({address}) on {path}");
             return Err(refuse("this tailnet account does not own this computer"));
         }
-        if web_pairing::computer_only(req.method(), &path) {
+        let computer_only = web_pairing::computer_only(req.method(), &path);
+        if computer_only && !web_pairing::owner_may_elsewhere(&path) {
             return Err(refuse("this can only be done on the computer that runs NB Code"));
         }
         let node = device_node(address).await;
@@ -750,7 +751,7 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             && !headers.contains_key(crate::nb_mcp::ASKER_HEADER)
             && !headers.contains_key("tailscale-funnel-request")
             && (shown.is_some() || path == "/api/key/ask")
-            && !matches!(&shown, Some(Shown::Key(key)) if gate.devices.pass(&node, By::browser(key)).is_some())
+            && (computer_only || !matches!(&shown, Some(Shown::Key(key)) if gate.devices.pass(&node, By::browser(key)).is_some()))
             && {
                 let status = tailnet_status().await;
                 login_of(&status, &status["Self"]).as_deref() == Some(login.as_str())
@@ -759,8 +760,14 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
             match owner::check(&node).await {
                 owner::Identity::Owner => verified_owner = true,
                 owner::Identity::Refuse => return Err(refuse("This device is not owned by this computer's Tailscale user.")),
+                owner::Identity::Unknown if computer_only => {
+                    return Err(refuse("Tailscale could not confirm just now that this device is yours. Try again in a moment"));
+                }
                 owner::Identity::Unknown => {}
             }
+        }
+        if computer_only && !verified_owner {
+            return Err(refuse("this can only be done on the computer that runs NB Code, or on its owner's own devices"));
         }
         (Caller::Tailnet { login, address: address.to_string() }, node)
     } else if asked_locally(authority(req.uri(), headers), &env_list("NB_CODE_ALLOWED_HOSTS")) {
@@ -864,6 +871,14 @@ mod tests {
         let _open = socket.connect(listener.local_addr().unwrap()).await.unwrap();
         assert_eq!(from_far.works_for(false).await, None, "it was looked for again");
         assert_eq!(peer.works_for(true).await, Some(&[][..]));
+    }
+
+    #[test]
+    fn the_owner_manages_saved_passwords_on_their_own_devices_too() {
+        use web_pairing::owner_may_elsewhere as may;
+        assert!(may("/api/sign-ins") && may("/api/sign-ins/import") && may("/api/sign-ins/older") && may("/api/sign-ins/sgn_1"));
+        assert!(!may("/api/sign-ins/keychain/connect") && !may("/api/sign-ins/keychain/accounts") && !may("/api/sign-ins/autofill"));
+        assert!(!may("/api/devices") && !may("/api/hooks") && !may("/api/secrets/run") && !may("/api/company"));
     }
 
     #[test]
