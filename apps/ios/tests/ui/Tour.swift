@@ -321,7 +321,8 @@ final class Tour: XCTestCase {
         XCTAssert(says("in metres or in feet").waitForExistence(timeout: 30))
         shot("4-question")
         showThreads()
-        press("Bread Timer")
+        // A later try finds the list as the one before left it, and a tap closes a project that is open.
+        if !says("Dark mode for the timer screen").waitForExistence(timeout: 5) { press("Bread Timer") }
         press("Dark mode for the timer screen")
         XCTAssert(says("Contrast 12:1").waitForExistence(timeout: 30))
         shot("5-thread")
