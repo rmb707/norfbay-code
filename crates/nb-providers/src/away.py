@@ -442,7 +442,13 @@ def mend(store, commits):
     unread = [one for one in missing if os.path.lexists(os.path.join(store, "objects", one[:2], one[2:]))]
     if said or unread:
         raise Problem(said[0] if said else f"{unread[0]} can't be read")
-    return end_history_at(store, [one for one, before in parents.items() if not missing.isdisjoint(before)])
+    ends = [one for one, before in parents.items() if not missing.isdisjoint(before)]
+    # About a pack that it can't open, it says nothing at all.
+    for pack in glob.glob(os.path.join(glob.escape(store), "objects", "pack", "pack-*")) if ends else []:
+        if pack.endswith((".pack", ".idx")):
+            with contextlib.suppress(FileNotFoundError), open(pack, "rb"):
+                pass
+    return end_history_at(store, ends)
 
 
 def notes_of(session):
@@ -607,7 +613,9 @@ def give(_):
             # Before a branch leads to it. NB Code left out what it took to be here. Once the gap is on the list, it knows
             # better and sends that too.
             tips = [it for it in (job["commit"], job["head"]) if it]
-            if job["pack"] and not is_whole(store, [*tips, *job["refs"].values()], tips):
+            whole = lambda: is_whole(store, [*tips, *job["refs"].values()], tips)
+            # An agent's `git gc` or fetch may have shortened the list meanwhile, so that is looked at first.
+            if job["pack"] and not whole() and not (end_history_at(store, job["cut"]) and whole()):
                 if mend(store, job["known"]):
                     return {"changed": True}
                 raise Problem("a part of the history is missing")

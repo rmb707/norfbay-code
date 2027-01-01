@@ -468,8 +468,23 @@ async fn a_commit_that_cannot_be_read_for_a_while_still_comes() {
     mirror.take(true).await.unwrap_err();
 
     std::fs::rename(&aside, &object).unwrap();
+
+    // What came from here is in packs, and Git says nothing about one that it can't open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let packs: Vec<PathBuf> =
+            std::fs::read_dir(two.store_there().join("objects/pack")).unwrap().map(|file| file.unwrap().path()).collect();
+        let allow = |mode| {
+            packs.iter().for_each(|file| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap());
+        };
+        allow(0o000);
+        mirror.take(true).await.unwrap_err();
+        allow(0o444);
+    }
     mirror.take(true).await.unwrap();
     assert_eq!(git(&here, "log --format=%s"), "three\ntwo\none\nfirst");
+    assert!(!two.store_there().join("shallow").exists(), "the history did not end anywhere");
 }
 
 #[tokio::test]
