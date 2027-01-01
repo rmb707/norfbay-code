@@ -59,6 +59,12 @@ sealed class Connect : TitleWindow
             environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Folder, "Browser"));
             home.DefaultBackgroundColor = Bar;
             await home.EnsureCoreWebView2Async(environment);
+        } catch (System.Runtime.InteropServices.COMException e) when (e.HResult == unchecked((int)0x8007139F)) {
+            // Edge doesn't share its data with a window that scales differently, as those before this version do.
+            if (MessageBox.Show(this, "An earlier version of NB Code is still open. Close its window, then choose Retry.", "NB Code",
+                                MessageBoxButtons.RetryCancel, MessageBoxIcon.Information) == DialogResult.Retry) Application.Restart();
+            else Close();
+            return;
         } catch (Exception) {
             MessageBox.Show(this, "NB Code needs Microsoft Edge WebView2. Install or repair it, then open NB Code again.", "NB Code", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             Close();
