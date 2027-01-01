@@ -230,6 +230,18 @@ pub async fn shared_address() -> Option<String> {
     look(nb_core::tailscale_program(), own_port()).await.address
 }
 
+/// The same with the name of the computer, for the devices at home. It has no code in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shared {
+    pub address: String,
+    pub computer: String,
+}
+
+pub async fn shared() -> Option<Shared> {
+    let phone = look(nb_core::tailscale_program(), own_port()).await;
+    Some(Shared { address: phone.address?, computer: phone.computer.filter(|name| !name.is_empty())? })
+}
+
 async fn phone(state: &AppState, SeesCode(sees_code): SeesCode) -> Phone {
     let mut phone = look(nb_core::tailscale_program(), own_port()).await;
     if let Some(address) = phone.address.as_ref().filter(|_| sees_code) {
@@ -262,6 +274,7 @@ async fn share_api(State(state): State<Arc<AppState>>, sees_code: SeesCode) -> R
         );
     }
     let done = serve(program, &["--bg", &format!("--https={port}"), &way_here(port)]).await;
+    crate::nearby::changed();
     answer(&state, sees_code, done).await
 }
 
@@ -272,6 +285,7 @@ async fn stop_api(State(state): State<Arc<AppState>>, sees_code: SeesCode) -> Re
     };
     let port = address.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).unwrap_or(443);
     let done = serve(program, &[&format!("--https={port}"), "off"]).await;
+    crate::nearby::changed();
     answer(&state, sees_code, done).await
 }
 

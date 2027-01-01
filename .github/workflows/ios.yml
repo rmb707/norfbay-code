@@ -1,0 +1,76 @@
+name: iPhone and iPad app
+# `pictures` also takes the ones for the store.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'apps/ios/**'
+      - 'apps/mobile/**'
+      - '.github/workflows/ios.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ios:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: iPhone 17 Pro Max
+            name: iphone
+          - device: iPad Pro 13-inch
+            name: ipad
+    name: ios (${{ matrix.name }})
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: The parts without a window
+        run: apps/ios/tests/run.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ios-${{ hashFiles('Cargo.lock') }}
+      - run: npx --yes bun@1.4.4 install --frozen-lockfile && npx vite build
+        working-directory: apps/web
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && cargo build --locked -p nb-daemon
+      - name: Tap through the app
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | DEVICE='${{ matrix.device }}' node -e '
+            const all = JSON.parse(require("fs").readFileSync(0)).devices;
+            const found = Object.entries(all).filter(([os]) => os.includes("iOS")).sort().reverse().flatMap(([, list]) => list).find((one) => one.name.startsWith(process.env.DEVICE));
+            if (!found) { console.error(JSON.stringify(all, null, 1)); process.exit(1); }
+            console.log(found.udid)')
+          xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid"
+          xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4
+          xcrun simctl ui "$udid" appearance dark
+          start() { node apps/mobile/tests/computer.mjs > "$RUNNER_TEMP/computer.log" 2>&1 & for _ in $(seq 60); do curl -s localhost:7441/link > /dev/null && return; sleep 2; done; cat "$RUNNER_TEMP/computer.log"; return 1; }
+          stop() { kill %% && wait %% || true; }
+          test() { apps/ios/tests/ui.sh "$udid" "$RUNNER_TEMP/build" "$RUNNER_TEMP/$1" "${@:2}"; xcrun simctl boot "$udid" 2>/dev/null || true; xcrun simctl bootstatus "$udid"; }
+          start
+          test pictures -only-testing:NBCodeUITests/Tour/testPictures
+          stop
+          start
+          test tour -only-testing:NBCodeUITests/Tour/testDemo -only-testing:NBCodeUITests/Tour/testNearby -only-testing:NBCodeUITests/Tour/testApprovals
+          stop
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pictures-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/pictures
+            ${{ runner.temp }}/tour
+            ${{ runner.temp }}/computer.log
+          retention-days: 7

@@ -169,6 +169,10 @@ See [SECURITY.md](../SECURITY.md) for vulnerability reporting.
 
 Install [Tailscale](https://tailscale.com) on both devices, then open **Settings → Phone and tablet** to get your private address and QR code.
 
+### Found at home
+
+While that private address is on, a Mac or Linux computer tells your home network its name and the address, and nothing else. The iPhone and iPad app lists it as **Found in your network**. An app that never had a computer connects by itself when it finds exactly one. The app only uses an https address that leads into the Tailscale network it is in, and where NB Code answers. Finding a computer lets nobody in: the rules below decide that. Windows computers are not announced yet, so scan their code. To announce nothing, start NB Code with `NB_CODE_NEARBY=off`.
+
 ### Trusted by owner
 
 Open the server’s HTTPS Tailscale address in NB Code on another device. When Tailscale Serve and the server’s own tailscaled confirm an untagged, unshared node with the same user ID, the app can connect without a pairing question. NB Code checks the source address, stable node ID and owner against both WhoIs and the network map. Results are cached briefly. A failed lookup does not confer automatic access. An explicit browser approval or the usual pairing prompt can still be used where permitted. Added logins do not get owner trust. Funnel, websites, shared nodes and tagged machines do not qualify.

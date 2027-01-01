@@ -459,6 +459,13 @@
 			<key>productType</key>
 			<string>com.apple.product-type.bundle.ui-testing</string>
 		</dict>
+		<key>6C7EA7030F6878D2E8814539</key>
+		<dict>
+			<key>fileRef</key>
+			<string>EFCA6129F5811BAB3976D679</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
 		<key>6CECA9C620603CAB7BFECF91</key>
 		<dict>
 			<key>isa</key>
@@ -483,7 +490,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1606</string>
+				<string>1609</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -495,7 +502,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.6</string>
+				<string>0.16.9</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios.share</string>
 				<key>PRODUCT_NAME</key>
@@ -687,7 +694,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1606</string>
+				<string>1609</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>ENABLE_PREVIEWS</key>
@@ -703,7 +710,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.6</string>
+				<string>0.16.9</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios</string>
 				<key>PRODUCT_NAME</key>
@@ -806,6 +813,7 @@
 				<string>72F2D4AB1568AAE41114DE6D</string>
 				<string>F660E0725175875FF459A680</string>
 				<string>73BB4125B077BEB700071154</string>
+				<string>EFCA6129F5811BAB3976D679</string>
 				<string>516D1A0A2E2720A9E498D8E6</string>
 				<string>0DD4D1A5831BFDD90BB1F8BC</string>
 				<string>B94CD6764BFFE0F1E29C1F49</string>
@@ -872,6 +880,7 @@
 				<string>F918F8D76238A6A88FD775E0</string>
 				<string>AB2422EAE5888F1202DE40A0</string>
 				<string>79DDDD9F906422A5591EDB49</string>
+				<string>6C7EA7030F6878D2E8814539</string>
 				<string>79A4B45B4EBC2C7A4C5BC1D2</string>
 				<string>12A5C07E3D576F0B035922D7</string>
 				<string>12D1B45D658D660B8B8BDD6C</string>
@@ -929,7 +938,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1606</string>
+				<string>1609</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>ENABLE_PREVIEWS</key>
@@ -945,7 +954,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.6</string>
+				<string>0.16.9</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios</string>
 				<key>PRODUCT_NAME</key>
@@ -994,7 +1003,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>1606</string>
+				<string>1609</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>D683KUBD34</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1006,7 +1015,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.16.6</string>
+				<string>0.16.9</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>com.norfbay.nbcode.ios.share</string>
 				<key>PRODUCT_NAME</key>
@@ -1160,6 +1169,19 @@
 			<string>78ED761DCF8BC240F6F659C8</string>
 			<key>isa</key>
 			<string>PBXBuildFile</string>
+		</dict>
+		<key>EFCA6129F5811BAB3976D679</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>name</key>
+			<string>Nearby.swift</string>
+			<key>path</key>
+			<string>NBCode/Nearby.swift</string>
+			<key>sourceTree</key>
+			<string>SOURCE_ROOT</string>
 		</dict>
 		<key>F47E03A367D9FB0FFC55AB2F</key>
 		<dict>

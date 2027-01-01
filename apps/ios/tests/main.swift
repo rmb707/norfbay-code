@@ -97,11 +97,32 @@ check("moved onto another", store.hosts.map(\.name), ["Desk"])
 store.remove(store.hosts[0])
 check("removed", HostStore(defaults: defaults).hosts, [])
 // Saved by an earlier version, which let plain http go anywhere. It is left out, not opened.
+// What a computer tells the network: only an address in a tailnet, and never with something to open there.
+for (said, want) in [
+    (studio, studio), ("https://mac.tail1234.ts.net", "https://mac.tail1234.ts.net"), ("\(studio)/?thread=x#allow=\(code)", studio),
+    ("http://mac.tail1234.ts.net:7337", nil), ("mac.tail1234.ts.net", nil), ("https://192.168.1.20:7337", nil), ("https://code.example.com", nil),
+    ("https://mac.tail1234.ts.net.example.com", nil), ("https://user:pass@mac.tail1234.ts.net", nil), ("nbcode://connect?url=\(studio)", nil), ("", nil),
+] as [(String, String?)] {
+    let got = HostAddress(announced: said)
+    check("announced \(said)", got?.origin, want)
+    check("announced \(said) opens its start", got?.open.absoluteString, want.map { "\($0)/" })
+}
+
 let earlier = [Host(origin: "http://code.example.com", name: "Old", usedAt: .now), Host(origin: studio, name: "Desk", usedAt: .now)]
 defaults.set(try! JSONEncoder().encode(earlier), forKey: "hosts")
 check("saved by an earlier version", HostStore(defaults: defaults).hosts.map(\.origin), [studio])
 defaults.set(Data("damaged".utf8), forKey: "hosts")
 check("damaged", HostStore(defaults: defaults).hosts, [])
+// Only a device that never had a computer connects to one that it finds without asking.
+let fresh = UserDefaults(suiteName: suite + ".fresh")!
+fresh.removePersistentDomain(forName: suite + ".fresh")
+check("new", HostStore(defaults: fresh).isNew, true)
+fresh.set(try! JSONEncoder().encode([Host(origin: studio, name: "Desk", usedAt: .now)]), forKey: "hosts")
+let desk = HostStore(defaults: fresh)
+check("has one", desk.isNew, false)
+desk.remove(desk.hosts[0])
+check("removed it", HostStore(defaults: fresh).isNew, false)
+fresh.removePersistentDomain(forName: suite + ".fresh")
 check("name", HostStore.name(for: "https://studio-mac.tail1234.ts.net:7337"), "Studio Mac")
 
 // What was shared is measured before it is read.

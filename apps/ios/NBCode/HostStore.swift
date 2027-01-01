@@ -16,6 +16,7 @@ struct Host: Codable, Identifiable, Equatable {
 final class HostStore: ObservableObject {
     static let shared = HostStore()
     private static let key = "hosts"
+    private static let hadKey = "hadComputer"
 
     @Published private(set) var hosts: [Host]
     private let defaults: UserDefaults
@@ -26,6 +27,9 @@ final class HostStore: ObservableObject {
         hosts = kept.filter { HostAddress($0.origin) != nil }
     }
 
+    /// Whether this device never had a computer. Somebody who removed theirs is not connected to it again without asking.
+    var isNew: Bool { hosts.isEmpty && !defaults.bool(forKey: Self.hadKey) }
+
     func host(_ origin: String) -> Host? { hosts.first { $0.origin == origin } }
 
     /// Adds a computer, or brings the one that is there to the top.
@@ -33,6 +37,7 @@ final class HostStore: ObservableObject {
     func use(_ origin: String, at now: Date = .now) -> Host {
         var host = host(origin) ?? Host(origin: origin, name: Self.name(for: origin), usedAt: now)
         host.usedAt = now
+        defaults.set(true, forKey: Self.hadKey)
         hosts = [host] + hosts.filter { $0.origin != origin }
         save()
         return host
@@ -49,6 +54,7 @@ final class HostStore: ObservableObject {
 
     func remove(_ host: Host) {
         hosts.removeAll { $0.origin == host.origin }
+        defaults.set(true, forKey: Self.hadKey)
         save()
     }
 

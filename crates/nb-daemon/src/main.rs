@@ -95,6 +95,7 @@ mod nb_mcp_pulls;
 mod nb_mcp_slack;
 mod nb_mcp_toolsets;
 mod nbrouter_api;
+mod nearby;
 mod new_threads;
 mod no_project;
 mod ollama_download;
@@ -698,6 +699,7 @@ async fn run_daemon() -> anyhow::Result<()> {
         println!("Open NB Code in your browser: {}", state.devices.link()?);
     }
     phone::renew_addresses();
+    nearby::spawn();
     state.browser.clear_abandoned_sessions().await;
     tokio::spawn({
         let browser = state.browser.clone();

@@ -3,6 +3,10 @@ import SwiftUI
 /// Before the first computer.
 struct WelcomeView: View {
     let studio: Studio
+    @StateObject private var nearby = Nearby()
+    @State private var isConnecting = false
+    /// A second one may answer a little later, and then the person chooses.
+    private static let patience = Duration.seconds(2)
 
     var body: some View {
         ScrollView {
@@ -13,6 +17,19 @@ struct WelcomeView: View {
                         .foregroundStyle(.secondary)
                 }
                 .multilineTextAlignment(.center)
+                if !nearby.computers.isEmpty {
+                    VStack(spacing: 10) {
+                        ForEach(nearby.computers) { NearbyButton(computer: $0, connect: studio.connect) }
+                        if isConnecting {
+                            HStack {
+                                ProgressView()
+                                Text("Connecting by itself…").foregroundStyle(.secondary)
+                                Button("Cancel") { isConnecting = false }
+                            }
+                            .font(.footnote)
+                        }
+                    }
+                }
                 Button { studio.sheet = .scanner } label: {
                     Label("Scan QR Code", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
                 }
@@ -34,6 +51,39 @@ struct WelcomeView: View {
             .frame(maxWidth: .infinity)
         }
         .defaultScrollAnchor(.center)
+        .onAppear(perform: nearby.look)
+        .onDisappear(perform: nearby.stop)
+        .task(id: nearby.computers) {
+            isConnecting = nearby.computers.count == 1 && HostStore.shared.isNew
+            guard isConnecting, (try? await Task.sleep(for: Self.patience)) != nil else { return }
+            // Not under a scanner or a question that came up meanwhile.
+            if isConnecting, studio.sheet == nil, studio.proposed == nil, let only = nearby.computers.first { studio.connect(to: only.address) }
+            isConnecting = false
+        }
+    }
+}
+
+/// A computer that was found in the network.
+private struct NearbyButton: View {
+    let computer: Nearby.Computer
+    let connect: (HostAddress) -> Void
+
+    var body: some View {
+        Button { connect(computer.address) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "desktopcomputer").font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(computer.name).font(.headline)
+                    Text("Found in your network").font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("Connect").font(.subheadline.weight(.semibold))
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
     }
 }
 
@@ -97,6 +147,9 @@ struct ComputersView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var health: [String: Health] = [:]
     @State private var edited: Host?
+    @StateObject private var nearby = Nearby()
+
+    private var others: [Nearby.Computer] { nearby.computers.filter { store.host($0.address.origin) == nil } }
 
     var body: some View {
         NavigationStack {
@@ -117,6 +170,14 @@ struct ComputersView: View {
                     }
                 }
                 Section("Add a computer") {
+                    ForEach(others) { one in
+                        Button { studio.connect(to: one.address) } label: {
+                            Label {
+                                Text(one.name)
+                                Text("Found in your network").font(.footnote).foregroundStyle(.secondary)
+                            } icon: { Image(systemName: "desktopcomputer") }
+                        }
+                    }
                     Button("Scan QR Code", systemImage: "qrcode.viewfinder") { studio.sheet = .scanner }
                     AddressForm { studio.connect(to: $0) }.padding(.vertical, 4)
                 }
@@ -138,6 +199,8 @@ struct ComputersView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
             .sheet(item: $edited) { EditComputerView(host: $0) }
+            .onAppear(perform: nearby.look)
+            .onDisappear(perform: nearby.stop)
             .task(id: store.hosts.map(\.origin)) {
                 await withTaskGroup(of: (String, Health).self) { group in
                     for host in store.hosts { group.addTask { (host.origin, await Health.check(host.origin)) } }
