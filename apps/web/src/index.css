@@ -1149,3 +1149,16 @@ body[style*="col-resize"] iframe,
     margin-top: 0;
   }
 }
+
+/* A long list of projects is drawn only where it is seen. */
+.project-block {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
+}
+
+/* On iPhone and iPad a project that came into view could stay skipped for VoiceOver, so nobody could hear or press its threads. */
+@supports (-webkit-touch-callout: none) {
+  .project-block {
+    content-visibility: visible;
+  }
+}
