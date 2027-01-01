@@ -39,7 +39,8 @@ export default ({ sandbox, check }) =>
         before.push(...sent.filter((one) => !NEXT.includes(one)));
         const comes = who !== AS_FORM || sent.includes("next-page");
         came += comes;
-        if (comes) missing.push(...NEXT.filter((one) => sent.filter((other) => other === one).length !== 1));
+        const times = NEXT.map((one) => [one, sent.filter((other) => other === one).length]);
+        if (comes) missing.push(...times.filter(([, count]) => count !== 1).map(([one, count]) => `${one} came ${count} times, ${ms} ms after the no`));
         await closes(page);
       }
       check(`a script ${what}, and the page is left ${who}: nothing of the old page arrives`, !before.length, [before.length, before.slice(0, 5)]);
