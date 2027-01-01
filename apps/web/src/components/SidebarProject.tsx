@@ -256,7 +256,7 @@ export const ProjectItem = memo(function ProjectItem({
   };
 
   return (
-    <div data-project-block="true" data-project-open={open} data-project-selected={selected} className="project-block select-none">
+    <div data-project-block="true" data-project-open={open} data-project-selected={selected} className="select-none [contain-intrinsic-size:auto_34px] [content-visibility:auto]">
       <div
         data-project-id={p.id}
         data-project-name={title}
