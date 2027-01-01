@@ -1,5 +1,6 @@
 import type { QuotaWindowSummary, SystemStatusPayload } from "../types";
 import { backAt, money, percent, resetTime } from "./format";
+import { counts, totalOf } from "./total";
 
 /** What the model picker says beside a provider or one of its models. */
 export interface ModelQuota {
@@ -53,7 +54,7 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
 
   const old = pool.status === "stale" ? " These are old figures." : "";
   const tone = left <= 15 || old ? "warn" : "quiet";
-  const accounts = (pool.subscriptions ?? []).filter((one) => one.on);
+  const accounts = (pool.subscriptions ?? []).filter(counts);
   if (accounts.length > 1) {
     const active = pool.healthy_accounts ?? accounts.filter((one) => (one.left_percent ?? 0) > 0).length;
     if (active === 0) {
@@ -61,6 +62,17 @@ export function quotaOf(sys: SystemStatusPayload | null, providerId: string, mod
       const [first] = accounts.flatMap((one) => backOf(one.windows.filter((w) => !w.model)) ?? []).sort();
       const back = resetTime(first, null);
       return say(`0/${accounts.length} active`, "bad", `Every subscription is used up.${old}`, back && `Back ${back}`, 0);
+    }
+    const total = totalOf(accounts, model);
+    if (total) {
+      const resets = resetTime(total.next_reset, null);
+      return say(
+        `${active}/${accounts.length} active · ${percent(total.left)}`,
+        total.left <= 15 || old ? "warn" : "quiet",
+        `${percent(total.left)} left in total. ${active} of ${accounts.length} subscriptions have something left, the most ${percent(total.best)}.${old}`,
+        resets && `Next reset ${resets}`,
+        total.left,
+      );
     }
     const resets = resetTime(main?.resets_at_utc, main?.resets_at_pacific);
     return say(`${active}/${accounts.length} active · ${percent(left)}`, tone, `${active} of ${accounts.length} subscriptions have something left, the most ${percent(left)}.${old}`, resets && `Resets ${resets}`, left);

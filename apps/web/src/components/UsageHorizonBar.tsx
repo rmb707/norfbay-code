@@ -6,6 +6,7 @@ import { openPlansAndLimits } from "../deepLinks";
 import { formatModelLabel, formatProviderName } from "../modelLabels";
 import { ContextPopover } from "../usage/ContextPopover";
 import { backAt, clamp, money, percent, resetTime, tokens } from "../usage/format";
+import { countedText, totalOf } from "../usage/total";
 import { paceOf, UsagePopover, type Pool, type Source } from "../usage/UsagePopover";
 import { Tooltip } from "./Tooltip";
 import type { ComposerContextStats } from "./ComposerDock";
@@ -113,6 +114,7 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
     return { kind: "quota", pool, main: pool.windows?.find((w) => w.id === main?.id && w.model === main?.model) ?? main };
   })();
 
+  const total = source.kind === "quota" ? totalOf(source.pool.subscriptions) : null;
   let left = "";
   let tone: "warn" | "bad" | "" = "";
   let more = "";
@@ -122,6 +124,11 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
   } else if (source.kind === "balance" && balance?.available != null) {
     left = money(balance.available, balance.currency);
     tone = balance.status === "critical" || balance.status === "exhausted" ? "bad" : balance.status === "low" ? "warn" : "";
+  } else if (total && source.kind === "quota") {
+    left = percent(total.left);
+    const pace = paceOf({ left_percent: total.left, pace_state: source.pool.status === "exhausted" ? "exhausted" : undefined }).tone;
+    tone = pace === "bad" || pace === "warn" ? pace : "";
+    more = [`The fullest one has ${percent(total.best)}`, total.next_reset && `the next one resets ${resetTime(total.next_reset, null)}`].filter(Boolean).join(", ");
   } else if (source.kind === "quota") {
     const of = source.main ?? source.pool;
     const pace = paceOf(of).tone;
@@ -142,7 +149,7 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
   const says =
     source.kind === "local"
       ? "Local models, free"
-      : `${auto ? "Auto: " : ""}${name}${left ? `, ${left} left${source.kind === "quota" && /week/i.test(source.main?.label ?? "") ? " this week" : ""}` : ""}`;
+      : `${auto ? "Auto: " : ""}${name}${left ? `, ${left} left${total ? ` over ${countedText(total)}` : source.kind === "quota" && /week/i.test(source.main?.label ?? "") ? " this week" : ""}` : ""}`;
 
   const usable = (provider: string) => providers.find((p) => p.enabled && p.id === provider);
   const localProvider = usable("fleet-local") ?? providers.find((p) => p.enabled && runsLocally(p));

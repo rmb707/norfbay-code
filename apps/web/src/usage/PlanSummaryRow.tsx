@@ -2,7 +2,10 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 import { formatProviderName } from "../modelLabels";
 import { ago, backAt, clamp, moment, money, percent } from "./format";
 import { Meter, TONE, type Tone } from "./Meter";
+import { countedText, counts, mainWindow, totalOf } from "./total";
 import type { Plan, PlanAccount, PlanWindow } from "./usage";
+
+export { mainWindow };
 
 export const planName = (plan: Plan) => formatProviderName(plan.id, plan.name ?? undefined);
 
@@ -33,13 +36,6 @@ export function stateOf(plan: Plan): { word: string; tone: Tone } {
   return { word: "Active", tone: "good" };
 }
 
-/** The limit that says most about what is left: a week rather than a few hours, and not that of a single model. Before it goes one that is used up, the last to come back or one that doesn't say when. */
-export function mainWindow(windows: PlanWindow[]): PlanWindow | undefined {
-  const long = windows.filter((w) => /^(Weekly|Monthly|Plan|Cycle)$/.test(w.label));
-  const [spent] = long.filter((w) => w.left_percent <= 0).sort((a, b) => (b.resets_at ?? "9999").localeCompare(a.resets_at ?? "9999"));
-  return windows.find((w) => w.id === "gemini-weekly") ?? spent ?? long[0] ?? windows[0];
-}
-
 /** When an account can go on. A limit of a single model doesn't hold it up. */
 export const backOf = (windows: PlanWindow[]) => backAt(windows.filter((w) => w.left_percent <= 0 && !w.model).map((w) => w.resets_at));
 
@@ -47,6 +43,31 @@ export const backOf = (windows: PlanWindow[]) => backAt(windows.filter((w) => w.
 export const spentText = ({ amount, currency, partial }: NonNullable<Plan["spent"]>) => `${partial ? "At least " : ""}${money(amount, currency)}`;
 
 const whole = (n: number) => Math.round(n).toLocaleString();
+
+/** How many percent a row says are left: of all subscriptions of a hub together, or else of the limit that says most. */
+export function leftOf(plan: Plan): number | null {
+  if (plan.hours?.used_percent != null) return 100 - plan.hours.used_percent;
+  if (plan.status === "not_reported") return null;
+  return totalOf(plan.subscriptions)?.left ?? mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows)?.left_percent ?? null;
+}
+
+/** All subscriptions of a hub as one. */
+function Together({ plan }: { plan: Plan }) {
+  const total = totalOf(plan.subscriptions);
+  if (!total) return null;
+  const tone: Tone = total.left <= 0 ? "bad" : total.left <= 15 ? "warn" : "good";
+  return (
+    <div data-plan-total={Math.round(total.left)} className="mt-1 text-[11px] text-[var(--fg-muted)]">
+      <p className="tabular-nums">
+        <span className="text-[15px] font-semibold text-[var(--fg)]">{percent(total.left)}</span> left in total, over {countedText(total)}
+      </p>
+      <span className="my-1.5 block">
+        <Meter parts={[{ width: clamp(total.left), color: TONE[tone] }]} />
+      </span>
+      {total.next_reset && <p>The next one resets {moment(total.next_reset)}.</p>}
+    </div>
+  );
+}
 
 export function Pill({ word, tone }: { word: string; tone: Tone }) {
   return (
@@ -232,6 +253,7 @@ export function PlanSummaryRow({ plan, dense }: { plan: Plan; dense?: boolean })
       </div>
       {shared > 1 && <p className="text-[11px] text-[var(--fg-subtle)]">{shared} subscriptions, {plan.with_some_left || "none"} with something left</p>}
       {plan.error && <p data-plan-error="true" className="mt-1 break-words text-[11px] text-[var(--warning)]">{plan.error}</p>}
+      <Together plan={plan} />
       <Body plan={plan} dense={dense} />
     </div>
   );
@@ -246,9 +268,8 @@ export const grouped = (plans: Plan[]) =>
 /** One line: the name, how much is left as a bar where it has one, and as a number. */
 export function PlanLine({ plan }: { plan: Plan }) {
   const state = stateOf(plan);
-  const main = mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows);
-  const left = plan.hours?.used_percent != null ? 100 - plan.hours.used_percent : plan.status === "not_reported" ? null : (main?.left_percent ?? null);
-  const accounts = plan.subscriptions.filter((one) => one.on).length;
+  const left = leftOf(plan);
+  const accounts = plan.subscriptions.filter(counts).length;
   const value = plan.spent
     ? `${spentText(plan.spent)} spent`
     : plan.balance

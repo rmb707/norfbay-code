@@ -314,13 +314,32 @@ pub struct ClusterAndSubStatus {
 impl ClusterAndSubStatus {
     /// What is left for a provider. Several can use the same plan.
     pub fn pool_of(&self, provider_id: &str) -> Option<&PoolQuota> {
-        self.pools.iter().find(|p| p.pool == provider_id).or_else(|| {
-            self.pools.iter().find(|p| {
-                (!p.pool.is_empty() && provider_id.starts_with(&p.pool))
-                    || (provider_id == "claude-code" && p.pool.starts_with("claude"))
-                    || (provider_id == "codex" && p.pool.starts_with("codex"))
-            })
+        find_pool(&self.pools, provider_id)
+    }
+}
+
+fn find_pool<'a>(pools: &'a [PoolQuota], provider_id: &str) -> Option<&'a PoolQuota> {
+    pools.iter().find(|p| p.pool == provider_id).or_else(|| {
+        pools.iter().find(|p| {
+            (!p.pool.is_empty() && provider_id.starts_with(&p.pool))
+                || (provider_id == "claude-code" && p.pool.starts_with("claude"))
+                || (provider_id == "codex" && p.pool.starts_with("codex"))
         })
+    })
+}
+
+/// A second account of the same maker, such as `grok-work` beside `grok`, has a name that fits the pool of the first. When
+/// nobody says what it has left, that is unknown, and not what the first one has.
+fn keep_accounts_apart(pools: &mut Vec<PoolQuota>, providers: &[ProviderInstanceConfig]) {
+    let account = |of: &ProviderInstanceConfig| (of.home_path.clone(), of.binary_path.clone(), of.base_url.clone());
+    let has_plan =
+        |of: &&ProviderInstanceConfig| of.enabled && !["open_router", "local", "orchestrator"].contains(&of.provider_tier.as_str());
+    for provider in providers.iter().filter(has_plan) {
+        let Some(found) = find_pool(pools, &provider.id).filter(|pool| pool.pool != provider.id) else { continue };
+        // The pool of a server that is no provider here is shared by those that go through it.
+        if providers.iter().any(|other| other.id == found.pool && account(other) != account(provider)) {
+            pools.push(PoolQuota { pool: provider.id.clone(), status: "not_reported".into(), ..Default::default() });
+        }
     }
 }
 
@@ -903,6 +922,7 @@ pub async fn fetch_status(providers: &[ProviderInstanceConfig], fresh: bool) -> 
     if let Ok(mut last) = LAST_POOLS.lock() {
         fill_in_pools(&mut last, &mut pools, failure.as_deref(), now);
     }
+    keep_accounts_apart(&mut pools, providers);
     if let Some(why) = &failure {
         pools.push(failed_pool(why, now));
     }
@@ -1676,6 +1696,32 @@ mod tests {
         assert!(pools[0].is_model_used_up("claude-opus-5-5", now) && !pools[0].is_model_used_up("gemini-4-neon", now));
         let later = Utc.with_ymd_and_hms(2026, 12, 24, 4, 0, 0).unwrap();
         assert_eq!(pools[0].left_now(later), Some(76.4), "the five hours began anew");
+    }
+
+    #[test]
+    fn a_second_account_never_shows_the_figures_of_the_first() {
+        let now = Utc::now();
+        let provider = |id: &str, binary: Option<&str>| -> ProviderInstanceConfig {
+            serde_json::from_value(json!({
+                "id": id, "display_name": id, "driver": "grok_acp", "enabled": true, "is_open_weight": false,
+                "provider_tier": "frontier", "binary_path": binary, "default_model": "auto", "allowed_models": [],
+            }))
+            .unwrap()
+        };
+        let providers = [provider("grok", None), provider("grok-work", Some("/opt/work/grok")), provider("grok-fast", None)];
+        let read = |direct: Value| {
+            let mut pools = parse_account_pools(&json!({ "directProviders": direct }), now);
+            keep_accounts_apart(&mut pools, &providers);
+            let status = ClusterAndSubStatus { pools, ..Default::default() };
+            ["grok", "grok-work", "grok-fast"].map(|id| status.pool_of(id).and_then(|pool| pool.left_percent))
+        };
+        let week = |left: f64| json!({ "windows": [{ "id": "grok-weekly", "leftPercent": left }] });
+        assert_eq!(read(json!({ "grok": week(46.0) })), [Some(46.0), None, Some(46.0)], "the same sign-in shares its plan");
+        assert_eq!(read(json!({ "grok": week(46.0), "grok-work": week(92.0) })), [Some(46.0), Some(92.0), Some(46.0)]);
+        // A server that is no provider here stands for those that go through it.
+        let mut shared = parse_account_pools(&json!({ "directProviders": { "gro": week(30.0) } }), now);
+        keep_accounts_apart(&mut shared, &providers);
+        assert_eq!(shared.len(), 1);
     }
 
     #[test]

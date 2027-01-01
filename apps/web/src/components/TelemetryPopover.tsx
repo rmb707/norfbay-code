@@ -7,7 +7,8 @@ import type { SystemStatusPayload } from "../types";
 import { Tooltip } from "./Tooltip";
 import { clamp, money, percent } from "../usage/format";
 import { Meter, TONE, type Tone } from "../usage/Meter";
-import { backOf, humanReason, mainWindow, Pill, planName, RefreshButton, spentText, stateOf } from "../usage/PlanSummaryRow";
+import { backOf, humanReason, leftOf, mainWindow, Pill, planName, RefreshButton, spentText, stateOf } from "../usage/PlanSummaryRow";
+import { countedText, totalOf } from "../usage/total";
 import type { Plan, PlanAccount, PlanWindow } from "../usage/usage";
 import { asOf, usePlans } from "../usage/usePlans";
 
@@ -60,7 +61,8 @@ function planTone(plan: Plan, left: number | null): Tone {
     if (left <= 0) return "bad";
     if (left <= 15) return "warn";
   }
-  const main = mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows);
+  // That one of several is used fast says nothing about all of them.
+  const main = totalOf(plan.subscriptions) ? undefined : mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows);
   if (main?.runs_out_at) return "warn";
   return "good";
 }
@@ -105,6 +107,13 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     const soonestBack = plan.subscriptions
       .flatMap((one) => one.resets_at ?? backOf(one.windows) ?? [])
       .sort()[0];
+    const issues = plan.subscriptions.filter((one) => one.error && one.windows.length === 0).length;
+    const limited = issues > 0 ? [`${issues} rate-limited`] : [];
+    const total = totalOf(plan.subscriptions);
+    if (total) {
+      const reset = plan.status === "exhausted" ? soonestBack && `Back ${shortWhen(soonestBack)}` : total.next_reset && `Next reset ${shortWhen(total.next_reset)}`;
+      return { text: [`Total of ${countedText(total)}`, reset, ...limited].filter(Boolean).join(" · ") };
+    }
     const parts: string[] = [];
     if (best?.runs_out_at && best.left_percent > 0) {
       parts.push(`Runs out ${shortWhen(best.runs_out_at)}`);
@@ -118,8 +127,7 @@ function planCaption(plan: Plan): { text: string; warn?: boolean } | null {
     } else if (soonestBack) {
       parts.push(`Back ${shortWhen(soonestBack)}`);
     }
-    const issues = plan.subscriptions.filter((one) => one.error && one.windows.length === 0).length;
-    if (issues > 0) parts.push(`${issues} rate-limited`);
+    parts.push(...limited);
     return parts.length ? { text: parts.join(" · ") } : null;
   }
 
@@ -281,13 +289,7 @@ function CompactPlanRow({
   onToggle: () => void;
 }) {
   const state = stateOf(plan);
-  const main = mainWindow(plan.subscriptions.find((one) => one.on)?.windows ?? plan.windows);
-  const left =
-    plan.hours?.used_percent != null
-      ? 100 - plan.hours.used_percent
-      : plan.status === "not_reported"
-        ? null
-        : (main?.left_percent ?? null);
+  const left = leftOf(plan);
   const tone = planTone(plan, left);
   const caption = planCaption(plan);
   const expandable = plan.subscriptions.length > 0 || plan.windows.length + (plan.missing?.length ?? 0) > 1 || Boolean(plan.local);

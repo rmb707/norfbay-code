@@ -4,6 +4,7 @@ import type { ProviderBalance, QuotaWindowSummary, SystemStatusPayload, ThreadUs
 import { duration, money, percent, resetTime, tokens } from "./format";
 import { ACTION, Headline, Meter, POPOVER, SECTION, TONE, type Tone } from "./Meter";
 import { Subscriptions } from "./Subscriptions";
+import { countedText, totalOf } from "./total";
 import { grouped, PlanLine, planName, RefreshButton } from "./PlanSummaryRow";
 import { asOf, usePlans } from "./usePlans";
 
@@ -35,13 +36,31 @@ function Quota({ pool, main }: { pool: Pool; main: QuotaWindowSummary | null }) 
   const resets = resetTime(of.resets_at_utc, main?.resets_at_pacific ?? pool.reset_pacific);
   const ends = of.projected_depletion_secs;
   const shared = pool.subscriptions ?? [];
+  const total = totalOf(shared);
+  if (total) {
+    const { tone, word } = paceOf({ left_percent: total.left, pace_state: pool.status === "exhausted" ? "exhausted" : undefined });
+    return (
+      <>
+        <Headline
+          value={percent(total.left)}
+          says={`left in total · ${countedText(total)}`}
+          aside={word && <span className="font-medium" style={{ color: TONE[tone] }}>{word}</span>}
+        />
+        <span className="block py-1">
+          <Meter thick parts={[{ width: total.left, color: TONE[tone] }]} />
+        </span>
+        {total.next_reset && <p className="tabular-nums text-[var(--fg-muted)]">The next one resets {resetTime(total.next_reset, null)}.</p>}
+        <Subscriptions all={shared} />
+      </>
+    );
+  }
   return (
     <>
       {of.left_percent != null && (
         <>
           <Headline
             value={percent(of.left_percent)}
-            says={`${/week/i.test(main?.label ?? "") ? "left this week" : "left"}${shared.length > 1 ? ` · Best of ${shared.length} plans` : ""}`}
+            says={/week/i.test(main?.label ?? "") ? "left this week" : "left"}
             aside={word && <span className="font-medium" style={{ color: TONE[tone] }}>{word}</span>}
           />
           <span className="block py-1" title={main?.expected_left_percent == null ? undefined : `At an even pace, ${percent(main.expected_left_percent)} would be left now`}>

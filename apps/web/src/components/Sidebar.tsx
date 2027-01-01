@@ -31,6 +31,7 @@ import { focusInList, keepOrder, revealThread } from "../sidebarNavigation";
 import { underTheirLeader } from "../led";
 import { byWakeTime, isSnoozed, wakeTime } from "../snooze";
 import { isSettled, runningThreads, STATUS, threadStatus, topStatus } from "../threadStatus";
+import { totalOf } from "../usage/total";
 import type { Project, ProjectTreeNode, SubagentLane, SystemStatusPayload, Thread, ThreadChange, WorkspaceProfile } from "../types";
 import { NBCodeLogo } from "./NBCodeLogo";
 import { ProjectIcon } from "./ProjectIcon";
@@ -548,7 +549,7 @@ export const Sidebar = memo(function Sidebar({
           : null;
   const topPoolHints = reportingPools
     .slice(0, 3)
-    .map((pool) => `${pool.pool} ${Math.round(pool.left_percent ?? 0)}%`);
+    .map((pool) => `${pool.pool} ${Math.round(totalOf(pool.subscriptions)?.left ?? pool.left_percent ?? 0)}%`);
   const noProjects = loaded && nodes.length === 0;
   const nothingFound = filtering && listed.length === 0 && settledCount === 0 && snoozed.length === 0;
   const settledShown = settledOpen ?? false;
