@@ -49,11 +49,12 @@ export default async function ({ sandbox, chrome, check }) {
     check("a duplicate in the second project rolls back the entire batch",repeated.failed && (await boards(b)).length===1 && !(await boards(a))[0].used);
     const page=await chrome.page(base);
     await page.goto(`/?project=${a.project.id}&thread=${a.threads[0].id}`);
-    await page.click("[data-lead-loops]");
+    const opensLoops=async()=>{ await page.until("document.querySelector('[data-lead-loops]')"); await page.click("[data-lead-loops]"); }; // It comes with the chat.
+    await opensLoops();
     check("the board links back to both leads", await page.until("document.querySelectorAll('[data-loop-source]').length===2"));
     await page.click(`[data-loop-source="${a.threads[1].id}"]`);
     check("a source opens the original chat",await page.until(`location.search.includes("${a.threads[1].id}")`));
-    await page.click("[data-lead-loops]");
+    await opensLoops();
     check("either master can find its board", await page.until("document.querySelectorAll('[data-loop-source]').length===2"));
     await page.close();
     const launched = await decide(ask(plan(b,[1])), "Start read-only loops");
