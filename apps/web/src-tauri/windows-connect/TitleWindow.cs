@@ -143,13 +143,18 @@ class TitleWindow : Form
     /// A taskbar that hides comes back when the pointer reaches its edge of the screen, unless a window covers all of it.
     void LeaveTaskbar(nint client)
     {
-        var screen = Screen.FromHandle(Handle).Bounds;
+        // The window itself can still be on the screen it comes from.
+        var at = Marshal.PtrToStructure<Sides>(client);
+        var screen = Screen.FromRectangle(Rectangle.FromLTRB(at.Left, at.Top, at.Right, at.Bottom)).Bounds;
         for (var edge = 0; edge < 4; edge++) { // left, top, right, bottom, in both structures
             var bar = new AppBar { Size = Marshal.SizeOf<AppBar>(), Edge = edge, Left = screen.Left, Top = screen.Top, Right = screen.Right, Bottom = screen.Bottom };
             if (SHAppBarMessage(11, ref bar) == 0) continue; // ABM_GETAUTOHIDEBAREX
             Marshal.WriteInt32(client, edge * 4, Marshal.ReadInt32(client, edge * 4) + (edge < 2 ? 2 : -2));
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Sides { public int Left, Top, Right, Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
     struct AppBar { public int Size; public nint Window; public int Message, Edge, Left, Top, Right, Bottom; public nint Param; }
