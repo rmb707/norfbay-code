@@ -254,11 +254,11 @@ export function CommandPalette({
             ? act("Pin to the top", "This thread stays first in its project", Pin, () => onOrganize(thread.id, { action: "pin" }))
             : act("Unpin", "This thread goes back among the others", PinOff, () => onOrganize(thread.id, { action: "unpin" })),
           act("Move this thread to a project", "With its messages", FolderInput, () => onMoveThread(thread.id)),
-          act("Archive this thread", "Restore it later from its project's menu", Archive, () => onOrganize(thread.id, { action: "archive" }), KEYS.archive),
         ]
       : []),
     ...(thread
       ? [
+          act("Archive this thread", "Restore it later from its project's menu", Archive, () => onOrganize(thread.id, { action: "archive" }), KEYS.archive),
           act("Fork this thread", "Continue in a copy, keeping this one as it is", GitFork, () => onForkThread(thread), KEYS.fork),
           act(window.__TAURI_INTERNALS__ ? "Open this thread in its own window" : "Open this thread in its own tab", "The conversation and nothing else", AppWindow, () => openThreadWindow(thread.id)),
           act("Copy link to this thread", "Opens this thread in NB Code", Link2, () => onCopyThreadLink(thread.id)),

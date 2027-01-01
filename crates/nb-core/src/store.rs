@@ -369,6 +369,17 @@ pub(crate) fn stopped_by_person_backfill_sql() -> String {
     )
 }
 
+/// Keep the project in sync with its Master inside the same transaction. Check the role at write
+/// time since the person may have chosen another Master in the meantime.
+pub(crate) fn set_master_enabled_for_thread(conn: &Connection, thread_id: &str, enabled: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE projects SET master_enabled = ?1, updated_at = ?2
+         WHERE id = (SELECT project_id FROM threads WHERE id = ?3 AND kind = 'master') AND master_enabled != ?1",
+        params![enabled, Utc::now().to_rfc3339(), thread_id],
+    )?;
+    Ok(())
+}
+
 /// Whether a chat is about a pull request from a fork: it is so in a copy whose files a stranger wrote (using Gap 4's note
 /// of whose files a copy holds), and stays so without the copy. Copies from before that note still fall back to the linked
 /// pull request, because work that came back from Boat shares the table without a name.
@@ -2278,7 +2289,8 @@ impl Store {
         effort: Option<&str>,
         target_host: Option<&str>,
     ) -> Result<Option<Thread>> {
-        let conn = self.connection();
+        let mut db = self.connection();
+        let conn = db.transaction()?;
         conn.execute(
             "UPDATE threads
              SET title = COALESCE(?1, title),
@@ -2297,10 +2309,14 @@ impl Store {
              WHERE id = ?8",
             params![title, status, provider_id, model, effort, target_host, Utc::now().to_rfc3339(), thread_id],
         )?;
+        if let Some(status) = status {
+            set_master_enabled_for_thread(&conn, thread_id, status == "active")?;
+        }
         if status == Some("archived") {
             crate::swarm::free_caller(&conn, thread_id)?;
         }
-        drop(conn);
+        conn.commit()?;
+        drop(db);
         self.get_thread(thread_id)
     }
 

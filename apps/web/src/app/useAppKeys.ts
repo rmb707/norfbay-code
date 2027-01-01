@@ -244,7 +244,7 @@ export function useAppKeys({
 
   useKeyboard(
     {
-      archive: activeThread && activeThread.kind !== "master" ? () => void (isCovered() || organizing.organize([activeThread.id], { action: "archive" })) : undefined,
+      archive: activeThread ? () => void (isCovered() || organizing.organize([activeThread.id], { action: "archive" })) : undefined,
       snooze: activeThread && activeThread.kind !== "master" ? () => void (isCovered() || organizing.openSnooze([activeThread.id])) : undefined,
       fork: activeThread ? () => void (isCovered() || handleForkThread(activeThread)) : undefined,
       ...(!PANE && {

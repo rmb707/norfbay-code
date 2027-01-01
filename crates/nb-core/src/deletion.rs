@@ -99,6 +99,7 @@ impl Store {
             tx.execute(&format!("{LANES} DELETE FROM subagent_lanes WHERE id IN (SELECT id FROM lanes)"), params![thread_id])?;
             tx.execute("DELETE FROM thought_queue WHERE thread_id = ?1", params![thread_id])?;
             tx.execute("UPDATE threads SET led_by = NULL WHERE led_by = ?1", params![thread_id])?;
+            crate::store::set_master_enabled_for_thread(tx, thread_id, false)?;
             let deleted = tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
             crate::swarm::free_what_nobody_uses(tx).map(|()| deleted)
         })

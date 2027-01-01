@@ -122,7 +122,7 @@ impl Store {
     /// Changes one thread and returns it as it was. An error says why it was left alone.
     pub fn organize_thread(&self, thread_id: &str, change: &Organize) -> Result<Before> {
         let thread = self.get_thread(thread_id)?.context("This thread no longer exists.")?;
-        if thread.kind == ThreadKind::Master {
+        if thread.kind == ThreadKind::Master && *change != Organize::Archive {
             bail!("The project's master thread stays where it is.");
         }
         let before = Before::from(thread);
@@ -130,12 +130,15 @@ impl Store {
         match change {
             Organize::Settle | Organize::Archive => {
                 let status = if *change == Organize::Settle { "completed" } else { "archived" };
-                let conn = self.connection();
+                let mut db = self.connection();
+                let conn = db.transaction()?;
                 conn.execute(
                     "UPDATE threads SET status = ?1, snoozed_until = NULL, woke_at = NULL, updated_at = ?2 WHERE id = ?3",
                     params![status, now, thread_id],
                 )?;
+                crate::store::set_master_enabled_for_thread(&conn, thread_id, false)?;
                 crate::swarm::free_what_nobody_uses(&conn)?;
+                conn.commit()?;
             }
             Organize::Reopen => {
                 self.connection()
@@ -197,10 +200,14 @@ impl Store {
                 if !["active", "completed", "archived"].contains(&before.status.as_str()) {
                     bail!("A thread is either active, settled or archived.");
                 }
-                self.connection().execute(
+                let mut db = self.connection();
+                let tx = db.transaction()?;
+                tx.execute(
                     "UPDATE threads SET status = ?1, snoozed_until = ?2, woke_at = ?3, updated_at = ?4 WHERE id = ?5",
                     params![before.status, place.snoozed_until, place.woke_at, before.updated_at.to_rfc3339(), before.id],
                 )?;
+                crate::store::set_master_enabled_for_thread(&tx, &before.id, before.status == "active")?;
+                tx.commit()?;
             }
             Organize::Pin | Organize::Unpin => {
                 self.connection().execute("UPDATE threads SET pinned_rank = ?1 WHERE id = ?2", params![place.pinned, before.id])?;
@@ -482,6 +489,25 @@ mod tests {
 
     fn place(store: &Store, id: &str) -> ThreadPlace {
         store.get_thread(id).unwrap().unwrap().place
+    }
+
+    #[test]
+    fn a_master_can_be_archived_restored_and_deleted() {
+        let (store, child, _) = thread_with(&[("user", "keep this")]);
+        let project = &child.project_id;
+        let master = store.enable_project_master(project).unwrap();
+        let enabled = || store.get_project(project).unwrap().unwrap().master_enabled;
+        store.set_leader(&child.id, Some(&master.id)).unwrap();
+        assert!(store.organize_thread(&master.id, &Organize::Settle).is_err());
+        change(&store, &master.id, Organize::Archive);
+        assert!(!enabled());
+        store.update_thread(&master.id, None, Some("active"), None, None, None, None).unwrap();
+        assert!(enabled());
+        assert!(store.delete_thread(&master.id).unwrap());
+        assert!(!enabled());
+        assert!(store.get_thread(&child.id).unwrap().unwrap().led_by.is_none());
+        assert_eq!(store.list_thread_timeline(&child.id, 10).unwrap()[0].content, "keep this");
+        assert_ne!(store.enable_project_master(project).unwrap().id, master.id);
     }
 
     #[test]

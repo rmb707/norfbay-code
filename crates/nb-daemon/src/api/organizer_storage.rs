@@ -187,8 +187,8 @@ pub(super) async fn delete_thread_api(
     if state.store.is_loop_thread(&id).unwrap_or(true) {
         return refused("Stop and delete the Loop first. You can then delete its archived conversation.");
     }
-    if thread.kind == ThreadKind::Master {
-        return refused("The project's master thread cannot be deleted. Turn it off instead.");
+    if by_agent && thread.kind == ThreadKind::Master {
+        return fail(StatusCode::FORBIDDEN, "Only a person can delete a project's Master.");
     }
     let lanes = state.store.list_lanes_by_parent_thread(&thread.project_id, &id).unwrap_or_default();
     if state.get_active_run(&id).is_some() || lanes.iter().any(is_live) {

@@ -491,13 +491,9 @@ export const ThreadRow = memo(function ThreadRow({
           <MenuItem icon={Copy} onSelect={() => void copyText(t.id)}>Copy thread ID</MenuItem>
           {on.onForkThread && <MenuItem icon={GitFork} data-fork-thread-action={t.id} onSelect={() => on.onForkThread!(t)}>Fork into a new thread</MenuItem>}
           {on.onExportThread && <MenuItem icon={FileDown} data-export-thread-action={t.id} onSelect={() => on.onExportThread!(t)}>Export as Markdown</MenuItem>}
-          {!isMaster && (
-            <>
-              <MenuDivider />
-              <MenuItem icon={Archive} data-archive-thread={t.id} onSelect={() => organize({ action: "archive" })}>Archive</MenuItem>
-              <MenuItem icon={Trash2} data-delete-thread={t.id} onSelect={() => setDeleting(true)}>Delete…</MenuItem>
-            </>
-          )}
+          <MenuDivider />
+          <MenuItem icon={Archive} data-archive-thread={t.id} onSelect={() => organize({ action: "archive" })}>Archive</MenuItem>
+          <MenuItem icon={Trash2} data-delete-thread={t.id} onSelect={() => setDeleting(true)}>Delete…</MenuItem>
         </RowMenu>
       )}
       {deleting && <DeleteThreadDialog thread={t} onDelete={() => on.onDeleteThread(t.id)} onClose={() => setDeleting(false)} />}

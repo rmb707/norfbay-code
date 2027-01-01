@@ -359,17 +359,24 @@ mod tests {
         let (state, project, master) = make_test_state();
         let (busy, free) = (thread(&state, &project), thread(&state, &project));
         state.begin_run(&busy, "p", "m").unwrap();
-        let ids = vec![busy.clone(), master.id, "gone".into(), free.clone()];
+        let ids = vec![busy.clone(), master.id.clone(), "gone".into(), free.clone()];
         let answer =
             organize_api(State(state.clone()), Asker::FREE, Json(OrganizeReq { thread_ids: ids, change: Organize::Archive })).await;
         let body: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
-        assert_eq!(body["before"].as_array().unwrap().len(), 1);
-        assert_eq!(body["before"][0]["id"], free);
-        assert_eq!(body["failed"].as_array().unwrap().len(), 3);
+        assert_eq!(body["before"].as_array().unwrap().len(), 2);
+        assert_eq!(body["before"][0]["id"], master.id);
+        assert_eq!(body["before"][1]["id"], free);
+        assert_eq!(body["failed"].as_array().unwrap().len(), 2);
+        assert_eq!(body["failed"][0]["id"], busy);
+        assert_eq!(body["failed"][1]["id"], "gone");
+        assert_eq!(state.store.get_thread(&master.id).unwrap().unwrap().status, "archived");
+        assert!(!state.store.get_project(&project.id).unwrap().unwrap().master_enabled);
         assert_eq!(state.store.get_thread(&busy).unwrap().unwrap().status, "active");
         // What the page sends back is what it was given.
         let back: PutBackReq = serde_json::from_value(json!({ "before": body["before"], "action": "archive" })).unwrap();
         put_back_api(State(state.clone()), Json(back)).await;
         assert_eq!(state.store.get_thread(&free).unwrap().unwrap().status, "active");
+        assert_eq!(state.store.get_thread(&master.id).unwrap().unwrap().status, "active");
+        assert!(state.store.get_project(&project.id).unwrap().unwrap().master_enabled);
     }
 }
