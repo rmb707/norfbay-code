@@ -611,7 +611,7 @@ pub(crate) async fn resolve_project_id(base_url: &str, args: &Value) -> Result<S
         .unwrap_or_default();
     let cwd = real_folder(&cwd_raw);
 
-    let data = api_json_ok(base_url, Method::GET, "/api/projects?with_checkouts=1", None).await?;
+    let data = api_json_ok(base_url, Method::GET, "/api/projects?with_checkouts=true", None).await?;
     let projects = data.get("projects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
     if !cwd.is_empty() {

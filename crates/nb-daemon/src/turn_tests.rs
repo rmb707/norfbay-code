@@ -395,6 +395,17 @@ impl App {
 }
 
 #[tokio::test]
+async fn an_agent_can_name_a_project_by_a_folder_in_it() {
+    let app = app().await;
+    let inside = app.workspace.join("deep/down");
+    std::fs::create_dir_all(&inside).unwrap();
+    for folder in [&app.workspace, &inside] {
+        let found = crate::nb_mcp::resolve_project_id(&app.base, &json!({ "cwd": folder })).await;
+        assert_eq!(found.unwrap(), app.project_id);
+    }
+}
+
+#[tokio::test]
 async fn the_first_status_waits_for_no_agent() {
     let app = app().await;
     let reply = own_client().get(format!("{}/api/status?at_once=true", app.base)).send().await.unwrap();
