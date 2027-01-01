@@ -255,14 +255,16 @@ mod tests {
         devices.change_programs("pc", true, Some(&automatic)).unwrap();
         let pc = Node { id: "pc".into(), name: "pc".into(), address: "100.64.0.3".parse().unwrap() };
         let through_programs = devices.pass(&pc, By::browser("automatic")).unwrap();
-        assert!(!through_programs.owner_only());
+        assert!(!through_programs.owner_only() && through_programs.from_owner_trust() && through_programs.is_trusted_browser());
+        assert!(!devices.pass(&pc, By::browser("made up")).unwrap().is_trusted_browser(), "Programs alone is not enough");
         let list = devices.review_list(&through_programs);
         assert_eq!((&list["own_programs"], &list["approved"]), (&json!(true), &json!(false)));
         devices.change_programs("pc", false, Some(&through_programs)).unwrap();
         devices.change_programs("pc", true, Some(&automatic)).unwrap();
         devices.owner_setting("pc", false).unwrap();
         assert!(devices.pass(&pc, By::browser("automatic")).is_none() && devices.pass(&pc, By::Program).is_none());
-        assert!(devices.pass(&pc, By::browser("pc")).is_some(), "one that a person approved stays");
+        let approved = devices.pass(&pc, By::browser("pc")).expect("one that a person approved stays");
+        assert!(!approved.is_trusted_browser() && !approved.from_owner_trust(), "but it no longer counts as the owner's");
         assert!(devices.change_programs("pc", true, Some(&automatic)).is_err(), "after automatic access is off");
     }
 

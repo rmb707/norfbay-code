@@ -1039,7 +1039,7 @@ async fn device_api(
     let device = AlertDevice {
         id,
         name: crate::app_view::clip(&req.name, 60),
-        owner_only: from.as_ref().is_some_and(|d| d.owner_only()),
+        owner_only: from.as_ref().is_some_and(|d| d.from_owner_trust()),
         node: from.map(|Extension(device)| device.id).or(linked.map(|Extension(device)| device.id)),
         website: website.map(|Extension(website)| website.token_id),
         push: req.push,
@@ -1074,7 +1074,7 @@ async fn renew_api(
         for device in &mut settings.devices {
             if device.push.as_ref().is_some_and(|push| push.endpoint == req.old_endpoint) {
                 device.push = Some(req.push.clone());
-                device.owner_only = from.as_ref().is_some_and(|d| d.owner_only());
+                device.owner_only = from.as_ref().is_some_and(|d| d.from_owner_trust());
                 device.node = from
                     .as_ref()
                     .map(|Extension(device)| device.id.clone())

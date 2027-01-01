@@ -414,7 +414,7 @@ pub fn computer_only(method: &Method, path: &str) -> bool {
 }
 
 /// Of those, what the owner may also do on a device that Tailscale confirms is theirs: say which passwords are saved.
-/// What asks for a fingerprint or a yes in front of the computer stays there.
+/// Connecting a keychain or the browser's own passwords stays at the computer.
 pub fn owner_may_elsewhere(path: &str) -> bool {
     path.starts_with("/api/sign-ins") && !path.starts_with("/api/sign-ins/keychain") && path != "/api/sign-ins/autofill"
 }
