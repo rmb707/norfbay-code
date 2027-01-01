@@ -395,26 +395,36 @@ print(sorted(left_behind(parents, {10, 20, 21, 30, 31, 32, 40})))";
     }
 
     #[test]
-    fn a_connection_that_is_gone_shows_on_windows_only_once_something_is_written() {
+    fn a_number_that_another_program_has_by_now_is_not_ended_on_windows() {
         let asks = "
-def nobody_reads():
-    read, write = os.pipe()
-    os.dup2(write, 1)
-    os.close(read)
+class Seen(Job):
+    def __init__(self): self.now, self.ended = {}, []
+    def look(self): return {30: 99, 31: 99}, self.now
+    def below(self, programs): return []
+    def terminate(self, windows, born=None): self.ended.append((windows, born))
 
-out = os.dup(1)
-read, write = os.pipe()
-os.dup2(read, 0)
-nobody_reads()
-said = [has_hung_up()]
-os.close(write)
-said.append(has_hung_up())
-read, write = os.pipe()
-os.dup2(write, 1)
-said.append(has_hung_up())
-os.dup2(out, 1)
-print(said)";
-        // Not while its input is open, and not while somebody reads.
-        assert_eq!(python(asks), "[False, True, False]");
+job = Seen()
+job.now = {30: (300, 1), 31: (310, 1)}
+seen = job.sweep({})
+job.now = {30: (300, 1), 31: (310, 2)}
+job.sweep(seen)
+print(job.ended)";
+        assert_eq!(python(asks), "[(300, 1)]");
+    }
+
+    #[test]
+    fn all_of_a_job_is_ended_even_after_an_error_on_windows() {
+        let asks = "
+class Broken(Job):
+    def __init__(self): self.there, self.ended = [{1, 2}, {3}], []
+    def look(self): raise ValueError
+    def members(self): return self.there.pop(0) if self.there else set()
+    def terminate(self, windows, born=None): self.ended.append(windows)
+
+note_failure = lambda: None
+job = Broken()
+job.end(0)
+print(sorted(job.ended))";
+        assert_eq!(python(asks), "[1, 2, 3]");
     }
 }
