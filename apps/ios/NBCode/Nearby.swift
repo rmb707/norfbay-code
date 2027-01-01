@@ -3,8 +3,8 @@ import Network
 
 /// Computers of this home that say where their NB Code is (`crates/nb-daemon/src/nearby.rs`).
 ///
-/// Anybody in the network can say something there. So only an address counts that leads into the tailnet this device is in,
-/// over https, and where NB Code answers.
+/// Anybody in the network can say something there. So only an address counts that Tailscale confirms for the tailnet this
+/// device is in, over https, and where NB Code answers. The name is that of the address and not what was said.
 @MainActor
 final class Nearby: ObservableObject {
     struct Computer: Identifiable, Equatable {
@@ -16,6 +16,7 @@ final class Nearby: ObservableObject {
     @Published private(set) var computers: [Computer] = []
     private var browser: NWBrowser?
     private var checking: Task<Void, Never>?
+    private var heard: [HostAddress] = []
 
     func look() {
         guard browser == nil else { return }
@@ -32,10 +33,26 @@ final class Nearby: ObservableObject {
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_nbcode._tcp", domain: nil), using: .tcp)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             let said = results.compactMap(Self.said)
-            Task { @MainActor in self?.check(said) }
+            Task { @MainActor in
+                self?.heard = said
+                self?.check()
+            }
+        }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            guard case .failed = state else { return }
+            Task { @MainActor in
+                guard let self, let browser, self.browser === browser else { return }
+                browser.cancel()
+                self.browser = nil
+            }
         }
         browser.start(queue: .main)
         self.browser = browser
+    }
+
+    /// The person comes back, maybe from turning Tailscale on or allowing the app to look.
+    func again() {
+        if browser == nil { look() } else { check() }
     }
 
     func stop() {
@@ -44,21 +61,21 @@ final class Nearby: ObservableObject {
         checking?.cancel()
     }
 
-    private nonisolated static func said(_ result: NWBrowser.Result) -> Computer? {
-        guard case .service(let name, _, _, _) = result.endpoint, case .bonjour(let record) = result.metadata,
-              let address = record["url"].flatMap(HostAddress.init(announced:)) else { return nil }
-        return Computer(name: name, address: address)
+    private nonisolated static func said(_ result: NWBrowser.Result) -> HostAddress? {
+        guard case .bonjour(let record) = result.metadata else { return nil }
+        return record["url"].flatMap(HostAddress.init(announced:))
     }
 
-    private func check(_ said: [Computer]) {
+    private func check() {
         checking?.cancel()
+        let said = Dictionary(heard.map { ($0.origin, $0) }, uniquingKeysWith: { first, _ in first }).values.prefix(8)
         checking = Task {
             var good: [Computer] = []
             await withTaskGroup(of: Computer?.self) { group in
                 for one in said {
                     group.addTask {
-                        guard await Tailscale.leads(to: one.address), await Health.check(one.address.origin).isGood else { return nil }
-                        return one
+                        guard await Tailscale.leads(to: one), await Health.check(one.origin).isGood else { return nil }
+                        return await Computer(name: HostStore.name(for: one.origin), address: one)
                     }
                 }
                 for await one in group { if let one { good.append(one) } }

@@ -117,6 +117,9 @@ check("damaged", HostStore(defaults: defaults).hosts, [])
 let fresh = UserDefaults(suiteName: suite + ".fresh")!
 fresh.removePersistentDomain(forName: suite + ".fresh")
 check("new", HostStore(defaults: fresh).isNew, true)
+HostStore(defaults: fresh).decline()
+check("declined", HostStore(defaults: fresh).isNew, false)
+fresh.removePersistentDomain(forName: suite + ".fresh")
 fresh.set(try! JSONEncoder().encode([Host(origin: studio, name: "Desk", usedAt: .now)]), forKey: "hosts")
 let desk = HostStore(defaults: fresh)
 check("has one", desk.isNew, false)
@@ -134,6 +137,32 @@ try handle.close()
 check("too big to add", SharedInbox.fits([video]), false)
 check("small enough", SharedInbox.fits([]), true)
 try FileManager.default.removeItem(at: video)
+
+// Whose number it is, as Tailscale answers.
+let question = OwnerQuestion(id: 0x1234, number: "100.64.0.9")
+let asked = question.bytes.dropFirst(12)
+check("asks for the number backwards", String(decoding: asked.dropFirst(1).prefix(1), as: UTF8.self) + "\(asked.count)", "9\("9.0.64.100.in-addr.arpa".utf8.count + 6)")
+func answer(_ name: String, id: [UInt8] = [0x12, 0x34], flags: [UInt8] = [0x85, 0x80], count: UInt8 = 1) -> [UInt8] {
+    var said: [UInt8] = []
+    for label in name.split(separator: ".") {
+        said.append(UInt8(label.utf8.count))
+        said += Array(label.utf8)
+    }
+    said.append(0)
+    var all: [UInt8] = id + flags
+    all += [0, 1, 0, count, 0, 0, 0, 0]
+    all += asked
+    all += [0xC0, 12, 0, 12, 0, 1, 0, 0, 2, 88, 0, UInt8(said.count)]
+    return all + said
+}
+check("says whose it is", question.name(in: answer("Studio.tail1234.ts.net")), "studio.tail1234.ts.net")
+check("another question's answer", question.name(in: answer("studio.tail1234.ts.net", id: [0, 1])), nil)
+check("nobody's", question.name(in: answer("studio.tail1234.ts.net", flags: [0x85, 0x83], count: 0)), nil)
+check("a question is no answer", question.name(in: answer("studio.tail1234.ts.net", flags: [1, 0])), nil)
+for length in 0..<answer("studio.tail1234.ts.net").count {
+    check("cut off at \(length)", question.name(in: Array(answer("studio.tail1234.ts.net").prefix(length))), nil)
+}
+check("points to itself", question.name(in: Array(answer("a").dropLast(3)) + [0xC0, UInt8(question.bytes.count + 12)]), nil)
 
 check("own network of Tailscale", ["100.64.0.1", "100.100.100.200", "100.128.0.1", "100.63.0.1", "10.0.0.1", "100.64"].map(Tailscale.isOwnAddress), [true, true, false, false, false, false])
 
