@@ -560,7 +560,10 @@ def has_hung_up():
     """On Windows, whether nobody reads the output any more. Cygwin's `poll` doesn't tell, but Windows does about the pipe
     itself. Asked without writing: the output is the agent's, or the command's, byte for byte.
 
-    Only a clear answer counts. An agent that is still heard must not be ended because the question failed."""
+    Only a clear answer counts. An agent that is still heard must not be ended because the question failed.
+
+    Only for `Output`: a native program's write that the question meets comes back with nothing written, though some of it
+    went, and the program sends that again."""
     try:
         cygwin, windows = ctypes.CDLL("cygwin1.dll"), ctypes.CDLL("ntdll.dll")
         cygwin._get_osfhandle.restype, cygwin._get_osfhandle.argtypes = ctypes.c_void_p, [ctypes.c_int]
@@ -574,6 +577,32 @@ def has_hung_up():
     except Exception:
         note_failure()
         return False
+
+
+class Output:
+    """On Windows, what the agent prints goes through this program. So only this program writes to the connection, and it
+    can ask about it while it doesn't."""
+
+    def __init__(self):
+        self.writing = threading.Lock()
+
+    def copy(self, source):
+        """Until nothing holds `source` any more, or nobody reads. Closing it tells those who still write."""
+        with source, contextlib.suppress(OSError):
+            while data := os.read(source.fileno(), 65536):
+                rest = memoryview(data)
+                while rest:
+                    with self.writing:
+                        rest = rest[os.write(1, rest):]
+
+    def is_unheard(self):
+        # A write that waits is a reader that is slow. One that is gone makes it fail.
+        if not self.writing.acquire(blocking=False):
+            return False
+        try:
+            return has_hung_up()
+        finally:
+            self.writing.release()
 
 
 def note_failure():
@@ -829,7 +858,12 @@ def run(job):
             job_there = Job()
         except Exception:
             note_failure()
-    agent = subprocess.Popen(job["args"], cwd=ROOT + job["folder"], env=env, start_new_session=True)
+    output = Output() if job_there else None
+    agent = subprocess.Popen(job["args"], cwd=ROOT + job["folder"], env=env, start_new_session=True,
+                             stdout=subprocess.PIPE if output else None)
+    copying = output and threading.Thread(target=output.copy, args=(agent.stdout,), daemon=True)
+    if copying:
+        copying.start()
     ending = []
 
     def end_job():
@@ -848,9 +882,9 @@ def run(job):
 
     def is_unheard(patience=0):
         """Whether nobody reads any more what the agent prints."""
-        if job_there:
+        if output:
             time.sleep(patience / 1000)
-            return has_hung_up()
+            return output.is_unheard()
         listener = select.poll()
         listener.register(1, 0)
         return bool(listener.poll(patience))
@@ -879,6 +913,9 @@ def run(job):
     for each in (watch, tidy) if job_there else (watch,):
         threading.Thread(target=each, daemon=True).start()
     code = wait_for(agent)
+    if copying:
+        # Its last words first. Nothing can be asked while they are written.
+        copying.join(1)
     # The agent itself can notice first that the connection is gone.
     if not ending and (code < 0 or is_unheard()):
         leave()
@@ -891,6 +928,9 @@ def run(job):
         time.sleep(0.5)
         sweep(seen)
     seat.close()
+    # A program that was told to stay can hold the agent's output for long.
+    while copying and copying.is_alive() and not is_unheard():
+        copying.join(1)
     sys.stdout = None
     os._exit(code if code >= 0 else 128 - code)
 
