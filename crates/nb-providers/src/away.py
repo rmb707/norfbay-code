@@ -558,14 +558,22 @@ def left_behind(parents, ours):
 
 def has_hung_up():
     """On Windows, whether nobody reads the output any more. Cygwin's `poll` doesn't tell, but Windows does about the pipe
-    itself. Asked without writing: the output is the agent's, or the command's, byte for byte."""
-    cygwin, windows = ctypes.CDLL("cygwin1.dll"), ctypes.CDLL("ntdll.dll")
-    cygwin._get_osfhandle.restype, cygwin._get_osfhandle.argtypes = ctypes.c_void_p, [ctypes.c_int]
-    windows.NtQueryInformationFile.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32, ctypes.c_int]
-    done, about = (ctypes.c_void_p * 2)(), (ctypes.c_uint32 * 10)()
-    # 24: FilePipeLocalInformation. The ninth number is the state of the pipe, 4 once the other end is closed.
-    failed = windows.NtQueryInformationFile(cygwin._get_osfhandle(1), done, about, ctypes.sizeof(about), 24)
-    return not failed and about[8] == 4
+    itself. Asked without writing: the output is the agent's, or the command's, byte for byte.
+
+    Only a clear answer counts. An agent that is still heard must not be ended because the question failed."""
+    try:
+        cygwin, windows = ctypes.CDLL("cygwin1.dll"), ctypes.CDLL("ntdll.dll")
+        cygwin._get_osfhandle.restype, cygwin._get_osfhandle.argtypes = ctypes.c_void_p, [ctypes.c_int]
+        windows.NtQueryInformationFile.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32, ctypes.c_int]
+        done, about = (ctypes.c_void_p * 2)(), (ctypes.c_uint32 * 10)()
+        # 24: FilePipeLocalInformation. The ninth number is the state of the pipe, 4 once the other end is closed.
+        failed = windows.NtQueryInformationFile(cygwin._get_osfhandle(1), done, about, ctypes.sizeof(about), 24)
+        if failed:
+            raise Problem(f"Windows would not say whether the output is read: {failed & 0xffffffff:#x}")
+        return about[8] == 4
+    except Exception:
+        note_failure()
+        return False
 
 
 def note_failure():
@@ -620,8 +628,10 @@ class Job:
             _fields_ = [("assigned", ctypes.c_uint32), ("listed", ctypes.c_uint32), ("numbers", ctypes.c_size_t * 4096)]
 
         found = List()
-        # 3: JobObjectBasicProcessIdList
-        self.windows.QueryInformationJobObject(self.job, 3, ctypes.byref(found), ctypes.sizeof(found), None)
+        # 3: JobObjectBasicProcessIdList. It also says no when there are more than the list holds, and fills it.
+        told = self.windows.QueryInformationJobObject(self.job, 3, ctypes.byref(found), ctypes.sizeof(found), None)
+        if not (told or found.listed):
+            raise Problem("Windows would not say what the agent has running")
         return set(found.numbers[:found.listed]) - {self.windows.GetCurrentProcessId()}
 
     def look(self):
@@ -720,11 +730,19 @@ class Job:
         except Exception:
             note_failure()
         # Until there is none, as one can start while the others end. Not for ever, so that this program ends.
-        until = time.time() + 10
-        while (left := self.members()) and time.time() < until:
-            for windows in left:
-                self.terminate(windows)
+        until, failure = time.time() + 10, None
+        while time.time() < until:
+            try:
+                left = self.members()
+                if not left:
+                    return
+                for windows in left:
+                    self.terminate(windows)
+            except Exception as error:
+                # What is there isn't known, so this isn't done.
+                failure = error
             time.sleep(0.05)
+        raise Problem("what the agent started could not all be ended") from failure
 
 
 def end():

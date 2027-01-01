@@ -427,4 +427,68 @@ job.end(0)
 print(sorted(job.ended))";
         assert_eq!(python(asks), "[1, 2, 3]");
     }
+
+    #[test]
+    fn only_a_closed_pipe_counts_as_a_lost_connection_on_windows() {
+        // Stands in for the two Windows libraries: the state is 3 while connected and 4 once the other end is closed.
+        let asks = "
+state, status, noted = 3, 0, []
+class Library:
+    def __init__(self, name):
+        def handle(fd):
+            return 100 + fd
+        def query(handle, done, about, size, what):
+            assert (handle, size, what) == (101, 40, 24)
+            about[8] = state
+            return status
+        self._get_osfhandle, self.NtQueryInformationFile = handle, query
+def missing(name):
+    raise OSError(name)
+note_failure = lambda: noted.append(1)
+ctypes.CDLL = Library
+said = [has_hung_up()]
+state = 4
+said.append(has_hung_up())
+status = -1073741790
+said.append(has_hung_up())
+ctypes.CDLL = missing
+said.append(has_hung_up())
+print(said, len(noted))";
+        assert_eq!(python(asks), "[False, True, False, False] 2");
+    }
+
+    #[test]
+    fn a_job_that_windows_will_not_list_does_not_count_as_empty() {
+        let asks = "
+import types
+def job(*answers):
+    answers = list(answers)
+    def query(job, what, found, size, back):
+        told, numbers = answers.pop(0) if len(answers) > 1 else answers[0]
+        found._obj.listed = len(numbers)
+        found._obj.numbers[:len(numbers)] = numbers
+        return told
+    made = Job.__new__(Job)
+    made.job, made.ended = None, []
+    made.windows = types.SimpleNamespace(QueryInformationJobObject=query, GetCurrentProcessId=lambda: 7)
+    made.terminate = made.ended.append
+    made.look = lambda: 1 / 0
+    return made
+
+note_failure = lambda: None
+print(job((1, [])).members(), job((1, [7, 9])).members(), job((0, [9])).members())
+try:
+    job((0, [])).members()
+except Problem:
+    print('unknown')
+again = job((0, []), (1, [5]), (1, []))
+again.end(0)
+print(again.ended)
+time.time = iter(range(0, 999, 3)).__next__
+try:
+    job((0, [])).end(0)
+except Problem:
+    print('gave up')";
+        assert_eq!(python(asks), "set() {9} {9}\nunknown\n[5]\ngave up");
+    }
 }
