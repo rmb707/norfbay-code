@@ -8,6 +8,7 @@
 
 December 29, 2026 · Desktop preview
 
+- On a Windows computer reached over SSH, a command that is stopped or a connection that ends no longer leaves the shell’s programs running.
 - Your own devices no longer stop at “This action needs an explicit approval”. Sign-ins, secrets, project keys and MCP work there as soon as [Tailscale confirms the device is yours](docs/REFERENCE.md#trusted-by-owner).
 - Linux and Windows keep website sign-ins in the local secret store, so agents can use a saved password without a Mac.
 - [Project Loops](docs/FEATURES.md#project-loops) keep the goal, task order, evidence and activity together across chats and restarts.

@@ -372,3 +372,49 @@ pub fn claude_home(provider: &ProviderInstanceConfig) -> Option<std::path::PathB
     own.or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from))
         .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::HELPER;
+
+    /// What `away.py` says about `asks`. Only Windows runs these parts of it for real, but they decide the same anywhere.
+    fn python(asks: &str) -> String {
+        let code = format!("__name__ = 'away'\n{HELPER}\n{asks}");
+        let done = std::process::Command::new("python3").args(["-I", "-c", &code]).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn only_what_an_ended_shell_left_behind_is_ended_on_windows() {
+        // 10 is a shell at work, 30 to 32 are what a shell that was ended left, 40 was told to stay and 50 is another chat's.
+        let asks = "
+parents = {10: 1, 20: 10, 21: 20, 30: 99, 31: 99, 32: 31, 40: 1, 50: 98}
+print(sorted(left_behind(parents, {10, 20, 21, 30, 31, 32, 40})))";
+        assert_eq!(python(asks), "[30, 31, 32]");
+    }
+
+    #[test]
+    fn a_connection_that_is_gone_shows_on_windows_only_once_something_is_written() {
+        let asks = "
+def nobody_reads():
+    read, write = os.pipe()
+    os.dup2(write, 1)
+    os.close(read)
+
+out = os.dup(1)
+read, write = os.pipe()
+os.dup2(read, 0)
+nobody_reads()
+said = [has_hung_up()]
+os.close(write)
+said.append(has_hung_up())
+read, write = os.pipe()
+os.dup2(write, 1)
+said.append(has_hung_up())
+os.dup2(out, 1)
+print(said)";
+        // Not while its input is open, and not while somebody reads.
+        assert_eq!(python(asks), "[False, True, False]");
+    }
+}
