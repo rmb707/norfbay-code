@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use nb_core::git::Look;
 use nb_core::inside;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,8 @@ struct Counted {
     git: GitTimes,
     /// There may be more to come: someone was at work there, or the numbers had just changed.
     moving: bool,
+    /// Files that Git knows had changed, so there will likely be lines to compare again.
+    tracked: bool,
     /// When the count that is under way began.
     counting: Option<Instant>,
 }
@@ -74,14 +77,30 @@ fn git_times(root: &Path) -> GitTimes {
     ["index", "HEAD", "logs/HEAD"].map(|file| inside::metadata(&folder.join(file)).and_then(|file| file.modified()).ok())
 }
 
-async fn compute_diff_stats(root: &Path) -> Option<DiffStatSummary> {
-    let top = &repo_top(root).await.ok()?;
-    let (changed, numstat_opt) =
-        tokio::join!(changed_files(top), git_out_fast(top, &["--no-optional-locks", "diff", "HEAD", "--numstat"]),);
+/// The changed lines against the last commit, and whether any are in files that Git knows. `tracked`: there were some at the
+/// last count, so the lines are compared right away.
+async fn compute_diff_stats(root: &Path, tracked: bool) -> Option<(DiffStatSummary, bool)> {
+    let look = Look::at(root).await.ok()?;
+    let top = &look.top();
+    stays_with(root, top).ok()?;
+    let status = async { read_all(top, look.command(&STATUS).await.ok()?).await.ok() };
+    let (status, early) = tokio::join!(status, async {
+        match tracked {
+            true => Some(numstat(&look).await),
+            false => None,
+        }
+    });
 
     // NEVER overwrite a valid cached diff stat with zeros if git timed out or failed!
-    let changed = changed.ok()?;
-    let numstat_raw = numstat_opt?;
+    let changed = status_files(top, &status?);
+    let tracked = changed.iter().any(|file| !file.untracked());
+    let numstat_raw = match early {
+        Some(compared) => compared?,
+        // A second program would only say the same: nothing.
+        None if !tracked => String::new(),
+        // Looked at again, because the status can have taken a while.
+        None => numstat(&Look::at(root).await.ok()?).await?,
+    };
 
     let mut additions = 0usize;
     let mut deletions = 0usize;
@@ -103,12 +122,20 @@ async fn compute_diff_stats(root: &Path) -> Option<DiffStatSummary> {
     }
     let files = changed.len();
 
-    Some(DiffStatSummary { additions, deletions, files })
+    Some((DiffStatSummary { additions, deletions, files }, tracked))
+}
+
+async fn numstat(look: &Look) -> Option<String> {
+    let mut git = look.command(&["--no-optional-locks", "diff", "HEAD", "--numstat"]).await.ok()?;
+    let out = nb_core::running::output(&mut git, Duration::from_secs(6)).await.ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 async fn count(root: PathBuf, key: String, began: Instant) {
     let _permit = crate::governor::acquire_git_op().await;
-    let stats = compute_diff_stats(&root).await;
+    let tracked = COUNTED.lock().expect("counted folders").get(&key).is_some_and(|folder| folder.tracked);
+    let counted = compute_diff_stats(&root, tracked).await;
+    let stats = counted.map(|(stats, _)| stats);
     let (is_new, stats_changed) = {
         let mut folders = COUNTED.lock().expect("counted folders");
         let Some(folder) = folders.get_mut(&key).filter(|folder| folder.counting == Some(began)) else { return };
@@ -121,6 +148,7 @@ async fn count(root: PathBuf, key: String, began: Instant) {
         // Without an answer from Git the last numbers stay, and it is asked again soon.
         folder.moving |= stats.is_none() || is_new && !is_first;
         folder.stats = stats.unwrap_or(folder.stats);
+        folder.tracked = counted.map_or(folder.tracked, |(_, tracked)| tracked);
         (is_new, changed)
     };
     if let Some(stats) = stats.filter(|_| is_new) {
@@ -326,20 +354,27 @@ pub(crate) async fn git_run_checked(root: &Path, args: &[&str], timeout_secs: u6
 
 /// Reads what git prints, up to `MAX_GIT_OUTPUT`.
 pub(crate) async fn git_read(root: &Path, args: &[&str]) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-    let not_started = |error: std::io::Error| match error.kind() {
+    let git = nb_core::git::command(root, args).await.map_err(|error| not_started(root, error))?;
+    read_all(root, git).await
+}
+
+fn not_started(root: &Path, error: std::io::Error) -> anyhow::Error {
+    match error.kind() {
         std::io::ErrorKind::NotFound if root.is_dir() => anyhow::anyhow!("Git isn't installed on this computer."),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
             anyhow::anyhow!("The folder {} doesn't exist anymore.", root.display())
         }
         std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidData | std::io::ErrorKind::PermissionDenied => error.into(),
         _ => anyhow::anyhow!("Git could not start: {error}"),
-    };
-    let mut git = nb_core::git::command(root, args).await.map_err(not_started)?;
+    }
+}
+
+async fn read_all(root: &Path, mut git: tokio::process::Command) -> Result<String> {
+    use tokio::io::AsyncReadExt;
     git.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut tries = nb_core::running::Tries::default();
     loop {
-        let mut child = nb_core::running::start(&mut git).map_err(not_started)?;
+        let mut child = nb_core::running::start(&mut git).map_err(|error| not_started(root, error))?;
         let mut out = Vec::new();
         let mut stdout = child.stdout.take().context("git has no output")?.take(MAX_GIT_OUTPUT as u64);
         let problems = nb_core::running::beginning(child.stderr.take().context("git has no error output")?, 8 * 1024);
@@ -377,11 +412,16 @@ pub(crate) async fn git_read(root: &Path, args: &[&str]) -> Result<String> {
 pub(crate) async fn repo_top(root: &Path) -> Result<PathBuf> {
     let top = git_read(root, &["rev-parse", "--show-toplevel"]).await?;
     let top = PathBuf::from(top.trim_end_matches(['\n', '\r']));
-    // The folder can be a link by now that leads to another repository.
-    if nb_core::outside::copy_of(root).is_some_and(|copy| nb_core::outside::copy_of(&top) != Some(copy)) {
+    stays_with(root, &top)?;
+    Ok(top)
+}
+
+/// The folder can be a link by now that leads to another repository.
+fn stays_with(root: &Path, top: &Path) -> Result<()> {
+    if nb_core::outside::copy_of(root).is_some_and(|copy| nb_core::outside::copy_of(top) != Some(copy)) {
         bail!("This folder leads out of the copy of the project.");
     }
-    Ok(top)
+    Ok(())
 }
 
 /// Every file under `root` that git tracks or would track, or `None` outside a repository.
@@ -421,8 +461,14 @@ impl ChangedFile {
     }
 }
 
+const STATUS: [&str; 5] = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--find-renames"];
+
 pub(crate) async fn changed_files(top: &Path) -> Result<Vec<ChangedFile>> {
-    let raw = git_read(top, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--find-renames"]).await?;
+    Ok(status_files(top, &git_read(top, &STATUS).await?))
+}
+
+/// What `git status` with `STATUS` said.
+fn status_files(top: &Path, raw: &str) -> Vec<ChangedFile> {
     let mut entries = raw.split('\0');
     let mut files = Vec::new();
     while let Some(entry) = entries.next() {
@@ -435,7 +481,7 @@ pub(crate) async fn changed_files(top: &Path) -> Result<Vec<ChangedFile>> {
     let ways = nb_core::git::ways_out(top, files.iter().map(|file| Path::new(&file.path)));
     files.retain(|file| !ways.iter().any(|way| Path::new(&file.path).starts_with(way)));
     files.extend(ways.into_iter().map(|path| ChangedFile { path, old_path: None, index: '?', worktree: '?' }));
-    Ok(files)
+    files
 }
 
 /// A file name as git prints it in a patch: in quotes, with escapes, when it holds unusual characters.
@@ -1291,6 +1337,38 @@ pub(crate) mod tests {
             git(&["reset", "-q", "--soft", "HEAD^"]);
             assert_eq!(look(root, SOON, false).await, Some((1, 1, 1)), "and so does taking it back");
         }
+    }
+
+    /// Runs once more by itself, because Git is told through the environment to write down each of its starts.
+    #[tokio::test]
+    async fn a_count_starts_git_as_seldom_as_it_can() {
+        const NAME: &str = "git_diff::tests::a_count_starts_git_as_seldom_as_it_can";
+        let Ok(log) = std::env::var("GIT_TRACE2_EVENT") else {
+            let log = std::env::temp_dir().join(nb_core::new_id("nb-git-starts"));
+            let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+            let done = alone.args([NAME, "--exact"]).env("GIT_TRACE2_EVENT", &log).output().await.unwrap();
+            let _ = std::fs::remove_file(&log);
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        };
+        let repo = settled_repo("starts");
+        let root = &repo.path;
+        // The first one also asks which Git this is.
+        compute_diff_stats(root, false).await.unwrap();
+        let count = async |tracked| {
+            std::fs::write(&log, "").unwrap();
+            let (stats, tracked) = compute_diff_stats(root, tracked).await.unwrap();
+            let starts = std::fs::read_to_string(&log).unwrap().matches(r#""event":"start""#).count();
+            (starts, (stats.additions, stats.deletions, stats.files), tracked)
+        };
+        // The repository, its settings and the status.
+        assert_eq!(count(false).await, (3, (0, 0, 0), false));
+        write_old(root, "one\ntwo\n");
+        assert_eq!(count(false).await, (6, (1, 0, 1), true), "the settings are read again before the comparison");
+        assert_eq!(count(true).await, (4, (1, 0, 1), true), "and once where a comparison was to be expected");
+        write_old(root, "one\n");
+        assert_eq!(count(true).await, (4, (0, 0, 0), false));
     }
 
     #[tokio::test]

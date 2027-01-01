@@ -4,6 +4,10 @@
 
 # NB Code changelog
 
+## Unreleased
+
+- NB Code starts far fewer Git and GitHub programs in the background, so they take less of the processor from your agents and your other work.
+
 ## 0.16.9 beta
 
 December 29, 2026 · Desktop preview

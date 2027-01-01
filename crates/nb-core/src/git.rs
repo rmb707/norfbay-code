@@ -127,6 +127,26 @@ pub async fn command(dir: &Path, args: &[&str]) -> Result<tokio::process::Comman
     guarded(guard, dir, args).await
 }
 
+/// One look at the project for several commands that only read. Each look starts Git twice, so this saves two programs for
+/// every command after the first. It is for commands that start right after it, because settings can change.
+pub struct Look(Guard);
+
+impl Look {
+    pub async fn at(dir: &Path) -> Result<Self> {
+        Ok(Self(Guard::of(dir, USUALLY).await?))
+    }
+
+    /// The top folder of the repository. Where there is none, the folder that was looked at.
+    pub fn top(&self) -> PathBuf {
+        repository::for_git(&self.0.top)
+    }
+
+    /// `command` in the top folder.
+    pub async fn command(&self, args: &[&str]) -> Result<tokio::process::Command> {
+        guarded(self.0.clone(), &self.top(), args).await
+    }
+}
+
 /// Whether it removes what Git knows about a copy. In the sandbox that is closed to all others, because it decides which
 /// settings count there. It starts no filter, and `command` keeps the hooks away.
 fn removes_copy(args: &[&str]) -> bool {
