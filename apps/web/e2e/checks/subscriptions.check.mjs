@@ -23,13 +23,14 @@ const REPORT = {
   directProviders: {
     antigravity: { windows: [limit("gemini-weekly", 80, 5), limit("3p-weekly", 35, 6), limit("gemini-5h", 90, 0.1), limit("3p-5h", 70, 0.15)] },
     grok: { windows: [limit("grok", 88, 5)] },
+    "grok-work": { windows: [limit("grok-weekly", 31, 5)] },
     "extra-hub": { windows: [limit("extra-hub", 77, 5)] },
   },
   cursor: { status: "available" },
   "compute-hours": { remainingHours: 1531, includedHours: 2917, activeHosts: 58, periodEnd: inDays(9) },
 };
 const ORDER = ["a.rather.long.name.for.one.account@example.com", "low@example.com", "empty@example.com"];
-const EVERYONE = ["antigravity", "compute-hours", "team-hub", "codex-team", "cursor", "fleet-local", "grok", "extra-hub", "near"];
+const EVERYONE = ["antigravity", "compute-hours", "team-hub", "codex-team", "cursor", "fleet-local", "grok", "grok-work", "grok-home", "extra-hub", "near"];
 
 export default async function ({ sandbox, chrome, check }) {
   const { api, home, base } = sandbox;
@@ -75,6 +76,9 @@ export default async function ({ sandbox, chrome, check }) {
 
   // A new NB Code only has it where its program is installed.
   await api("POST", "/api/settings/providers", { id: "antigravity", display_name: "Antigravity", driver: "antigravity_acp", enabled: true, default_model: "gemini-4-neon", allowed_models: [] });
+  // Two more accounts of one maker, each with a sign-in of its own. Only one of them says what it has left.
+  for (const [id, name] of [["grok", "Grok"], ["grok-work", "Grok (Work)"], ["grok-home", "Grok (Home)"]])
+    await api("POST", "/api/settings/providers", { id, display_name: name, driver: "grok_acp", enabled: true, default_model: "auto", allowed_models: [], ...(id !== "grok" && { home_path: join(home, id) }) });
   await api("POST", "/api/settings/providers", { id: "near", display_name: "NEAR", driver: "open_ai_compat", enabled: true, provider_tier: "open_router", base_url: serviceUrl, api_key: "sk-made-up", default_model: "tiny", allowed_models: ["tiny"] });
   await api("POST", "/api/settings/local-nodes", { id: "tower", name: "Test Tower", base_url: serviceUrl, model: "tiny", context_window: 131072, slots: 2, kv_quant: "q8_0", default_effort: "high", enabled: true, priority: 1 });
   await sandbox.restart("SIGTERM");
@@ -95,7 +99,7 @@ export default async function ({ sandbox, chrome, check }) {
     const shot = (name) => process.env.E2E_SHOTS && page.shot(`${process.env.E2E_SHOTS}/subscriptions-${name}-${size}.jpg`);
 
     await page.goto(at);
-    check(`${size}: the message box shows the most that is left`, await page.until("document.querySelector('[data-usage-horizon]')?.innerText.includes('22%')", 10_000));
+    check(`${size}: the message box shows what all subscriptions have left together`, await page.until("document.querySelector('[data-usage-horizon]')?.innerText.includes('9%')", 10_000));
     await page.settled();
     check(`${size}: and its button is in reach`, await page.ev("(()=>{const r=document.querySelector('[data-usage-horizon]').getBoundingClientRect();return r.width>20&&r.left>=0&&r.right<=innerWidth})()"));
     await page.click("[data-usage-horizon]");
@@ -104,6 +108,7 @@ export default async function ({ sandbox, chrome, check }) {
     let subscriptions = await listed(page, "[data-usage-popover]");
     check(`${size}: and every subscription of the hub, the one with the most first`, JSON.stringify(subscriptions.map(([name]) => name)) === JSON.stringify(ORDER), subscriptions);
     check(`${size}: with the limit of single models and when a used one is back`, subscriptions[0]?.[1].includes("22%") && subscriptions[0]?.[1].includes("Fable 43%") && subscriptions[2]?.[1].includes("Used up, back"), subscriptions);
+    check(`${size}: above them what they have together`, /9% left in total · 3 subscriptions/.test(await page.ev("document.querySelector('[data-usage-popover]').innerText.replace(/\\s+/g, ' ')")));
     const lines = await page.ev("Object.fromEntries([...document.querySelectorAll('[data-usage-popover] [data-plan-line]')].map((l) => [l.dataset.planLine, l.innerText.replace(/\\s+/g, ' ')]))");
     check(`${size}: cloud hours, the balance, Cursor and the computers are not left out`, /1,531 h/.test(lines["compute-hours"]) && /NEAR.*\$5\.13/.test(lines.near) && /Low/.test(lines.near) && /Not reported/.test(lines.cursor) && /1\/1 online/.test(lines["fleet-local"]), lines);
     check(`${size}: nothing sticks out`, await fits(page, "[data-usage-popover]"));
@@ -124,6 +129,9 @@ export default async function ({ sandbox, chrome, check }) {
     check(`${size}: the balance under its own name, as low`, /^NEAR .*Low .*\$5\.13 left/.test(plans.near?.text), plans.near);
     check(`${size}: Cursor says that it reports nothing`, plans.cursor?.status === "not_reported" && plans.cursor.text.includes("Doesn't report quota"), plans.cursor);
     check(`${size}: Grok by its name`, /^Grok Active/.test(plans.grok?.text), plans.grok);
+    check(`${size}: every account of Grok has figures of its own, or none`, plans.grok?.text.includes("88%") && plans["grok-work"]?.text.includes("31%") && plans["grok-home"]?.status === "not_reported" && !plans["grok-home"].text.includes("%"), [plans["grok-work"], plans["grok-home"]]);
+    check(`${size}: a hub's total is over its subscriptions`, /9% left in total, over 3 subscriptions/.test(plans["team-hub"]?.text), plans["team-hub"]);
+    check(`${size}: and one with a single subscription in use has none`, !/in total/.test(plans["codex-team"]?.text), plans["codex-team"]);
     check(`${size}: one that is no provider here by its label, or else by its id`, /^Spare accounts Active/.test(plans["extra-hub"]?.text) && /^Codex Team Active/.test(plans["codex-team"]?.text), [plans["extra-hub"], plans["codex-team"]]);
     check(`${size}: the computers`, plans["fleet-local"]?.text.includes("1 of 1 online") && plans["fleet-local"].text.includes("Test Tower"), plans["fleet-local"]);
     check(`${size}: and says how old it is`, /As of \d/.test(await page.ev("document.querySelector('[data-as-of]')?.innerText ?? ''")) && plans["compute-hours"].text.includes("Updated "));
@@ -142,7 +150,7 @@ export default async function ({ sandbox, chrome, check }) {
   const model = (id, name) => ({ id, name, reasoning_efforts: [] });
   await page.serve(`${base}/api/providers/antigravity`, () => Response.json({ live: true, models: [model("gemini-4-neon", "Gemini Neon"), model("claude-opus-4-6", "Claude Opus 4.6")] }));
   await page.goto(at);
-  await page.until("document.querySelector('[data-usage-horizon]')?.innerText.includes('22%')", 10_000);
+  await page.until("document.querySelector('[data-usage-horizon]')?.innerText.includes('9%')", 10_000);
   await page.click("[data-model-picker-trigger]");
   const quota = (model) => page.ev(`document.querySelector('[data-model-quota="${model}"]')?.innerText`);
   await pick(page, "document.querySelector('[data-model-provider=\"antigravity\"]')");
@@ -152,7 +160,7 @@ export default async function ({ sandbox, chrome, check }) {
   await shot("picker");
   await pick(page, "document.querySelector('[data-model-provider=\"team-hub\"]')");
   await page.until("document.querySelector('[data-model-quota=\"claude-opus-5-6\"]')", 10_000);
-  check("picker: how many accounts of a hub have something left", (await quota("claude-opus-5-6")) === "2/3 active · 22%", await quota("claude-opus-5-6"));
+  check("picker: how many accounts of a hub have something left", (await quota("claude-opus-5-6")) === "2/3 active · 9%", await quota("claude-opus-5-6"));
   await pick(page, "document.querySelector('[data-model-provider=\"near\"]')");
   await page.until("document.querySelector('[data-model-quota=\"tiny\"]')", 10_000);
   check("picker: what is left of a balance", (await quota("tiny")) === "$5.13", await quota("tiny"));
@@ -164,6 +172,7 @@ export default async function ({ sandbox, chrome, check }) {
   let plans = await rows(page, "[data-telemetry]");
   check("sidebar: every provider", EVERYONE.every((id) => plans[id]), Object.keys(plans));
   check("sidebar: collapsed by default so every provider fits compactly", (await listed(page, "[data-telemetry]")).length === 0);
+  check("sidebar: a hub says the total of its subscriptions", /9%/.test(plans["team-hub"]?.text) && /Total of 3 subscriptions · Next reset /.test(plans["team-hub"].text), plans["team-hub"]);
   await shot("status-collapsed");
   await page.click('[data-telemetry] [data-plan-toggle="antigravity"]');
   await page.click('[data-telemetry] [data-plan-toggle="team-hub"]');
@@ -194,7 +203,7 @@ export default async function ({ sandbox, chrome, check }) {
   await refresh();
   check("a script that fails is said", await page.until("/could not be asked: the usage program failed/.test(document.querySelector('[data-telemetry] [role=alert]')?.innerText ?? '')", 10_000), await page.ev("document.querySelector('[data-telemetry] [role=alert]')?.innerText"));
   plans = await rows(page, "[data-telemetry]");
-  check("and the figures from before stay, marked as old", plans["team-hub"]?.status === "stale" && plans["team-hub"].text.includes("Stale") && plans["team-hub"].text.includes("22%") && plans["compute-hours"]?.text.includes("1,531"), plans["team-hub"]);
+  check("and the figures from before stay, marked as old", plans["team-hub"]?.status === "stale" && plans["team-hub"].text.includes("Stale") && plans["team-hub"].text.includes("9%") && plans["compute-hours"]?.text.includes("1,531"), plans["team-hub"]);
   await shot("stale");
   await page.click("[data-telemetry] [data-open-plans]");
   check("sidebar: Plans and limits opens on it, and says so there too", (await page.until(plansTab, 10_000)) && (await page.until("/could not be asked/.test(document.querySelector('[data-setting=\"What is left\"] [role=alert]')?.innerText ?? '') && !!document.querySelector('[data-plan=\"team-hub\"]')", 10_000)));

@@ -859,6 +859,8 @@ export interface Subscription {
   on: boolean;
   left_percent?: number | null;
   windows: QuotaWindowSummary[];
+  /** Why it is off, as the hub says it. */
+  disabled_reason?: string | null;
 }
 
 export interface ProviderBalance {
