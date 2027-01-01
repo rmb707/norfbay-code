@@ -136,6 +136,7 @@ export function Conversation({
   const deck = activeThread && (led.length > 0 || leads(activeThread)) && !isEmptyHeroStage && (
     <LedPanel key={selectedThreadId} leader={activeThread} led={led} lanes={activeThreadTreeNode?.lanes ?? NONE} catalog={ledCatalog} feed={leads(activeThread) ? feed : undefined} {...ledOn} />
   );
+  const context = phone && !isEmptyHeroStage && !!(deck || diffStats || scroll.away);
   const threadApprovals = pendingApprovals.filter(a => a.project_id === activeState.project.id &&
     !a.lane_id && (!a.thread_id || a.thread_id === activeThread?.id));
   // The phone keeps the decision in flow, above the same composer. Never displace a question or a draft.
@@ -276,18 +277,16 @@ export function Conversation({
         onClose={() => setFindOpen(false)}
       />
     )}
-    {phone && !isEmptyHeroStage && (deck || diffStats || scroll.away) ? (
-      <div data-phone-context className="nb-toolbar-glass">
-        {deck}
-        {scroll.away && (
-          <button type="button" data-jump-bottom="true" aria-label="Latest" className="nb-tool-btn mr-auto text-[var(--accent)]" onClick={scroll.follow}>
-            <ArrowDown className="size-4" />
-            {!deck && "Latest"}
-          </button>
-        )}
-        {diffStats && <ReviewChanges diffStats={diffStats} onOpenDiff={composerOn.onOpenDiff} />}
-      </div>
-    ) : deck}
+    <div data-phone-context={context || undefined} className={context ? "nb-toolbar-glass" : "contents"}>
+      {deck}
+      {context && scroll.away && (
+        <button type="button" data-jump-bottom="true" aria-label="Latest" className="nb-tool-btn mr-auto text-[var(--accent)]" onClick={scroll.follow}>
+          <ArrowDown className="size-4" />
+          {!deck && "Latest"}
+        </button>
+      )}
+      {context && diffStats && <ReviewChanges diffStats={diffStats} onOpenDiff={composerOn.onOpenDiff} />}
+    </div>
     <TimelineMinimap
       items={isQuiet ? readTimeline : timeline}
       activeItemId={findItemId}

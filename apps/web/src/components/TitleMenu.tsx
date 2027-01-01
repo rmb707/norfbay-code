@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { AlarmClock, ChartColumn, CheckCircle2, ChevronDown, MoreHorizontal, Columns2, Compass, Crown, FolderInput, FolderPlus, History, Laptop, Monitor, Pencil, RotateCcw, ScanSearch, Search, Server, Target } from "lucide-react";
 import { MuteItem } from "../notices/MuteItem";
 import { KEYS } from "../shortcuts";
@@ -66,6 +66,7 @@ export function TitleMenu({
   onOpenInBrowser: (url: string) => void;
   onNotify: (msg: string, opts?: { tone?: "danger" }) => void;
 }) {
+  const titleId = useId();
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState<"menu" | "checkpoints" | "servers" | "host" | null>(null);
   const devServers = useDevServers(projectId, worktreePath, open === "menu" || open === "servers");
@@ -79,7 +80,7 @@ export function TitleMenu({
           ref={button}
           type="button"
           data-title-menu="true"
-          aria-label={phone ? `${title}, ${phone.project}, thread actions${phone.attention ? ", Needs you" : ""}` : undefined}
+          aria-labelledby={phone ? titleId : undefined}
           data-header-thread-title={onFind && !phone ? "true" : undefined}
           aria-haspopup="menu"
           aria-expanded={open !== null}
@@ -88,16 +89,17 @@ export function TitleMenu({
         >
           {phone ? (
             <>
-              <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+              <span id={titleId} className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
                 <span data-header-thread-title="true" className="line-clamp-2 max-w-full text-[16px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</span>
                 <span className="flex max-w-full items-center gap-2 text-[12px] leading-tight text-[var(--fg-muted)]">
                   <span className="truncate">{phone.project}</span>
                   {phone.status}
+                  <span className="sr-only">Thread actions{phone.attention && ", Needs you"}</span>
                 </span>
               </span>
               <span className="relative grid size-11 shrink-0 place-items-center">
                 <MoreHorizontal className="size-[18px]" />
-                {phone.attention && <span aria-label="Needs you" className="absolute top-2 right-1.5 size-1.5 rounded-full bg-[var(--warning)]" />}
+                {phone.attention && <span aria-hidden="true" className="absolute top-2 right-1.5 size-1.5 rounded-full bg-[var(--warning)]" />}
               </span>
             </>
           ) : (
