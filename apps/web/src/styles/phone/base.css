@@ -1,6 +1,21 @@
 /* Match PhoneLayout. A narrow desktop pane keeps the standard mouse layout. */
 @media (hover: none) and (max-width: 639px) {
-  [data-app-shell="full-fill"] { position: relative; }
+  :root [data-app-shell="full-fill"] {
+    position: relative;
+    padding-top: calc(env(safe-area-inset-top) + var(--nb-notice-height, 0px));
+  }
+  [data-notices] {
+    top: env(safe-area-inset-top);
+    max-height: min(35dvh, 160px);
+    overflow-y: auto;
+  }
+  [data-notices] > :is([data-hud-toast], [data-offline-notice]) {
+    flex: none;
+    padding-block: 0;
+    padding-right: 4px;
+  }
+  [data-notices] button { min-width: 44px; min-height: 44px; font-size: 12px; }
+  :root .nb-overlay, :root .nb-drawer { top: var(--nb-notice-height, 0px); }
   [data-app-shell="full-fill"] > :is([data-drawer="nav"], [data-drawer-scrim="nav"]) {
     position: absolute;
     bottom: 0;

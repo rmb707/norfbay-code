@@ -87,6 +87,17 @@ export default async function ({ sandbox, chrome, check }) {
       return (feed.bottom <= review.top || feed.right + 12 <= review.left) && review.right <= innerWidth;
     })()`));
   }
+  await sandbox.api("POST", `/api/threads/${thread.id}/send`, { content: "[[slow]] [[long]] Check the map." });
+  check("a working thread can be stopped", await phone.until("document.querySelector('[data-stop-turn-btn]')"));
+  await phone.click("[data-stop-turn-btn]");
+  const notice = "document.querySelector('[data-hud-toast]')";
+  check("Stopped sits above the title and feed controls", await phone.until(`(() => {
+    const message = ${notice};
+    return message?.innerText.includes("Stopped") && ["header", "[data-phone-context]"].every(
+      s => message.getBoundingClientRect().bottom <= document.querySelector(s).getBoundingClientRect().top);
+  })()`));
+  await phone.click("[data-hud-toast] [aria-label=Dismiss]");
+  check("dismissing the notice gives the room back", await phone.until(`!${notice} && document.querySelector("header").getBoundingClientRect().top === 59`));
   const desktop = await chrome.page(sandbox.base);
   await desktop.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
   await desktop.goto(at);

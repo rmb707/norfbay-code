@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { WifiOff, X } from "lucide-react";
+import { usePhone } from "../hooks/usePhone";
 
 export interface Toast {
   id: number;
@@ -53,6 +54,24 @@ export function Notices({
     };
   }, [offline]);
 
+  // Fixed drawers and sheets need the same clearance as the thread itself.
+  const phone = usePhone();
+  const stack = useRef<HTMLDivElement>(null);
+  const visible = !!toast || showOffline;
+  useLayoutEffect(() => {
+    const node = stack.current;
+    if (!phone || !visible || !node) return;
+    const root = document.documentElement;
+    const measure = () => root.style.setProperty("--nb-notice-height", `${node.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--nb-notice-height");
+    };
+  }, [phone, visible]);
+
   const shown = useRef<{ id: number; replacedAt: number } | null>(null);
   const isOver = useRef(false);
   useLayoutEffect(() => {
@@ -63,7 +82,7 @@ export function Notices({
   const isMeant = (e: MouseEvent) => !e.detail || performance.now() - (shown.current?.replacedAt ?? -Infinity) > UNREAD_MS;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+60px)] z-[200] flex flex-col items-center gap-2 px-3">
+    <div ref={stack} data-notices className="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+60px)] z-[200] flex flex-col items-center gap-2 px-3">
       <div role="status" className="sr-only">
         {showOffline ? OFFLINE : announcement}
       </div>
