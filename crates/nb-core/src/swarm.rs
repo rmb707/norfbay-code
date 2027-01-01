@@ -198,7 +198,8 @@ pub fn swarm_tools() -> Vec<Value> {
             "nb_swarm_review",
             "Record whether another agent's note or merged work is right, after you checked it yourself. You can't review your own. Helpers no longer get to see a refuted note.",
             json!({
-                "task_id": text("Mission task this commit proves. Required when the integrator recorded it."),
+                "task_id": text("Task whose acceptance check you ran."),
+                "passed_check": text("Only after running the task check on this commit and seeing it pass, copy the exact verify_cmd here. Include task_id and describe what you observed in reason. Omit for a code-only review."),
                 "id": text("The entry's id, swn_… or swl_…"),
                 "verdict": { "type": "string", "enum": ["confirmed", "refuted"], "description": "What you found" },
                 "reason": text("What you checked and what you saw"),
@@ -427,6 +428,12 @@ impl Store {
 
     fn swarm_review(&self, project_id: &str, caller: &SwarmCaller, args: &Value) -> Result<SwarmReply> {
         let (id, verdict, reason) = (text(args, "id"), text(args, "verdict"), text(args, "reason"));
+        let passed = text(args, "passed_check");
+        if args.get("passed_check").is_some()
+            && (passed.is_empty() || text(args, "task_id").is_empty() || verdict != "confirmed" || !id.starts_with("swl_"))
+        {
+            return refuse("A passed check needs the task ID, the exact check and a confirmed commit review.");
+        }
         let table = match id.split('_').next() {
             Some("swn") => "swarm_notes",
             Some("swl") => "swarm_landed",
@@ -450,7 +457,11 @@ impl Store {
         let Some(entry) = entry.first() else {
             return refuse(format!("This project has no entry `{id}`."));
         };
-        if table == "swarm_landed" && mission::current(&conn, project_id)?.is_some() {
+        let mission_review = table == "swarm_landed" && mission::current(&conn, project_id)?.is_some();
+        if !passed.is_empty() && !mission_review {
+            return refuse("This project has no tracked task to check.");
+        }
+        if mission_review {
             if caller.id().is_empty() || text(entry, "caller").is_empty() {
                 return refuse("Mission evidence must have an identified author and reviewer.");
             }
@@ -461,23 +472,26 @@ impl Store {
         if same_agent(entry, "author", caller, &reviewer) {
             return refuse("You wrote this yourself. Another agent has to check it: start a reviewer helper, or ask one.");
         }
-        if table == "swarm_landed" && mission::current(&conn, project_id)?.is_some() {
+        if mission_review {
             let task = text(args, "task_id");
             let binding = conn
                 .query_row(
-                    "SELECT m.task_id,m.worker FROM mission_tasks m JOIN swarm_subtasks t ON t.id=m.task_id
+                    "SELECT m.task_id,m.worker,t.verify_cmd,m.stage FROM mission_tasks m JOIN swarm_subtasks t ON t.id=m.task_id
               WHERE t.project_id=?1 AND ((?2='' AND m.worker=?3) OR m.task_id=?2) AND m.stage IN ('review','active')",
                     params![project_id, task, text(entry, "caller")],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
                 )
                 .optional()?;
-            if let Some((task, worker)) = binding {
+            if let Some((task, worker, check, stage)) = binding {
+                if !passed.is_empty() && (stage != "review" || passed != check) {
+                    return refuse("Wait for the worker to return and verify this task’s exact check. See verify_cmd on the tracker.");
+                }
                 if caller.id() == worker {
                     return refuse("The assigned worker cannot review its own task.");
                 }
                 conn.execute(
-                    "INSERT OR REPLACE INTO mission_reviews(landed_id,task_id,reviewer_id) VALUES(?1,?2,?3)",
-                    params![id, task, caller.id()],
+                    "INSERT OR REPLACE INTO mission_reviews(landed_id,task_id,reviewer_id,passed_check) VALUES(?1,?2,?3,?4)",
+                    params![id, task, caller.id(), passed],
                 )?;
             } else if !task.is_empty() {
                 return refuse("This task is not assigned in the active mission.");
@@ -658,6 +672,7 @@ impl Store {
             if by.is_some() || status != "open" || !matches!(stage.as_str(), "blocked" | "review" | "assigned") {
                 return refuse("Mission tasks need reviewed evidence to finish. Only the owner can return unfinished work to the queue.");
             }
+            tx.execute("DELETE FROM mission_reviews WHERE task_id=?1", [task_id])?;
             tx.execute("INSERT OR IGNORE INTO mission_retired SELECT worker,task_id FROM mission_tasks WHERE task_id=?1", [task_id])?;
             tx.execute("UPDATE mission_tasks SET worker='',stage='open',result='' WHERE task_id=?1", [task_id])?;
         }
@@ -1344,19 +1359,33 @@ mod tests {
             &p,
             &chat("thr_c"),
             "nb_swarm_review",
-            json!({"id":stale["id"],"verdict":"confirmed","reason":"Checked","reviewer":"Review"}),
+            json!({"id":stale["id"],"task_id":id,"passed_check":"Join from two accounts","verdict":"confirmed","reason":"Checked","reviewer":"Review"}),
         )
         .unwrap();
         assert!(finish(text(&stale, "id")).is_err());
         let landed = store.swarm_landed(&p, &chat("thr_a"), "Integrator", &sha, &[], "Login", true).unwrap();
         let proof = text(&landed, "id");
         assert!(finish(proof).is_err());
-        let confirm = json!({"id":proof,"task_id":id,"verdict":"confirmed","reason":"Two clients joined","reviewer":"Review"});
+        let confirm = json!({"id":proof,"task_id":id,"passed_check":"Join from two accounts","verdict":"confirmed","reason":"Two clients joined","reviewer":"Review"});
         assert!(run(&store, &p, &chat("thr_b"), "nb_swarm_review", confirm.clone()).is_err());
-        run(&store, &p, &chat("thr_c"), "nb_swarm_review", confirm).unwrap();
+        run(&store, &p, &chat("thr_c"), "nb_swarm_review", confirm.clone()).unwrap();
         assert!(finish(proof).is_err());
         git(&["checkout", "main"]);
         git(&["merge", "--ff-only", "feature"]);
+        let review = |v| run(&store, &p, &chat("thr_c"), "nb_swarm_review", v);
+        let mut code_only = confirm.clone();
+        code_only.as_object_mut().unwrap().remove("passed_check");
+        code_only["reason"] = json!("Only verified the documentation");
+        review(code_only.clone()).unwrap();
+        assert!(finish(proof).unwrap_err().contains("passed_check"));
+        assert_eq!(store.mission(&p).unwrap().unwrap()["used"], 1);
+        code_only["passed_check"] = json!("Verify the documentation");
+        assert!(review(code_only).is_err());
+        review(confirm.clone()).unwrap();
+        store.mission_started("thr_b").unwrap();
+        store.mission_return("thr_b", false, "new attempt").unwrap();
+        assert!(finish(proof).is_err());
+        review(confirm).unwrap();
         finish(proof).unwrap();
         assert!(!store.mission_return("thr_b", false, "replay").unwrap());
         let m = store.mission(&p).unwrap().unwrap();

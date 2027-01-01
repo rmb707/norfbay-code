@@ -327,6 +327,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("swarm_landed", "verdict", "TEXT NOT NULL DEFAULT ''"),
     ("swarm_landed", "reviewer", "TEXT NOT NULL DEFAULT ''"),
     ("swarm_landed", "review", "TEXT NOT NULL DEFAULT ''"),
+    // A pre-existing code review did not attest to the task's acceptance check.
+    ("mission_reviews", "passed_check", "TEXT NOT NULL DEFAULT ''"),
     ("outside_copies", "changed_at", "TEXT NOT NULL DEFAULT ''"),
     ("outside_copies", "whose", "TEXT NOT NULL DEFAULT ''"),
     ("outside_copies", "branch", "TEXT NOT NULL DEFAULT ''"),

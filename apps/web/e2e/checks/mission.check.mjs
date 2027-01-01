@@ -1,4 +1,5 @@
 // A new conversation can open the same mission, even at phone width.
+import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -92,7 +93,17 @@ export default async function ({ sandbox, chrome, check }) {
   const { landed } = await tool("landed", threads[1].id, { commit_sha, verified: true, summary: "Scripted integration" });
   const task_id = assigned.id;
   await tool("review", threads[0].id, { id: landed.id, task_id, verdict: "confirmed", reason: "Sandbox review" });
-  await tool("claim", threads[1].id, { action: "update_subtask", status: "done", task_id, landed_id: landed.id });
+  const complete = { action: "update_subtask", status: "done", task_id, landed_id: landed.id };
+  await assert.rejects(tool("claim", threads[1].id, complete), /409.*passed_check/);
+  check("a code-only review cannot prove the acceptance check", (await snapshot()).done === 0 && (await snapshot()).used === 1);
+  await assert.rejects(tool("review", threads[0].id, {
+    id: landed.id, task_id, verdict: "confirmed", reason: "Checked notes only", passed_check: "Read notes.txt",
+  }), /409.*verify_cmd/);
+  await tool("review", threads[0].id, {
+    id: landed.id, task_id, verdict: "confirmed", passed_check: assigned.verify_cmd,
+    reason: "Scripted acceptance fixture for the assigned two-account check",
+  });
+  await tool("claim", threads[1].id, complete);
   check("the reviewed commit releases capacity", await phone.until("document.querySelector('.nb-mission [name=proof]') && document.querySelector('.nb-mission .capacity').textContent.includes('0 of 4 slots')"));
   await phone.click(".nb-mission [name=proof]");
   await phone.type("Scripted acceptance result");

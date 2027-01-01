@@ -2579,7 +2579,7 @@ USAGE:\n\
   nb secret run [--service <svc> [--account <acct>] --env <VAR>] [--cwd <dir>] [--timeout N] -- <command...>\n\
       A command that uses the key goes in single quotes: -- 'curl -H \"Authorization: Bearer $KEY\" https://example.com'\n\
   nb mcp list | save <name> --url <URL> | save <name> --cmd <bin> [--arg <a>...] | probe <name> | auth <name> [--stdio] | sync\n\
-  nb swarm read [--project <id>] [words...] | review <id> confirmed|refuted <reason...> | announce <msg...> | claim <scope> | release <scope> | note <content...> | landed <summary...>\n\
+  nb swarm read [--project <id>] [words...] | review [--task-id <task> --passed-check <check>] <id> confirmed|refuted <reason...> | announce <msg...> | claim <scope> | release <scope> | note <content...> | landed <summary...>\n\
   nb browser status | open <url> [--label <l>] [--profile <id>] [--session <sid>] | eval <sid> <js...> | close <sid>\n\
   nb computer targets | windows [host]\n\
   nb help\n"
@@ -2911,6 +2911,12 @@ fn parse_nb_cli_args(args: &[String]) -> Result<ParsedCliAction> {
                         payload["commit_sha"] = json!(v);
                         i += 2;
                     }
+                    "--task-id" | "--passed-check" if sub == "review" => {
+                        let key = if args[i] == "--task-id" { "task_id" } else { "passed_check" };
+                        let value = args.get(i + 1).context("A task ID or the exact check is required")?;
+                        payload[key] = json!(value);
+                        i += 2;
+                    }
                     "--verified" => {
                         payload["verified"] = json!(true);
                         i += 1;
@@ -2933,7 +2939,9 @@ fn parse_nb_cli_args(args: &[String]) -> Result<ParsedCliAction> {
                 }
                 "review" => {
                     let [id, verdict, reason @ ..] = rest.as_slice() else {
-                        bail!("Usage: nb swarm review [--project <id>] [--owner <o>] <id> confirmed|refuted <reason...>");
+                        bail!(
+                            "Usage: nb swarm review [--project <id>] [--owner <o>] [--task-id <task> --passed-check <check>] <id> confirmed|refuted <reason...>"
+                        );
                     };
                     if let Some(owner) = payload.as_object_mut().and_then(|args| args.remove("owner")) {
                         payload["reviewer"] = owner;
@@ -4103,6 +4111,24 @@ mod tests {
         assert_eq!(
             parse_nb_cli_args(&s(&["swarm", "read", "login", "bug"])).unwrap(),
             ParsedCliAction::ToolCall { name: "nb_swarm_read", args: json!({ "query": "login bug" }) }
+        );
+        assert_eq!(
+            parse_nb_cli_args(&s(&[
+                "swarm",
+                "review",
+                "--task-id",
+                "swt_a",
+                "--passed-check",
+                "Join twice",
+                "swl_a",
+                "confirmed",
+                "Both joined"
+            ]))
+            .unwrap(),
+            ParsedCliAction::ToolCall {
+                name: "nb_swarm_review",
+                args: json!({"task_id":"swt_a","passed_check":"Join twice","id":"swl_a","verdict":"confirmed","reason":"Both joined"})
+            }
         );
         assert_eq!(
             parse_nb_cli_args(&s(&["swarm", "review", "--owner", "me", "swn_1", "refuted", "it", "fails"])).unwrap(),
