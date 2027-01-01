@@ -2380,6 +2380,28 @@ async fn a_failed_check_wakes_the_agent_once_and_the_log_comes_with_it() {
 }
 
 #[tokio::test]
+async fn the_host_is_not_asked_every_time_about_a_thread_at_work() {
+    let it = Watched::new("watch/busy", None).await;
+    let pace = crate::pull_request_watch::Pace(Duration::from_millis(500));
+    let look = async || it.with_gh(crate::pull_request_watch::tick(&it.app.state, &mut Default::default(), pace)).await.unwrap();
+    let asked = || it.gh.calls("graphql").len();
+    it.now(a_failed_check);
+    // Longer than an answer counts for an idle thread, and much shorter than for one at work.
+    let a_while = || tokio::time::sleep(pace.0 * 3);
+    a_while().await;
+    look().await;
+    it.app.until_asked(1).await;
+    let before = asked();
+    a_while().await;
+    look().await;
+    assert_eq!(asked(), before);
+    it.app.model.say("fixed");
+    it.app.until_idle().await;
+    look().await;
+    assert_eq!(asked(), before + 1, "as soon as it stops, it is read as before");
+}
+
+#[tokio::test]
 async fn a_watch_ends_by_itself_when_the_work_is_over_or_goes_in_circles() {
     let it = Watched::new("watch/ends", None).await;
     crate::pull_requests::edit(&it.app.state, &it.app.thread_id, &it.url, |link| {

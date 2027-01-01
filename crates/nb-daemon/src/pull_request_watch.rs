@@ -198,7 +198,10 @@ fn stop(state: &AppState, link: &PullRequestLink, why: &str) {
 
 /// Looks at one watched pull request. Returns how long it can be left alone.
 async fn look(state: &Arc<AppState>, link: &PullRequestLink, pace: Pace) -> Duration {
-    let pull = match read(state, &link.url, pace.busy() / 2).await {
+    // Nothing is told to an agent at work, so the host isn't asked for it every time.
+    let working = state.is_busy(&link.thread_id);
+    let max_age = if working { pace.quiet() } else { pace.busy() / 2 };
+    let pull = match read(state, &link.url, max_age).await {
         Ok(pull) => pull,
         Err(problem) => return refused(state, link, &problem, pace),
     };
@@ -212,7 +215,7 @@ async fn look(state: &Arc<AppState>, link: &PullRequestLink, pace: Pace) -> Dura
             let waits_for_approval =
                 state.live_threads.read().expect("live_threads lock").get(&link.thread_id).is_some_and(|(status, _)| status == "approval");
             // News waits while the agent works. It's read again then, so nothing is told that was just fixed.
-            if state.is_busy(&link.thread_id) || waits_for_approval {
+            if working || state.is_busy(&link.thread_id) || waits_for_approval {
                 return pace.0;
             }
             let mut found = News::default();
