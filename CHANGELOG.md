@@ -9,6 +9,7 @@
 December 29, 2026 · Desktop preview
 
 - On a Windows computer reached over SSH, what an agent or a command started there is now ended when the connection is lost. While an agent works, what a stopped command leaves running is ended too if its shell is from the same Cygwin as NB Code’s helper, also a program started with `nohup`. Other shells, such as Git Bash, are only cleared when the connection is lost.
+- On a Windows computer reached over SSH, a command that an API or local model runs, and the chat’s terminal, start in the chat’s folder instead of your home folder.
 - Your own devices no longer stop at “This action needs an explicit approval”. Sign-ins, secrets, project keys and MCP work there as soon as [Tailscale confirms the device is yours](docs/REFERENCE.md#trusted-by-owner).
 - Linux and Windows keep website sign-ins in the local secret store, so agents can use a saved password without a Mac.
 - [Project Loops](docs/FEATURES.md#project-loops) keep the goal, task order, evidence and activity together across chats and restarts.

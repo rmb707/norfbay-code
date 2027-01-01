@@ -24,5 +24,7 @@ if not os.path.isdir(home):
     shutil.copy(os.path.join(os.path.dirname(ALL), "claude"), os.path.join(home, "bin", "claude"))
     with open(os.path.join(home, ".profile"), "w") as file:
         file.write('export PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n')
+        # As Windows with Cygwin does at a login.
+        file.write('if [ -n "$CHERE_INVOKING" ]; then unset CHERE_INVOKING; else cd "$HOME"; fi\n')
 env = {name: value for name, value in os.environ.items() if not name.startswith(("NB_", "CLAUDE_"))}
 sys.exit(subprocess.call(["sh", "-c", args[-1]], env={**env, "HOME": home}))

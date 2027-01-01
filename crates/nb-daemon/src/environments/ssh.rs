@@ -124,7 +124,9 @@ impl Way {
         shell.args(self.options(&thread.id)?);
         let root = self.folder.clone().unwrap_or_else(|| format!("$HOME/{FOLDER}"));
         let copy = thread.worktree_path.as_deref().unwrap_or_default().replace(['\'', '"', '`', '$', '\\'], "?");
-        shell.arg(format!(r#"exec sh -c 'cd "{root}{copy}" 2>/dev/null; exec "${{SHELL:-/bin/sh}}" -l'"#));
+        // On Windows the login would go to the home folder again, unless it is told to stay.
+        let stay = "2>/dev/null && export CHERE_INVOKING=1";
+        shell.arg(format!(r#"exec sh -c 'cd "{root}{copy}" {stay}; exec "${{SHELL:-/bin/sh}}" -l'"#));
         Ok(shell)
     }
 }

@@ -848,7 +848,8 @@ def take_seat(name, pid):
 
 def run(job):
     """Runs the agent. It ends together with the connection, because nobody could hear or stop it after that."""
-    env = {**os.environ, **job["env"]}
+    # On Windows a login shell goes to the home folder unless it is told to stay. A model's command runs in one.
+    env = {**os.environ, "CHERE_INVOKING": "1", **job["env"]}
     if "CLAUDE_CONFIG_DIR" in job["env"]:
         env["CLAUDE_CONFIG_DIR"] = ROOT + job["env"]["CLAUDE_CONFIG_DIR"]
         make_folder(env["CLAUDE_CONFIG_DIR"])

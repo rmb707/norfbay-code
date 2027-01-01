@@ -199,13 +199,17 @@ async fn what_a_terminal_there_changed_comes_along() {
     let host = chat.on_ssh().await;
     chat.ask("true").await;
     let thread = chat.app.state.store.get_thread(&chat.app.thread_id).unwrap().unwrap();
-    assert!(crate::environments::terminal(&thread).await.unwrap().is_some());
+    let terminal = crate::environments::terminal(&thread).await.unwrap().unwrap();
     let leave = async || {
         let way = crate::environments::ssh::Way { host: host.clone(), ..Default::default() };
         crate::away::leave(&chat.app.state, &chat.app.thread_id, &chat.app.project_id, chat.here.clone(), &way).await
     };
     assert!(leave().await.unwrap_err().to_string().contains("changes that are not here yet"));
-    std::fs::write(chat.there(&host).join("by-hand.txt"), "typed there\n").unwrap();
+    let words = terminal.get_argv();
+    let mut typing = std::process::Command::new(&words[0]);
+    let mut typing = typing.args(&words[1..]).env("SHELL", "/bin/sh").stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut typing.stdin.take().unwrap(), b"echo typed there > by-hand.txt\n").unwrap();
+    assert!(typing.wait().unwrap().success());
     // Once that is here and the terminal is closed, a computer that can't be reached doesn't keep the chat.
     crate::away::settle(&chat.app.state, &thread).await.unwrap();
     let gone = testing::folder().join("hosts").join(&host).join("unreachable");
