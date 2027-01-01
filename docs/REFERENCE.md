@@ -175,7 +175,7 @@ Open the server’s HTTPS Tailscale address in NB Code on another device. When T
 
 **Trust applies to a machine, not a person sitting at it.** Programs on the same machine can make browser requests too. They can read projects, files and conversations, send messages, answer questions, approve supervised steps, run terminal commands and affect the workspace. Such work can spend subscription quota, modify files and use configured integrations. Treat every machine on the account as part of the security boundary. The separate Programs switch is not enabled automatically.
 
-Direct requests using automatic access cannot administer devices, call the secrets or MCP APIs, change project keys, or decide sign-in requests. **The terminal runs as the server user.** Anyone with shell access can read that user’s files, use local services, generate approval links and change device access. Treat automatic access as shell access to the server. For explicit browser approval, open a fresh single-use link from the host’s `nb open` command. Host-only actions still require the local owner interface. Existing, explicitly granted permissions are separate. A worker with access to a project may still be able to act using the project’s environment and connected services. Never put secrets into messages or project files.
+Your own devices need no second approval. Automatic access includes saved sign-ins, secrets, project keys, connectors and MCP, just like a browser you approved by hand. **The terminal runs as the server user.** Anyone with shell access can read that user’s files, use local services, generate approval links and change device access. Treat automatic access as shell access to the server. Letting in or removing other devices and a few other host-only actions still require the local owner interface. Agents that say who they are, and browsers that agents drive, never get automatic access. A worker with access to a project may still be able to act using the project’s environment and connected services. Never put secrets into messages or project files.
 
 On the host, **Settings → Phone and tablet** labels trusted devices and lets you turn automatic trust off. **Remove** also revokes existing device permissions and remembers the exclusion across restarts. Explicitly restore automatic access from the excluded list to re-enable it.
 
@@ -183,9 +183,9 @@ If the device list becomes unreadable, automatic access stays off across restart
 
 ### Connect a program on this device
 
-In an explicitly approved browser on the machine running your MCP client, open **Settings → Phone and tablet → Device approvals → Programs on this device**. Turn it on, then reconnect your client. This grants all programs on that machine access to the server, including commands and project files. It applies only to the current machine. Turning the switch off revokes general program access, including direct MCP access. Separate browser permissions still work. Programs can still act like browsers and run terminal commands through automatic owner access. Disable automatic access for this machine on the server to close that path.
+In NB Code on the machine running your MCP client, open **Settings → Phone and tablet → Device approvals → Programs on this device**. Turn it on, then reconnect your client. This grants all programs on that machine access to the server, including commands and project files. It applies only to the current machine. Turning the switch off revokes general program access, including direct MCP access. Separate browser permissions still work. Programs can still act like browsers and run terminal commands through automatic owner access. Disable automatic access for this machine on the server to close that path.
 
-Automatic owner access alone cannot change this switch. Use a browser approved with a matching number or a one-time link. No additional enrollment is needed to manage Programs on your own device.
+Any browser or app of that machine that was let in itself can change this switch. One that only gets in because Programs is on cannot.
 
 ### Approve another device
 

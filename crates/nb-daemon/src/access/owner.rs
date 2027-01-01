@@ -104,27 +104,6 @@ pub(crate) async fn check(node: &Node) -> Identity {
     result
 }
 
-/// A verified machine is not proof that a person approved a sensitive action.
-pub(super) fn requires_explicit_grant(method: &Method, path: &str) -> bool {
-    web_pairing::computer_only(method, path)
-        || path.starts_with("/api/secrets")
-        || path.starts_with("/api/sign-ins")
-        || path == "/api/projects/apply-autonomy"
-        || (path.starts_with("/api/projects/") && matches!(path.split('/').nth(4), Some("keys" | "connectors")))
-        || (path.starts_with("/api/automations/") && path.ends_with("/address"))
-        || path.starts_with("/api/browser/asks/")
-        || matches!(
-            path,
-            "/api/integrations/github/sync-mcp"
-                | "/api/tailscale/bundle"
-                | "/api/tailscale/apply"
-                | "/api/tailscale/sync"
-                | "/api/import/run"
-        )
-        || path.starts_with("/api/mcp")
-        || path.starts_with("/api/tailscale/website-approval")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

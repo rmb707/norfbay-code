@@ -96,7 +96,7 @@ impl Devices {
             }
             waiting.sort_by_key(|w| w["id"].to_string());
         }
-        let programs = lock(&self.saved).devices.iter().find(|d| d.explicit_browser(client)).map(|d| d.programs);
+        let programs = lock(&self.saved).devices.iter().find(|d| d.own_browser(client)).map(|d| d.programs);
         // A client such as an MCP app may only try once. Use the same lifetime
         // as the host's Programs request, and never expose other nodes here.
         let program_request = (programs == Some(false))
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_program_is_visible_only_to_an_explicit_browser_on_the_requesting_node() {
+    fn a_pending_program_is_shown_to_the_browsers_of_its_own_device_only() {
         let devices = Arc::new(Devices::default());
         let approve = |id: &str, address: &str| {
             let node = Node { id: id.into(), name: id.into(), address: address.parse().unwrap() };
@@ -246,9 +246,12 @@ mod tests {
         let elsewhere = devices.review_list(&phone);
         assert_eq!(elsewhere["own_programs"], false);
         assert_eq!(elsewhere.get("program_request"), Some(&Value::Null));
-        assert_eq!(devices.review_list(&automatic).get("program_request"), Some(&Value::Null));
-        assert!(devices.change_programs("pc", true, Some(&automatic)).is_err());
         assert!(devices.change_programs("pc", true, Some(&phone)).is_err());
+        assert_eq!(devices.review_list(&automatic)["program_request"], "pc", "the owner's browser needs no second approval");
+        devices.change_programs("pc", true, Some(&automatic)).unwrap();
+        devices.change_programs("pc", false, Some(&automatic)).unwrap();
+        devices.owner_setting("pc", false).unwrap();
+        assert!(devices.change_programs("pc", true, Some(&automatic)).is_err(), "after automatic access is off");
     }
 
     #[test]
