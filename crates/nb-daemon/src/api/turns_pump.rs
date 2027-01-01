@@ -391,7 +391,6 @@ pub(super) async fn finish_thread_turn(
                 model: &model,
                 failure: &failure,
                 got_on: snap.steps() > 0,
-                has_answered: snap.has_answered(),
                 task: &run.task,
                 max_output_tokens: run.req.max_output_tokens,
                 goal: crate::goals::active(&state, &thread.id).map(|goal| goal.id),

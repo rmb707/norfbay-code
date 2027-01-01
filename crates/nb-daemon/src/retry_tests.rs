@@ -358,7 +358,7 @@ echo '{"type":"result","is_error":false,"result":"All done","session_id":"sessio
 }
 
 #[tokio::test]
-async fn a_message_that_may_never_have_arrived_is_sent_again() {
+async fn a_message_that_got_no_answer_comes_along_until_it_has_one() {
     let app = app().await;
     let script = r#"read -r line; echo "$line" > prompt.$n
 echo '{"type":"system","subtype":"init","session_id":"session-1"}'
@@ -377,11 +377,11 @@ echo '{"type":"result","is_error":false,"result":"All done","session_id":"sessio
         app.later().await;
     }
     app.until("it is done", |a| a.said().last().is_some_and(|last| last == "All done")).await;
-    for (at, sent_again) in [(2, true), (3, true), (4, false)] {
+    for (at, comes_along) in [(2, true), (3, true), (4, false)] {
         assert!(agent.saw(&format!("args.{at}")).contains("session-1"), "it goes on in its own conversation");
         let prompt = agent.saw(&format!("prompt.{at}"));
         assert!(prompt.contains("Go on with the task where it stopped"), "{prompt}");
-        assert_eq!(prompt.contains("Build the page"), sent_again, "{at}: {prompt}");
+        assert_eq!(prompt.contains("Build the page"), comes_along, "{at}: {prompt}");
     }
 }
 

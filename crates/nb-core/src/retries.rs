@@ -52,8 +52,6 @@ pub struct RetryReason {
     pub in_a_row: u32,
     /// How often in a row the agent's program ended under it.
     pub cut_off: u32,
-    /// Its program ended before the agent said or did anything, so it may never have got the message.
-    pub unheard: bool,
     /// What the turn is about, in the words of the person.
     pub task: String,
     pub max_output_tokens: Option<u32>,
