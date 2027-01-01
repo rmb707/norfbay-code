@@ -368,7 +368,6 @@ export const ComposerDock = memo(function ComposerDock({
   const composerWrapRef = useRef<HTMLDivElement>(null);
   const phone = usePhone() && !centered;
   const [showControls, setShowControls] = useState(false);
-  const [wrappedDraft, setWrappedDraft] = useState(false);
   const toolbarRef = useRowFit<HTMLDivElement>();
   const fileInputRef = useRef<HTMLInputElement>(null);
   /** How to send once the last upload finishes, when the person didn't want to wait for it. */
@@ -641,9 +640,6 @@ export const ComposerDock = memo(function ComposerDock({
     el.style.height = "auto";
     const height = phone && !el.value ? 0 : el.scrollHeight;
     el.style.height = `${Math.min(180, Math.max(46, height))}px`;
-    // Expand once when the draft wraps. Keep its width stable until it is sent or cleared.
-    if (phone && height > 46 && el.value) setWrappedDraft(true);
-    if (!el.value) setWrappedDraft(false);
   }, [phone]);
   useLayoutEffect(resize, [text, resize]);
   useEffect(() => {
@@ -1137,11 +1133,15 @@ export const ComposerDock = memo(function ComposerDock({
             : asked
               ? asked.current.placeholder || (asked.current.options.length > 0 ? "Or type your own answer" : "Type your answer")
               : streaming
-              ? HAS_KEYBOARD
+              ? HAS_KEYBOARD && !phone
                 ? `Steer this turn${KEYS.queue && `, or ${KEYS.queue} to queue`}`
                 : "Steer this turn"
               : needsInput
                 ? "Type your answer"
+                : phone
+                  ? mode === "build"
+                    ? "Ask or build"
+                    : "Message"
                 : threadKey?.startsWith("thr_loop_")
                   ? "Ask about the goal, progress or blockers"
                 : isMasterView
@@ -1156,7 +1156,7 @@ export const ComposerDock = memo(function ComposerDock({
                         ? "Ask anything"
                         : mode === "ask"
                           ? `Ask about ${projectTitle}`
-                          : phone ? "Ask or build" : `Ask or build in ${projectTitle}`
+                          : `Ask or build in ${projectTitle}`
         }
         className={`nb-composer-input relative max-h-[180px] min-h-[52px] w-full resize-none overflow-x-hidden overflow-y-auto bg-transparent ${BOX_TEXT} text-[var(--fg)] caret-[var(--accent)] placeholder-[var(--fg-subtle)] focus:outline-none focus-visible:outline-none`}
       />
@@ -1456,7 +1456,11 @@ export const ComposerDock = memo(function ComposerDock({
             ref={toolbarRef}
             data-composer-toolbar="true"
             hidden={speaking}
-            data-one-line={phone && !showControls && !waiting && !ghost && !wrappedDraft && !worksIn &&
+            // Keep the expanded row under the finger until a tapped control gets its click.
+            onMouseDown={(e) => {
+              if (phone && document.activeElement === textareaRef.current && (e.target as Element).closest("button")) e.preventDefault();
+            }}
+            data-one-line={phone && !showControls && !waiting && !ghost && !text && !worksIn &&
               policy !== "auto_bounded" && policy !== "full_bypass" ? "true" : undefined}
             className="relative flex items-center gap-x-0.5 px-2.5 pb-2.5"
           >

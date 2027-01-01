@@ -1,0 +1,24 @@
+@media (hover: none) and (max-width: 639px) {
+  .nb-stage-cq > [data-inline-approvals] {
+    margin-inline: 12px;
+    max-height: min(38dvh, max(102px, calc(100dvh - var(--nb-keyboard,0px) - 230px)));
+    overflow-y: auto;
+    flex-shrink: 0;
+    overscroll-behavior: contain;
+  }
+  [data-inline-approval-card] { font-size: 14px; padding: 12px 14px; }
+  [data-inline-approval-card] > div { gap: 8px; }
+  [data-inline-approval-card] > div > span { margin: 0; width: 20px; height: 20px; background: none; }
+  [data-inline-approval-card] > div > span svg { width: 16px; height: 16px; }
+  [data-inline-approval-card] .break-words { font-size: 15px; overflow-wrap: anywhere; }
+  [data-inline-approval-card] .break-words code { font-size: 14px; }
+  [data-inline-approval-card] div:has(> [data-approve-resume]) {
+    flex-direction: row-reverse;
+    flex-wrap: wrap;
+    margin-left: -28px;
+  }
+  [data-inline-approval-card] button { font-size: 14px; border-radius: 11px; min-height: 44px; }
+  [data-approve-resume] { flex: auto; }
+  [data-deny-approval] { padding-inline: 22px; }
+  [data-composer-shell] [data-question] div:first-child { flex-wrap: wrap; }
+}

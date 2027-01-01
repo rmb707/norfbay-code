@@ -14,6 +14,7 @@ export default async function ({ sandbox, chrome, check }) {
   db.exec("PRAGMA busy_timeout=5000");
   db.prepare("INSERT INTO approvals (id, project_id, thread_id, tool_name, canonical_args_json, call_digest, reason, status, created_at) VALUES (?,?,?,'run_command',?,?,?,'pending',?)")
     .run("appr_tiles", project.id, thread.id, JSON.stringify({ command }), "tile_index", "Build the tile index: " + command, new Date().toISOString());
+  db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(new Date(Date.now() - 2 * 3600_000).toISOString(), thread.id);
   db.close();
   await sandbox.restart("SIGTERM");
 
@@ -49,11 +50,18 @@ export default async function ({ sandbox, chrome, check }) {
   await phone.settled();
   check("the phone shows projects edge to edge", await phone.ev("document.querySelector('[data-drawer=nav]').offsetWidth === innerWidth"));
   check("the project names the state that needs the owner", await phone.ev("document.querySelector('[data-project-attention-badge]')?.innerText.includes('Needs approval')"));
+  check("the approval state precedes the age on the right", await phone.ev(`(() => {
+    const row = document.querySelector('[data-thread-id="${thread.id}"]');
+    const main = row.querySelector("[data-nav-row]"), time = row.querySelector("time");
+    return main.innerText.includes("Needs approval") && time.innerText === "2h" &&
+      time.offsetWidth > 0 && main.getBoundingClientRect().right <= time.getBoundingClientRect().left;
+  })()`));
   await phone.click("[data-find-project]");
   await phone.type("Thread 24");
   const other = threads.find(t => t.title.startsWith("Thread 24 "));
   const row = `[data-thread-id="${other.id}"] [data-nav-row]`;
   check("a thread among thirty can be found", await phone.until(`document.querySelector('${row}')?.offsetHeight >= 44`));
+  check("a search result also shows when it changed", await phone.ev(`document.querySelector('[data-thread-id="${other.id}"] time')?.offsetWidth > 0`));
   await phone.click(row);
   check("selecting it opens the thread and leaves its neighbor's approval alone", await phone.until(`location.search.includes('${other.id}') && !${decision}`));
   await phone.goto(at);
