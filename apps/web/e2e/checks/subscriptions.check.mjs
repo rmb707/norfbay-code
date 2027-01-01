@@ -78,9 +78,12 @@ export default async function ({ sandbox, chrome, check }) {
   await api("POST", "/api/settings/providers", { id: "antigravity", display_name: "Antigravity", driver: "antigravity_acp", enabled: true, default_model: "gemini-4-neon", allowed_models: [] });
   // Two more accounts of one maker, each with a sign-in of its own. Only one of them says what it has left.
   for (const [id, name] of [["grok", "Grok"], ["grok-work", "Grok (Work)"], ["grok-home", "Grok (Home)"]])
-    await api("POST", "/api/settings/providers", { id, display_name: name, driver: "grok_acp", enabled: true, default_model: "auto", allowed_models: [], ...(id !== "grok" && { home_path: join(home, id) }) });
+    await api("POST", "/api/settings/providers", { id, display_name: name, driver: "grok_acp", enabled: true, default_model: "auto", allowed_models: [] });
   await api("POST", "/api/settings/providers", { id: "near", display_name: "NEAR", driver: "open_ai_compat", enabled: true, provider_tier: "open_router", base_url: serviceUrl, api_key: "sk-made-up", default_model: "tiny", allowed_models: ["tiny"] });
   await api("POST", "/api/settings/local-nodes", { id: "tower", name: "Test Tower", base_url: serviceUrl, model: "tiny", context_window: 131072, slots: 2, kv_quant: "q8_0", default_effort: "high", enabled: true, priority: 1 });
+  // Only the file says where an account is signed in.
+  const { custom_providers } = JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
+  settings({ custom_providers: custom_providers.map((p) => (/^grok-/.test(p.id) ? { ...p, home_path: join(home, p.id) } : p)) });
   await sandbox.restart("SIGTERM");
   const made = await api("POST", `/api/projects/${project.id}/threads`, { title: "On the hub", provider_id: "team-hub", model: "claude-opus-5-6" });
   const thread = made.thread ?? made;
