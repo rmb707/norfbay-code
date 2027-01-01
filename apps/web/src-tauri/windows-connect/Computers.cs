@@ -17,6 +17,9 @@ record Destination(Uri Origin, Uri Initial)
 
     public string Name => Origin.Host.Split('.')[0] + (Origin.Port is 443 or 7337 ? "" : $":{Origin.Port}");
 
+    // Uri leaves the part after # out when it compares.
+    public bool IsLink => Initial.Fragment.Length > 0;
+
     public bool Allows(Uri url) => url.Scheme == Uri.UriSchemeHttps && url.UserInfo.Length == 0 &&
         url.IdnHost == Origin.IdnHost && url.Port == Origin.Port;
 }
