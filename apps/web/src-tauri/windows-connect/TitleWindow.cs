@@ -101,7 +101,9 @@ class TitleWindow : Form
             case 0x83 when m.WParam != 0: // WM_NCCALCSIZE: keep the frame at the sides, take the title bar
                 var top = Marshal.ReadInt32(m.LParam, 4);
                 base.WndProc(ref m);
-                Marshal.WriteInt32(m.LParam, 4, top + (IsZoomed(Handle) ? Edge : 0));
+                var zoomed = IsZoomed(Handle);
+                Marshal.WriteInt32(m.LParam, 4, top + (zoomed ? Edge : 0));
+                if (zoomed) LeaveTaskbar(m.LParam);
                 m.Result = 0;
                 return;
             case 0x84: // WM_NCHITTEST
@@ -138,9 +140,24 @@ class TitleWindow : Form
         base.WndProc(ref m);
     }
 
+    /// A taskbar that hides comes back when the pointer reaches its edge of the screen, unless a window covers all of it.
+    void LeaveTaskbar(nint client)
+    {
+        var screen = Screen.FromHandle(Handle).Bounds;
+        for (var edge = 0; edge < 4; edge++) { // left, top, right, bottom, in both structures
+            var bar = new AppBar { Size = Marshal.SizeOf<AppBar>(), Edge = edge, Left = screen.Left, Top = screen.Top, Right = screen.Right, Bottom = screen.Bottom };
+            if (SHAppBarMessage(11, ref bar) == 0) continue; // ABM_GETAUTOHIDEBAREX
+            Marshal.WriteInt32(client, edge * 4, Marshal.ReadInt32(client, edge * 4) + (edge < 2 ? 2 : -2));
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AppBar { public int Size; public nint Window; public int Message, Edge, Left, Top, Right, Bottom; public nint Param; }
+
     [StructLayout(LayoutKind.Sequential)]
     struct TrackMouse { public int Size, Flags; public nint Window; public int Hover; }
 
+    [DllImport("shell32.dll")] static extern nint SHAppBarMessage(int what, ref AppBar bar);
     [DllImport("user32.dll")] static extern bool TrackMouseEvent(ref TrackMouse what);
     [DllImport("user32.dll")] static extern bool IsZoomed(nint window);
     [DllImport("user32.dll")] static extern int GetSystemMetricsForDpi(int which, int dpi);
