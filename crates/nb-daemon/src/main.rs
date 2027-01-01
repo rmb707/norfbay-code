@@ -116,6 +116,7 @@ mod project_file;
 mod project_folder;
 mod project_keys;
 mod project_setup;
+mod project_work;
 mod provider_models;
 mod pty;
 mod pull_request_watch;

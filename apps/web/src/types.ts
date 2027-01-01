@@ -540,6 +540,7 @@ export interface SavedPrompt {
 
 /** What a thread's agent works towards until a check says it is met. */
 export interface Goal {
+  project_revision?: number;
   id: string;
   text: string;
   status: "active" | "paused" | "met" | "impossible";
@@ -788,7 +789,11 @@ export interface ProjectMission {
   done: number;
   tasks: (SwarmSubtaskEntry & {
     waiting_for?: string[];
-    stage: "open" | "assigned" | "waiting" | "starting" | "active" | "review" | "blocked" | "done";
+    reviewer?: string;
+    review_note?: string;
+    review_round?: number;
+    landed_id?: string;
+    stage: "reviewing" | "changes" | "review_blocked" | "integrate" | "open" | "assigned" | "waiting" | "starting" | "active" | "review" | "blocked" | "done";
     worker?: string;
     result?: string;
     commit_sha?: string;

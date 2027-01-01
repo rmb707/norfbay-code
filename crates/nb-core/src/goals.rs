@@ -15,6 +15,10 @@ pub const MOST_TURNS: u32 = 200;
 pub const MOST_MINUTES: u32 = 24 * 60;
 
 pub(crate) const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS project_runs (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL, goal_id TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS goals (
         thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
         body TEXT NOT NULL
@@ -45,6 +49,9 @@ pub enum GoalCheck {
 pub struct Goal {
     pub id: String,
     pub thread_id: String,
+    /// Only the project owner can start a run from the tracker. The identifier survives changes to prompt wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_revision: Option<i64>,
     pub text: String,
     pub status: GoalStatus,
     /// What the last check said, or why the goal is paused.
@@ -73,6 +80,7 @@ impl Goal {
         Ok(Self {
             id: new_id("goal"),
             thread_id: thread_id.into(),
+            project_revision: None,
             text: text.into(),
             status: GoalStatus::Active,
             note: None,
@@ -164,11 +172,30 @@ impl Store {
 
     /// Sets a thread's goal in place of the one it had.
     pub fn save_goal(&self, goal: &Goal) -> Result<()> {
-        self.connection().execute(
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        tx.execute(
             "INSERT INTO goals (thread_id, body) VALUES (?1, ?2) ON CONFLICT(thread_id) DO UPDATE SET body = excluded.body",
             params![goal.thread_id, serde_json::to_string(goal)?],
         )?;
+        if let Some(revision) = goal.project_revision {
+            tx.execute(
+                "INSERT OR REPLACE INTO project_runs(thread_id,revision,goal_id) VALUES(?1,?2,?3)",
+                params![goal.thread_id, revision, goal.id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Even after Clear, late worker reports belong on the tracker, not in another goal.
+    pub fn had_project_run(&self, thread: &str) -> Result<bool> {
+        Ok(self.read_conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_runs r JOIN threads h ON h.id=r.thread_id
+         JOIN swarm_missions m ON m.project_id=h.project_id AND m.revision=r.revision WHERE r.thread_id=?1 AND m.accepted='')",
+            [thread],
+            |r| r.get(0),
+        )?)
     }
 
     /// Changes a goal in one step, so a pause and a check that finish together can't undo each other.

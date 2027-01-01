@@ -59,3 +59,6 @@
 @media (pointer: coarse) {
   .nb-project-tabs button, .nb-mission :is(input,textarea,button,summary) { min-height: 44px; }
 }
+.nb-mission input.scope { width: 100%; }
+.nb-mission .work :is(.reviewing, .integrate) { color: var(--accent); }
+.nb-mission .work :is(.changes, .review_blocked) { color: var(--warning); }

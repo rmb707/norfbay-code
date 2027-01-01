@@ -257,6 +257,20 @@ pub fn pause(state: &AppState, thread_id: &str, why: &str) -> Option<Goal> {
     paused.ok().flatten()
 }
 
+/// A return after the deadline is still evidence, but must not silently leave the goal active.
+pub(crate) fn expire_project(state: &AppState, goal: &Goal, reason: &str) {
+    let paused = edit(state, &goal.thread_id, |current| {
+        if current.id != goal.id || current.status != GoalStatus::Active || current.started_at != goal.started_at {
+            return false;
+        }
+        current.pause(reason);
+        true
+    });
+    if let Ok(Some(_)) = paused {
+        state.set_thread_activity(&goal.thread_id, "attention", format!("Project paused. {reason}"));
+    }
+}
+
 fn pause_for_person(state: &AppState, thread_id: &str) -> Result<Option<Goal>> {
     pause(state, thread_id, "You paused it.").map(Some).context("There is no goal at work here.")
 }
@@ -312,19 +326,22 @@ pub async fn begin_again(state: &Arc<AppState>, goal: &Goal) -> Result<()> {
 /// What a thread's agent needs to check the goal itself. `message` is what started the turn.
 pub fn run_for_agent(state: &Arc<AppState>, goal: &Goal, message: &str) -> GoalRun {
     let (state, thread_id, id) = (state.clone(), goal.thread_id.clone(), goal.id.clone());
-    let project = state
-        .store
-        .get_thread(&thread_id)
-        .ok()
-        .flatten()
-        .filter(|t| t.kind == nb_core::ThreadKind::Master)
-        .and_then(|t| state.store.mission(&t.project_id).ok().flatten().filter(|m| m["work_goal"] == goal.text).map(|_| t.project_id));
+    let tracker_run = goal.project_revision.is_some();
+    let project = state.store.get_thread(&thread_id).ok().flatten().filter(|t| t.kind == nb_core::ThreadKind::Master).and_then(|t| {
+        state
+            .store
+            .mission(&t.project_id)
+            .ok()
+            .flatten()
+            .filter(|m| goal.project_revision.is_some_and(|r| m["revision"] == r) || m["work_goal"] == goal.text)
+            .map(|_| t.project_id)
+    });
     GoalRun {
         text: goal.text.clone(),
         only_goal: is_work(message),
         go_on: Arc::new(move |reason| {
             // Claude and Codex can request another iteration before the daemon sees the reply.
-            if project.as_ref().is_some_and(|id| state.store.mission_busy(id)) {
+            if tracker_run || project.as_ref().is_some_and(|id| state.store.mission_busy(id)) {
                 return false;
             }
             let counted = edit(&state, &thread_id, |goal| {
@@ -376,7 +393,12 @@ pub async fn after_turn(state: &Arc<AppState>, turn: Turn) {
     };
     // Only the goal started from the tracker has to satisfy its evidence gate.
     // Ordinary goals in the same conversation may have a different definition of done.
-    let tracker = state.store.mission(&project_id).ok().flatten().filter(|m| m["work_goal"] == goal.text);
+    let tracker = state
+        .store
+        .mission(&project_id)
+        .ok()
+        .flatten()
+        .filter(|m| goal.project_revision.is_some_and(|r| m["revision"] == r) || m["work_goal"] == goal.text);
     let check = match (&tracker, check) {
         (Some(m), Some(Ok(GoalCheck::Met(_))))
             if m["tasks"].as_array().is_none_or(|tasks| tasks.is_empty() || tasks.iter().any(|t| t["status"] != "done")) =>
@@ -433,9 +455,25 @@ pub async fn after_turn(state: &Arc<AppState>, turn: Turn) {
             if active(state, &thread_id).is_none_or(|goal| goal.id != id) {
                 return done("done", "Reply ready".into());
             }
-            // The last worker's normal return wakes the chat. Don't use the goal's
-            // remaining turns asking the model to poll a batch that's already running.
-            if tracker.is_some()
+            if goal.project_revision.is_some() {
+                match crate::project_work::advance(state, &goal, &project_id).await {
+                    Ok(true) => {
+                        if !state.is_busy(&thread_id) && active(state, &thread_id).is_some_and(|g| g.id == id) {
+                            done("done", "Waiting for project work".into());
+                        }
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if active(state, &thread_id).is_some_and(|g| g.id == id) {
+                            let why = format!("Project work paused: {error:#}");
+                            pause(state, &thread_id, &why);
+                            done("attention", why);
+                        }
+                        return;
+                    }
+                }
+            } else if tracker.is_some()
                 && state.store.mission_busy(&project_id)
                 && state.store.mission_master(&project_id).as_deref() == Some(thread_id.as_str())
             {

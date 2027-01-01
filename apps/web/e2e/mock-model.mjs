@@ -20,6 +20,8 @@ const textOf = (message) =>
 
 export function startMockModel(port) {
   const requests = [];
+  // Multi-agent checks can script the next model response without putting test directives in the user's task.
+  const script = { reply: null };
   const models = ["mock-1", "quick-1"];
   /** What else this server hands out, by path: a check puts the list of coding agents and their downloads here. */
   const files = new Map();
@@ -44,7 +46,8 @@ export function startMockModel(port) {
     const body = JSON.parse(raw || "{}");
     requests.push(body);
     const messages = body.messages ?? [];
-    const asked = textOf(messages.findLast((message) => message.role === "user"));
+    const prompt = textOf(messages.findLast((message) => message.role === "user"));
+    const asked = script.reply?.(prompt, messages) ?? prompt;
     const answering = messages.at(-1)?.role === "tool" ? textOf(messages.at(-1)) : null;
     const failure = asked.match(/\[\[error (\d+)\]\]/);
     if (failure) {
@@ -95,5 +98,5 @@ export function startMockModel(port) {
     res.write(`data: ${JSON.stringify({ choices: [], usage })}\n\n`);
     res.end("data: [DONE]\n\n");
   });
-  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ requests, models, files, close: () => server.close() })));
+  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ requests, models, files, script, close: () => server.close() })));
 }

@@ -500,7 +500,14 @@ export default function App() {
             {splitShown.length > 0 && worktreeBar}
           <div className="nb-stage-cq relative flex min-h-0 min-w-0 flex-1 flex-col">
             <ProjectTabs projectId={activeState?.project.id ?? ""} chat={activeState && activeThread && isMasterView && !PANE ? {
-              id: activeThread.id, title: activeState.project.title, goal, busy: turnRunning, assign: handleDispatchThread,
+              id: activeThread.id, title: activeState.project.title, goal, busy: turnRunning, assign: handleDispatchThread, policy,
+              inspect: (workerId) => {
+                if (workerId.startsWith("thr_")) openById(workerId);
+                else {
+                  setSelectedLaneId(workerId);
+                  openPanel("agents");
+                }
+              },
               needsYou: !!questionFor(activeThread) || !!goal?.waiting || activeThreadTreeNode?.live_status === "input" ||
                 activeThreadTreeNode?.live_status === "approval" ||
                 pendingApprovals.some(a => a.project_id === activeState.project.id && (!a.thread_id || a.thread_id === activeThread.id)),

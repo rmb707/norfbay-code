@@ -183,7 +183,9 @@ pub(crate) async fn pass_on(state: &Arc<AppState>, mut ids: Vec<String>) {
                     continue;
                 }
                 state.board_changed(&thread.project_id);
-                if !blocked && state.store.mission_busy(&thread.project_id) {
+                if crate::project_work::held(state, &leader.id)
+                    || (!blocked && state.store.mission_busy(&thread.project_id) && !crate::project_work::running(state, &leader.id))
+                {
                     continue;
                 }
                 let summary = if blocked {

@@ -1,11 +1,15 @@
 import { useId, useState, type FormEvent } from "react";
-import { ArrowUpRight, CheckCircle2, Circle, Play, Target } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Circle, Pause, Play, Target } from "lucide-react";
 import type { ProjectChat } from "./ProjectTabs";
 import { api, errorText } from "../api";
 import type { ProjectMission } from "../types";
 import "./MissionControl.css";
 
-const states = { assigned: "Awaiting first message", waiting: "Waiting", open: "Queued", starting: "Starting", active: "Working", review: "Needs integration", blocked: "Blocked", done: "Verified" };
+const states = {
+  assigned: "Awaiting first message", waiting: "Waiting", open: "Queued", starting: "Starting",
+  active: "Working", review: "Needs review", reviewing: "In review", changes: "Changes requested",
+  integrate: "Review passed", review_blocked: "Review blocked", blocked: "Blocked", done: "Verified",
+};
 
 function Field({ name, label, initial, limit = 600, saving }: {
   name: string; label: string; initial?: string; limit?: number; saving: boolean;
@@ -67,7 +71,7 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
     const revision = mission?.revision ?? 0;
     if (action === "task") {
       void save(() => api.swarmTool(projectId, "nb_swarm_claim", {
-        action: "create_subtask", title: value("title"), verify_cmd: value("check"), revision: String(revision),
+        action: "create_subtask", title: value("title"), verify_cmd: value("check"), parent_scope: value("scope"), revision: String(revision),
       }), form);
     } else {
       void save(() => api.setMission(projectId, action === "accept"
@@ -76,11 +80,15 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
     }
   };
   const ready = mission && mission.tasks.length > 0 && mission.done === mission.tasks.length;
-  const next = mission?.tasks.find(t => ["blocked", "review", "open"].includes(t.stage));
+  const next = mission?.tasks.find(t => t.stage !== "done" && t.stage !== "waiting");
+  const automatic = chat.policy === "auto_bounded" || chat.policy === "full_bypass";
+  const run = mission && chat.goal?.project_revision === mission.revision ? chat.goal : undefined;
+  const paused = run?.status === "paused";
+  const running = run?.status === "active";
   const available = mission && mission.used < mission.capacity;
   const working = chat.needsYou || chat.goal?.status === "active" || chat.goal?.status === "paused";
   const start = () => {
-    if (!mission || working || chat.busy || mission.accepted) return;
+    if (!mission || working || chat.busy || mission.accepted || ready) return;
     const content = `/goal ${mission.work_goal}`;
     void save(async () => {
       await api.sendThreadMessage(chat.id, { content });
@@ -109,19 +117,43 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
           <CheckCircle2 aria-hidden size={16} />
           <div><strong>Acceptance test</strong><p>{mission.acceptance}</p></div>
         </div>
-        {!mission.accepted && <div className="launch">
+        {ready && !mission.accepted && !working && !chat.busy && <div className="launch">
+          <button type="button" className="primary" onClick={event => event.currentTarget.closest("section")?.querySelector<HTMLTextAreaElement>('[name="proof"]')?.focus()}>
+            Record acceptance <ArrowUpRight size={14} />
+          </button>
+          <p>All tasks are verified. The milestone is waiting for your decision.</p>
+        </div>}
+        {!mission.accepted && (!ready || working || chat.busy) && <div className="launch">
           {working || chat.busy ?
             <button type="button" onClick={openChat}>Back to chat <ArrowUpRight size={14} /></button> :
             <button type="button" className="primary" disabled={saving} onClick={start}><Play size={14} /> Work on this</button>}
-          <p>{working ? (chat.goal?.status === "paused" ? "Work is paused. Resume in chat." : "Follow the work or pause it in chat.")
-            : chat.busy ? "The project chat is working." : "Start a goal in this chat. You can pause it at any time."}</p>
+          {(running || paused) && !chat.needsYou &&
+            <button type="button" disabled={saving} onClick={() => void save(() => api.changeGoal(chat.id, { status: paused ? "active" : "paused" }))}>
+              {paused ? <Play size={14} /> : <Pause size={14} />}{paused ? "Resume project" : "Pause project"}
+            </button>}
+          <p>{chat.needsYou ? "Open chat to answer the pending request."
+            : paused ? run?.note || "Paused. Results will still appear here."
+            : running ? `Turn ${run?.turns} of ${run?.max_turns} · ${automatic ? "Automatic assignment" : "Supervised assignment"}`
+            : working || chat.busy ? "There’s already work in this chat."
+            : chat.policy === "full_bypass" ? "Workers start automatically. Reviewed changes can merge into the local branch. You accept the milestone."
+            : automatic ? "Workers start automatically. Reviews and fixes stay with each task. You control integration."
+            : "Start a goal in chat. Automatic assignment is available in Auto-bounded and Unsupervised."}</p>
         </div>}
         <div className="numbers">
           <h3>Tracker</h3><span>{mission.done} of {mission.tasks.length} verified</span>
         </div>
         <progress aria-label="Tasks verified" value={mission.done} max={mission.tasks.length || 1} />
         {!mission.accepted && <p role="status" className="next">
-          {next?.stage === "blocked" ? `Resolve the blocker on “${next.title}”.`
+          {paused ? "No new assignments while paused. Running workers can finish."
+            : next?.stage === "reviewing" ? `Checking “${next.title}” independently.`
+            : next?.stage === "changes" ? `“${next.title}” needs a correction before integration.`
+            : next?.stage === "review_blocked" ? `Review stopped for “${next.title}”. Check its report.`
+            : next?.stage === "integrate" && next.landed_id ? "The change is in. Checking it against the original task."
+            : next?.stage === "integrate" && running && chat.policy === "full_bypass" ? "Review passed. Checking the local branch before integration."
+            : next?.stage === "integrate" ? "Review passed. Open the worker to check and add its changes."
+            : next?.stage === "assigned" ? "This worker is waiting for its first message."
+            : next?.stage === "active" || next?.stage === "starting" ? `Working on “${next.title}”.`
+            : next?.stage === "blocked" ? `Resolve the blocker on “${next.title}”.`
             : next?.stage === "review" ? `Review and integrate “${next.title}” before assigning more work.`
             : !available ? "All worker slots are in use."
             : next ? "Ready to start the next task."
@@ -134,13 +166,18 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
               <span>{task.title}</span><small className={task.stage}>{states[task.stage]}</small></summary>
             {task.waiting_for && <p>Waiting for {task.waiting_for.join(", ")}</p>}
             <p><strong>Check</strong> {task.verify_cmd}</p>
-            {task.worker && <p>Assigned to <code>{task.worker}</code></p>}
-            {task.stage === "open" && <button type="button" disabled={saving || !available} onClick={() => void save(() => chat.assign(task.title, task.id))}>
+            {task.parent_scope && <p><strong>Scope</strong> {task.parent_scope}</p>}
+            {task.worker && !task.worker.startsWith("slot_") &&
+              <button type="button" onClick={() => chat.inspect(task.worker!)}>View worker <ArrowUpRight size={13} /></button>}
+            {task.reviewer?.startsWith("lane_") &&
+              <button type="button" onClick={() => chat.inspect(task.reviewer!)}>View review {task.review_round} <ArrowUpRight size={13} /></button>}
+            {task.review_note && <p>{task.review_note}</p>}
+            {task.stage === "open" && !(automatic && running) && !paused && <button type="button" disabled={saving || !available} onClick={() => void save(() => chat.assign(task.title, task.id))}>
               Start worker
             </button>}
             {task.result && <p>{task.result}</p>}
             {task.commit_sha && <p><code>{task.commit_sha}</code> · {task.review}</p>}
-            {["assigned", "review", "blocked"].includes(task.stage) &&
+            {["assigned", "review", "blocked", "changes", "review_blocked", "integrate"].includes(task.stage) &&
               <button type="button" disabled={saving} onClick={() => void save(() => api.swarmSetTask(projectId, task.id, "open"))}>Return to queue</button>}
           </details>)}
         </div>
@@ -154,6 +191,8 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
             <form onSubmit={submit("task")}>
               <Field saving={saving} label="Task" name="title" limit={180} />
               <Field saving={saving} label="How to verify it" name="check" limit={400} />
+              <label>File or folder (optional)<input className="scope" name="scope" placeholder="For example, src/accounts" readOnly={saving} /></label>
+              <p>Tasks in separate folders can run together. Leave this blank to work on this task alone.</p>
               <button disabled={saving}>Queue task</button>
             </form>
           </details>

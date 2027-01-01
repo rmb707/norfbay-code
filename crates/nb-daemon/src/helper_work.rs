@@ -646,7 +646,7 @@ pub fn for_people(answer: &str) -> String {
 }
 
 /// Whether a review found nothing to fix. `None` when it doesn't say.
-fn verdict(text: &str) -> Option<bool> {
+pub(crate) fn verdict(text: &str) -> Option<bool> {
     let text = text.to_uppercase();
     let last = |word: &str| text.rfind(&format!("VERDICT: {word}"));
     let (pass, fix) = (last("PASS"), last("FIX"));

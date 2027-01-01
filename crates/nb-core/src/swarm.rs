@@ -26,6 +26,12 @@ pub(crate) const SCHEMA: &str = "
         base_sha TEXT NOT NULL DEFAULT '', base_ref TEXT NOT NULL DEFAULT '',
         commit_sha TEXT NOT NULL DEFAULT '', review TEXT NOT NULL DEFAULT ''
     );
+    -- Each task keeps its slot through its independent review. A verdict is not acceptance evidence.
+    CREATE TABLE IF NOT EXISTS mission_followups (
+        task_id TEXT PRIMARY KEY REFERENCES mission_tasks(task_id) ON DELETE CASCADE,
+        worker TEXT NOT NULL, reviewer TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', round INTEGER NOT NULL, candidate TEXT NOT NULL DEFAULT ''
+    );
     CREATE TABLE IF NOT EXISTS mission_reviews (
         landed_id TEXT PRIMARY KEY REFERENCES swarm_landed(id) ON DELETE CASCADE,
         task_id TEXT NOT NULL REFERENCES mission_tasks(task_id) ON DELETE CASCADE,
@@ -672,6 +678,15 @@ impl Store {
             if by.is_some() || status != "open" || !matches!(stage.as_str(), "blocked" | "review" | "assigned") {
                 return refuse("Mission tasks need reviewed evidence to finish. Only the owner can return unfinished work to the queue.");
             }
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mission_followups WHERE task_id=?1 AND state IN ('starting','reviewing'))",
+                [task_id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return refuse("Wait for this review to finish or stop it before reassigning the task.");
+            }
+            tx.execute("INSERT OR IGNORE INTO mission_retired SELECT reviewer,task_id FROM mission_followups WHERE task_id=?1", [task_id])?;
+            tx.execute("DELETE FROM mission_followups WHERE task_id=?1", [task_id])?;
             tx.execute("DELETE FROM mission_reviews WHERE task_id=?1", [task_id])?;
             tx.execute("INSERT OR IGNORE INTO mission_retired SELECT worker,task_id FROM mission_tasks WHERE task_id=?1", [task_id])?;
             tx.execute("UPDATE mission_tasks SET worker='',stage='open',result='' WHERE task_id=?1", [task_id])?;
@@ -721,6 +736,11 @@ pub(crate) fn free_caller(conn: &Connection, caller_id: &str) -> rusqlite::Resul
     if caller_id.is_empty() {
         return Ok(());
     }
+    conn.execute(
+        "UPDATE mission_followups SET state='review_blocked', note='The reviewer stopped before a verdict.'
+        WHERE reviewer=?1 AND state='reviewing' AND EXISTS(SELECT 1 FROM subagent_lanes WHERE id=?1 AND status='cancelled')",
+        [caller_id],
+    )?;
     // The lane can end before its parent reads its receipt. Preserve ownership across restarts.
     conn.execute(
         "UPDATE mission_tasks SET stage=CASE WHEN EXISTS(
@@ -739,6 +759,8 @@ pub(crate) fn free_caller(conn: &Connection, caller_id: &str) -> rusqlite::Resul
 
 /// Lets others have what helpers reserved or took once they stop, and chats once they are archived or deleted.
 pub(crate) fn free_what_nobody_uses(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("UPDATE mission_followups SET state='review_blocked', note='Review interrupted. Check this task before continuing.'
+        WHERE state='starting' OR (state='reviewing' AND reviewer NOT IN (SELECT id FROM subagent_lanes WHERE status IN ('running','queued','awaiting_approval')))",[])?;
     conn.execute(
         "UPDATE mission_tasks SET stage='blocked',result='Start interrupted. Check the worker before returning this task to the queue.'
         WHERE stage='starting' OR (stage IN ('assigned','active')
@@ -1463,5 +1485,84 @@ mod tests {
         });
         assert_eq!(starts, 2);
         assert_eq!(store.mission(&p).unwrap().unwrap()["used"], 2);
+    }
+
+    #[test]
+    fn review_reuses_one_slot_and_survives_failure_without_double_assignment() {
+        let (store, p) = board();
+        store.set_project_master(&p, Some("thr_a")).unwrap();
+        store
+            .set_mission(
+                &p,
+                &json!({"action":"start","vision":"Shared world","milestone":"Arrival","acceptance":"Join","capacity":1,"revision":0}),
+            )
+            .unwrap()
+            .unwrap();
+        let create = |title: &str| {
+            run(&store, &p, &chat("thr_a"), "nb_swarm_claim", json!({"action":"create_subtask","title":title,"verify_cmd":"Connect"}))
+                .unwrap()["subtask"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first = create("Join");
+        let other = create("Landing");
+        let stage =
+            || store.mission(&p).unwrap().unwrap()["tasks"].as_array().unwrap().iter().find(|t| t["id"] == first).unwrap()["stage"].clone();
+        store.reserve_mission(&p, Some("thr_a"), &first).unwrap().unwrap().bind("lane_work").unwrap();
+        assert!(store.reserve_task_review(&p, "thr_a", &first).unwrap().is_none());
+        store.mission_return("lane_work", false, "files ready").unwrap();
+        assert!(store.reserve_mission(&p, Some("thr_a"), &other).is_err());
+        assert!(store.reserve_task_review(&p, "thr_b", &first).unwrap().is_none());
+        let review = store.reserve_task_review(&p, "thr_a", &first).unwrap().unwrap();
+        assert!(store.reserve_task_review(&p, "thr_a", &first).is_err());
+        review.bind("lane_look").unwrap();
+        assert_eq!(stage(), "reviewing");
+        assert!(store.mission_busy(&p));
+        assert_eq!(store.mission(&p).unwrap().unwrap()["used"], 1);
+        assert!(store.swarm_set_subtask(&p, &first, "open", None).unwrap().is_err());
+        assert!(store.mission_started("lane_work").is_err());
+        assert!(store.mission_review_return("lane_look", Some(false), "missing test").unwrap());
+        assert!(!store.mission_review_return("lane_look", Some(true), "late").unwrap());
+        assert_eq!(stage(), "changes");
+        assert!(store.mission_started("lane_work").unwrap());
+        store.mission_return("lane_work", false, "test added").unwrap();
+        store.reserve_task_review(&p, "thr_a", &first).unwrap().unwrap().bind("lane_look2").unwrap();
+        assert!(store.mission_review_return("lane_look2", Some(true), "reviewed").unwrap());
+        assert_eq!(stage(), "integrate");
+        assert_eq!(store.mission(&p).unwrap().unwrap()["done"], 0);
+        assert!(!store.mission_busy(&p));
+        assert!(store.reserve_mission(&p, Some("thr_a"), &other).is_err());
+        store.swarm_set_subtask(&p, &first, "open", None).unwrap().unwrap();
+        assert!(store.mission_started("lane_look2").is_err());
+        assert!(store.mission_started("lane_work").is_err());
+        assert_eq!(store.mission(&p).unwrap().unwrap()["used"], 0);
+    }
+
+    #[test]
+    fn an_interrupted_review_can_retry_once_without_replacing_the_worker() {
+        let (store, p) = board();
+        store.set_project_master(&p, Some("thr_a")).unwrap();
+        store
+            .set_mission(
+                &p,
+                &json!({"action":"start","vision":"World","milestone":"Arrival","acceptance":"Join","capacity":1,"revision":0}),
+            )
+            .unwrap()
+            .unwrap();
+        let t = run(&store, &p, &chat("thr_a"), "nb_swarm_claim", json!({"action":"create_subtask","title":"Town","verify_cmd":"Enter"}))
+            .unwrap();
+        let id = text(&t["subtask"], "id");
+        store.reserve_mission(&p, Some("thr_a"), id).unwrap().unwrap().bind("lane_original").unwrap();
+        store.mission_return("lane_original", false, "ready").unwrap();
+        drop(store.reserve_task_review(&p, "thr_a", id).unwrap().unwrap());
+        assert_eq!(store.mission(&p).unwrap().unwrap()["tasks"][0]["stage"], "review_blocked");
+        store.reserve_task_review(&p, "thr_a", id).unwrap().unwrap().bind("lane_check").unwrap();
+        assert!(store.mission_review_return("lane_check", None, "missing verdict").unwrap());
+        assert!(store.reserve_task_review(&p, "thr_a", id).is_err());
+        let m = store.mission(&p).unwrap().unwrap();
+        assert_eq!(m["tasks"][0]["worker"], "lane_original");
+        assert_eq!(m["used"], 1);
+        assert_eq!(m["done"], 0);
     }
 }

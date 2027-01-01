@@ -1797,7 +1797,15 @@ pub async fn spawn_lane(
         created_at: now,
         updated_at: now,
     };
-    let slot = if by_agent {
+    // A read-only review of a returned task uses that task's slot even at capacity one.
+    let review = if by_agent && role == AgentRole::Reviewer && parent_lane_id.is_none() && member.is_none() {
+        state.store.reserve_task_review(project_id, lane.parent_thread_id.as_deref().unwrap_or_default(), &title)?
+    } else {
+        None
+    };
+    let slot = if review.is_some() {
+        review
+    } else if by_agent {
         state.store.mission_slot(project_id, parent_lane_id.as_deref().or(lane.parent_thread_id.as_deref()), &title).await?
     } else {
         None
@@ -2460,8 +2468,21 @@ pub async fn what_would_be_added(state: &Arc<AppState>, thread_id: &str, lane_id
 /// Adds the work of a helper as it was at `as_of` for the agent of a chat, without the hooks of the project: those can be
 /// files that the helper has just changed. When the chat is stopped, it doesn't begin any more, or goes on to its end.
 pub async fn merge_for_chat(state: &Arc<AppState>, thread_id: &str, lane_id: &str, as_of: DateTime<Utc>) -> anyhow::Result<String> {
+    merge_chat_work(state, thread_id, lane_id, as_of, None).await
+}
+
+pub(crate) async fn merge_chat_work(
+    state: &Arc<AppState>,
+    thread_id: &str,
+    lane_id: &str,
+    as_of: DateTime<Utc>,
+    goal: Option<&nb_core::goals::Goal>,
+) -> anyhow::Result<String> {
     let (_, lane) = helper_to_add(state, thread_id, lane_id).await?;
     let (own, turn) = (state.clone(), its_turn(state, &lane.project_id, lane_id, Some(as_of)).await?);
+    if let Some(goal) = goal {
+        crate::project_work::check_integration(state, &turn.lane, goal).await?;
+    }
     let merge = async move { merge_lane(&own, turn).await };
     let merged = tokio::spawn(nb_core::git::without_hooks(merge)).await??;
     let said = merged["message"].as_str().unwrap_or_default();
@@ -3473,6 +3494,9 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
             }
             let learned = member.as_ref().and_then(|member| crate::crew::learn(&state, member, &work, &proof));
             let Work { request: req, mut outcome, .. } = work;
+            // The display copy deliberately strips the machine-readable verdict.
+            let verdict =
+                if lane.agent_role == AgentRole::Reviewer && proof.passed { helper_work::verdict(&outcome.assistant_text) } else { None };
             outcome.assistant_text = helper_work::for_people(&outcome.assistant_text);
             if member.is_some() && lane.worktree_path.is_some() {
                 outcome.assistant_text = crate::evidence::keep_pictures(&outcome.assistant_text, Path::new(&cwd));
@@ -3716,7 +3740,7 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
             }
             helper_copy::ended(&state, &project, &lane.id).await;
 
-            helper_ended(&state, &lane, final_status);
+            report_helper_end(&state, &lane, final_status, verdict);
 
             state.board_changed(&project.id);
             crate::team::publish_local_turn_receipt(
@@ -4031,6 +4055,10 @@ pub fn hears_of_helpers_soon(thread_id: &str) -> bool {
 /// Tells the agent of a chat that a helper it started has ended. The one that started it may long have replied, and an
 /// agent hears nothing of what is only written in the conversation.
 pub(crate) fn helper_ended(state: &Arc<AppState>, lane: &SubagentLane, status: &str) {
+    report_helper_end(state, lane, status, None);
+}
+
+fn report_helper_end(state: &Arc<AppState>, lane: &SubagentLane, status: &str, verdict: Option<bool>) {
     if status == "awaiting_approval" {
         return;
     }
@@ -4050,12 +4078,17 @@ pub(crate) fn helper_ended(state: &Arc<AppState>, lane: &SubagentLane, status: &
     }
     let saved = state.store.get_lane(&lane.id).ok().flatten();
     let result = saved.as_ref().and_then(|l| l.receipt.as_ref()).map(|r| r.summary.as_str()).unwrap_or(status);
-    if state.store.mission_return(&lane.id, status != "completed", result).unwrap_or(false) {
+    let review = if lane.agent_role == AgentRole::Reviewer && state.store.is_mission_worker(&lane.id) {
+        state.store.mission_review_return(&lane.id, verdict, result).unwrap_or(false)
+    } else {
+        false
+    };
+    if review || state.store.mission_return(&lane.id, status != "completed", result).unwrap_or(false) {
         state.board_changed(&lane.project_id);
         if let Some(master) = state.store.mission_master(&lane.project_id) {
             thread_id = master;
         }
-        if status == "completed" && state.store.mission_busy(&lane.project_id) {
+        if crate::project_work::held(state, &thread_id) {
             return;
         }
     }
@@ -4151,6 +4184,9 @@ async fn hand_over_news(state: &Arc<AppState>, thread_id: &str, news: &[String])
     }
     let lanes: Vec<SubagentLane> = news.iter().filter_map(|id| state.store.get_lane(id).ok().flatten()).collect();
     let Some(first) = lanes.first() else { return true };
+    if lanes.iter().all(|lane| state.store.is_mission_worker(&lane.id)) && crate::project_work::held(state, thread_id) {
+        return true;
+    }
     let (shown, full) = if matches!(state.store.mission(&thread.project_id), Ok(Some(_))) {
         let summary = "Mission work returned. Check the shared board for blockers and integrate verified changes.".to_owned();
         (summary.clone(), summary)

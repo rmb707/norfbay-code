@@ -758,3 +758,35 @@ async fn tracker_goal_rejects_a_false_finish_and_waits_for_the_worker_return() {
     assert_eq!(app.goal().turns, 1);
     assert_eq!(app.model.prompts.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn project_run_yields_to_assignment_before_workers_and_expires_while_waiting() {
+    let app = app().await;
+    let store = &app.state.store;
+    store.set_project_master(&app.project_id, Some(&app.thread_id)).unwrap();
+    store
+        .set_mission(
+            &app.project_id,
+            &json!({
+                "action":"start","vision":"Shared world","milestone":"Arrival","acceptance":"Join","revision":0,"capacity":1
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let mut goal = Goal::new(&app.thread_id, "Earlier wording of this project's goal").unwrap();
+    goal.project_revision = Some(1);
+    store.save_goal(&goal).unwrap();
+    assert!(!store.mission_busy(&app.project_id));
+    // This is the continuation callback used by both CLI providers.
+    let native = crate::goals::run_for_agent(&app.state, &goal, "Continue");
+    assert!(!(native.go_on)("Finish planning"));
+    assert_eq!(app.goal().turns, 0);
+    assert!(!crate::project_work::held(&app.state, &app.thread_id));
+    goal.started_at = chrono::Utc::now() - chrono::Duration::minutes(i64::from(goal.max_minutes) + 1);
+    store.save_goal(&goal).unwrap();
+    assert!(crate::project_work::held(&app.state, &app.thread_id));
+    assert_eq!(app.goal().status, GoalStatus::Paused);
+    assert!(app.goal().note.as_deref().unwrap().contains("limit"));
+    store.clear_goal(&app.thread_id).unwrap();
+    assert!(crate::project_work::held(&app.state, &app.thread_id));
+}

@@ -1,14 +1,16 @@
 import { useId, useState, type ReactNode } from "react";
 import { MessageSquare, PanelsTopLeft } from "lucide-react";
-import type { Goal } from "../types";
+import type { AutonomyPolicy, Goal } from "../types";
 import { SwarmBoardPanel } from "./SwarmBoardPanel";
 
 export interface ProjectChat {
   id: string;
   title: string;
   goal?: Goal | null;
+  policy: AutonomyPolicy;
   busy: boolean;
   needsYou: boolean;
+  inspect: (workerId: string) => void;
   assign: (task: string, taskId: string) => Promise<void>;
 }
 

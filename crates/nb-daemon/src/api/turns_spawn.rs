@@ -66,8 +66,22 @@ pub(crate) fn spawn_thread_turn_with(
         if thread.stopped_by_person {
             return Err(stopped());
         }
-        let new_goal = crate::goals::from_message(&thread, &req.content)
+        let mut new_goal = crate::goals::from_message(&thread, &req.content)
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+        // Bind an owner-started tracker goal once. Subsequent turns use the stored revision, not regenerated prose.
+        if let Some(goal) = new_goal.as_mut()
+            && thread.kind == ThreadKind::Master
+            && !req.by_agent
+            && !state.store.is_from_outside(&thread.id)
+            && let Some(m) = state
+                .store
+                .mission(&thread.project_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e.to_string()}))))?
+            && m["work_goal"] == goal.text
+            && m["accepted"].is_null()
+        {
+            goal.project_revision = m["revision"].as_i64();
+        }
         // Replying in a settled ("completed") thread automatically reopens it into active threads!
         if thread.status == "completed" {
             let _ = state.store.update_thread(&thread.id, None, Some("active"), None, None, None, None);

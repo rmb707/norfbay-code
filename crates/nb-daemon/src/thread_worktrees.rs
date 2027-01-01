@@ -831,7 +831,7 @@ async fn merge_into_base(
         }
     }
 
-    let merged_commit = git_try(repo_root, &["rev-parse", "--short", "HEAD"], GIT_FAST_TIMEOUT_SECS)
+    let merged_commit = git_try(repo_root, &["rev-parse", "HEAD"], GIT_FAST_TIMEOUT_SECS)
         .await
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !before.starts_with(s.as_str()));
@@ -843,7 +843,7 @@ async fn merge_into_base(
     let (cleaned_up, cleanup_note) = clean_up(repo_root, worktree_path, &branch, tidy_up).await;
 
     let mode = if squash { "Squash-merged" } else { "Merged" };
-    let sha_suffix = merged_commit.as_deref().map(|s| format!(" at `{s}`")).unwrap_or_default();
+    let sha_suffix = merged_commit.as_deref().map(|s| format!(" at `{s:.10}`")).unwrap_or_default();
     let cleaned_suffix = if cleaned_up { " and removed worktree" } else { "" };
 
     Ok(ThreadWorktreeMergeResult {
