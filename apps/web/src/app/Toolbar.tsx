@@ -1,3 +1,4 @@
+import { StopReading } from "../components/VoiceReadbackButton";
 import type { ReactNode } from "react";
 import { usePhone } from "../hooks/usePhone";
 import { MenuDivider, MenuItem } from "../components/RowMenu";
@@ -212,6 +213,7 @@ export function Toolbar({
           <PanelLeft className="size-[18px]" />
         </button>
         {titleMenu(isMasterView ? "Master" : activeThread.title)}
+        <StopReading />
       </header>
     );
   }

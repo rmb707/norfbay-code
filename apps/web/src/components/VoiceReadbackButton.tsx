@@ -104,6 +104,17 @@ export async function speakMessageText(id: string, markdown: string): Promise<vo
 
 const CONTROL = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md transition hover:bg-[var(--surface-hover)] touch:h-11 touch:min-w-11";
 
+/** Stays available in the phone header after the reply sheet closes. */
+export function StopReading() {
+  const status = useSyncExternalStore(subscribe, () => state.status);
+  if (status === "idle") return null;
+  return (
+    <button type="button" data-voice-stop-btn="true" aria-label="Stop reading" title="Stop reading" onClick={stopVoiceReadback} className={CONTROL}>
+      {status === "loading" ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" /> : <Square className="h-2.5 w-2.5 fill-current" />}
+    </button>
+  );
+}
+
 export function VoiceReadbackButton({ messageId, text, onError }: { messageId: string; text: string; onError?: (problem: string) => void }) {
   // Only the message being read redraws when something changes.
   const reading = useSyncExternalStore(subscribe, () => (state.id === messageId ? state : null));
@@ -124,9 +135,7 @@ export function VoiceReadbackButton({ messageId, text, onError }: { messageId: s
   }
   return (
     <span role="group" aria-label="Reading aloud" className="inline-flex items-center text-[var(--accent)]">
-      <button type="button" data-voice-stop-btn="true" aria-label="Stop reading" title="Stop reading" onClick={stopVoiceReadback} className={CONTROL}>
-        {reading.status === "loading" ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" /> : <Square className="h-2.5 w-2.5 fill-current" />}
-      </button>
+      <StopReading />
       <button type="button" data-voice-rate-btn="true" aria-label={`Speed ${reading.rate}×`} title="Change speed" onClick={nextRate} className={`${CONTROL} px-1 tabular-nums`}>
         {reading.rate}×
       </button>

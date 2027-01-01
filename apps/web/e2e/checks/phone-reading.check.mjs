@@ -10,8 +10,20 @@ export default async function ({ sandbox, chrome, check }) {
   const sheet = 'document.querySelector(\'[role=dialog][aria-label="Reply actions"]\')';
   check("reply tools and details open together", await phone.until(`${sheet}?.querySelector("[data-assistant-quote-btn]") && ${sheet}.querySelector('time') && ${sheet}.innerText.includes('Copy')`));
   check("all the actions have room for a finger", await phone.ev(`[...${sheet}.querySelectorAll('button')].every(b => b.offsetWidth >= 44 && b.offsetHeight >= 44)`));
+  // Keep synthesis pending so the test needs neither a voice nor an audio device.
+  await phone.ev(`(() => {
+    const fetch = window.fetch;
+    window.fetch = (url, options) => String(url).includes("/api/voice/speak") ?
+      new Promise((_, reject) => options.signal.addEventListener("abort", () => { window.stoppedReading = true; reject(options.signal.reason); })) :
+      fetch(url, options);
+  })()`);
+  await phone.click("[data-voice-listen-btn]");
+  await phone.until("document.querySelector('[data-voice-stop-btn]')");
   await phone.key("Escape");
   check("closing restores the transcript", await phone.until(`!${sheet} && !document.querySelector("[data-assistant-quote-btn]")`));
+  check("closing the sheet leaves Stop reading in reach", await phone.until("document.querySelector('[data-voice-stop-btn]')?.offsetHeight >= 44"));
+  await phone.click("[data-voice-stop-btn]");
+  check("Stop reading cancels synthesis", await phone.until("window.stoppedReading && !document.querySelector('[data-voice-stop-btn]')"));
   await phone.click('button[aria-label="Code actions"]');
   check("phone code starts wrapped", await phone.until("document.querySelector('[data-code-wrap-toggle]')?.ariaPressed === 'true'"));
   await phone.click("[data-code-wrap-toggle]");
