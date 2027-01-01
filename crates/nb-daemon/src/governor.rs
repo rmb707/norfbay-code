@@ -90,6 +90,8 @@ struct Gate {
     background: AtomicUsize,
     notify: Notify,
     tracks_idle_trim: bool,
+    /// Background turns get a few places here that chats can't take.
+    keeps_places: bool,
 }
 
 impl Gate {
@@ -101,7 +103,13 @@ impl Gate {
             background: AtomicUsize::new(0),
             notify: Notify::const_new(),
             tracks_idle_trim,
+            keeps_places: false,
         }
+    }
+
+    const fn keeping_places(mut self) -> Self {
+        self.keeps_places = true;
+        self
     }
 
     async fn acquire_with_owner(&'static self, is_interactive: bool, limit_fn: fn(bool) -> usize, owner_key: Option<String>) -> GatePermit {
@@ -141,7 +149,7 @@ impl Gate {
     }
 
     fn try_claim(&self, is_interactive: bool, limit_fn: fn(bool) -> usize) -> bool {
-        if !(self.try_claim_kept(is_interactive) || self.try_claim_free(is_interactive, limit_fn)) {
+        if !(self.try_claim_kept(is_interactive, limit_fn) || self.try_claim_free(is_interactive, limit_fn)) {
             return false;
         }
         if self.tracks_idle_trim {
@@ -154,11 +162,11 @@ impl Gate {
     }
 
     /// Takes one of the places for programs that chats can't take. Neither what is open in chats nor who waits there counts.
-    fn try_claim_kept(&self, is_interactive: bool) -> bool {
-        if is_interactive || !std::ptr::eq(self, &HEAVY_CLI) {
+    fn try_claim_kept(&self, is_interactive: bool, limit_fn: fn(bool) -> usize) -> bool {
+        if is_interactive || !self.keeps_places {
             return false;
         }
-        let kept = kept_for_background(heavy_cli_limit(false));
+        let kept = kept_for_background(limit_fn(false));
         let mut held = self.background.load(Ordering::Acquire);
         while held < kept {
             match self.background.compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire) {
@@ -235,6 +243,8 @@ impl Gate {
 enum OwnerLeaseKind {
     /// Direct standalone `NewProcess` permit held on `HEAVY_CLI`.
     Direct { is_background: bool },
+    /// Permit held on `API_TURNS`. It is kept while waiting for helpers.
+    InProcess,
     /// Turn multiplexed onto a shared per-group server bucket in `SHARED_GROUPS`.
     SharedGroup { group: String },
 }
@@ -280,6 +290,8 @@ impl Drop for HelperWaitYield {
                     // cannot observe `yielded == false` before `HEAVY_CLI.active` is incremented.
                     HEAVY_CLI.count(*is_background, true);
                 }
+                // It is never given up.
+                OwnerLeaseKind::InProcess => {}
                 OwnerLeaseKind::SharedGroup { group } => {
                     let mut groups = SHARED_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(bucket) = groups.get_mut(group) {
@@ -303,7 +315,7 @@ pub fn yield_while_waiting_for_helpers(owner_key: &str) -> Option<HelperWaitYiel
     let lease_id = {
         let mut map = ACTIVE_OWNER_LEASES.lock().unwrap_or_else(|e| e.into_inner());
         let leases = map.get_mut(owner_key)?;
-        let lease = leases.iter_mut().rev().find(|l| !l.yielded)?;
+        let lease = leases.iter_mut().rev().find(|l| !l.yielded && !matches!(l.kind, OwnerLeaseKind::InProcess))?;
         lease.yielded = true;
         match &lease.kind {
             OwnerLeaseKind::Direct { is_background } => {
@@ -312,6 +324,7 @@ pub fn yield_while_waiting_for_helpers(owner_key: &str) -> Option<HelperWaitYiel
                 HEAVY_CLI.count(*is_background, false);
                 notify_heavy = true;
             }
+            OwnerLeaseKind::InProcess => {}
             OwnerLeaseKind::SharedGroup { group } => {
                 let mut groups = SHARED_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(bucket) = groups.get_mut(group) {
@@ -374,10 +387,16 @@ fn is_in_shared_group(owner_key: &str) -> bool {
     leases.get(owner_key).is_some_and(|leases| leases.iter().any(|lease| matches!(lease.kind, OwnerLeaseKind::SharedGroup { .. })))
 }
 
-/// Whether this turn holds a place for a program of its own at the moment.
-pub fn has_program_place(owner_key: &str) -> bool {
+/// Whether this owner holds a place at the moment that a turn of this cost can run in: one for a program of its own, or one in
+/// NB Code's own loop.
+pub fn has_place(owner_key: &str, cost: TurnCost) -> bool {
+    let fits = |kind: &OwnerLeaseKind| match cost {
+        TurnCost::NewProcess => matches!(kind, OwnerLeaseKind::Direct { .. }),
+        TurnCost::InProcessLoop => matches!(kind, OwnerLeaseKind::InProcess),
+        TurnCost::SharedProcess => false,
+    };
     let leases = ACTIVE_OWNER_LEASES.lock().unwrap_or_else(|e| e.into_inner());
-    leases.get(owner_key).is_some_and(|leases| leases.iter().any(|l| !l.yielded && matches!(l.kind, OwnerLeaseKind::Direct { .. })))
+    leases.get(owner_key).is_some_and(|leases| leases.iter().any(|l| !l.yielded && fits(&l.kind)))
 }
 
 /// Where a helper that was counted as one in a shared program waits before it starts a program of its own. `None` when it was
@@ -400,13 +419,18 @@ pub struct GatePermit {
 impl GatePermit {
     fn new(gate: &'static Gate, is_interactive: bool, owner_key: Option<String>) -> Self {
         let is_background = !is_interactive;
-        let owner_lease = if std::ptr::eq(gate, &HEAVY_CLI)
+        let kind = if std::ptr::eq(gate, &HEAVY_CLI) {
+            Some(OwnerLeaseKind::Direct { is_background })
+        } else {
+            std::ptr::eq(gate, &API_TURNS).then_some(OwnerLeaseKind::InProcess)
+        };
+        let owner_lease = if let Some(kind) = kind
             && let Some(key) = owner_key
         {
             let lease_id = OWNER_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
             ACTIVE_OWNER_LEASES.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().push(OwnerLease {
                 lease_id,
-                kind: OwnerLeaseKind::Direct { is_background },
+                kind,
                 yielded: false,
             });
             Some((key, lease_id))
@@ -543,7 +567,7 @@ pub enum TurnPermit {
     SharedGroup(#[allow(dead_code)] SharedGroupTurnPermit),
 }
 
-static HEAVY_CLI: Gate = Gate::new(true);
+static HEAVY_CLI: Gate = Gate::new(true).keeping_places();
 /// Programs that many turns share. They don't count as `HEAVY_CLI`: a helper that needs a program of its own after all then
 /// never waits for the place that its own group holds.
 static SHARED_PROGRAMS: Gate = Gate::new(true);
@@ -822,12 +846,13 @@ pub fn turn_cost_for(provider: &nb_core::ProviderInstanceConfig, no_program_here
 }
 
 /// Acquires a permit matching what the turn actually costs (`NewProcess`, `SharedProcess`, or `InProcessLoop`),
-/// optionally registering `owner_key` so waiting for child helpers can yield the `NewProcess` slot without deadlock.
+/// optionally registering `owner_key` so waiting for child helpers can yield the `NewProcess` slot without deadlock, and so that
+/// later turns of a helper find the place it holds.
 pub async fn acquire_turn_for(cost: TurnCost, is_interactive: bool, owner_key: Option<String>) -> GatePermit {
     match cost {
         TurnCost::NewProcess => acquire_new_process_for(is_interactive, owner_key).await,
         TurnCost::SharedProcess => acquire_shared_turn(is_interactive).await,
-        TurnCost::InProcessLoop => acquire_in_process_turn(is_interactive).await,
+        TurnCost::InProcessLoop => API_TURNS.acquire_with_owner(is_interactive, api_turn_limit, owner_key).await,
     }
 }
 
@@ -1504,10 +1529,10 @@ mod tests {
 
         // A helper that waits for its own helpers gives its place to one of them, and has it back afterwards.
         let waits = yield_while_waiting_for_helpers(&owner).expect("it holds a place");
-        assert!(!has_program_place(&owner));
+        assert!(!has_place(&owner, TurnCost::NewProcess));
         let child = gets_in(acquire_new_process(false)).await;
         drop(waits);
-        assert!(has_program_place(&owner));
+        assert!(has_place(&owner, TurnCost::NewProcess));
         stays_out(acquire_new_process(false)).await;
 
         drop((chats, first, helpers, child));
@@ -1519,25 +1544,37 @@ mod tests {
 
     #[tokio::test]
     async fn at_critical_pressure_one_helper_gets_on_and_no_more() {
-        let _guard = TEST_SERIAL.lock().await;
-        let _roomy = Roomy;
-        record_sample(Some(GIB / 4), 16 * GIB, 4, Some(0.5));
-        let chats = all_places(true).await;
-        let next_chat = tokio::spawn(acquire_new_process(true));
-        settles("a chat waits", |now| now.queued_heavy_cli >= 1).await;
+        // A gate of its own, so that nothing that runs beside this test takes or frees a place in it.
+        static GATE: Gate = Gate::new(false).keeping_places();
+        fn critical(is_interactive: bool) -> usize {
+            new_process_limit_for(8, 8, Pressure::Critical, is_interactive)
+        }
+        let chat = || GATE.acquire(true, critical);
+        let helper = || GATE.acquire(false, critical);
 
-        let helper = gets_in(acquire_new_process(false)).await;
-        stays_out(acquire_new_process(false)).await;
-        drop(helper);
-        let helper = gets_in(acquire_new_process(false)).await;
+        let mut chats = Vec::new();
+        for _ in 0..critical(true) {
+            chats.push(gets_in(chat()).await);
+        }
+        let next_chat = tokio::spawn(chat());
+        for _ in 0..1000 {
+            if GATE.queued.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(GATE.queued.load(Ordering::Acquire), 1, "a chat waits");
+
+        let first = gets_in(helper()).await;
+        stays_out(helper()).await;
+        drop(first);
+        let again = gets_in(helper()).await;
 
         // Who stops waiting leaves nothing behind.
         next_chat.abort();
         assert!(next_chat.await.is_err_and(|e| e.is_cancelled()));
-        drop((chats, helper));
-        settles("nothing is held or queued", |now| {
-            (now.active_heavy_cli, now.queued_heavy_cli, HEAVY_CLI.background.load(Ordering::Acquire)) == (0, 0, 0)
-        })
-        .await;
+        drop((chats, again));
+        let left = [&GATE.active, &GATE.queued, &GATE.queued_interactive, &GATE.background].map(|count| count.load(Ordering::Acquire));
+        assert_eq!(left, [0; 4]);
     }
 }

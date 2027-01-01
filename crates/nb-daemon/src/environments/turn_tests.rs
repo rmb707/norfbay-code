@@ -118,7 +118,7 @@ async fn an_agent_on_another_computer_takes_no_place_for_a_program_here() {
         let (status, sent) = chat.app.thread("send", json!({ "content": command })).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
         chat.app.until("the agent is at work", |_| folder.join(format!("began-{round}")).exists()).await;
-        held.push(crate::governor::has_program_place(&key));
+        held.push(crate::governor::has_place(&key, crate::governor::TurnCost::NewProcess));
         std::fs::write(folder.join(format!("go-{round}")), "").unwrap();
         chat.app.until_idle().await;
     }

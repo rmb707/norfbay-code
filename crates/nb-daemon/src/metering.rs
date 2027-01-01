@@ -1,6 +1,6 @@
 //! Counts what every request to a model uses, and holds those that cost money to the user's limits.
 use crate::code_review::instead_for_question;
-use crate::governor::{Pressure, TurnCost, TurnPermit};
+use crate::governor::{Pressure, TurnPermit};
 use crate::orchestrator::AppState;
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -161,13 +161,9 @@ pub async fn place_for(
     // An agent on another computer is no program of this one. One in a container is.
     let is_elsewhere = tool_ctx.and_then(|ctx| ctx.away.as_ref()).is_some_and(|away| !away.is_container());
     let cost = crate::governor::turn_cost_for(provider, is_elsewhere);
-    // A helper that was given a place for its program repairs its work and is read in that one. Were each to wait for a second
+    // A helper that was given a place for its turns repairs its work and is read in that one. Were each to wait for a second
     // one with the first in hand, all of them could end up waiting for each other.
-    if group.is_none()
-        && cost == TurnCost::NewProcess
-        && !is_interactive
-        && owner_key.as_deref().is_some_and(crate::governor::has_program_place)
-    {
+    if group.is_none() && !is_interactive && owner_key.as_deref().is_some_and(|key| crate::governor::has_place(key, cost)) {
         return None;
     }
     let acquire = async {
@@ -584,37 +580,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_helper_with_a_place_for_its_program_needs_no_second_one() {
+    async fn a_helper_with_a_place_needs_no_second_one() {
+        // Nothing beside this one may have taken all places meanwhile.
+        let _alone = crate::governor::lock_for_test().await;
         let (state, project, thread) = crate::orchestrator::tests::make_test_state();
-        let mut provider = crate::orchestrator::tests::make_mock_provider("claude", "m", None, true);
-        provider.driver = nb_core::ProviderDriverKind::ClaudeCli;
-        let lane = new_id("lane");
-        let request = ModelRequest {
-            project_id: project.id.clone(),
-            epoch_id: String::new(),
-            lane_id: Some(lane.clone()),
-            cwd: std::env::temp_dir().display().to_string(),
-            model: "m".into(),
-            effort: String::new(),
-            mode: Default::default(),
-            speed: String::new(),
-            agent_mode: String::new(),
-            system_prompt: String::new(),
-            messages: Vec::new(),
-            tools: Vec::new(),
-            extra_body: None,
-            max_output_tokens: None,
-            context_window_override: None,
-            resume_session_id: None,
-            steering_inbox: None,
-            goal: None,
-            goes_on: false,
-        };
-        let whose = Whose { project_id: &project.id, thread_id: Some(&thread.id), lane_id: Some(&lane) };
-        let first = place_for(&state, &whose, &provider, &request, None).await;
-        assert!(first.is_some(), "it has none yet");
-        assert!(place_for(&state, &whose, &provider, &request, None).await.is_none(), "it has one");
-        drop(first);
-        assert!(place_for(&state, &whose, &provider, &request, None).await.is_some(), "it was given back");
+        let api = crate::orchestrator::tests::make_mock_provider("api", "m", None, true);
+        let mut claude = api.clone();
+        claude.driver = nb_core::ProviderDriverKind::ClaudeCli;
+        for provider in [claude, api] {
+            let lane = new_id("lane");
+            let request = ModelRequest {
+                project_id: project.id.clone(),
+                epoch_id: String::new(),
+                lane_id: Some(lane.clone()),
+                cwd: std::env::temp_dir().display().to_string(),
+                model: "m".into(),
+                effort: String::new(),
+                mode: Default::default(),
+                speed: String::new(),
+                agent_mode: String::new(),
+                system_prompt: String::new(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                extra_body: None,
+                max_output_tokens: None,
+                context_window_override: None,
+                resume_session_id: None,
+                steering_inbox: None,
+                goal: None,
+                goes_on: false,
+            };
+            let whose = Whose { project_id: &project.id, thread_id: Some(&thread.id), lane_id: Some(&lane) };
+            let place = async || {
+                let wait = place_for(&state, &whose, &provider, &request, None);
+                tokio::time::timeout(Duration::from_secs(20), wait).await.expect("it has to get in")
+            };
+            let first = place().await;
+            assert!(first.is_some(), "it has none yet: {:?}", provider.driver);
+            assert!(place().await.is_none(), "it has one: {:?}", provider.driver);
+            drop(first);
+            assert!(place().await.is_some(), "it was given back: {:?}", provider.driver);
+        }
     }
 }
