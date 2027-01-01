@@ -984,3 +984,72 @@ async fn what_waits_for_the_person_shows_also_while_work_goes_on() {
     };
     tokio::join!(needs_a_key, replies);
 }
+
+#[tokio::test]
+async fn mission_summary_replaces_routine_reports_and_a_new_chat_can_recover() {
+    let app = app().await;
+    // app() also creates a default master on another provider. The scripted chat must own this mission.
+    app.state.store.set_project_master(&app.project_id, Some(&app.thread_id)).unwrap();
+    app.leads();
+    let root = format!("/api/projects/{}", app.project_id);
+    let (code, body) = app
+        .post(
+            &format!("{root}/swarm/mission"),
+            json!({
+                "action":"start","revision":0,"capacity":2,"vision":"Build a shared world",
+                "milestone":"Two pilots","acceptance":"Both walk into town"
+            }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    for title in ["Pilot A", "Pilot B"] {
+        let (code, body) = app
+            .post(
+                &format!("{root}/swarm/tools/nb_swarm_claim"),
+                json!({"args":{
+                    "action":"create_subtask","title":title,"verify_cmd":"Enter town"
+                }}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    }
+    let (code, _) = app
+        .post(
+            &format!("{root}/threads"),
+            json!({"title":"Pilot A","led_by":app.thread_id,"calling_lane":"lane_unknown","task_id":"swt_invalid"}),
+        )
+        .await;
+    assert!(!code.is_success());
+    let a = app.opens("Pilot A").await;
+    let b = app.opens("Pilot B").await;
+    let (code, _) = app.post(&format!("{root}/threads"), json!({"title":"Unplanned","led_by":app.thread_id})).await;
+    assert!(!code.is_success());
+    app.asks_for(&a, "Begin").await;
+    app.until_asked(1).await;
+    assert!(app.prompt(0).contains("Enter town"));
+    app.asks_for(&b, "Begin").await;
+    app.until_asked(2).await;
+    app.model.say(&"long worker output ".repeat(500));
+    app.until("first worker filed", |a| a.state.store.mission(&a.project_id).unwrap().unwrap()["tasks"][0]["stage"] == "review").await;
+    assert_eq!(app.times_asked(), 2);
+    app.model.say("Finished my part");
+    app.until_asked(3).await;
+    let digest = app.prompt(2);
+    assert!(digest.contains("Mission Control") && !digest.contains(&"long worker output ".repeat(12)));
+    app.model.say("[quiet]");
+    let (status, new) = app.post(&format!("{root}/threads"), json!({"title":"Fresh","provider_id":"scripted","model":"m"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = new["thread"]["id"].as_str().unwrap();
+    app.state.store.set_project_master(&app.project_id, Some(id)).unwrap();
+    app.asks_for(id, "Where are we?").await;
+    app.until_asked(4).await;
+    let fresh = app.prompt(3);
+    assert!(
+        fresh.contains("Build a shared world")
+            && fresh.contains("Both walk into town")
+            && fresh.contains("Pilot A")
+            && fresh.contains("Pilot B"),
+        "{fresh}"
+    );
+    app.model.say("Two tasks need integration.");
+}

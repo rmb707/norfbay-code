@@ -69,12 +69,12 @@ export function useThreadControl({
   };
 
   /** Opens a thread for a task of the board, led by the open Master. */
-  const handleDispatchThread = async (task: string) => {
+  const handleDispatchThread = async (task: string, taskId?: string) => {
     if (!activeThread) return;
     let thread: Thread | undefined;
     const open = { actionLabel: "Open", onAction: () => thread && openById(thread.id) };
     try {
-      ({ thread } = await api.createThread(activeThread.project_id, { title: shortMessage(task, 52), provider_id: providerId, model, effort, led_by: activeThread.id }));
+      ({ thread } = await api.createThread(activeThread.project_id, { title: shortMessage(task, 52), task_id: taskId, provider_id: providerId, model, effort, led_by: activeThread.id }));
       await api.sendThreadMessage(thread.id, { content: task });
       notify(`“${thread.title}” works on it`, open);
     } catch (e) {

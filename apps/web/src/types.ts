@@ -776,7 +776,28 @@ export interface SwarmLandedEntry extends SwarmReview {
   created_at: string;
 }
 
+export interface ProjectMission {
+  revision: number;
+  vision: string;
+  milestone: string;
+  acceptance: string;
+  accepted?: string;
+  capacity: number;
+  used: number;
+  done: number;
+  tasks: (SwarmSubtaskEntry & {
+    waiting_for?: string[];
+    stage: "open" | "assigned" | "waiting" | "starting" | "active" | "review" | "blocked" | "done";
+    worker?: string;
+    result?: string;
+    commit_sha?: string;
+    review?: string;
+    evidence?: string;
+  })[];
+}
+
 export interface SwarmSnapshot {
+  mission?: ProjectMission;
   project_id: string;
   counts: {
     announce: number;

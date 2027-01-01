@@ -10,7 +10,31 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+mod mission;
+
 pub(crate) const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS swarm_missions (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL, vision TEXT NOT NULL, milestone TEXT NOT NULL,
+        acceptance TEXT NOT NULL, capacity INTEGER NOT NULL, created_at TEXT NOT NULL,
+        accepted TEXT NOT NULL DEFAULT '', PRIMARY KEY(project_id, revision)
+    );
+    CREATE TABLE IF NOT EXISTS mission_tasks (
+        task_id TEXT PRIMARY KEY REFERENCES swarm_subtasks(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL, worker TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT 'open',
+        result TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
+        base_sha TEXT NOT NULL DEFAULT '', base_ref TEXT NOT NULL DEFAULT '',
+        commit_sha TEXT NOT NULL DEFAULT '', review TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS mission_reviews (
+        landed_id TEXT PRIMARY KEY REFERENCES swarm_landed(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES mission_tasks(task_id) ON DELETE CASCADE,
+        reviewer_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mission_retired (
+        worker TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES mission_tasks(task_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS mission_worker ON mission_tasks(worker);
     CREATE TABLE IF NOT EXISTS swarm_announce (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -153,6 +177,7 @@ pub fn swarm_tools() -> Vec<Value> {
                 "depends_on": texts("create_subtask: ids of tasks that have to be done first"),
                 "parent_scope": text("create_subtask: the file or folder it is about"),
                 "verify_cmd": text("create_subtask: command that shows it is done"),
+                "landed_id": text("update_subtask done: independently confirmed merged work for this mission task"),
                 "task_id": text("update_subtask: the task's id"),
                 "status": { "type": "string", "enum": ["open", "claimed", "blocked", "done"], "description": "update_subtask: the new status" },
                 "assignee": text("next_subtask, update_subtask: your name"),
@@ -173,6 +198,7 @@ pub fn swarm_tools() -> Vec<Value> {
             "nb_swarm_review",
             "Record whether another agent's note or merged work is right, after you checked it yourself. You can't review your own. Helpers no longer get to see a refuted note.",
             json!({
+                "task_id": text("Mission task this commit proves. Required when the integrator recorded it."),
                 "id": text("The entry's id, swn_… or swl_…"),
                 "verdict": { "type": "string", "enum": ["confirmed", "refuted"], "description": "What you found" },
                 "reason": text("What you checked and what you saw"),
@@ -227,6 +253,9 @@ impl Store {
             ("nb_swarm_claim", "create_subtask") => self.swarm_create_subtask(project_id, args),
             ("nb_swarm_claim", "next_subtask") => self.swarm_next_subtask(project_id, caller, args),
             ("nb_swarm_claim", "update_subtask") => {
+                if text(args, "status") == "done" && !text(args, "landed_id").is_empty() {
+                    return self.finish_mission_task(project_id, text(args, "task_id"), text(args, "landed_id"));
+                }
                 let assignee = name(&self.connection(), args, "assignee", caller)?;
                 self.swarm_set_subtask(project_id, text(args, "task_id"), text(args, "status"), Some((caller, &assignee, ends(args))))
             }
@@ -246,6 +275,16 @@ impl Store {
             counts.insert(table.into(), json!(entries.len()));
             entries.truncate(listed);
             board.insert(table.into(), json!(entries));
+        }
+        if let Some(mut m) = self.mission(project_id)? {
+            if listed == LISTED {
+                let tasks = m["tasks"].as_array_mut().unwrap();
+                if !query.trim().is_empty() {
+                    tasks.retain(|t| t.to_string().to_lowercase().contains(&query.trim().to_lowercase()));
+                }
+                tasks.truncate(listed);
+            }
+            board.insert("mission".into(), m);
         }
         board.insert("counts".into(), json!(counts));
         Ok(Value::Object(board))
@@ -401,7 +440,8 @@ impl Store {
         if reason.is_empty() {
             return refuse("Say in `reason` what you checked and what you saw.");
         }
-        let conn = self.connection();
+        let mut db = self.connection();
+        let conn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reviewer = name(&conn, args, "reviewer", caller)?;
         if reviewer == ANONYMOUS {
             return refuse(NO_NAME);
@@ -410,14 +450,48 @@ impl Store {
         let Some(entry) = entry.first() else {
             return refuse(format!("This project has no entry `{id}`."));
         };
+        if table == "swarm_landed" && mission::current(&conn, project_id)?.is_some() {
+            if caller.id().is_empty() || text(entry, "caller").is_empty() {
+                return refuse("Mission evidence must have an identified author and reviewer.");
+            }
+            if conn.query_row("SELECT EXISTS(SELECT 1 FROM mission_tasks WHERE evidence=?1)", [id], |r| r.get::<_, bool>(0))? {
+                return refuse("This review is part of a verified mission task.");
+            }
+        }
         if same_agent(entry, "author", caller, &reviewer) {
             return refuse("You wrote this yourself. Another agent has to check it: start a reviewer helper, or ask one.");
+        }
+        if table == "swarm_landed" && mission::current(&conn, project_id)?.is_some() {
+            let task = text(args, "task_id");
+            let binding = conn
+                .query_row(
+                    "SELECT m.task_id,m.worker FROM mission_tasks m JOIN swarm_subtasks t ON t.id=m.task_id
+              WHERE t.project_id=?1 AND ((?2='' AND m.worker=?3) OR m.task_id=?2) AND m.stage IN ('review','active')",
+                    params![project_id, task, text(entry, "caller")],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((task, worker)) = binding {
+                if caller.id() == worker {
+                    return refuse("The assigned worker cannot review its own task.");
+                }
+                conn.execute(
+                    "INSERT OR REPLACE INTO mission_reviews(landed_id,task_id,reviewer_id) VALUES(?1,?2,?3)",
+                    params![id, task, caller.id()],
+                )?;
+            } else if !task.is_empty() {
+                return refuse("This task is not assigned in the active mission.");
+            } else {
+                conn.execute("DELETE FROM mission_reviews WHERE landed_id=?1", [id])?;
+            }
         }
         conn.execute(
             &format!("UPDATE {table} SET verdict = ?1, reviewer = ?2, review = ?3 WHERE id = ?4"),
             params![verdict, reviewer, redact_text(reason), id],
         )?;
-        Ok(Ok(json!({ "ok": true, "reviewed": row(&conn, table, id)? })))
+        let reviewed = row(&conn, table, id)?;
+        conn.commit()?;
+        Ok(Ok(json!({ "ok": true, "reviewed": reviewed })))
     }
 
     fn swarm_claim(&self, project_id: &str, caller: &SwarmCaller, args: &Value) -> Result<SwarmReply> {
@@ -506,7 +580,8 @@ impl Store {
             return refuse("Say what to do in `title`.");
         }
         let (id, needs) = (new_id("swt"), texts(args, "depends_on"));
-        let conn = self.connection();
+        let mut writer = self.connection();
+        let conn = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for need in &needs {
             let known = conn
                 .query_row("SELECT 1 FROM swarm_subtasks WHERE id = ?1 AND project_id = ?2", [need.as_str(), project_id], |_| Ok(()))
@@ -529,12 +604,20 @@ impl Store {
                 now()
             ],
         )?;
-        Ok(Ok(json!({ "ok": true, "subtask": row(&conn, "swarm_subtasks", &id)? })))
+        if let Some(why) = mission::add(&conn, project_id, &id, args)? {
+            return refuse(why);
+        }
+        let subtask = row(&conn, "swarm_subtasks", &id)?;
+        conn.commit()?;
+        Ok(Ok(json!({ "ok": true, "subtask": subtask })))
     }
 
     fn swarm_next_subtask(&self, project_id: &str, caller: &SwarmCaller, args: &Value) -> Result<SwarmReply> {
         let mut conn = self.connection();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if mission::current(&tx, project_id)?.is_some() {
+            return refuse("Mission work is claimed automatically. Start a worker with the open task's exact title.");
+        }
         let tasks = rows(&tx, &format!("{TASKS} ORDER BY priority, created_at, rowid"), [project_id, &now()])?;
         let with = |status: &str| tasks.iter().filter(|task| text(task, "status") == status).collect::<Vec<_>>();
         let Some(task) = with("open").into_iter().find(|task| unfinished(task, &tasks).is_empty()) else {
@@ -569,6 +652,15 @@ impl Store {
         let Some(task) = tasks.iter().find(|task| text(task, "id") == task_id) else {
             return refuse(format!("This project has no task `{task_id}`."));
         };
+        if let Some(stage) =
+            tx.query_row("SELECT stage FROM mission_tasks WHERE task_id=?1", [task_id], |r| r.get::<_, String>(0)).optional()?
+        {
+            if by.is_some() || status != "open" || !matches!(stage.as_str(), "blocked" | "review" | "assigned") {
+                return refuse("Mission tasks need reviewed evidence to finish. Only the owner can return unfinished work to the queue.");
+            }
+            tx.execute("INSERT OR IGNORE INTO mission_retired SELECT worker,task_id FROM mission_tasks WHERE task_id=?1", [task_id])?;
+            tx.execute("UPDATE mission_tasks SET worker='',stage='open',result='' WHERE task_id=?1", [task_id])?;
+        }
         if let Some((caller, assignee, _)) = &by {
             if *assignee == ANONYMOUS {
                 return refuse(NO_NAME);
@@ -614,10 +706,17 @@ pub(crate) fn free_caller(conn: &Connection, caller_id: &str) -> rusqlite::Resul
     if caller_id.is_empty() {
         return Ok(());
     }
+    // The lane can end before its parent reads its receipt. Preserve ownership across restarts.
+    conn.execute(
+        "UPDATE mission_tasks SET stage=CASE WHEN EXISTS(
+        SELECT 1 FROM subagent_lanes WHERE id=?1 AND status='completed') THEN 'review' ELSE 'blocked' END
+        WHERE worker=?1 AND stage IN ('assigned','active')",
+        [caller_id],
+    )?;
     conn.prepare_cached("DELETE FROM swarm_claims WHERE caller = ?1")?.execute([caller_id])?;
     conn.prepare_cached(
         "UPDATE swarm_subtasks SET status = 'open', assignee = NULL, lane_id = NULL, caller = '', expires_at = '', updated_at = ?1
-         WHERE status = 'claimed' AND caller = ?2",
+         WHERE status = 'claimed' AND caller = ?2 AND id NOT IN (SELECT task_id FROM mission_tasks)",
     )?
     .execute(params![now(), caller_id])?;
     Ok(())
@@ -625,6 +724,13 @@ pub(crate) fn free_caller(conn: &Connection, caller_id: &str) -> rusqlite::Resul
 
 /// Lets others have what helpers reserved or took once they stop, and chats once they are archived or deleted.
 pub(crate) fn free_what_nobody_uses(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE mission_tasks SET stage='blocked',result='Start interrupted. Check the worker before returning this task to the queue.'
+        WHERE stage='starting' OR (stage IN ('assigned','active')
+          AND worker NOT IN (SELECT id FROM threads WHERE status='active')
+          AND worker NOT IN (SELECT id FROM subagent_lanes WHERE status IN ('running','queued','awaiting_approval')))",
+        [],
+    )?;
     let has_claims: bool =
         conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM swarm_claims WHERE caller <> '' LIMIT 1)")?.query_row([], |r| r.get(0))?;
     let has_claimed_tasks: bool = conn
@@ -642,7 +748,7 @@ pub(crate) fn free_what_nobody_uses(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute(
             &format!(
                 "UPDATE swarm_subtasks SET status = 'open', assignee = NULL, lane_id = NULL, caller = '', expires_at = '', updated_at = ?1
-                 WHERE status = 'claimed' AND {stopped}"
+                 WHERE status = 'claimed' AND {stopped} AND id NOT IN (SELECT task_id FROM mission_tasks)"
             ),
             [now()],
         )?;
@@ -1164,5 +1270,169 @@ mod tests {
         let store = Store::open(&path).unwrap();
         run(&store, "p1", &chat("thr_a"), "nb_swarm_claim", json!({ "scope": "src/a.rs" })).unwrap();
         assert_eq!(store.swarm_board("p1", "", 9).unwrap()["notes"][0]["content"], "Kept");
+    }
+
+    #[test]
+    fn mission_claims_survive_worker_exit_and_need_reviewed_main_evidence() {
+        let (store, p) = board();
+        let dir = std::env::temp_dir().join(new_id("nb-mission"));
+        std::fs::create_dir(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        let commit = || git(&["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "Task"]);
+        commit();
+        store.connection().execute("UPDATE projects SET workspace_root=?1 WHERE id=?2", params![dir.to_string_lossy(), p]).unwrap();
+        let baseline = git(&["rev-parse", "HEAD"]);
+        let start = json!({"action":"start","revision":0,"vision":"Shared world","milestone":"Two players","acceptance":"Play a session","capacity":1});
+        let create = |title: &str, check: &str| {
+            run(&store, &p, &chat("thr_a"), "nb_swarm_claim", json!({"action":"create_subtask","title":title,"verify_cmd":check}))
+        };
+        let legacy = create("Existing", "").unwrap();
+        assert!(store.reserve_mission(&p, None, "No contract").unwrap().is_none());
+        store.set_mission(&p, &start).unwrap().unwrap();
+        assert!(store.set_mission(&p, &start).unwrap().is_err());
+        assert!(create("Unknown", "").is_err());
+        let task = create("Login", "Join from two accounts").unwrap();
+        let id = text(&task["subtask"], "id");
+        create("Map", "Walk to town").unwrap();
+        assert!(store.reserve_mission(&p, None, "No contract").is_err());
+        assert!(store.reserve_mission(&p, None, "Existing").is_err());
+        drop(store.reserve_mission(&p, None, "Login").unwrap());
+        store.reserve_mission(&p, Some("thr_a"), "Login").unwrap().unwrap().bind("thr_b").unwrap();
+        assert!(store.reserve_mission(&p, Some("thr_b"), "Map").is_err());
+        assert!(store.reserve_mission(&p, Some("thr_c"), "Map").is_err());
+        assert!(store.mission_brief(&p, "thr_b").unwrap().contains("Join from two accounts"));
+        assert!(!store.mission_busy(&p));
+        store.mission_started("thr_b").unwrap();
+        assert!(store.mission_busy(&p));
+        free_caller(&store.connection(), "thr_b").unwrap();
+        for _ in 0..2 {
+            assert!(store.mission_return("thr_b", false, &"界".repeat(10000)).unwrap());
+        }
+        assert!(!store.mission_busy(&p));
+        assert!(store.reserve_mission(&p, Some("thr_c"), "Map").is_err());
+        let brief = store.mission_brief(&p, "thr_c").unwrap();
+        assert!(brief.contains("Shared world") && brief.contains("review") && brief.chars().count() < 2000);
+        assert!(store.swarm_set_subtask(&p, id, "done", None).unwrap().is_err());
+        assert!(store.swarm_set_subtask(&p, text(&legacy["subtask"], "id"), "done", None).unwrap().is_ok());
+        let finish = |landed: &str| {
+            run(
+                &store,
+                &p,
+                &chat("thr_a"),
+                "nb_swarm_claim",
+                json!({"action":"update_subtask","status":"done","task_id":id,"landed_id":landed}),
+            )
+        };
+        store.mission_started("thr_b").unwrap();
+        assert!(store.swarm_set_subtask(&p, id, "open", None).unwrap().is_err());
+        store.mission_return("thr_b", false, "retry").unwrap();
+        assert!(finish("").is_err());
+        assert!(finish("missing").is_err());
+        git(&["checkout", "-b", "feature"]);
+
+        commit();
+        let sha = git(&["rev-parse", "HEAD"]);
+
+        let stale = store.swarm_landed(&p, &chat("thr_b"), "Worker", &baseline, &[], "Old work", true).unwrap();
+        run(
+            &store,
+            &p,
+            &chat("thr_c"),
+            "nb_swarm_review",
+            json!({"id":stale["id"],"verdict":"confirmed","reason":"Checked","reviewer":"Review"}),
+        )
+        .unwrap();
+        assert!(finish(text(&stale, "id")).is_err());
+        let landed = store.swarm_landed(&p, &chat("thr_a"), "Integrator", &sha, &[], "Login", true).unwrap();
+        let proof = text(&landed, "id");
+        assert!(finish(proof).is_err());
+        let confirm = json!({"id":proof,"task_id":id,"verdict":"confirmed","reason":"Two clients joined","reviewer":"Review"});
+        assert!(run(&store, &p, &chat("thr_b"), "nb_swarm_review", confirm.clone()).is_err());
+        run(&store, &p, &chat("thr_c"), "nb_swarm_review", confirm).unwrap();
+        assert!(finish(proof).is_err());
+        git(&["checkout", "main"]);
+        git(&["merge", "--ff-only", "feature"]);
+        finish(proof).unwrap();
+        assert!(!store.mission_return("thr_b", false, "replay").unwrap());
+        let m = store.mission(&p).unwrap().unwrap();
+        assert_eq!((m["used"].as_u64(), m["done"].as_u64()), (Some(0), Some(1)));
+        assert!(store.set_mission(&p, &json!({"action":"accept","revision":1,"proof":"Too soon"})).unwrap().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn mission_survives_restart_without_the_original_conversation() {
+        let dir = std::env::temp_dir().join(new_id("mission-restart"));
+        let file = dir.join("board.sqlite");
+        let (seed, p) = board();
+        let start =
+            json!({"action":"start","revision":0,"vision":"Shared world","milestone":"Town","acceptance":"Walk together","capacity":2});
+        let store = Store::open(&file).unwrap();
+        store.upsert_project(&seed.get_project(&p).unwrap().unwrap()).unwrap();
+        store.set_mission(&p, &start).unwrap().unwrap();
+        let create = |title: &str, needs: Vec<String>| {
+            run(
+                &store,
+                &p,
+                &chat("planner"),
+                "nb_swarm_claim",
+                json!({"action":"create_subtask","title":title,"verify_cmd":"Run check","depends_on":needs}),
+            )
+            .unwrap()
+        };
+        let first = create("Join", vec![]);
+        let id = text(&first["subtask"], "id");
+        create("Walk", vec![id.into()]);
+        assert!(store.reserve_mission(&p, None, "Walk").is_err());
+        store.reserve_mission(&p, None, "Join").unwrap().unwrap().bind("lost-worker").unwrap();
+        drop(store);
+        let fresh = Store::open(&file).unwrap();
+        fresh.reconcile_stale_lanes().unwrap();
+        let restored = fresh.mission(&p).unwrap().unwrap();
+        assert_eq!(restored["vision"], "Shared world");
+        assert_eq!(restored["tasks"][0]["stage"], "blocked");
+        assert_eq!(restored["tasks"][1]["waiting_for"], json!(["Join"]));
+        assert!(fresh.mission_brief(&p, "new-master").unwrap().contains("Walk together"));
+        fresh.swarm_set_subtask(&p, id, "open", None).unwrap().unwrap();
+        assert_eq!(fresh.mission(&p).unwrap().unwrap()["used"], 0);
+        assert!(!fresh.mission_return("lost-worker", false, "late reply").unwrap());
+        drop(fresh);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_mission_starts_share_one_project_budget() {
+        let (store, p) = board();
+        store
+            .set_mission(&p, &json!({"action":"start","revision":0,"vision":"Race","milestone":"Session","acceptance":"Join","capacity":2}))
+            .unwrap()
+            .unwrap();
+        let titles: Vec<_> = (0..10).map(|i| format!("Participant {i}")).collect();
+        for title in &titles {
+            run(&store, &p, &chat("thr_a"), "nb_swarm_claim", json!({"action":"create_subtask","title":title,"verify_cmd":"Join"}))
+                .unwrap();
+        }
+        let starts = std::thread::scope(|threads| {
+            let starts: Vec<_> = titles
+                .iter()
+                .map(|title| {
+                    threads.spawn(|| {
+                        if let Ok(Some(slot)) = store.reserve_mission(&p, Some("thr_a"), title) {
+                            slot.bind(title).unwrap();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+                .collect();
+            starts.into_iter().filter_map(|s| s.join().unwrap().then_some(())).count()
+        });
+        assert_eq!(starts, 2);
+        assert_eq!(store.mission(&p).unwrap().unwrap()["used"], 2);
     }
 }

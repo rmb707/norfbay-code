@@ -403,6 +403,7 @@ export const api = {
       speed?: string;
       /** The thread that leads the new one. */
       led_by?: string;
+      task_id?: string;
     },
   ) =>
     jsonFetch<{ thread: Thread }>(`/api/projects/${projectId}/threads`, {
@@ -759,6 +760,10 @@ export const api = {
     }),
   suggestReply: (threadId: string) =>
     jsonFetch<{ text: string | null }>(`/api/threads/${encodeURIComponent(threadId)}/predict-reply`, { method: "POST" }),
+  setMission: (projectId: string, data: Record<string, string | number>) =>
+    jsonFetch<{ ok: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/swarm/mission`, {
+      method: "POST", body: JSON.stringify(data),
+    }),
   swarmSnapshot: (projectId: string) =>
     jsonFetch<SwarmSnapshot>(`/api/projects/${encodeURIComponent(projectId)}/swarm`),
   /** Uses one of the tools agents have for the board. */

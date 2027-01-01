@@ -295,6 +295,18 @@ pub(super) struct ThreadBtwReq {
     pub(super) model: Option<String>,
 }
 
+pub(super) async fn mission_api(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    ByAgent(agent): ByAgent,
+    Json(args): Json<Value>,
+) -> Response {
+    if agent {
+        return fail(StatusCode::FORBIDDEN, "Only the owner can set or accept a milestone.");
+    }
+    swarm_response(&state, &id, true, state.store.set_mission(&id, &args))
+}
+
 pub(super) async fn swarm_snapshot_api(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.store.swarm_board(&id, "", 60) {
         Ok(board) => Json(board).into_response(),
@@ -329,7 +341,12 @@ pub(super) async fn swarm_tool_api(
     Json(req): Json<SwarmToolReq>,
 ) -> Response {
     let caller = nb_core::SwarmCaller { thread_id: req.thread_id, lane_id: req.lane_id };
-    swarm_response(&state, &id, nb_core::changes_board(&tool), state.store.swarm_tool(&id, &caller, &tool, &req.args))
+    let changes = nb_core::changes_board(&tool);
+    let store = state.store.clone();
+    let project = id.clone();
+    let reply =
+        tokio::task::spawn_blocking(move || store.swarm_tool(&project, &caller, &tool, &req.args)).await.unwrap_or_else(|e| Err(e.into()));
+    swarm_response(&state, &id, changes, reply)
 }
 
 pub(super) async fn swarm_free_api(State(state): State<Arc<AppState>>, Path((id, claim_id)): Path<(String, String)>) -> Response {
@@ -345,8 +362,12 @@ pub(super) struct SwarmSetSubtaskReq {
 pub(super) async fn swarm_set_subtask_api(
     State(state): State<Arc<AppState>>,
     Path((id, task_id)): Path<(String, String)>,
+    ByAgent(agent): ByAgent,
     Json(req): Json<SwarmSetSubtaskReq>,
 ) -> Response {
+    if agent {
+        return fail(StatusCode::FORBIDDEN, "Use nb_swarm_claim to update a task.");
+    }
     swarm_response(&state, &id, true, state.store.swarm_set_subtask(&id, &task_id, &req.status, None))
 }
 

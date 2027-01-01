@@ -39,6 +39,9 @@ impl FromRequestParts<Arc<AppState>> for Opener {
 pub struct NewThread {
     pub kind: ThreadKind,
     pub title: String,
+    pub leader: Option<String>,
+    pub task_id: Option<String>,
+    pub calling_lane: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -54,6 +57,20 @@ pub struct NewThread {
 }
 
 pub async fn open(state: &Arc<AppState>, project: &Project, opener: &Opener, new: NewThread) -> Result<Thread> {
+    anyhow::ensure!(new.task_id.is_none() || new.leader.is_some(), "Mission work needs a leader.");
+    let slot = if opener.is_agent || new.leader.is_some() {
+        state
+            .store
+            .mission_slot(
+                &project.id,
+                new.calling_lane.as_deref().or(opener.chat.as_deref()).or(new.leader.as_deref()),
+                new.task_id.as_deref().unwrap_or(&new.title),
+            )
+            .await?
+    } else {
+        None
+    };
+    anyhow::ensure!(new.task_id.is_none() || slot.is_some(), "No active mission for this task.");
     let mut place = match new.place {
         Some(place) => place,
         None => environments::default_of(state, &project.id)?.unwrap_or_default(),
@@ -89,6 +106,10 @@ pub async fn open(state: &Arc<AppState>, project: &Project, opener: &Opener, new
         store.create_thread_in(&project.id, new.kind, new.title, new.provider_id, new.model, new.effort, new.host, works_in)
     };
     let created = create();
+    if let (Ok(thread), Some(slot)) = (&created, slot) {
+        slot.bind(&thread.id)?;
+        state.board_changed(&project.id);
+    }
     match (&created, copy) {
         // Somebody else gets an answer without the owner's yes to a setup.
         (Ok(_), _) if new.asked_from_outside => {}

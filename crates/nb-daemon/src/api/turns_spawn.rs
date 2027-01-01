@@ -255,8 +255,22 @@ pub(crate) fn spawn_thread_turn_with(
         // message, and clear any superseded retry in ONE group-committed SQLite WAL transaction.
         let running_turn = state.running_turn_snapshot(&thread.id, run_id).map(|snap| (thread.id.clone(), snap));
         let clear_retry_id = (!tries_again).then(|| thread.id.clone());
+        let mission_started = match state.store.mission_started(&thread.id) {
+            Ok(started) => started,
+            Err(error) => {
+                state.end_run(&thread.id, run_id);
+                return Err((StatusCode::CONFLICT, Json(json!({"error":error.to_string()}))));
+            }
+        };
+        if mission_started {
+            state.board_changed(&thread.project_id);
+        }
         let saved = state.store.send_queued_thoughts_async(queued_ids, user_item.clone(), running_turn, clear_retry_id).await;
         if !matches!(saved, Ok(true)) {
+            if mission_started {
+                let _ = state.store.mission_return(&thread.id, true, "The message could not be saved.");
+                state.board_changed(&thread.project_id);
+            }
             state.end_run(&thread.id, run_id);
             let error = match saved {
                 Err(e) => format!("Your message could not be saved: {e}"),
@@ -442,6 +456,7 @@ pub(super) async fn prepare_thread_turn(
                 tool_calls: None,
                 tool_call_id: None,
             }),
+            "receipt" if serde_json::from_str::<Value>(&item.metadata_json).is_ok_and(|m| m["mission_receipt"] == true) => continue,
             "receipt" => messages.push(ChatMessage {
                 role: "user".into(),
                 content: format!("[{}]\n{}", crate::crew::said_by(&item).unwrap_or_else(|| "Subagent Receipt".into()), item.content),
@@ -544,6 +559,14 @@ pub(super) async fn prepare_thread_turn(
     } else {
         crate::thread_prompt::about_task(state, project, thread, effective_workspace_root, &tools).await
     };
+    if !from_outside {
+        let brief = state.store.mission_brief(&project.id, &thread.id)?;
+        if let Some(last) = messages.last_mut().filter(|m| m.role == "user") {
+            last.content.push_str(&brief);
+        } else {
+            system_prompt.push_str(&brief);
+        }
+    }
     // Read again: the turn before this one may only just have named its session.
     let resume_session_id = state.store.get_thread(&thread.id)?.and_then(|t| resumable_session(&t, provider));
     let last_reply = run.thread_items.iter().rev().find(|item| item.role == "assistant");

@@ -88,6 +88,8 @@ pub(super) struct CreateThreadReq {
     pub(super) speed: Option<String>,
     /// The thread whose agent opens this one, and leads it from then on.
     pub(super) led_by: Option<String>,
+    pub(super) task_id: Option<String>,
+    pub(super) calling_lane: Option<String>,
 }
 
 /// Refuses to let an agent that uses NB Code's own window lift a thread's limits or spend more.
@@ -157,7 +159,14 @@ pub(super) async fn create_project_thread(
         Ok(route) => route,
         Err(why) => return fail(StatusCode::BAD_REQUEST, why),
     };
+    let delegated = req.led_by.is_some() || opener.is_agent;
+    if delegated && req.led_by.is_none() && matches!(state.store.mission(&id), Ok(Some(_))) {
+        return fail(StatusCode::CONFLICT, "Mission workers need a leader.");
+    }
     let new = NewThread {
+        leader: req.led_by.clone(),
+        calling_lane: req.calling_lane,
+        task_id: req.task_id,
         kind,
         title,
         provider_id,

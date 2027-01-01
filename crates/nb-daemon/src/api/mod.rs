@@ -381,6 +381,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::coding_agents::routes())
         .merge(crate::inline_edit::routes())
         .route("/api/threads/{thread_id}/btw", post(thread_btw_api))
+        .route("/api/projects/{id}/swarm/mission", post(mission_api))
         .route("/api/projects/{id}/swarm", get(swarm_snapshot_api))
         .route("/api/projects/{id}/swarm/tools/{tool}", post(swarm_tool_api))
         .route("/api/projects/{id}/swarm/assign/{claim_id}", delete(swarm_free_api))

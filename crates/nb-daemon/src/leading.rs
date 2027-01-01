@@ -57,6 +57,7 @@ struct News {
     words: String,
     /// The thread waits for an answer. That can't wait until its own threads are through.
     asks: bool,
+    blocked: bool,
 }
 
 /// Something a thread can't go on without: a question of its agent, or an approval that it or one of its helpers waits for.
@@ -152,7 +153,16 @@ pub(crate) async fn pass_on(state: &Arc<AppState>, mut ids: Vec<String>) {
     while let Some(id) = ids.get(at).cloned() {
         at += 1;
         let Ok(Some(thread)) = state.store.get_thread(&id) else { continue };
-        let Some(leader) = leader_of(state, &thread) else { continue };
+        let leader = if state.store.is_mission_worker(&id) {
+            state
+                .store
+                .mission_master(&thread.project_id)
+                .and_then(|id| state.store.get_thread(&id).ok().flatten())
+                .filter(|t| t.id != thread.id)
+        } else {
+            None
+        };
+        let Some(leader) = leader.or_else(|| leader_of(state, &thread)) else { continue };
         // One of its own can have ended a moment ago, and its message is still on the way.
         for led in state.store.led_threads(&id).unwrap_or_default() {
             if !ids.contains(&led.id) {
@@ -165,6 +175,28 @@ pub(crate) async fn pass_on(state: &Arc<AppState>, mut ids: Vec<String>) {
             ids.push(leader.id.clone());
         }
         if state.store.leader_knows(&thread.id, &it.what).unwrap_or(false) {
+            if !it.asks && state.store.is_mission_worker(&thread.id) {
+                let blocked = it.blocked;
+                if let Err(error) = state.store.mission_return(&thread.id, blocked, &it.words) {
+                    tracing::warn!("Could not file worker result: {error}");
+                    let _ = state.store.leader_knows(&thread.id, "");
+                    continue;
+                }
+                state.board_changed(&thread.project_id);
+                if !blocked && state.store.mission_busy(&thread.project_id) {
+                    continue;
+                }
+                let summary = if blocked {
+                    format!("[From Mission Control] Worker {} needs attention. Read its blocker on the shared board.", thread.id)
+                } else {
+                    "[From Mission Control] Work returned. Review and integrate the current milestone on the shared board.".into()
+                };
+                let events = news.entry(leader.id).or_default();
+                if !events.iter().any(|(_, s, _)| s == &summary) {
+                    events.push((thread.id, summary, blocked));
+                }
+                continue;
+            }
             let note = outside_tools::note_on(&state.store, [thread.id.as_str()]);
             let message = crate::fleet_harness::from_thread(&thread.id, &thread.title) + &note + &it.words;
             news.entry(leader.id).or_default().push((thread.id, message, it.asks));
@@ -203,7 +235,7 @@ fn news_of(state: &AppState, thread: &Thread) -> Option<News> {
                 need.id, thread.id, need.summary
             )
         };
-        return Some(News { what: format!("{}:{}", need.kind, need.id), words, asks: true });
+        return Some(News { what: format!("{}:{}", need.kind, need.id), words, asks: true, blocked: true });
     }
     let live = state.live_threads.read().expect("live_threads lock").get(&thread.id).cloned();
     if works(state, &thread.id, &lanes) || live.as_ref().is_some_and(|(status, _)| status == "approval") {
@@ -239,12 +271,16 @@ fn news_of(state: &AppState, thread: &Thread) -> Option<News> {
         _ => format!("I'm done.\n\n{said}"),
     };
     let what = if was_stopped { &end.id } else { &last.id };
-    Some(News { what: what.clone(), words, asks: false })
+    let blocked = was_stopped || live.is_some_and(|(status, _)| matches!(status.as_str(), "error" | "input"));
+    Some(News { what: what.clone(), words, asks: false, blocked })
 }
 
 /// Its leader needs no word of what the thread did so far.
 pub fn nothing_new(state: &AppState, thread: &Thread) {
     if let Some(it) = news_of(state, thread) {
+        if !it.asks && state.store.mission_return(&thread.id, it.blocked, &it.words).unwrap_or(false) {
+            state.board_changed(&thread.project_id);
+        }
         let _ = state.store.leader_knows(&thread.id, &it.what);
     }
 }

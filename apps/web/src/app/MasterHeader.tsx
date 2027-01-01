@@ -89,7 +89,7 @@ export function MasterHeader({
           onDeleteThought={(id) => void handleDeleteThought(id)}
           onSendQueuedNow={() => void handleSendQueuedNow()}
           onDispatchTask={(task) => void handleDispatchSubagent(task)}
-          onDispatchThread={(task) => void handleDispatchThread(task)}
+          onDispatchThread={handleDispatchThread}
           onChangeBoard={handleChangeBoard}
         />
       )}

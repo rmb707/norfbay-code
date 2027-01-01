@@ -1,3 +1,4 @@
+import { MissionControl } from "./MissionControl";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { CheckCircle2, ListChecks, Lock, Megaphone, Plus, RefreshCw, StickyNote, X } from "lucide-react";
 import { api, errorText } from "../api";
@@ -72,7 +73,7 @@ function Verdict({ verdict, reviewer, review }: SwarmReview) {
 }
 
 /** What the agents of a project tell each other, so two of them don't do the same work. */
-export function SwarmBoardPanel({ projectId }: { projectId: string }) {
+export function SwarmBoardPanel({ projectId, assign }: { projectId: string; assign?: (task: string, id: string) => Promise<void> }) {
   const [board, setBoard] = useState<SwarmSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,6 +118,8 @@ export function SwarmBoardPanel({ projectId }: { projectId: string }) {
 
   if (!board && !error) return <div role="status" className="py-6 text-center text-xs text-[var(--fg-subtle)]">Loading the board…</div>;
 
+  if (assign && board) return <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} assign={assign} loadError={error} />;
+
   const row = "rounded-lg bg-[var(--bg)] px-2 py-1";
   return (
     <div className="space-y-2.5 text-xs">
@@ -140,6 +143,7 @@ export function SwarmBoardPanel({ projectId }: { projectId: string }) {
       {board && (
         <div className="@container">
           <div className="grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3">
+            {!board.mission && (
             <Section
               icon={<ListChecks className="h-3.5 w-3.5 text-[var(--accent)]" />}
               title="Tasks"
@@ -173,7 +177,7 @@ export function SwarmBoardPanel({ projectId }: { projectId: string }) {
                   </select>
                 </div>
               ))}
-            </Section>
+            </Section>)}
 
             <Section icon={<Lock className="h-3.5 w-3.5 text-[var(--warning)]" />} title="Files in use" count={board.counts.assign} empty="No agent has reserved a file or folder.">
               {board.assign.map((a) => (

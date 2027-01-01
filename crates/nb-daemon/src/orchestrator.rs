@@ -1797,6 +1797,11 @@ pub async fn spawn_lane(
         created_at: now,
         updated_at: now,
     };
+    let slot = if by_agent {
+        state.store.mission_slot(project_id, parent_lane_id.as_deref().or(lane.parent_thread_id.as_deref()), &title).await?
+    } else {
+        None
+    };
     helper_copy::prepare(&state, &project, &mut lane).await?;
     // Persist prompt + lane + auto_route via the group-commit WAL writer (batches bursts of up to
     // 64 concurrent subagent spawns into ONE SQLite transaction without spawning blocking threads).
@@ -1806,6 +1811,10 @@ pub async fn spawn_lane(
     let (wanted, _asks) = tokio::sync::oneshot::channel::<()>();
     let starts = tokio::spawn(async move {
         state.store.create_lane_with_prompt_and_route_async(lane.clone(), prompt_item, is_auto).await?;
+        if let Some(slot) = slot {
+            slot.bind(&lane.id)?;
+            state.board_changed(&lane.project_id);
+        }
         drop(_reservation_guard);
         state.set_live_lane_activity(&lane.id, "Starting…");
         state.emit_ws_event(
@@ -2621,6 +2630,9 @@ async fn send_lane_message_with_activity(
     }
     // What comes of this is news again.
     WOKE_FOR.lock().expect("woke_for lock").remove(lane_id);
+    if state.store.mission_started(lane_id)? {
+        state.board_changed(project_id);
+    }
     // The new message replaces whatever the helper is doing now.
     if let Some(lane) = state.running_lanes.write().expect("running_lanes lock").remove(lane_id) {
         lane.task.abort();
@@ -3243,7 +3255,9 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
         shows,
     };
     let instructions = crate::crew::instructions(member.as_ref(), &profile, &lane, &here);
-    let system_prompt = [&format!("{instructions}{learned}"), &guidance.always, &shared].map(|part| part.trim()).join("\n\n");
+    let mission = state.store.mission_brief(&project.id, &lane.id).unwrap_or_default();
+    let mut system_prompt = [&format!("{instructions}{learned}"), &guidance.always, &shared].map(|part| part.trim()).join("\n\n");
+    system_prompt.push_str(&mission);
 
     let mut req = ModelRequest {
         project_id: project.id.clone(),
@@ -3606,6 +3620,10 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
             let receipt_home = receipt_home(&state, &project.id, &epoch_id, &lane);
             // While it waits for an approval, its place in the thread says so. It answers after that.
             let answers = member.is_none() || final_status != "awaiting_approval";
+            let managed = state.store.is_mission_worker(&lane.id);
+            if managed {
+                details["mission_receipt"] = true.into();
+            }
             if answers {
                 completion_items.push(TimelineItem {
                     id: new_id("msg"),
@@ -3614,7 +3632,13 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
                     thread_id: receipt_home.thread_id.clone(),
                     lane_id: receipt_home.lane_id,
                     role: "receipt".into(),
-                    content: if member.is_some() { persisted_assistant_text } else { report },
+                    content: if managed {
+                        format!("{} · {final_status}. See Mission Control.", lane.title)
+                    } else if member.is_some() {
+                        persisted_assistant_text
+                    } else {
+                        report
+                    },
                     metadata_json: details.to_string(),
                     tokens_in: outcome.prompt_tokens,
                     tokens_out: outcome.completion_tokens,
@@ -4007,7 +4031,10 @@ pub fn hears_of_helpers_soon(thread_id: &str) -> bool {
 /// Tells the agent of a chat that a helper it started has ended. The one that started it may long have replied, and an
 /// agent hears nothing of what is only written in the conversation.
 pub(crate) fn helper_ended(state: &Arc<AppState>, lane: &SubagentLane, status: &str) {
-    let Some(thread_id) = lane.parent_thread_id.clone().filter(|_| lane.parent_lane_id.is_none() && is_by_agent(state, lane)) else {
+    if status == "awaiting_approval" {
+        return;
+    }
+    let Some(mut thread_id) = lane.parent_thread_id.clone().filter(|_| lane.parent_lane_id.is_none() && is_by_agent(state, lane)) else {
         return;
     };
     // It goes on once the person allowed what it asks for.
@@ -4018,8 +4045,19 @@ pub(crate) fn helper_ended(state: &Arc<AppState>, lane: &SubagentLane, status: &
         }
         woke.insert(lane.id.clone())
     };
-    if status == "awaiting_approval" || !inserted {
+    if !inserted {
         return;
+    }
+    let saved = state.store.get_lane(&lane.id).ok().flatten();
+    let result = saved.as_ref().and_then(|l| l.receipt.as_ref()).map(|r| r.summary.as_str()).unwrap_or(status);
+    if state.store.mission_return(&lane.id, status != "completed", result).unwrap_or(false) {
+        state.board_changed(&lane.project_id);
+        if let Some(master) = state.store.mission_master(&lane.project_id) {
+            thread_id = master;
+        }
+        if status == "completed" && state.store.mission_busy(&lane.project_id) {
+            return;
+        }
     }
     let one = Ended { lane_id: lane.id.clone(), at_ms: Utc::now().timestamp_millis() };
     // An agent that waits for it right now gets the result from there.
@@ -4113,7 +4151,12 @@ async fn hand_over_news(state: &Arc<AppState>, thread_id: &str, news: &[String])
     }
     let lanes: Vec<SubagentLane> = news.iter().filter_map(|id| state.store.get_lane(id).ok().flatten()).collect();
     let Some(first) = lanes.first() else { return true };
-    let (shown, full) = words_about(state, &thread, &lanes);
+    let (shown, full) = if matches!(state.store.mission(&thread.project_id), Ok(Some(_))) {
+        let summary = "Mission work returned. Check the shared board for blockers and integrate verified changes.".to_owned();
+        (summary.clone(), summary)
+    } else {
+        words_about(state, &thread, &lanes)
+    };
     let details = serde_json::json!({ "kind": HELPERS_ENDED, "lane_ids": news });
     if state.is_busy(thread_id) {
         let hears = state.get_run_steering(thread_id).is_some_and(|run| run.supports_live_inject)
