@@ -222,6 +222,12 @@ if [ -n "$SYSTEMD_UNIT" ] && { [ "$(uname -s)" != Linux ] || [ "$SWAP_DESKTOP" -
   exit 1
 fi
 
+# A detached child still belongs to its parent's service. Stopping that unit would kill the updater too.
+if [ -n "$SYSTEMD_UNIT" ] && grep -Fq "/$SYSTEMD_UNIT" /proc/self/cgroup; then
+  echo "Run the updater outside $SYSTEMD_UNIT with systemd-run --user." >&2
+  exit 1
+fi
+
 # Isolation guardrail
 REAL_STAGING=$(cd "$STAGING_DIR" 2>/dev/null && pwd -P || echo "$STAGING_DIR")
 REAL_LIVE=$(cd "$LIVE_DIR" 2>/dev/null && pwd -P || echo "$LIVE_DIR")
