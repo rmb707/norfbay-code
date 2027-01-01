@@ -156,13 +156,16 @@ function AccountRow({ one }: { one: PlanAccount }) {
   const secondary = one.windows.filter((w) => w !== main);
   const left = main ? Math.round(main.left_percent) : null;
   const spentBack = one.resets_at ?? backOf(one.windows);
+  // A used-up short limit holds all of it up until then, however much of the week is left.
+  const held = one.on && left != null && left > 0 && one.windows.some((w) => !w.model && w.left_percent <= 0);
+  const heldBack = held && backOf(one.windows);
   const tone: Tone = !one.on
     ? "quiet"
     : one.error && left == null
       ? "warn"
       : left == null
         ? "quiet"
-        : left <= 0
+        : left <= 0 || held
           ? "bad"
           : left <= 15 || main?.runs_out_at || one.stale
             ? "warn"
@@ -178,6 +181,8 @@ function AccountRow({ one }: { one: PlanAccount }) {
         ? spentBack
           ? `Back ${shortWhen(spentBack)}`
           : "Used up"
+        : held
+          ? heldBack ? `Waits for a short limit, back ${shortWhen(heldBack)}` : "Waits for a short limit"
         : main?.runs_out_at
           ? `Runs out ${shortWhen(main.runs_out_at)} · Resets ${shortWhen(main.resets_at)}`
           : main?.resets_at
@@ -206,8 +211,8 @@ function AccountRow({ one }: { one: PlanAccount }) {
       {(detail || secondary.length > 0) && (
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-3.5 text-[10.5px] text-[var(--fg-muted)]">
           {detail && (
-            <span className={`inline-flex items-center gap-1 ${main?.runs_out_at && left != null && left > 0 ? "text-[var(--warning)]" : ""}`}>
-              {main?.runs_out_at && left != null && left > 0 && <AlertTriangle aria-hidden className="size-2.5 shrink-0" />}
+            <span className={`inline-flex items-center gap-1 ${!held && main?.runs_out_at && left != null && left > 0 ? "text-[var(--warning)]" : ""}`}>
+              {!held && main?.runs_out_at && left != null && left > 0 && <AlertTriangle aria-hidden className="size-2.5 shrink-0" />}
               {detail}
             </span>
           )}

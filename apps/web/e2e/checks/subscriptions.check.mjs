@@ -197,9 +197,11 @@ export default async function ({ sandbox, chrome, check }) {
   await page.click('[data-telemetry] [data-plan-toggle="antigravity"]');
   await page.click('[data-telemetry] [data-plan-toggle="team-hub"]');
   await page.click('[data-telemetry] [data-plan-toggle="codex-team"]');
+  await page.click('[data-telemetry] [data-plan-toggle="waiting-hub"]');
   await page.settled();
   plans = await rows(page, "[data-telemetry]");
-  check("sidebar: expanding shows all of Antigravity's limits and the accounts of both hubs", plans.antigravity?.windows.length === 4 && (await listed(page, "[data-telemetry]")).length === 5, plans.antigravity);
+  check("sidebar: expanding shows all of Antigravity's limits and the accounts of every hub", plans.antigravity?.windows.length === 4 && (await listed(page, "[data-telemetry]")).length === 7, plans.antigravity);
+  check("sidebar: an account out of its 5 hours says when it is back", (await listed(page, '[data-telemetry] [data-plan="waiting-hub"]')).every(([, text]) => /Waits for a short limit, back /.test(text)), await listed(page, '[data-telemetry] [data-plan="waiting-hub"]'));
   check("sidebar: nothing shows through", /^rgb\(/.test(await page.ev("getComputedStyle(document.querySelector('[data-telemetry]')).backgroundColor")));
   check("sidebar: nothing sticks out", await fits(page, "[data-telemetry]"));
   await shot("status");
