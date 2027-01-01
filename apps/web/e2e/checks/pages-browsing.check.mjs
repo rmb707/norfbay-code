@@ -148,7 +148,8 @@ export default async function ({ sandbox, chrome, check }) {
     const BAR = `document.querySelector('[aria-label="Bookmarks bar"]')`;
     check("Ctrl+Shift+B shows the bookmarks under the address", await page.until(`${BAR}?.innerText.includes("Shop")`));
     await page.goto(`/?project=${project.id}&thread=${threads[0].id}&panel=browser`);
-    await page.ev(`${TAB("Lamp")}?.click()`);
+    await names("Shop", "Care", "Lamp"); // The list of pages comes a moment after the app.
+    await page.ev(`${TAB("Lamp")}.click()`);
     await drawn("Lamp");
     check("the bar stays, with folders", await page.until(`${BAR}?.innerText.includes("Work")`));
     await page.ev(`${button("Work", BAR)}.click()`);
