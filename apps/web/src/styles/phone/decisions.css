@@ -3,8 +3,14 @@
     margin-inline: 12px;
     max-height: min(45dvh, max(102px, calc(100dvh - var(--nb-keyboard,0px) - 230px)));
     overflow-y: auto;
-    flex-shrink: 0;
+    min-height: 0;
     overscroll-behavior: contain;
+  }
+  /* With the keyboard up, let a long request scroll before it pushes Send out of reach. */
+  .nb-stage-cq:has(> [data-inline-approvals]):has(.nb-composer-input:focus) {
+    & [data-timeline-scroll] { padding-block: 0; }
+    & [data-inline-approval-card] { padding-block: 7px; }
+    & [data-phone-dock] { padding-block: 4px; }
   }
   [data-inline-approval-card] { font-size: 14px; padding: 12px 14px; }
   [data-inline-approval-card] > div { gap: 8px; }

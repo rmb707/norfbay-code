@@ -35,7 +35,7 @@
   [data-phone-dock] [data-compose-row]:has(> [data-one-line]:not([hidden])):not(:has(.nb-composer-input:focus,[data-usage-kind="quota"],[data-usage-kind="balance"],[data-usage-alert],[data-reply-limit])) {
     position: relative;
     display: flex;
-    flex-wrap: nowrap;
+    align-items: center;
     padding: 5px;
     gap: 1px;
     & [data-composer-toolbar] { display: contents; }

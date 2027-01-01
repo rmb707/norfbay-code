@@ -73,7 +73,18 @@ export default async function ({ sandbox, chrome, check }) {
   check("selecting it opens the thread and leaves its neighbor's approval alone", await phone.until(`location.search.includes('${other.id}') && !${decision}`));
   await phone.goto(at);
   await phone.click(".nb-composer-input");
+  // The demo banner and software keyboard leave 400 points on the larger iPhone.
+  await phone.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+  await phone.send("Emulation.setDeviceMetricsOverride", { width: 440, height: 400, mobile: true, deviceScaleFactor: 2 });
+  await phone.settled();
+  check("the controls fit above the keyboard while the approval is readable", await phone.ev(`(() => {
+    const panel = document.querySelector("[data-inline-approvals]");
+    return panel.clientHeight > 0 && panel.scrollWidth <= panel.clientWidth &&
+      document.querySelector("[data-composer-shell]").getBoundingClientRect().bottom <= innerHeight;
+  })()`));
   await phone.click("[data-deny-approval]");
+  await phone.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 59, bottom: 34 } });
+  await phone.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 });
   const saved = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
   try {
     const state = saved.prepare("SELECT status FROM approvals WHERE id=?");
