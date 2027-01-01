@@ -6,7 +6,13 @@ struct WelcomeView: View {
     @StateObject private var nearby = Nearby()
     @State private var isConnecting = false
     /// A second one may answer a little later, and then the person chooses.
-    private static let patience = Duration.seconds(2)
+    private static var patience: Duration {
+        #if DEBUG
+        // A test on a slow simulator looks later than a person does.
+        if let seconds = UserDefaults.standard.string(forKey: "patience").flatMap(Int.init) { return .seconds(seconds) }
+        #endif
+        return Duration.seconds(2)
+    }
 
     var body: some View {
         ScrollView {

@@ -59,13 +59,14 @@ final class Tour: XCTestCase {
         XCTAssert(says("Laptop", in: app).waitForExistence(timeout: 20))
         XCTAssertFalse(connects.waitForExistence(timeout: 4), "with two it waits for a tap")
         app.terminate()
-        app.launchArguments = new + ["Studio Mac=127.0.0.1:7440"]
+        app.launchArguments = new + ["Studio Mac=127.0.0.1:7440", "-patience", "25"]
         app.launch()
         XCTAssert(connects.waitForExistence(timeout: 20))
         app.buttons["Cancel"].tap()
-        XCTAssertFalse(web.waitForExistence(timeout: 4), "after a Cancel it stays")
+        XCTAssertFalse(web.waitForExistence(timeout: 28), "after a Cancel it stays")
         shot("nearby")
         app.terminate()
+        app.launchArguments = new + ["Studio Mac=127.0.0.1:7440"]
         app.launch()
         XCTAssert(web.waitForExistence(timeout: 30), "it connects without a tap")
         sleep(3)
