@@ -534,10 +534,13 @@ export const Sidebar = memo(function Sidebar({
     .filter((pool) => !["exhausted", "not_reported", "signed_out", "error"].includes(pool.status))
     .reduce((count, pool) => count + (pool.subscriptions?.length ? (pool.healthy_accounts ?? 0) : 1), 0);
   const sources = [localModels > 0 && `${localModels} local`, subscriptions > 0 && `${subscriptions} subscription${subscriptions === 1 ? "" : "s"}`].filter(Boolean);
-  const reportingPools = planPools.filter((pool) => pool.left_percent != null);
+  const reportingPools = planPools.flatMap((pool) => {
+    const left = totalOf(pool.subscriptions)?.left ?? pool.left_percent;
+    return left == null ? [] : [{ pool: pool.pool, status: pool.status, left }];
+  });
   const lowestHealthy = reportingPools
-    .filter((pool) => pool.status !== "exhausted" && (pool.left_percent ?? 0) > 0)
-    .reduce<number | null>((min, pool) => (min == null ? (pool.left_percent ?? null) : Math.min(min, pool.left_percent ?? min)), null);
+    .filter((pool) => pool.status !== "exhausted" && pool.left > 0)
+    .reduce<number | null>((min, pool) => (min == null ? pool.left : Math.min(min, pool.left)), null);
   const usageDot = !sys?.cluster
     ? null
     : subscriptions === 0 && sources.length === 0
@@ -549,7 +552,7 @@ export const Sidebar = memo(function Sidebar({
           : null;
   const topPoolHints = reportingPools
     .slice(0, 3)
-    .map((pool) => `${pool.pool} ${Math.round(totalOf(pool.subscriptions)?.left ?? pool.left_percent ?? 0)}%`);
+    .map((pool) => `${pool.pool} ${Math.round(pool.left)}%`);
   const noProjects = loaded && nodes.length === 0;
   const nothingFound = filtering && listed.length === 0 && settledCount === 0 && snoozed.length === 0;
   const settledShown = settledOpen ?? false;

@@ -331,7 +331,9 @@ fn find_pool<'a>(pools: &'a [PoolQuota], provider_id: &str) -> Option<&'a PoolQu
 /// A second account of the same maker, such as `grok-work` beside `grok`, has a name that fits the pool of the first. When
 /// nobody says what it has left, that is unknown, and not what the first one has.
 fn keep_accounts_apart(pools: &mut Vec<PoolQuota>, providers: &[ProviderInstanceConfig]) {
-    let account = |of: &ProviderInstanceConfig| (of.home_path.clone(), of.binary_path.clone(), of.base_url.clone());
+    fn account(of: &ProviderInstanceConfig) -> [&Option<String>; 4] {
+        [&of.home_path, &of.binary_path, &of.base_url, &of.api_key_ref]
+    }
     let has_plan =
         |of: &&ProviderInstanceConfig| of.enabled && !["open_router", "local", "orchestrator"].contains(&of.provider_tier.as_str());
     for provider in providers.iter().filter(has_plan) {
@@ -1701,14 +1703,16 @@ mod tests {
     #[test]
     fn a_second_account_never_shows_the_figures_of_the_first() {
         let now = Utc::now();
-        let provider = |id: &str, binary: Option<&str>| -> ProviderInstanceConfig {
-            serde_json::from_value(json!({
+        let provider = |id: &str, own: Value| -> ProviderInstanceConfig {
+            let mut config = json!({
                 "id": id, "display_name": id, "driver": "grok_acp", "enabled": true, "is_open_weight": false,
-                "provider_tier": "frontier", "binary_path": binary, "default_model": "auto", "allowed_models": [],
-            }))
-            .unwrap()
+                "provider_tier": "frontier", "default_model": "auto", "allowed_models": [],
+            });
+            config.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+            serde_json::from_value(config).unwrap()
         };
-        let providers = [provider("grok", None), provider("grok-work", Some("/opt/work/grok")), provider("grok-fast", None)];
+        let other_program = json!({ "binary_path": "/opt/work/grok" });
+        let providers = [provider("grok", json!({})), provider("grok-work", other_program), provider("grok-fast", json!({}))];
         let read = |direct: Value| {
             let mut pools = parse_account_pools(&json!({ "directProviders": direct }), now);
             keep_accounts_apart(&mut pools, &providers);
@@ -1718,6 +1722,11 @@ mod tests {
         let week = |left: f64| json!({ "windows": [{ "id": "grok-weekly", "leftPercent": left }] });
         assert_eq!(read(json!({ "grok": week(46.0) })), [Some(46.0), None, Some(46.0)], "the same sign-in shares its plan");
         assert_eq!(read(json!({ "grok": week(46.0), "grok-work": week(92.0) })), [Some(46.0), Some(92.0), Some(46.0)]);
+        for own in [json!({ "api_key_ref": "work" }), json!({ "home_path": "/work" }), json!({ "base_url": "https://example.com" })] {
+            let mut pools = parse_account_pools(&json!({ "directProviders": { "grok": week(46.0) } }), now);
+            keep_accounts_apart(&mut pools, &[provider("grok", json!({})), provider("grok-work", own)]);
+            assert_eq!(pools.len(), 2);
+        }
         // A server that is no provider here stands for those that go through it.
         let mut shared = parse_account_pools(&json!({ "directProviders": { "gro": week(30.0) } }), now);
         keep_accounts_apart(&mut shared, &providers);

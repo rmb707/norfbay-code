@@ -4,7 +4,7 @@ import type { ProviderBalance, QuotaWindowSummary, SystemStatusPayload, ThreadUs
 import { duration, money, percent, resetTime, tokens } from "./format";
 import { ACTION, Headline, Meter, POPOVER, SECTION, TONE, type Tone } from "./Meter";
 import { Subscriptions } from "./Subscriptions";
-import { countedText, totalOf } from "./total";
+import { countedText, type Total } from "./total";
 import { grouped, PlanLine, planName, RefreshButton } from "./PlanSummaryRow";
 import { asOf, usePlans } from "./usePlans";
 
@@ -15,7 +15,7 @@ export type Pool = Cluster["pools"][number];
 export type Source =
   | { kind: "local"; nodes: Cluster["local_nodes"] }
   | { kind: "balance"; balance: ProviderBalance | null }
-  | { kind: "quota"; pool: Pool; main: QuotaWindowSummary | null }
+  | { kind: "quota"; pool: Pool; main: QuotaWindowSummary | null; total: Total | null }
   | { kind: "asking" }
   | { kind: "unknown" };
 
@@ -30,13 +30,12 @@ export function paceOf({ left_percent, pace_state, will_deplete_before_reset }: 
   return { tone: "good", word: "" };
 }
 
-function Quota({ pool, main }: { pool: Pool; main: QuotaWindowSummary | null }) {
+function Quota({ pool, main, total }: { pool: Pool; main: QuotaWindowSummary | null; total: Total | null }) {
   const of = main ?? pool;
   const { tone, word } = paceOf(of);
   const resets = resetTime(of.resets_at_utc, main?.resets_at_pacific ?? pool.reset_pacific);
   const ends = of.projected_depletion_secs;
   const shared = pool.subscriptions ?? [];
-  const total = totalOf(shared);
   if (total) {
     const { tone, word } = paceOf({ left_percent: total.left, pace_state: pool.status === "exhausted" ? "exhausted" : undefined });
     return (
@@ -168,7 +167,7 @@ export function UsagePopover({
           {title}
           {auto && <span className="font-normal text-[var(--fg-muted)]"> with {auto}, picked for you</span>}
         </p>
-        {source.kind === "quota" && <Quota pool={source.pool} main={source.main} />}
+        {source.kind === "quota" && <Quota pool={source.pool} main={source.main} total={source.total} />}
         {source.kind === "balance" && source.balance?.available != null && (
           <>
             <Headline value={money(source.balance.available, source.balance.currency)} says="left" />

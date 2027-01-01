@@ -16,6 +16,7 @@ import { EffortMenu, SpeedPart } from "./EffortMenu";
 import { ModelIcon } from "./ModelIcon";
 import { formatTokenBudget } from "./TokenBudgetControl";
 import { quotaOf, type ModelQuota } from "../usage/modelQuota";
+import { totalOf } from "../usage/total";
 import { Meter, TONE } from "../usage/Meter";
 import { Tooltip } from "./Tooltip";
 
@@ -548,6 +549,9 @@ function ModelDialog({
             const current = isCurrent(choice);
             // Models that come with what is left of their own, such as the orchestrator's, keep that.
             const quota = provider.id === ORCHESTRATOR || m.remaining_percent != null ? null : quotaOf(sys, provider.id, m.id);
+            // For a hub it is the most that one subscription has, which is not what all of them have.
+            const hub = m.provider_id ? sys?.cluster?.pools.find((pool) => pool.pool === m.provider_id) : undefined;
+            const own = totalOf(hub?.subscriptions)?.left ?? m.remaining_percent;
             const favorite = isFavorite(choice);
             const trained = ownModel(m.id);
             const limit = replyLimit(sys?.model_governance, provider.id, m.id);
@@ -593,9 +597,9 @@ function ModelDialog({
                       )}
                     </span>
                     {quota && <Allowance model={m.id} quota={quota} />}
-                    {m.remaining_percent != null && <Allowance model={m.id} quota={{
-                      text: `${Math.round(m.remaining_percent)}% left`, remaining: m.remaining_percent, resets: "",
-                      title: "Remaining quota", tone: m.status === "exhausted" ? "bad" : m.remaining_percent <= 15 ? "warn" : "quiet",
+                    {own != null && <Allowance model={m.id} quota={{
+                      text: `${Math.round(own)}% left`, remaining: own, resets: "",
+                      title: "Remaining quota", tone: m.status === "exhausted" ? "bad" : own <= 15 ? "warn" : "quiet",
                     }} />}
                     <Check className={`size-3.5 shrink-0 text-[var(--accent)] ${current ? "" : "invisible"}`} />
                   </button>
