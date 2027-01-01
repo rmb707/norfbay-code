@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { ArrowUpRight, CheckCircle2, Circle, Play, Target } from "lucide-react";
 import type { ProjectChat } from "./ProjectTabs";
 import { api, errorText } from "../api";
@@ -7,8 +7,31 @@ import "./MissionControl.css";
 
 const states = { assigned: "Awaiting first message", waiting: "Waiting", open: "Queued", starting: "Starting", active: "Working", review: "Needs integration", blocked: "Blocked", done: "Verified" };
 
-function Field({ name, label, initial, limit = 600 }: { name: string; label: string; initial?: string; limit?: number }) {
-  return <label>{label}<textarea name={name} required maxLength={limit} rows={limit === 180 ? 1 : 2} defaultValue={initial} /></label>;
+function Field({ name, label, initial, limit = 600, saving }: {
+  name: string; label: string; initial?: string; limit?: number; saving: boolean;
+}) {
+  // Native maxLength silently discards the tail of a paste and counts surrogate pairs twice.
+  // Keep the draft intact and match the server's trimmed Unicode character count.
+  const hint = useId();
+  const [warning, setWarning] = useState("");
+  return (
+    <label>
+      {label}
+      <textarea
+        name={name} required readOnly={saving} rows={limit === 180 ? 1 : 2} defaultValue={initial}
+        aria-invalid={warning ? true : undefined} aria-describedby={warning ? hint : undefined}
+        onInput={({ currentTarget }) => {
+          const count = Array.from(currentTarget.value.trim()).length;
+          const message = count > limit
+            ? `This has ${count.toLocaleString()} characters. Shorten it to ${limit} or fewer. Your full text is still here.`
+            : "";
+          currentTarget.setCustomValidity(message);
+          setWarning(message);
+        }}
+      />
+      {warning && <span id={hint} role="alert">{warning}</span>}
+    </label>
+  );
 }
 
 export function MissionControl({ projectId, mission, reload, chat, openChat, loadError }: {
@@ -65,12 +88,12 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
     });
   };
   const editor = <form onSubmit={submit("start")} className="vision-editor">
-    <Field label="Project vision" name="vision" initial={mission?.vision} />
-    <Field label="Current milestone" name="milestone" />
-    <Field label="How will we know it works?" name="acceptance" />
+    <Field saving={saving} label="Project vision" name="vision" initial={mission?.vision} />
+    <Field saving={saving} label="Current milestone" name="milestone" />
+    <Field saving={saving} label="How will we know it works?" name="acceptance" />
     <details>
       <summary>Worker limits</summary>
-      <label>Concurrent assignments<input type="number" name="capacity" min={1} max={16} required defaultValue={mission?.capacity ?? 4} /></label>
+      <label>Concurrent assignments<input type="number" name="capacity" readOnly={saving} min={1} max={16} required defaultValue={mission?.capacity ?? 4} /></label>
       <p>Each assignment keeps its place until the change is reviewed and integrated.</p>
     </details>
     <button className="primary" disabled={saving}>Save vision</button>
@@ -129,13 +152,13 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
           <details className="add-task">
             <summary>Add a task</summary>
             <form onSubmit={submit("task")}>
-              <Field label="Task" name="title" limit={180} />
-              <Field label="How to verify it" name="check" limit={400} />
+              <Field saving={saving} label="Task" name="title" limit={180} />
+              <Field saving={saving} label="How to verify it" name="check" limit={400} />
               <button disabled={saving}>Queue task</button>
             </form>
           </details>
           {ready && <form onSubmit={submit("accept")}>
-            <Field label="Integrated test result" name="proof" />
+            <Field saving={saving} label="Integrated test result" name="proof" />
             <button className="primary" disabled={saving}>Accept milestone</button>
           </form>}
         </>}

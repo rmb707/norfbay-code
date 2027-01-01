@@ -27,9 +27,22 @@ export default async function ({ sandbox, chrome, check }) {
     await desktop.click(`.nb-mission [name="${name}"]`);
     await desktop.type(text);
   };
-  await fill("vision", "Two strangers log in, make a person each, take a name, experience the evacuation and begin in different towns.");
+  const longVision = "A place to explore. ".repeat(48) + "Preserve this ending.";
+  await fill("vision", longVision);
+  const visionInput = "document.querySelector('.nb-mission [name=vision]')";
+  check("an oversized paste stays intact", await desktop.ev(`${visionInput}.value`) === longVision);
+  check("the length warning prevents a partial save", await desktop.ev(`!${visionInput}.validity.valid && document.querySelector('.nb-mission [role=alert]')?.textContent.includes("600")`));
   await fill("milestone", "The first hour together");
   await fill("acceptance", "Start two new pilots in different towns. Cover the third town on the next pairing.");
+  await desktop.click(".nb-mission button");
+  check("saving an oversized draft keeps every character and creates no mission",
+    await desktop.ev(`${visionInput}.value`) === longVision && !(await sandbox.api("GET", `${root}/swarm`)).mission);
+  await desktop.ev(`${visionInput}.select()`);
+  const boundary = "🌍".repeat(600);
+  await desktop.type(boundary);
+  check("the field accepts exactly 600 Unicode characters", await desktop.ev(`${visionInput}.value`) === boundary && await desktop.ev(`${visionInput}.validity.valid && !document.querySelector('.nb-mission [role=alert]')`));
+  await desktop.ev(`${visionInput}.select()`);
+  await desktop.type("Two strangers log in, make a person each, take a name, experience the evacuation and begin in different towns.");
   await desktop.click(".nb-mission button");
   check("owner sets the milestone", await desktop.until("document.querySelector('.nb-mission [name=title]')"));
   await desktop.click(".nb-mission .add-task summary");
