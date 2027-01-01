@@ -64,9 +64,15 @@ export default async function ({ sandbox, check }) {
   /** Opens the site in this browser and says who is signed in, after `script` did something there. */
   const visit = async (profile, browser, script, url = at) => {
     const film = browser === "Chrome" && (await open(profile, `${at}/film`)), page = await open(profile, url);
-    if (script) await run(page, script);
     let seen = {};
-    await poll(async () => (seen = await look(page)).title !== "…", 5000);
+    const isReady = () => poll(async () => (seen = await look(page)).title !== "…", 5000);
+    if (script) {
+      // The page only then has what the script calls. What it could not do here says nothing about the other browser.
+      await isReady();
+      const { result } = await run(page, script);
+      if (!result.ok) throw new Error(`${script}: ${result.error}`);
+    }
+    await isReady();
     await close(page);
     if (film) await close(film);
     return { ...seen, is: `${seen.title} in ${seen.browser?.startsWith("Chrome") ? "Chrome" : "NB Browser"}`, film };
