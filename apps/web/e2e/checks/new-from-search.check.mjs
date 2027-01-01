@@ -54,6 +54,9 @@ export default async function ({ sandbox, chrome, check }) {
   check("the palette shortcut creates in the highlighted project",await page.until(
     `location.search.includes('${other.project.id}') && ${visible} && document.activeElement.matches('.nb-composer-input')`,5000));
   check("the outgoing draft does not follow",await page.ev("document.querySelector('.nb-composer-input').value === ''"));
+  // The list still moves to the new thread. A row that moves between press and release gets no click.
+  const row = `document.querySelector('[data-thread-id="${before}"] [data-nav-row]')?.getBoundingClientRect().y`;
+  await page.until(`(async () => { const was = ${row}; await new Promise((done) => setTimeout(done, 400)); return was !== undefined && ${row} === was; })()`);
   await page.click(`[data-thread-id="${before}"] [data-nav-row]`);
   check("returning restores the original draft", await page.until(
     `document.querySelector('.nb-composer-input')?.value === 'Keep my draft in this project'`),
