@@ -547,7 +547,8 @@ class Job:
         write(ROOT + "/ended", "")
 def has_hung_up():
     gone = select.poll()
-    gone.register(1, 0)
+    # macOS tells nothing to who asks for nothing.
+    gone.register(1, select.POLLIN)
     if not gone.poll(0):
         return False
     if threading.current_thread() is threading.main_thread():
