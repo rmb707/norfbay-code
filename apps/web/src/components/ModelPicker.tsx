@@ -550,7 +550,7 @@ function ModelDialog({
             // Models that come with what is left of their own, such as the orchestrator's, keep that.
             const quota = provider.id === ORCHESTRATOR || m.remaining_percent != null ? null : quotaOf(sys, provider.id, m.id);
             // For a hub it is the most that one subscription has, which is not what all of them have.
-            const hub = m.provider_id ? sys?.cluster?.pools.find((pool) => pool.pool === m.provider_id) : undefined;
+            const hub = m.quota_pool ? sys?.cluster?.pools.find((pool) => pool.pool === m.quota_pool) : undefined;
             const own = totalOf(hub?.subscriptions)?.left ?? m.remaining_percent;
             const favorite = isFavorite(choice);
             const trained = ownModel(m.id);
