@@ -97,6 +97,11 @@ impl Two {
         self.root.join("home/.nb-code/folders").join(&self.name).join(what)
     }
 
+    /// Where the other computer keeps the project's history.
+    fn store_there(&self) -> PathBuf {
+        self.root.join("home/.nb-code/projects").join(format!("{}.git", self.name))
+    }
+
     fn mirror(&self) -> Mirror {
         self.mirror_of(&self.name, self.here())
     }
@@ -293,12 +298,10 @@ async fn commits_on_both_sides_are_kept() {
     assert_eq!(git(&here, "log -1 --format=%s chat-boat-2"), "again-theirs");
 }
 
-#[tokio::test]
-async fn a_long_history_is_cut_and_goes_on_from_there() {
-    let two = Two::new();
-    let (here, there) = (two.here(), two.there());
+/// More commits than the other computer gets.
+fn write_a_long_history(here: &Path) {
     let file = "blob\nmark :1\ndata 2\nx\n";
-    let start = git(&here, "rev-parse HEAD");
+    let start = git(here, "rev-parse HEAD");
     let commits: String = (0..260)
         .map(|n| {
             let from = if n == 0 { format!("from {start}\n") } else { String::new() };
@@ -309,11 +312,18 @@ async fn a_long_history_is_cut_and_goes_on_from_there() {
         })
         .collect();
     let mut import = Command::new("git");
-    import.args(["fast-import", "--quiet", "--force"]).current_dir(&here).stdin(std::process::Stdio::piped());
+    import.args(["fast-import", "--quiet", "--force"]).current_dir(here).stdin(std::process::Stdio::piped());
     let mut import = import.spawn().unwrap();
     std::io::Write::write_all(import.stdin.as_mut().unwrap(), format!("{file}{commits}").as_bytes()).unwrap();
     assert!(import.wait().unwrap().success());
-    git(&here, "reset -q --hard");
+    git(here, "reset -q --hard");
+}
+
+#[tokio::test]
+async fn a_long_history_is_cut_and_goes_on_from_there() {
+    let two = Two::new();
+    let (here, there) = (two.here(), two.there());
+    write_a_long_history(&here);
 
     let mirror = two.mirror();
     mirror.away.prepare().await.unwrap();
@@ -355,6 +365,71 @@ async fn a_long_history_is_cut_and_goes_on_from_there() {
     for end in ["json", "index"] {
         std::fs::remove_file(nb_core::nb_home_dir().join("away").join(format!("{}-b.{end}", two.name))).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_history_whose_end_arrived_last_is_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let two = Two::new();
+    let (here, there) = (two.here(), two.there());
+    write_a_long_history(&here);
+    let mut mirror = two.mirror();
+    mirror.away.prepare().await.unwrap();
+    // The helper is ended right after the commits are there.
+    let bin = two.root.join("bin");
+    let path = std::env::var("PATH").unwrap();
+    two.write_in(
+        &bin,
+        "git",
+        &format!("#!/bin/sh\nPATH='{path}'\ncase \" $* \" in *' index-pack '*) git \"$@\"; kill -9 $PPID;; *) exec git \"$@\";; esac\n"),
+    );
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let usual = mirror.away.shell.clone();
+    let cut_off = ["env".to_string(), format!("PATH={}:{path}", bin.display())];
+    mirror.away.shell = cut_off.into_iter().chain(usual.iter().cloned()).collect();
+    mirror.sync().await.unwrap_err();
+    let count = git(&two.store_there(), &format!("rev-list --count {}", git(&here, "rev-parse HEAD")));
+    assert!((150..=200).contains(&count.parse().unwrap()), "{count} commits");
+
+    mirror.away.shell = usual;
+    mirror.sync().await.unwrap();
+    assert_eq!(files(&there), files(&here));
+    git(&there, "fsck --connectivity-only");
+}
+
+#[tokio::test]
+async fn a_commit_without_its_history_stops_nobody() {
+    let two = Two::new();
+    let (here, there, mirror) = two.ready().await;
+    let store = two.store_there();
+    // Another chat's branch there, without the commit before its last one.
+    git(&here, "checkout -q -b other main");
+    two.commit_more(&here, "before");
+    two.commit_more(&here, "last");
+    let last = git(&here, "rev-parse HEAD");
+    git(&here, "checkout -q chat");
+    for what in ["^{tree}", "^{tree}:last.txt", "^{tree}:before.txt", ""] {
+        let id = git(&here, &format!("rev-parse {last}{}", what.replace("^{tree}:", ":")));
+        let kind = git(&here, &format!("cat-file -t {id}"));
+        let content = Command::new("git").args(["cat-file", &kind, &id]).current_dir(&here).output().unwrap().stdout;
+        let file = two.root.join("object");
+        std::fs::write(&file, content).unwrap();
+        assert_eq!(git(&store, &format!("hash-object -w -t {kind} {}", file.display())), id);
+    }
+    git(&store, &format!("update-ref refs/heads/other {last}"));
+    let walk = || Command::new("git").args(["rev-list", "--all", "--quiet"]).current_dir(&store).output().unwrap().status.success();
+    assert!(!walk());
+
+    two.commit_more(&there, "there");
+    mirror.take(true).await.unwrap();
+    assert_eq!(git(&here, "log -1 --format=%s"), "there");
+    assert!(walk(), "the next one would find it as it was");
+    assert_eq!(git(&here, "log -2 --format=%s other"), "last\nbefore", "the branch is whole where its history is");
+
+    two.commit_more(&here, "here");
+    mirror.sync().await.unwrap();
+    assert_eq!(files(&there), files(&here));
 }
 
 #[tokio::test]

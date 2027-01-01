@@ -9,6 +9,7 @@ import base64
 import contextlib
 import ctypes
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -75,6 +76,14 @@ def write(path, text):
         file.flush()
         os.fsync(file.fileno())
     os.replace(path + ".new", path)
+
+
+def read_text(path):
+    try:
+        with open(path) as file:
+            return file.read()
+    except FileNotFoundError:
+        return ""
 
 
 def remove(path):
@@ -349,11 +358,67 @@ def commits_of(store, ids):
 
 
 def cut_off(store):
+    return read_text(os.path.join(store, "shallow")).split()
+
+
+def end_history_at(store, commits):
+    """Lists commits that have no parents here. That has to happen before they arrive: this program can be ended at any
+    moment, and Git goes no further than a commit whose parents it can't find."""
+    path = os.path.join(store, "shallow")
+    if set(commits) <= {*cut_off(store)}:
+        return
+    lock, until = None, time.time() + 5
+    while lock is None and time.time() < until:
+        try:
+            # Git's own. An agent that fetches writes the same list.
+            lock = os.open(path + ".lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            time.sleep(0.1)
     try:
-        with open(os.path.join(store, "shallow")) as listed:
-            return listed.read().split()
-    except FileNotFoundError:
-        return []
+        # Without the lock too, which can be a leftover. What a fetch then takes off the list is found by `mend`.
+        write(path, "".join(it + "\n" for it in sorted({*cut_off(store), *commits})))
+    finally:
+        if lock is not None:
+            os.close(lock)
+            remove(path + ".lock")
+
+
+def is_whole(store, commits):
+    """Whether Git finds everything that came before these."""
+    try:
+        git(["rev-list", "--quiet", "--stdin"], store, data="".join(it + "\n" for it in commits).encode())
+        return True
+    except Problem:
+        return False
+
+
+def mend(store, commits):
+    """Ends the history at each commit whose parents aren't here, for `commits` and all branches. One such commit stops
+    everybody who works with this project here."""
+    places = glob.glob(os.path.join(glob.escape(store), "worktrees", "*", "HEAD"))
+    heads = [head for head in (read_text(place).strip() for place in places) if not head.startswith("ref: ")]
+    branches = git(["for-each-ref", "--format=%(objectname)"], store).decode().split()
+    cut, parents, missing = {*cut_off(store)}, {}, set()
+    left = [*commits, *heads, *branches]
+    with subprocess.Popen([*GIT, "cat-file", "--batch"], cwd=store, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as git_says:
+        while left:
+            one = left.pop()
+            if one in parents or one in missing:
+                continue
+            git_says.stdin.write(one.encode() + b"\n")
+            git_says.stdin.flush()
+            about = git_says.stdout.readline().split()
+            if len(about) != 3:
+                missing.add(one)
+                continue
+            text = git_says.stdout.read(int(about[2]) + 1).split(b"\n\n", 1)[0].decode(errors="replace").splitlines()
+            before = [row.split()[1] for row in text if row.startswith("parent ")] if about[1] == b"commit" else []
+            parents[one] = [] if one in cut else before
+            # What a tag is about.
+            left += parents[one] + ([text[0].split()[1]] if about[1] == b"tag" else [])
+        git_says.stdin.close()
+    end_history_at(store, [one for one, before in parents.items() if not missing.isdisjoint(before)])
 
 
 def notes_of(session):
@@ -454,7 +519,19 @@ def take(_):
                 if new:
                     pack = tempfile.TemporaryFile(dir=HOME)
                     wanted = "\n".join([*new, "--not", *said["known"]]) + "\n"
-                    git(["pack-objects", "--revs", "--thin", "--stdout", "-q"], chat.store, data=wanted.encode(), out=pack)
+                    send = lambda: git(["pack-objects", "--revs", "--thin", "--stdout", "-q"], chat.store,
+                                       data=wanted.encode(), out=pack)
+                    try:
+                        send()
+                    except Problem:
+                        if is_whole(chat.store, [*new, *said["known"]]):
+                            raise
+                        with alone("project-" + job["project"]):
+                            mend(chat.store, [*new, *said["known"]])
+                        said["cut"] = cut_off(chat.store)
+                        pack.seek(0)
+                        pack.truncate()
+                        send()
     session = job.get("session")
     said["notes"] = notes_of(session)
     said["parts"] = parts_for(session, said["notes"]) if session else []
@@ -496,15 +573,19 @@ def give(_):
                 git(["config", name, value], store)
             os.makedirs(os.path.join(store, "info"), exist_ok=True)
             write(os.path.join(store, "info", "exclude"), job["ignored"])
+            end_history_at(store, job["cut"])
             if job["pack"]:
                 letter.seek(files)
                 unpacked = subprocess.run([*GIT, "index-pack", "--stdin", "--fix-thin"], cwd=store, stdin=letter,
                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 if unpacked.returncode:
                     raise Problem("git index-pack: " + unpacked.stderr.decode(errors="replace").strip())
-            cut = sorted({*cut_off(store), *job["cut"]})
-            if cut:
-                write(os.path.join(store, "shallow"), "".join(it + "\n" for it in cut))
+            # Before a branch leads to it.
+            new = [it for it in (job["commit"], job["head"], *job["refs"].values()) if it] if job["pack"] else []
+            if new and not is_whole(store, new):
+                mend(store, new)
+                if not is_whole(store, new):
+                    raise Problem("a part of the history is missing")
         with alone("chat-" + chat.id):
             if job["commit"]:
                 now = chat.look()

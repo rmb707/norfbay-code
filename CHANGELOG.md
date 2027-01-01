@@ -9,6 +9,7 @@
 - NB Code starts far fewer Git and GitHub programs in the background, so they take less of the processor from your agents and your other work.
 - Where an agent works in a chat that no window or phone has open, its count of changed lines can now be a minute behind instead of 15 seconds. Open chats, finished replies, commits and a window you come back to are as quick as before.
 - A watched pull request of a chat whose agent is at work is looked up every two minutes. As soon as the agent stops, it is looked up as often as before.
+- A chat on another computer no longer stops with “revision walk setup failed” after a restart or a lost connection in the middle of a copy. NB Code now sends the end of the history first, and repairs a copy that is already damaged by itself.
 - On a Mac reached over SSH, an agent now ends when the connection is lost, as on Linux and Windows.
 
 ## 0.16.9 beta
