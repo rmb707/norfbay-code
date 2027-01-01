@@ -727,7 +727,9 @@ export const Sidebar = memo(function Sidebar({
       <nav
         ref={treeRef}
         aria-label="Projects and threads"
-        tabIndex={0}
+        // Only once it has something. iOS never listed what came into this box later, if it could have the focus while it
+        // was still empty, so VoiceOver had no projects to read when they took a moment to arrive.
+        tabIndex={nodes.length ? 0 : undefined}
         {...picking}
         onPointerDown={drag.onPointerDown}
         onMouseDownCapture={(e) => {
