@@ -526,7 +526,8 @@ async fn stays_stopped_in(kind: &str) {
     if kind == "ssh" {
         chat.on_ssh().await;
     } else {
-        assert_eq!(chat.move_to(json!({ "kind": kind })).await.0, StatusCode::OK);
+        let (status, said) = chat.move_to(json!({ "kind": kind })).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {said}");
     }
     assert!(chat.ask("echo went on").await.ends_with("went on"));
     let heard = app.timeline().into_iter().rfind(|item| item.role == "user").unwrap().content;
