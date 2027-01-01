@@ -60,7 +60,7 @@ class TitleWindow : Form
         if (Icon != null) e.Graphics.DrawIcon(Icon, new Rectangle(Scaled(12), (BarHeight - Scaled(16)) / 2, Scaled(16), Scaled(16)));
         TextRenderer.DrawText(e.Graphics, Caption, Font, new Rectangle(Scaled(38), 0, bar.Width / 2, bar.Height), ink,
                               TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        using var glyphs = new Font(GlyphFont, 7.5f);
+        using var glyphs = new Font(GlyphFont, Scaled(10), GraphicsUnit.Pixel);
         foreach (var (hit, glyph) in new[] { (HtMinimize, "\uE921"), (HtMaximize, WindowState == FormWindowState.Maximized ? "\uE923" : "\uE922"), (HtClose, "\uE8BB") }) {
             var place = ButtonPlace(hit);
             var lit = hover == hit;
@@ -118,7 +118,7 @@ class TitleWindow : Form
                 Light(0);
                 pressed = 0;
                 break;
-            case 0xA1 when (int)m.WParam is HtMinimize or HtMaximize or HtClose: // WM_NCLBUTTONDOWN
+            case 0xA1 or 0xA3 when (int)m.WParam is HtMinimize or HtMaximize or HtClose: // WM_NCLBUTTONDOWN, WM_NCLBUTTONDBLCLK
                 pressed = (int)m.WParam;
                 return;
             case 0xA2 when (int)m.WParam is HtMinimize or HtMaximize or HtClose: // WM_NCLBUTTONUP

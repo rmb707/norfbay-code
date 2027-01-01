@@ -76,7 +76,7 @@ static class Computers
             using var run = Process.Start(new ProcessStartInfo(program, "status --json")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = System.Text.Encoding.UTF8 })!;
             using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-            try { return await run.StandardOutput.ReadToEndAsync(limit.Token); }
+            try { return await run.StandardOutput.ReadToEndAsync().WaitAsync(limit.Token); }
             catch (OperationCanceledException) { run.Kill(); return ""; }
         } catch (Exception) { return ""; }
     }

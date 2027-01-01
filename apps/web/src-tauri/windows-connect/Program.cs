@@ -19,21 +19,19 @@ sealed class Connect : TitleWindow
     Destination? current, target;
     List<Destination> known = Computers.Load(), found = [];
     string view = "choose", problem = "";
-    bool ready, searching, add;
+    bool ready, searching, add, maximized;
     readonly System.Windows.Forms.Timer timeout = new() { Interval = 20000 }, again = new() { Interval = 5000 };
 
     public Connect()
     {
         Text = Caption = "NB Code";
-        Font = new Font("Segoe UI", 9);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleMode = AutoScaleMode.None;
-        MinimumSize = new Size(Scaled(480), Scaled(480));
+        Rescale();
         Place();
         switcher.FlatAppearance.BorderSize = 0;
-        switcher.Padding = new Padding(0, 0, Scaled(16), 0);
         switcher.Click += (_, _) => OpenMenu();
-        switcher.Paint += (_, e) => Glyph(e.Graphics, "\uE70D", new Rectangle(switcher.Width - Scaled(22), 0, Scaled(16), switcher.Height), Ink);
+        switcher.Paint += (_, e) => Glyph(e.Graphics, "\uE70D", new Rectangle(switcher.Width - Scaled(22), 0, Scaled(16), switcher.Height), Ink, DeviceDpi);
         menu.HandleCreated += (_, _) => { var round = 2; DwmSetWindowAttribute(menu.Handle, 33, ref round, 4); };
         Controls.Add(home);
         Controls.Add(switcher);
@@ -41,8 +39,17 @@ sealed class Connect : TitleWindow
         again.Tick += async (_, _) => await TryAgain();
         Shown += async (_, _) => await Start();
         Activated += async (_, _) => await TakeColor();
+        Resize += (_, _) => { if (WindowState != FormWindowState.Minimized) maximized = WindowState == FormWindowState.Maximized; };
+        DpiChanged += (_, _) => Rescale();
         FormClosing += (_, _) => KeepPlace();
         FormClosed += (_, _) => { timeout.Dispose(); again.Dispose(); };
+    }
+
+    void Rescale()
+    {
+        Font = menu.Font = new Font("Segoe UI", Scaled(12), GraphicsUnit.Pixel);
+        MinimumSize = new Size(Scaled(480), Scaled(480));
+        switcher.Padding = new Padding(0, 0, Scaled(16), 0);
     }
 
     async Task Start()
@@ -62,7 +69,7 @@ sealed class Connect : TitleWindow
         home.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
         home.CoreWebView2.NavigationStarting += (_, e) => e.Cancel = ready;
         home.CoreWebView2.ProcessFailed += (_, e) => {
-            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) BeginInvoke(Restart);
+            if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited or CoreWebView2ProcessFailedKind.RenderProcessExited) BeginInvoke(Restart);
         };
         home.CoreWebView2.NewWindowRequested += (_, e) => e.Handled = true;
         home.CoreWebView2.WebMessageReceived += async (_, e) => {
@@ -117,7 +124,8 @@ sealed class Connect : TitleWindow
         searching = false;
         if (IsDisposed) return;
         Tell();
-        if (menu.Visible) FillMenu();
+        // Rows that move while the menu is open would put another one under the pointer.
+        if (menu.Visible) foreach (ToolStripItem item in menu.Items) if (item.Tag is Destination computer) item.Text = Label(computer);
     }
 
     /// Shows the start page. A computer that is open stays open behind it.
@@ -206,10 +214,15 @@ sealed class Connect : TitleWindow
             e.Handled = true;
             if (!e.IsUserInitiated || !Uri.TryCreate(e.Uri, UriKind.Absolute, out var url)) return;
             if (to.Allows(url)) web.Navigate(url.AbsoluteUri);
-            else if (url.Scheme == Uri.UriSchemeHttps) Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
+            else if (url.Scheme == Uri.UriSchemeHttps) {
+                try { Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }); }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
         };
         web.NavigationCompleted += (_, e) => {
             if (page != browser || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+            // A page that turns into a download ends like this, and the one before it stays.
+            if (current != null && e.WebErrorStatus == CoreWebView2WebErrorStatus.ConnectionAborted) return;
             // The page can't be taken away while it reports.
             BeginInvoke(new Action(async () => { if (page == browser) await Arrived(to, e.IsSuccess, e.HttpStatusCode); }));
         };
@@ -219,7 +232,7 @@ sealed class Connect : TitleWindow
         web.Navigate(to.Initial.AbsoluteUri);
     }
 
-    /// Every page ends with Edge's process, the start page too. Asking first keeps a crash that repeats from going round.
+    /// The start page ended, and with Edge's own process every other page too. Asking first keeps a crash that repeats from going round.
     void Restart()
     {
         ready = false;
@@ -233,15 +246,19 @@ sealed class Connect : TitleWindow
     async Task Arrived(Destination at, bool success, int status)
     {
         timeout.Stop();
+        // Edge writes down what was opened, and a link lets someone in.
+        if (at.IsLink) _ = page!.CoreWebView2.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.BrowsingHistory);
         if (status is 401 or 403) {
             current = null;
             Choose($"{at.Name} doesn’t let this PC in. Check your Tailscale account, or add it with a new one-time link.");
             return;
         }
         if (!success || status >= 500) {
+            var choosing = current != null && home.Visible;
+            target = current ?? at;
             current = null;
-            target = at;
-            Offline();
+            if (choosing) Choose();
+            else Offline();
             return;
         }
         // A reload behind the start page leaves it where it is.
@@ -249,8 +266,8 @@ sealed class Connect : TitleWindow
         current = new Destination(at.Origin, at.Origin);
         known = Computers.Remember(known, current);
         switcher.Text = current.Name;
-        await TakeColor();
         Back();
+        await TakeColor();
     }
 
     static void Limit(CoreWebView2 web)
@@ -294,13 +311,15 @@ sealed class Connect : TitleWindow
         _ = Search();
     }
 
+    string Label(Destination computer) =>
+        searching || computer == current || found.Contains(computer) ? computer.Name : $"{computer.Name} (not answering)";
+
     void FillMenu()
     {
         menu.SuspendLayout();
         menu.Items.Clear();
         foreach (var computer in All()) {
-            var off = !searching && computer != current && !found.Contains(computer);
-            var item = new ToolStripMenuItem(off ? $"{computer.Name} (not answering)" : computer.Name) { Checked = computer == current };
+            var item = new ToolStripMenuItem(Label(computer)) { Checked = computer == current, Tag = computer };
             item.Click += async (_, _) => await Open(computer);
             menu.Items.Add(item);
         }
@@ -333,7 +352,7 @@ sealed class Connect : TitleWindow
     {
         var place = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         try {
-            File.WriteAllText(Placement, JsonSerializer.Serialize(new Spot(place.X, place.Y, place.Width, place.Height, WindowState == FormWindowState.Maximized)));
+            File.WriteAllText(Placement, JsonSerializer.Serialize(new Spot(place.X, place.Y, place.Width, place.Height, maximized)));
         } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
@@ -411,9 +430,9 @@ sealed class Connect : TitleWindow
         return 0;
     }
 
-    static void Glyph(Graphics on, string glyph, Rectangle place, Color ink)
+    static void Glyph(Graphics on, string glyph, Rectangle place, Color ink, int dpi)
     {
-        using var font = new Font(GlyphFont, 7);
+        using var font = new Font(GlyphFont, 9 * dpi / 96, GraphicsUnit.Pixel);
         TextRenderer.DrawText(on, glyph, font, place, ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
     }
 
@@ -421,7 +440,7 @@ sealed class Connect : TitleWindow
 
     sealed class MenuLook(MenuColors colors) : ToolStripProfessionalRenderer(colors)
     {
-        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) => Glyph(e.Graphics, "\uE73E", e.ImageRectangle, e.Item.ForeColor);
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) => Glyph(e.Graphics, "\uE73E", e.ImageRectangle, e.Item.ForeColor, e.ToolStrip!.DeviceDpi);
     }
 
     sealed class MenuColors(Color lifted, Color back) : ProfessionalColorTable
