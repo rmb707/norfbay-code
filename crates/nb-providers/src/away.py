@@ -900,7 +900,8 @@ def run(job):
             time.sleep(patience / 1000)
             return output.is_unheard()
         listener = select.poll()
-        listener.register(1, 0)
+        # macOS tells nothing to who asks for nothing. Elsewhere, input that waits would count as an answer.
+        listener.register(1, select.POLLIN if sys.platform == "darwin" else 0)
         return bool(listener.poll(patience))
 
     def watch():

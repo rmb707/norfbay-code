@@ -602,6 +602,52 @@ def has_hung_up():
         assert!(alive && !folder.join("ended").exists(), "what was told to stay was ended");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_says_nothing_ends_with_the_connection() {
+        use std::time::{Duration, Instant};
+        let folder = std::env::temp_dir().join(nb_core::new_id("nb-away-lost"));
+        let _removed = nb_core::files::Temporary::at(folder.clone());
+        std::fs::create_dir_all(folder.join("work")).unwrap();
+        // The shell stays, so that there is something below the agent too.
+        let agent = "echo $$ > agent; sleep 300 & echo $! > below; wait";
+        let job = serde_json::json!({ "name": "chat", "folder": "/work", "args": ["sh", "-c", agent], "env": {} });
+        let code = format!("__name__ = 'away'\n{HELPER}\nrun(json.loads(sys.argv[1]))");
+        let mut helper = std::process::Command::new("python3")
+            .args(["-I", "-c", &code, &job.to_string()])
+            .env("HOME", &folder)
+            .env("NB_AWAY_ROOT", &folder)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = helper.stdout.take().unwrap();
+        let pid_in = |name: &str| std::fs::read_to_string(folder.join("work").join(name)).unwrap_or_default().trim().to_string();
+        let until = Instant::now() + Duration::from_secs(30);
+        while pid_in("below").is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pids = [pid_in("agent"), pid_in("below")];
+        std::thread::sleep(Duration::from_millis(1500));
+        let stayed = helper.try_wait().unwrap().is_none();
+        drop(output);
+        let mut status = None;
+        let until = Instant::now() + Duration::from_secs(30);
+        while status.is_none() && Instant::now() < until {
+            status = helper.try_wait().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        helper.kill().ok();
+        helper.wait().ok();
+        let left: Vec<_> = pids
+            .iter()
+            .filter(|pid| !pid.is_empty() && std::process::Command::new("kill").args(["-9", pid]).status().unwrap().success())
+            .collect();
+        assert!(pids.iter().all(|pid| !pid.is_empty()), "the agent didn't start");
+        assert!(stayed, "it ended while it was still heard");
+        assert!(status.is_some(), "the helper stayed");
+        assert!(left.is_empty(), "still there: {left:?}");
+    }
+
     #[test]
     fn only_a_broken_pipe_ends_the_copy_on_windows_without_a_note() {
         let asks = "
