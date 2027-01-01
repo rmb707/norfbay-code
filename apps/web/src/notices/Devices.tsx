@@ -230,9 +230,8 @@ export function DeviceList() {
   return (
     <SettingsGroup title={remote ? "Device approvals" : "Devices that can use this computer"}>
       {remote && <p className="px-3 pt-3 text-xs leading-relaxed text-[var(--fg-muted)]">
-        Owner trust lets apps and programs on your computer use terminals and answer supervised questions.
-        To use restricted features, open a fresh one-time link from the server’s <code>nb open</code> command in this app.
-        Only a separately approved browser can change Programs on this device.
+        This device can do what you can do in NB Code on the server. Only letting in or removing other devices stays there,
+        unless you enable approvals here.
       </p>}
       {remote && typeof known.own_programs === "boolean" && (
         <div data-own-programs className="space-y-1 p-3 text-xs">
@@ -261,7 +260,7 @@ export function DeviceList() {
           <p className="font-medium">Trusted by owner</p>
           <p>Browsers and apps on machines that Tailscale verifies belong to this server’s owner can connect automatically. Programs on those machines can do the same, including answering questions, approving supervised work and running terminal commands. This does not enable the separate Programs switch or device approvals.</p>
           <p>Turn off automatic access to require manual approval. Removing a device also keeps automatic access off.</p>
-          <p>Direct requests for secrets and MCP require a one-time link from <code>nb open</code>. Device settings require local access. The terminal runs as the server user and can reach private files, create links and change device access. Only trust machines you would give a shell on this server.</p>
+          <p>They need no second approval for saved sign-ins, secrets or MCP. Device settings require local access. The terminal runs as the server user and can reach private files, create links and change device access. Only trust machines you would give a shell on this server.</p>
           {known.damaged && <div role="alert" className="space-y-2">
             <p>Automatic access is off because the device list could not be read. Restore a known good list first if you need to keep previous exclusions.</p>
             <ConfirmButton label="Reset automatic access" question="Previously excluded machines may reconnect if their exclusions were lost. Reset automatic access?" confirm="Reset" onConfirm={() => void recover()} className={SECONDARY}>Reset automatic access</ConfirmButton>

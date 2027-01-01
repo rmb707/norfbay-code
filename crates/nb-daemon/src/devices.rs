@@ -100,12 +100,10 @@ impl Device {
         })
     }
 
-    fn explicit_browser(&self, client: &AllowedDevice) -> bool {
-        self.id != HERE
-            && self.id == client.id
-            && !client.owner_only()
-            && matches!(client.by, By::Browser(_))
-            && self.browser(&client.by).is_some()
+    /// Whether this is a browser that was let in itself, by an answer or as the owner's, and not through Programs.
+    fn own_browser(&self, client: &AllowedDevice) -> bool {
+        let list = if client.owner_only() { &self.owner_browsers } else { &self.browsers };
+        self.id != HERE && self.id == client.id && matches!(client.by, By::Browser(_)) && Self::matching(list, &client.by).is_some()
     }
 
     fn lets_in(&self, by: &By) -> bool {
@@ -446,7 +444,7 @@ impl Devices {
         let mut next = saved.clone();
         let target = next.devices.iter_mut().find(|device| device.id == id).context("That device is no longer in the list.")?;
         if let Some(client) = remote {
-            anyhow::ensure!(target.explicit_browser(client), "Only a separately approved browser on this device can change Programs.");
+            anyhow::ensure!(target.own_browser(client), "Only a browser of this device that was let in itself can change Programs.");
         }
         target.programs = allowed;
         self.save(&next)?;

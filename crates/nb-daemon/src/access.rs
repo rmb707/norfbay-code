@@ -803,12 +803,6 @@ async fn decide(gate: &Gate, mut req: Request, next: Next, mut asked: Option<&mu
         };
         match device {
             Some(device) => {
-                if device.owner_only() && owner::requires_explicit_grant(req.method(), &path) {
-                    return Err((StatusCode::FORBIDDEN,Json(json!({
-                        "code":"explicit_grant_required",
-                        "error":"This action needs an explicit approval. Use a fresh one-time link from nb open on the server, or use the server’s own window."
-                    }))).into_response());
-                }
                 req.extensions_mut().insert(device);
             }
             None if needs_no_key(req.method(), &path) => {

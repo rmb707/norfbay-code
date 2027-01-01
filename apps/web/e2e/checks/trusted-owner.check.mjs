@@ -51,23 +51,20 @@ esac
     const known=await sandbox.api("GET","/api/devices");
     const row=known.devices.find(d=>d.id==="node3");
     check("owner trust does not grant programs or approvals",row?.trusted_by_owner && !row.programs && !row.approver && !known.waiting.length);
-    check("no device administration, secrets, project keys or MCP", (await Promise.all([
-      from("/api/device-requests/programs",{allowed:true},key,{},"PUT"),
-      from("/api/devices",null,key),from("/api/secrets",null,key),from("/api/projects/"+sandbox.projects[0].project.id+"/keys",null,key),from("/api/mcp",{},key),
+    const [{project, threads:[task, question]}] = sandbox.projects;
+    check("a trusted browser cannot administer devices or review others without enrolling", (await Promise.all([
+      from("/api/devices",null,key),
       from("/api/device-requests/test/decide",{number:"1234",allow:true},key)
     ])).every(r=>r.status===403));
-    const [{project, threads:[task, question]}] = sandbox.projects;
-    for (const [path,body,method] of [
-      ["/api/integrations/github/sync-mcp",{}],
-      ["/api/tailscale/bundle",null],
-      ["/api/tailscale/apply",{}],
-      ["/api/tailscale/sync",{}],
-      [`/api/projects/${project.id}/connectors`,{},"PATCH"],
-      ["/api/import/run",{mcps:true}],
-    ]) {
-      const result=await from(path,body,key,{},method);
-      check("explicit approval required for "+path,result.status===403 && result.body?.code==="explicit_grant_required",result.status);
+    const open=["/api/secrets","/api/sign-ins",`/api/projects/${project.id}/keys`];
+    for (const path of open) {
+      const result=await from(path,null,key);
+      check("no second approval for "+path,result.status===200,result.status);
+      check("an identified agent gets no owner trust for "+path,(await from(path,null,key,{"x-nb-asker":"helper"})).status===401);
     }
+    check("no second approval to change connectors",(await from(`/api/projects/${project.id}/connectors`,{},key,{},"PATCH")).body?.code!=="explicit_grant_required");
+    const programs=async allowed=>(await from("/api/device-requests/programs",{allowed},key,{},"PUT")).body?.own_programs;
+    check("a trusted browser switches Programs on its own device",await programs(true)===true && await programs(false)===false);
     const db = new DatabaseSync(join(sandbox.home,"nb-code.sqlite"));
     const page = await chrome.page(servers[0].base,"desktop",{key:null});
     try {
@@ -95,7 +92,8 @@ esac
       await page.key(",","m");
       await page.until("document.querySelector('[data-settings-tab=privacy]')");
       await page.click("[data-settings-tab=privacy]");
-      check("the secret refusal explains one-time approval",await page.until(`document.body.innerText.includes("one-time link") && document.body.innerText.includes("nb open")`));
+      check("saved secrets open without another approval",await page.until(`document.body.innerText.includes("No secrets yet")`) &&
+        await page.ev(`!/explicit approval|nb open/.test(document.body.innerText)`));
       check("the trusted workspace has no page errors",!page.errors.length,page.errors);
       const notice={id:"desktop-upgrade",sound:false,way:"app"};
       await page.ev(`localStorage.setItem("nb-code-device",JSON.stringify(${JSON.stringify(notice)}))`);
