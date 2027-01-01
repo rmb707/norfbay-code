@@ -70,9 +70,52 @@ pub fn start(command: &mut Command) -> std::io::Result<Child> {
     if let Some(folder) = &started.folder {
         command.env(FOLDER, folder);
     }
-    let child = command.spawn()?;
+    let child = spawn(command)?;
     child.id().into_iter().for_each(|id| remember(id, started.clone()));
     Ok(child)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    command.spawn()
+}
+
+/// A program can ask Linux to end it together with its parent, as Grok does. Linux takes the thread that started it for the
+/// parent, and the runtime ends its threads when they have nothing to do. Grok was told to end in the middle of its work every few
+/// minutes that way. So programs are started by threads that stay as long as NB Code itself.
+#[cfg(target_os = "linux")]
+fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    use std::sync::mpsc::{Sender, channel};
+    type Start = Box<dyn FnOnce() + Send>;
+    /// Those with nothing to do. There are only as many as programs were ever started at the same moment, so one that waits
+    /// for a slow disk holds up no other.
+    static STARTERS: Mutex<Vec<Sender<Start>>> = Mutex::new(Vec::new());
+    let starters = || STARTERS.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let idle = starters().pop();
+    let starter = match idle {
+        Some(starter) => starter,
+        None => {
+            let (starter, work) = channel::<Start>();
+            let all = move || work.into_iter().for_each(|start| start());
+            std::thread::Builder::new().name("nb-starter".into()).spawn(all)?;
+            starter
+        }
+    };
+    let (say, said) = channel();
+    let runtime = tokio::runtime::Handle::current();
+    let mut given = std::mem::replace(command, Command::new(""));
+    let start = move || {
+        let _inside = runtime.enter();
+        let child = given.spawn();
+        let _ = say.send((given, child));
+    };
+    let gone = || std::io::Error::other("the thread that starts programs is gone");
+    starter.send(Box::new(start)).map_err(|_| gone())?;
+    let (given, child) = said.recv().map_err(|_| gone())?;
+    *command = given;
+    starters().push(starter);
+    child
 }
 
 /// Dead PID sweeps are expensive under high concurrency (`O(P)` `kill(0)` syscalls under the global
@@ -308,6 +351,40 @@ mod tests {
         let ended = std::process::Command::new("taskkill").args(["/F", "/PID", &left.to_string()]).output().unwrap();
         assert!(ended.status.success());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Not a test: a program that wants to end with its parent, as Grok does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "waits on purpose"]
+    fn ends_with_its_parent() {
+        // SAFETY: only sets what happens to this program.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+        std::fs::write(std::env::var_os("SAYS_IT_IS_READY_IN").unwrap(), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_program_outlives_the_thread_that_asked_for_it() {
+        let ready = std::env::temp_dir().join(crate::new_id("nb-started"));
+        let (runtime, file) = (tokio::runtime::Handle::current(), ready.clone());
+        let asks = move || {
+            let _inside = runtime.enter();
+            let mut program = Command::new(std::env::current_exe().unwrap());
+            program.args(["started::tests::ends_with_its_parent", "--exact", "--ignored"]).env("SAYS_IT_IS_READY_IN", &file);
+            let child = start(program.stdout(std::process::Stdio::null()).kill_on_drop(true)).unwrap();
+            assert_eq!(program.as_std().get_args().count(), 3, "it can be started again");
+            while !file.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child
+        };
+        let mut child = std::thread::spawn(asks).join().unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+        assert!(ended.is_err(), "it ended with that thread: {ended:?}");
+        child.kill().await.unwrap();
+        std::fs::remove_file(ready).unwrap();
     }
 
     #[cfg(unix)]
