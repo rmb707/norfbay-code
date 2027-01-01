@@ -491,4 +491,38 @@ except Problem:
     print('gave up')";
         assert_eq!(python(asks), "set() {9} {9}\nunknown\n[5]\ngave up");
     }
+
+    #[test]
+    fn the_connection_is_not_asked_about_while_windows_output_is_being_written() {
+        let asks = "
+asked = []
+has_hung_up = lambda: asked.append(1) or True
+data = bytes(range(256)) * 4096
+source, feed = os.pipe()
+read, write = os.pipe()
+out = os.dup(1)
+os.dup2(write, 1)
+output = Output()
+copying = threading.Thread(target=output.copy, args=(os.fdopen(source, 'rb'),))
+copying.start()
+def send():
+    rest = memoryview(data)
+    while rest:
+        rest = rest[os.write(feed, rest):]
+    os.close(feed)
+threading.Thread(target=send).start()
+# Nobody reads yet: the pipe fills, and the next write waits.
+while select.select([], [write], [], 0)[1]:
+    time.sleep(0.01)
+time.sleep(0.2)
+said = [output.is_unheard()]
+came = b''
+while len(came) < len(data):
+    came += os.read(read, 65536)
+copying.join()
+said.append(output.is_unheard())
+os.dup2(out, 1)
+print(said, came == data, len(asked))";
+        assert_eq!(python(asks), "[False, True] True 1");
+    }
 }
