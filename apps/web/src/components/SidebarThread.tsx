@@ -31,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { ledLine, leadersFor, leads, LIVE_LANES, masterOf, sorted, underRow, unnamed, useLed, useUnfolded } from "../led";
+import { usePhone } from "../hooks/usePhone";
 import { formatModelLabel, useModelNames } from "../modelLabels";
 import { openThreadWindow } from "../deepLinks";
 import { MuteItem } from "../notices/MuteItem";
@@ -244,9 +245,13 @@ export const ThreadRow = memo(function ThreadRow({
   const added = tn.lines_added ?? 0;
   const deleted = tn.lines_deleted ?? 0;
   const files = tn.changed_files ?? 0;
+  const phone = usePhone();
   const age = relTime(t.updated_at, now);
   useModelNames();
   const details = [formatModelLabel(t.model), t.branch, host, added || deleted ? `+${added} −${deleted}` : null].filter(Boolean);
+  const secondary = phone
+    ? [host, t.branch, added || deleted ? `+${added} −${deleted}` : null].filter(Boolean)
+    : [age, ...details];
   const Icon = picked ? SquareCheck : loopId ? LoopIcon : (status === "update" && tn.goes_on ? Hourglass : state?.Icon) ?? (waitsFor || (tn.goes_on && !line) ? Hourglass : leads(t) ? Compass : settled ? Check : MessageSquare);
   const canRename = !isMaster;
   const organize = (change: ThreadChange) => on.onOrganize([t.id], change);
@@ -344,13 +349,13 @@ export const ThreadRow = memo(function ThreadRow({
                 )}
                 {loopId && note && <span className="block truncate text-[11px] font-medium tabular-nums touch:text-xs" style={{ color: loopColor }}>{note}</span>}
                 {!loopId && !activity && !line && (waitsFor ?? note) && <span className="block truncate text-[10.5px] leading-snug text-[var(--fg-subtle)] touch:text-[12px]">{waitsFor ?? note}</span>}
-                {!activity && !line && !waitsFor && !note && <span className="hidden truncate text-[12px] leading-snug text-[var(--fg-subtle)] touch:block">{[age, ...details].join(" · ")}</span>}
+                {!activity && !line && !waitsFor && !note && secondary.length > 0 && <span className="hidden truncate text-[12px] leading-snug text-[var(--fg-subtle)] touch:block">{secondary.join(" · ")}</span>}
               </span>
             </button>
           </Tooltip>
         )}
 
-        {folds && !unfolded && (
+        {folds && !unfolded && !(phone && line) && (
           <span className="shrink-0 rounded-full bg-[var(--surface-elevated)] px-1.5 text-[10px] font-medium tabular-nums text-[var(--fg-muted)]">{own.length || lanes.length}</span>
         )}
         {isMaster && openFindings > 0 && (
@@ -451,6 +456,7 @@ export const ThreadRow = memo(function ThreadRow({
 
       {menu && (
         <RowMenu anchor={menu} label={`Actions for ${t.title}`} onClose={() => setMenu(null)} data-thread-context-menu={t.id}>
+          {phone && <p className="break-words px-2.5 py-2 text-xs text-[var(--fg-muted)]">{[title, age, ...details].join(" · ")}</p>}
           {!isMaster && (
             <>
               <MenuItem icon={Pencil} shortcut="F2" onSelect={() => setRenaming(true)}>Rename</MenuItem>

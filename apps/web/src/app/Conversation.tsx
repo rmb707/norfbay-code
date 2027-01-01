@@ -1,11 +1,12 @@
-import { useMemo } from "react";
-import { Repeat2 } from "lucide-react";
+import type { ApprovalRequest } from "../types";
+import { useMemo, useState } from "react";
 import { readTurnMeta } from "../turnFailure";
 import { formatMoment } from "../automationSchedule";
-import { ShieldAlert } from "lucide-react";
+import { ArrowDown, Repeat2, ShieldAlert } from "lucide-react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { hasOlderMessages } from "../threadTimeline";
-import { ComposerDock } from "../components/ComposerDock";
+import { usePhone } from "../hooks/usePhone";
+import { ComposerDock, ReviewChanges } from "../components/ComposerDock";
 import { ApprovalReason } from "../components/ApprovalReason";
 import { BackgroundWork } from "../composer/BackgroundWork";
 import { QueuedMessages } from "../composer/QueuedMessages";
@@ -50,6 +51,17 @@ import type { useRowHandlers } from "./useRowHandlers";
 import type { useQuestions } from "./useQuestions";
 import type { useLedAndGoal } from "./useLedAndGoal";
 
+function commandOf(approval: ApprovalRequest): string | undefined {
+  if (approval.tool_name !== "run_command") return;
+  try {
+    const command = JSON.parse(approval.canonical_args_json).command;
+    if (typeof command === "string") return command;
+  } catch {
+    // The full reason is still shown when an older server sends different arguments.
+  }
+}
+
+/** The messages of the open thread and the message box. */
 /** The messages of the open thread and the message box. */
 export function Conversation({
   loopReplyRef,
@@ -107,6 +119,7 @@ export function Conversation({
   loopReplyRef?: (node: HTMLDivElement | null) => void;
   activeState: import("../types").ProjectStatePayload;
 }) {
+  const phone = usePhone();
   const isEmptyHeroStage = timeline.length === 0 && unsentHere.length === 0 && !activeStreaming;
   const unread = activeStreaming ? timeline.filter((item) => activeStreaming.unread.includes(item.id)) : NONE;
   const openQuestion = questionFor(activeThread);
@@ -120,6 +133,67 @@ export function Conversation({
         (p.provider_tier === "frontier" && !p.is_open_weight && !["fleet-local", "fleet-trustedrouter", "persistent-orchestrator"].includes(p.id))),
     };
   }, [sys, loopReplyRef]);
+  const deck = activeThread && (led.length > 0 || leads(activeThread)) && !isEmptyHeroStage && (
+    <LedPanel key={selectedThreadId} leader={activeThread} led={led} lanes={activeThreadTreeNode?.lanes ?? NONE} catalog={ledCatalog} feed={leads(activeThread) ? feed : undefined} {...ledOn} />
+  );
+  const threadApprovals = pendingApprovals.filter(a => a.project_id === activeState.project.id &&
+    !a.lane_id && (!a.thread_id || a.thread_id === activeThread?.id));
+  // The phone keeps the decision in flow, above the same composer. Never displace a question or a draft.
+  const pinned = phone && !isEmptyHeroStage && !openQuestion;
+  const [deciding, setDeciding] = useState(false);
+  const decide = async (id: string, allow: boolean) => {
+    if (!pinned) return handleDecideApproval(id, allow);
+    if (deciding) return;
+    setDeciding(true);
+    try {
+      await handleDecideApproval(id, allow);
+    } finally {
+      setDeciding(false);
+    }
+  };
+  const approvalCards = threadApprovals.length > 0 && (
+    <div data-inline-approvals="true" className="space-y-2 pt-1">
+      {threadApprovals.map((a) => (
+        <div
+          key={a.id}
+          data-inline-approval-card={a.id}
+          className="nb-glass-card rounded-[16px] border border-[var(--warning)]/40 bg-[color-mix(in_srgb,var(--warning)_8%,var(--surface))] px-4 py-3 text-xs"
+        >
+          <div className="flex items-start gap-2.5">
+            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] bg-[var(--warning)]/15 text-[var(--warning)]">
+              <ShieldAlert className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold text-[var(--warning)]">Approval needed</div>
+              <div className="mt-1 break-words tabular-nums text-[11px] text-[var(--fg)]">
+                <ApprovalReason text={a.reason} command={pinned ? commandOf(a) : undefined} />
+              </div>
+              <div className="mt-2.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  data-approve-resume={a.id}
+                  disabled={pinned && deciding}
+                  onClick={() => void decide(a.id, true)}
+                  className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-fg)] transition hover:brightness-110 active:scale-95"
+                >
+                  Approve and continue
+                </button>
+                <button
+                  type="button"
+                  data-deny-approval={a.id}
+                  disabled={pinned && deciding}
+                  onClick={() => void decide(a.id, false)}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] active:scale-95"
+                >
+                  Deny
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
   const renderComposer = (centeredMode: boolean) => (
     <ErrorBoundary scope="panel" label="The message box" resetKey={selectedThreadId}>
     <ComposerDock
@@ -153,9 +227,9 @@ export function Conversation({
       sandboxStatus={sys?.sandbox ?? null}
       sandboxPorts={routeProject?.sandbox_ports}
       contextStats={contextStats}
-      diffStats={diffStats}
-      showJumpBottom={scroll.away}
-      floating={!centeredMode}
+      diffStats={phone && !centeredMode ? null : diffStats}
+      showJumpBottom={!phone && scroll.away}
+      floating={!centeredMode && !phone}
       centered={centeredMode}
       suggestion={suggestion}
       contextWindowOverride={activeThread?.context_window_override ?? null}
@@ -202,9 +276,18 @@ export function Conversation({
         onClose={() => setFindOpen(false)}
       />
     )}
-    {activeThread && (led.length > 0 || leads(activeThread)) && !isEmptyHeroStage && (
-      <LedPanel key={selectedThreadId} leader={activeThread} led={led} lanes={activeThreadTreeNode?.lanes ?? NONE} catalog={ledCatalog} feed={leads(activeThread) ? feed : undefined} {...ledOn} />
-    )}
+    {phone && !isEmptyHeroStage && (deck || diffStats || scroll.away) ? (
+      <div data-phone-context className="nb-toolbar-glass">
+        {deck}
+        {scroll.away && (
+          <button type="button" data-jump-bottom="true" aria-label="Latest" className="nb-tool-btn mr-auto text-[var(--accent)]" onClick={scroll.follow}>
+            <ArrowDown className="size-4" />
+            {!deck && "Latest"}
+          </button>
+        )}
+        {diffStats && <ReviewChanges diffStats={diffStats} onOpenDiff={composerOn.onOpenDiff} />}
+      </div>
+    ) : deck}
     <TimelineMinimap
       items={isQuiet ? readTimeline : timeline}
       activeItemId={findItemId}
@@ -228,7 +311,7 @@ export function Conversation({
       role="region"
       aria-label="Conversation"
       tabIndex={0}
-      style={{ scrollbarGutter: "stable", overflowAnchor: "none", paddingBottom: isEmptyHeroStage ? undefined : "calc(var(--dock-height, 220px) - 24px)" }}
+      style={{ scrollbarGutter: "stable", overflowAnchor: "none", paddingBottom: isEmptyHeroStage || phone ? undefined : "calc(var(--dock-height, 220px) - 24px)" }}
       onScroll={scroll.onScroll}
       onClickCapture={scroll.onClickCapture}
       className={`flex-1 overflow-y-auto px-3.5 pt-5 sm:px-5 ${
@@ -378,57 +461,7 @@ export function Conversation({
           </div>
         )}
 
-        {/* INLINE THREAD-SCOPED APPROVAL CARDS — Never hide blocked commands in Radar! */}
-        {(() => {
-          const threadApprovals = pendingApprovals.filter(
-            (a) =>
-              a.project_id === activeState.project.id &&
-              !a.lane_id &&
-              (!a.thread_id || a.thread_id === activeThread?.id),
-          );
-          if (threadApprovals.length === 0) return null;
-          return (
-            <div data-inline-approvals="true" className="space-y-2 pt-1">
-              {threadApprovals.map((a) => (
-                <div
-                  key={a.id}
-                  data-inline-approval-card={a.id}
-                  className="nb-glass-card rounded-[16px] border border-[var(--warning)]/40 bg-[color-mix(in_srgb,var(--warning)_8%,var(--surface))] px-4 py-3 text-xs"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] bg-[var(--warning)]/15 text-[var(--warning)]">
-                      <ShieldAlert className="h-3.5 w-3.5" />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="font-semibold text-[var(--warning)]">Approval needed</div>
-                      <div className="mt-1 break-words tabular-nums text-[11px] text-[var(--fg)]">
-                        <ApprovalReason text={a.reason} />
-                      </div>
-                      <div className="mt-2.5 flex items-center gap-2">
-                        <button
-                          type="button"
-                          data-approve-resume={a.id}
-                          onClick={() => void handleDecideApproval(a.id, true)}
-                          className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-fg)] transition hover:brightness-110 active:scale-95"
-                        >
-                          Approve and continue
-                        </button>
-                        <button
-                          type="button"
-                          data-deny-approval={a.id}
-                          onClick={() => void handleDecideApproval(a.id, false)}
-                          className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] active:scale-95"
-                        >
-                          Deny
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          );
-        })()}
+        {!pinned && approvalCards}
 
         {unread.map((item) => (
           <TimelineRow key={item.id} item={item} unread onTakeBack={rowOn.onTakeBack} />
@@ -453,6 +486,8 @@ export function Conversation({
         />
       </div>
     </div>
+
+    {pinned && approvalCards}
 
     {/* ALWAYS-LIVE ISOLATED COMPOSER DOCK (centered on empty hero stage; edge-to-edge on active chats!) */}
     {!isEmptyHeroStage && (

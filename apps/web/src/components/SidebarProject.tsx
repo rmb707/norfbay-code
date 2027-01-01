@@ -1,4 +1,5 @@
 import { Infinity as LoopIcon } from "lucide-react";
+import { usePhone } from "../hooks/usePhone";
 import { formatMoment } from "../automationSchedule";
 import { needsOwner, runningLoop, openLoops, type LoopSummary } from "../openLoops";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
@@ -228,6 +229,7 @@ export const ProjectItem = memo(function ProjectItem({
   );
   const hidden = threads.length - visible.length;
   useEffect(() => void (shown.current = { pins, ids: visible.map((tn) => tn.thread.id) }));
+  const phone = usePhone();
   const top = topStatus(node.threads.filter((tn) => !isSnoozed(tn.thread)));
   const state = top && STATUS[top.status];
   const color = profiles.find((profile) => profile.id === p.profile_id)?.color;
@@ -251,7 +253,7 @@ export const ProjectItem = memo(function ProjectItem({
     }
   };
   const newThread = (anchor: MenuAnchor) => {
-    if (machines.length > 1 && !without) setMenu((current) => (current?.kind === "host" ? null : { kind: "host", anchor }));
+    if (!phone && machines.length > 1 && !without) setMenu((current) => (current?.kind === "host" ? null : { kind: "host", anchor }));
     else on.onNewThread(p.id, defaultHost);
   };
 
@@ -327,7 +329,7 @@ export const ProjectItem = memo(function ProjectItem({
             </span>
           </Tooltip>
         )}
-        {state && !open && (
+        {state && (!open || phone) && (
           <Tooltip label={`${top.count} ${top.count === 1 ? "thread" : "threads"} ${state.many}`} side="right">
             <span
               data-project-attention-badge={p.id}
@@ -335,7 +337,7 @@ export const ProjectItem = memo(function ProjectItem({
               className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--tone)_15%,transparent)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--tone)]"
             >
               <state.Icon className={`h-2.5 w-2.5 ${top.status === "working" ? "motion-safe:animate-spin" : ""}`} />
-              {top.count}
+              {phone ? (top.status === "working" ? `${top.count} running` : state.label) : top.count}
             </span>
           </Tooltip>
         )}
@@ -349,13 +351,13 @@ export const ProjectItem = memo(function ProjectItem({
         )}
         {!renaming && (
           <div onClick={(e) => e.stopPropagation()} className={`${busy || filter.words.length ? "flex" : "hidden group-hover:flex group-focus-within:flex touch:flex"} shrink-0 items-center gap-0.5 touch:gap-0`}>
-            <Tooltip label="New thread" hint={machines.length > 1 ? "Choose the computer it works on" : undefined} side="top" disabled={busy}>
+            <Tooltip label="New thread" hint={!phone && machines.length > 1 ? "Choose the computer it works on" : undefined} side="top" disabled={busy}>
               <button
                 type="button"
                 data-new-thread-btn={p.id}
                 aria-label={`New thread in ${title}`}
-                aria-haspopup={machines.length > 1 ? "menu" : undefined}
-                aria-expanded={machines.length > 1 ? menu?.kind === "host" : undefined}
+                aria-haspopup={!phone && machines.length > 1 ? "menu" : undefined}
+                aria-expanded={!phone && machines.length > 1 ? menu?.kind === "host" : undefined}
                 onClick={(e) => newThread({ button: e.currentTarget })}
                 className={action}
               >
@@ -413,8 +415,11 @@ export const ProjectItem = memo(function ProjectItem({
       )}
 
       {menu?.kind === "actions" && (
-        <RowMenu key="actions" anchor={menu.anchor} label={`Options for ${title}`} className="w-60" onClose={() => setMenu(null)} data-project-menu={p.id}>
+        <RowMenu key="actions" anchor={menu.anchor} label={`Options for ${title}`} className="w-60" onClose={() => setMenu(current => current?.kind === "actions" ? null : current)} data-project-menu={p.id}>
           <MenuItem icon={SquarePen} onSelect={() => on.onNewThread(p.id, defaultHost)}>New thread</MenuItem>
+          {phone && !without && machines.length > 1 && (
+            <MenuItem icon={Monitor} onSelect={() => setMenu({ kind: "host", anchor: menu.anchor })}>New thread on…</MenuItem>
+          )}
           {!without && <MenuItem icon={LoopIcon} onSelect={() => openLoops(p.id)}>Loops</MenuItem>}
           {!without && <MenuItem icon={GitPullRequest} data-project-pulls={p.id} onSelect={() => openPullRequest({ projectId: p.id })}>Pull requests and issues</MenuItem>}
           {!without && <MenuItem icon={Wrench} data-project-actions-of={p.id} onSelect={() => openActions({ projectId: p.id, threadId: null })}>Actions…</MenuItem>}

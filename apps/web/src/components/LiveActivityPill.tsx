@@ -31,6 +31,7 @@ const KINDS = [
 
 export function LiveActivityPill({
   running,
+  inline = false,
   dotOnly,
   hasHintActive,
   onJumpToThread,
@@ -39,6 +40,7 @@ export function LiveActivityPill({
   onNotify,
 }: {
   running: ThreadTreeNode[];
+  inline?: boolean;
   /** Show a coloured dot and the counts, for headers without room for words. */
   dotOnly: boolean;
   hasHintActive?: boolean;
@@ -130,7 +132,7 @@ export function LiveActivityPill({
         className="nb-tool-btn px-2.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
       >
         <span className={`h-1.5 w-1.5 shrink-0 animate-pulse rounded-full ${dotColor}`} />
-        {!dotOnly && shown.length === 1 ? (
+        {inline ? <span className="min-w-0 whitespace-normal text-left">{words}</span> : !dotOnly && shown.length === 1 ? (
           <span className="max-w-[160px] truncate">{itemTitle(shown[0])}</span>
         ) : (
           counts.map(({ kind, count }) => (
@@ -141,7 +143,7 @@ export function LiveActivityPill({
             </span>
           ))
         )}
-        {waitingShown && <span data-live-waiting="true" className={`shrink-0 tabular-nums ${waitTextColor}`}>{waitingShown}</span>}
+        {!inline && waitingShown && <span data-live-waiting="true" className={`shrink-0 tabular-nums ${waitTextColor}`}>{waitingShown}</span>}
         <ChevronDown size={13} className={`shrink-0 transition-transform ${open ? "rotate-180" : ""}`} aria-hidden="true" />
       </button>
 
@@ -149,7 +151,7 @@ export function LiveActivityPill({
         <div
           ref={(el) => {
             menuRef.current = el;
-            keepOnScreen(el);
+            if (!inline) keepOnScreen(el);
           }}
           className="nb-pop absolute right-0 top-9 z-40 w-[360px] max-w-[calc(100vw/var(--nb-zoom,1)-16px)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-[var(--shadow-popover)]"
         >

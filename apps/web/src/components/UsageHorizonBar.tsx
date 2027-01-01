@@ -253,6 +253,7 @@ export const UsageHorizonBar = memo(function UsageHorizonBar({
           aria-controls="nb-usage-horizon-popover"
           data-usage-horizon="true"
           data-usage-kind={source.kind}
+          data-usage-alert={tone === "bad" || tone === "warn" || ctxTone !== "healthy" ? "true" : undefined}
           onClick={() => setActivePopover((cur) => (cur === "usage" ? null : "usage"))}
           // The number alone stays in a narrow message box, as long as the name of the model has room beside it.
           className={`nb-composer-pick nb-c-hide-9 gap-1 px-1 tabular-nums ${usageOpen ? "nb-composer-pick-open" : ""} ${

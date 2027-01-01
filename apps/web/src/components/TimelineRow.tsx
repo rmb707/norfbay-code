@@ -1,5 +1,7 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Bot, Brain, CheckCircle2, ChevronRight, CornerDownLeft, GitFork, PencilLine, RotateCcw, Shuffle } from "lucide-react";
+import { usePhone } from "../hooks/usePhone";
+import { PhoneActions } from "./PhoneActions";
 import { SentMessage } from "./SentMessage";
 import { STEER_MARKER_RE, STOP_MARKER_RE, firstLine, writtenByPerson } from "../threadTimeline";
 import { GoalDivider } from "./Goal";
@@ -110,9 +112,12 @@ function MessageRow({
   useModelNames();
   const [openedByReader, setOpen] = useState(false);
   const open = openedByReader || !!isActiveFindMatch;
+  const phone = usePhone();
+  // iOS may clear a text selection when the action sheet takes focus.
+  const passage = useRef<string | null>(null);
   const [tapped, setTapped] = useState(false);
   const onTap = (e: React.MouseEvent) => {
-    if (!window.matchMedia("(hover: none)").matches || window.getSelection()?.toString()) return;
+    if (phone || !window.matchMedia("(hover: none)").matches || window.getSelection()?.toString()) return;
     if (!(e.target as Element).closest(TAPPED_ELSEWHERE)) setTapped((on) => !on);
   };
   const meta = useMemo(() => readTurnMeta(item.metadata_json), [item.metadata_json]);
@@ -268,7 +273,7 @@ function MessageRow({
     // An answer belongs to the middle of a turn, and one that isn't saved yet has nothing to go back to.
     const canEdit = writtenByPerson(item) && meta.kind !== "answer" && !item.id.startsWith("opt_");
     return (
-      <article aria-label={isFromAgent(item.content) ? "Message from an agent" : "You"} onClick={onTap} className="group/user flex flex-col items-end pt-1">
+      <article data-sent-row aria-label={isFromAgent(item.content) ? "Message from an agent" : "You"} onClick={onTap} className="group/user flex flex-col items-end pt-1">
         <div
           style={{ boxShadow: "0 2px 10px -4px rgba(0,0,0,0.28), inset 0 1px 0 var(--glass-highlight)" }}
           className="max-w-[82%] rounded-[22px] bg-[var(--message-surface)] px-4 py-3 text-[14.5px] leading-[1.6] tracking-[-0.006em] text-[var(--fg)]"
@@ -283,47 +288,54 @@ function MessageRow({
           {meta.kind === "automation" && <AutomationNote meta={meta} />}
         </div>
         <div className="mt-1 flex select-none flex-wrap-reverse items-center justify-end gap-x-1.5 pr-1.5 text-[11px] text-[var(--fg-subtle)]">
-          <div className={`${rowActions(recent || tapped)} group-hover/user:opacity-100`}>
-            {onReusePrompt && (
-              <button
-                type="button"
-                data-user-reuse-btn="true"
-                onClick={() => onReusePrompt(item.content)}
-                className={ROW_ACTION}
-                title="Put this message in the message box"
-              >
-                <CornerDownLeft className="h-3 w-3" />
-                <span>Reuse</span>
-              </button>
+          <PhoneActions title="Message actions">
+            <div data-row-buttons className={`${rowActions(phone || recent || tapped)} group-hover/user:opacity-100`}>
+              {onReusePrompt && (
+                <button
+                  type="button"
+                  data-user-reuse-btn="true"
+                  onClick={() => onReusePrompt(item.content)}
+                  className={ROW_ACTION}
+                  title="Put this message in the message box"
+                >
+                  <CornerDownLeft className="h-3 w-3" />
+                  <span>Reuse</span>
+                </button>
+              )}
+              {onEditHere && canEdit && (
+                <button
+                  type="button"
+                  data-row-edit-btn="true"
+                  onClick={() => onEditHere(item)}
+                  className={ROW_ACTION}
+                  title="Go back to this message and write it anew"
+                >
+                  <PencilLine className="h-3 w-3" />
+                  <span>
+                    Edit<span className="max-sm:hidden"> from here</span>
+                  </span>
+                </button>
+              )}
+              {onForkHere && (
+                <button
+                  type="button"
+                  data-row-fork-btn="true"
+                  onClick={() => onForkHere(item.id)}
+                  className={ROW_ACTION}
+                  title="Start a new thread from here"
+                >
+                  <GitFork className="h-3 w-3" />
+                  <span>Fork</span>
+                </button>
+              )}
+              <CopyButton text={item.content} title="Copy message" className={ROW_ACTION} data-user-copy-btn="true" />
+            </div>
+            {shortTime && !unread && (
+              <time dateTime={item.created_at} title={fullTime} className="whitespace-nowrap tabular-nums">
+                {shortTime}
+              </time>
             )}
-            {onEditHere && canEdit && (
-              <button
-                type="button"
-                data-row-edit-btn="true"
-                onClick={() => onEditHere(item)}
-                className={ROW_ACTION}
-                title="Go back to this message and write it anew"
-              >
-                <PencilLine className="h-3 w-3" />
-                <span>
-                  Edit<span className="max-sm:hidden"> from here</span>
-                </span>
-              </button>
-            )}
-            {onForkHere && (
-              <button
-                type="button"
-                data-row-fork-btn="true"
-                onClick={() => onForkHere(item.id)}
-                className={ROW_ACTION}
-                title="Start a new thread from here"
-              >
-                <GitFork className="h-3 w-3" />
-                <span>Fork</span>
-              </button>
-            )}
-            <CopyButton text={item.content} title="Copy message" className={ROW_ACTION} data-user-copy-btn="true" />
-          </div>
+          </PhoneActions>
           {unread && <span data-unread="true">The agent reads this at its next step</span>}
           {unread && onTakeBack && meta.hands_back && (
             <span className="flex shrink-0 items-center gap-0.5 text-[var(--fg-muted)]">
@@ -334,11 +346,6 @@ function MessageRow({
                 Remove
               </button>
             </span>
-          )}
-          {shortTime && !unread && (
-            <time dateTime={item.created_at} title={fullTime} className="whitespace-nowrap tabular-nums">
-              {shortTime}
-            </time>
           )}
         </div>
       </article>
@@ -360,8 +367,10 @@ function MessageRow({
           <MarkdownView content={item.content} whole={isActiveFindMatch} />
         </div>
         <div className="flex shrink-0 select-none items-center gap-1.5 text-[11px] tabular-nums text-[var(--fg-subtle)]">
-          <CopyButton text={item.content} title="Copy message" className={`${ROW_ACTION} ${rowActions(tapped)} group-hover:opacity-100`} />
-          {shortTime && <time dateTime={item.created_at} title={fullTime}>{shortTime}</time>}
+          <PhoneActions title="Message actions">
+            <CopyButton text={item.content} title="Copy message" className={`${ROW_ACTION} ${rowActions(phone || tapped)} group-hover:opacity-100`} />
+            {shortTime && <time dateTime={item.created_at} title={fullTime}>{shortTime}</time>}
+          </PhoneActions>
         </div>
       </article>
     );
@@ -396,87 +405,94 @@ function MessageRow({
           onFix={latest && onRegenerate ? onFixTurn : undefined}
         />
       )}
-      {!meta.goes_on && !goesOn && <div className="flex select-none flex-wrap items-center gap-x-1.5 pt-0.5 text-[11px] whitespace-nowrap tabular-nums text-[var(--fg-subtle)]">
-        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-muted)]" title={item.model ?? undefined}>
-          {item.model && <ModelIcon model={item.model} className="size-3" />}
-          {author}
-        </span>
-        {item.latency_ms != null && <span>· {formatDuration(item.latency_ms)}</span>}
-        {tokLabel && (
-          <span
-            title={
-              item.tokens_out > 0
-                ? `${item.tokens_in.toLocaleString()} in, ${item.tokens_out.toLocaleString()} out${item.cached_tokens > 0 ? `, ${item.cached_tokens.toLocaleString()} from cache` : ""}`
-                : undefined
-            }
-          >
-            · {tokLabel}
-          </span>
-        )}
-        {shortTime && (
-          <time dateTime={item.created_at} title={fullTime}>
-            · {shortTime}
-          </time>
-        )}
-        {reply && <VoiceReadbackButton messageId={item.id} text={reply} onError={onNotify} />}
-        <div className={`ml-auto ${rowActions(recent || tapped)} group-hover:opacity-100`}>
-          {/* A quote leads back to its thread, so there has to be one. */}
-          {onForkHere && reply && (
-            <button
-              type="button"
-              data-assistant-quote-btn="true"
-              // Pressing a button would clear the selection it is about to quote.
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                const selected = selectedInReply();
-                quote({ messageId: item.id, text: selected?.messageId === item.id ? selected.text : firstLine(reply) });
-              }}
-              className={ROW_ACTION}
-              title="Reply to the selected text, or to the start of this message"
-            >
-              <CornerDownLeft className="h-3 w-3" />
-              <span>Reply</span>
-            </button>
-          )}
-          {onRegenerate && !(failure && latest) && (
-            <button
-              type="button"
-              data-assistant-regen-btn="true"
-              onClick={() => onRegenerate(item.id)}
-              className={ROW_ACTION}
-              title="Ask again"
-            >
-              <RotateCcw className="h-3 w-3" />
-              <span>Retry</span>
-            </button>
-          )}
-          {onOtherModel && !(failure && latest) && (
-            <button
-              type="button"
-              data-assistant-other-model="true"
-              onClick={() => onOtherModel(item.id)}
-              className={ROW_ACTION}
-              aria-label="Try again with another model"
-              title="Try again with another model"
-            >
-              <Shuffle className="h-3 w-3" />
-            </button>
-          )}
-          {onForkHere && (
-            <button
-              type="button"
-              data-row-fork-btn="true"
-              onClick={() => onForkHere(item.id)}
-              className={ROW_ACTION}
-              title="Start a new thread from here"
-            >
-              <GitFork className="h-3 w-3" />
-              <span>Fork</span>
-            </button>
-          )}
-          {reply && <CopyButton text={told(parts)} title="Copy message" className={ROW_ACTION} />}
-        </div>
-      </div>}
+      {!meta.goes_on && !goesOn && (
+        <PhoneActions title="Reply actions" onPrepare={() => {
+          const selected = selectedInReply();
+          passage.current = selected?.messageId === item.id ? selected.text : null;
+        }}>
+          <div data-message-actions className="flex select-none flex-wrap items-center gap-x-1.5 pt-0.5 text-[11px] whitespace-nowrap tabular-nums text-[var(--fg-subtle)]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-muted)]" title={item.model ?? undefined}>
+              {item.model && <ModelIcon model={item.model} className="size-3" />}
+              {author}
+            </span>
+            {item.latency_ms != null && <span>· {formatDuration(item.latency_ms)}</span>}
+            {tokLabel && (
+              <span
+                title={
+                  item.tokens_out > 0
+                    ? `${item.tokens_in.toLocaleString()} in, ${item.tokens_out.toLocaleString()} out${item.cached_tokens > 0 ? `, ${item.cached_tokens.toLocaleString()} from cache` : ""}`
+                    : undefined
+                }
+              >
+                · {tokLabel}
+              </span>
+            )}
+            {shortTime && (
+              <time dateTime={item.created_at} title={fullTime}>
+                · {shortTime}
+              </time>
+            )}
+            {reply && <VoiceReadbackButton messageId={item.id} text={reply} onError={onNotify} />}
+            <div data-row-buttons className={`ml-auto ${rowActions(phone || recent || tapped)} group-hover:opacity-100`}>
+              {/* A quote leads back to its thread, so there has to be one. */}
+              {onForkHere && reply && (
+                <button
+                  type="button"
+                  data-assistant-quote-btn="true"
+                  // Pressing a button would clear the selection it is about to quote.
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const selected = selectedInReply();
+                    quote({ messageId: item.id, text: selected?.messageId === item.id ? selected.text : (phone && passage.current) || firstLine(reply) });
+                  }}
+                  className={ROW_ACTION}
+                  title="Reply to the selected text, or to the start of this message"
+                >
+                  <CornerDownLeft className="h-3 w-3" />
+                  <span>Reply</span>
+                </button>
+              )}
+              {onRegenerate && !(failure && latest) && (
+                <button
+                  type="button"
+                  data-assistant-regen-btn="true"
+                  onClick={() => onRegenerate(item.id)}
+                  className={ROW_ACTION}
+                  title="Ask again"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              )}
+              {onOtherModel && !(failure && latest) && (
+                <button
+                  type="button"
+                  data-assistant-other-model="true"
+                  onClick={() => onOtherModel(item.id)}
+                  className={ROW_ACTION}
+                  aria-label="Try again with another model"
+                  title="Try again with another model"
+                >
+                  <Shuffle className="h-3 w-3" />
+                </button>
+              )}
+              {onForkHere && (
+                <button
+                  type="button"
+                  data-row-fork-btn="true"
+                  onClick={() => onForkHere(item.id)}
+                  className={ROW_ACTION}
+                  title="Start a new thread from here"
+                >
+                  <GitFork className="h-3 w-3" />
+                  <span>Fork</span>
+                </button>
+              )}
+              {reply && <CopyButton text={told(parts)} title="Copy message" className={ROW_ACTION} />}
+            </div>
+          </div>
+        </PhoneActions>
+      )}
     </article>
   );
 }

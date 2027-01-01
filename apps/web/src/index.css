@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./styles/navigation-glass.css";
+@import "./styles/phone.css";
 
 /* Screens without a hovering pointer: `touch:` shows what a mouse would reveal on hover. */
 @custom-variant touch (@media (hover: none));

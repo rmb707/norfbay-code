@@ -29,6 +29,7 @@ import { sanitizeModelId } from "../modelLabels";
 import { KEYS } from "../shortcuts";
 import { openShowAndTell, shortcutText, useShowAndTell } from "../show/showAndTell";
 import { keyHints, useShortcuts } from "../keyboard/keys";
+import { usePhone } from "../hooks/usePhone";
 import { useRowFit } from "../hooks/useRowFit";
 import { QuestionPart } from "../composer/QuestionPart";
 import { useQuestion, type OpenQuestion } from "../composer/useQuestion";
@@ -161,6 +162,29 @@ const HAS_KEYBOARD = !window.matchMedia("(hover: none)").matches;
 function placeCaret(el: HTMLTextAreaElement | null) {
   el?.focus({ preventScroll: true });
   el?.setSelectionRange(el.value.length, el.value.length);
+}
+
+export function ReviewChanges({ diffStats, onOpenDiff }: { diffStats: ComposerDiffStats; onOpenDiff?: () => void }) {
+  return (
+    <Tooltip label="See what changed" hint={diffStats.branch ? `On ${diffStats.branch}` : undefined} side="top">
+      <button
+        type="button"
+        data-composer-diff-strip="true"
+        onClick={onOpenDiff}
+        className="nb-reveal nb-glass-chip group inline-flex items-center gap-2 rounded-full px-2.5 py-1 tabular-nums text-[10.5px] text-[var(--fg-muted)] transition-all duration-150 hover:text-[var(--fg)] active:scale-[0.98]"
+      >
+        <FileDiff className="size-3 shrink-0 text-[var(--fg-subtle)] transition-colors group-hover:text-[var(--accent)]" />
+        <span>
+          {diffStats.filesChanged.toLocaleString()} {diffStats.filesChanged === 1 ? "file" : "files"}
+        </span>
+        <LineCounts added={diffStats.additions} removed={diffStats.deletions} className="font-medium" />
+        <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--fg-subtle)] transition-colors group-hover:text-[var(--fg)]">
+          <span>Review</span>
+          <ChevronRight className="size-2.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+        </span>
+      </button>
+    </Tooltip>
+  );
 }
 
 export const ComposerDock = memo(function ComposerDock({
@@ -342,6 +366,9 @@ export const ComposerDock = memo(function ComposerDock({
   const effectiveKey = threadKey || `proj:${workspaceRoot || projectTitle}`;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composerWrapRef = useRef<HTMLDivElement>(null);
+  const phone = usePhone() && !centered;
+  const [showControls, setShowControls] = useState(false);
+  const [wrappedDraft, setWrappedDraft] = useState(false);
   const toolbarRef = useRowFit<HTMLDivElement>();
   const fileInputRef = useRef<HTMLInputElement>(null);
   /** How to send once the last upload finishes, when the person didn't want to wait for it. */
@@ -612,8 +639,12 @@ export const ComposerDock = memo(function ComposerDock({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(180, Math.max(46, el.scrollHeight))}px`;
-  }, []);
+    const height = phone && !el.value ? 0 : el.scrollHeight;
+    el.style.height = `${Math.min(180, Math.max(46, height))}px`;
+    // Expand once when the draft wraps. Keep its width stable until it is sent or cleared.
+    if (phone && height > 46 && el.value) setWrappedDraft(true);
+    if (!el.value) setWrappedDraft(false);
+  }, [phone]);
   useLayoutEffect(resize, [text, resize]);
   useEffect(() => {
     let width = 0;
@@ -795,6 +826,10 @@ export const ComposerDock = memo(function ComposerDock({
     { id: "attach", label: "Attach a file", icon: Paperclip, run: () => fileInputRef.current?.click() },
     { id: "commands", label: "Commands and skills", icon: SquareSlash, value: HAS_KEYBOARD ? "/" : undefined, run: toggleSlash },
   ];
+  if (phone) moreItems.splice(1, 0, {
+    id: "controls", icon: Gauge, label: showControls ? "Hide controls" : "Model and usage",
+    run: () => setShowControls(!showControls),
+  });
   const show = useShowAndTell();
   if (show.status) {
     const thread = threadKey && !threadKey.startsWith("proj:") ? threadKey : undefined;
@@ -932,8 +967,205 @@ export const ComposerDock = memo(function ComposerDock({
     });
   }
 
+  const field = (
+    <div data-message-field className="relative">
+      <MentionLayer text={text} mentions={draft.mentions} box={textareaRef} className={BOX_TEXT} />
+      {ghost && (
+        <div data-suggestion="true" className={`nb-reveal pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center gap-2 text-[var(--fg-subtle)] ${BOX_TEXT}`}>
+          <span aria-hidden="true" dir="auto" className="min-w-0 truncate">{ghost}</span>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={`Use the suggestion: ${ghost}`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => (setText(ghost), focusBox())}
+            className="nb-inline-target pointer-events-auto relative shrink-0 rounded-md border border-[var(--border)] px-1.5 py-px text-[10.5px] leading-4 transition-colors hover:text-[var(--fg)] touch:px-2 touch:text-[12px] touch:after:absolute touch:after:-inset-3"
+          >
+            {HAS_KEYBOARD ? "Tab" : "Use"}
+          </button>
+        </div>
+      )}
+      <textarea
+        ref={textareaRef}
+        aria-label={waiting ? "Your answer" : "Message"}
+        rows={1}
+        value={text}
+        aria-description={ghost ? `Suggested: ${ghost}. Tab takes it.` : undefined}
+        onChange={(e) => {
+          typed.current = true;
+          changedAt.current = -Infinity;
+          const next = e.target.value;
+          const nextCaret = e.target.selectionStart ?? next.length;
+          setText(next);
+          setCaret(nextCaret);
+          stash.close();
+          setSlashIdx(0);
+          const nextSlash = slashAt(next, nextCaret);
+          if (nextSlash) {
+            if (slashDismissedStart !== null && nextSlash.start !== slashDismissedStart) {
+              setSlashDismissedStart(null);
+            }
+          } else {
+            setSlashDismissedStart(null);
+            setSlashManualOpen(false);
+          }
+        }}
+        onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+        onPaste={(e) => {
+          const asText = pasteAsText.current;
+          pasteAsText.current = false;
+          const pasted = e.clipboardData.getData("text/plain");
+          if (asText && pasted) return;
+          const files = filesIn(e.clipboardData);
+          if (files.length > 0) {
+            e.preventDefault();
+            void attachFiles(files);
+            return;
+          }
+          if (new Blob([pasted]).size > FILE_PASTE_BYTES) {
+            e.preventDefault();
+            void attachFiles([new File([pasted], "pasted-text.txt", { type: "text/plain" })]);
+          } else if (pasted.length >= LONG_PASTE.characters || pasted.split("\n").length >= LONG_PASTE.lines) {
+            e.preventDefault();
+            addSnippet(pasted);
+          } else if (/\]\(nb-(?:thread|model):/.test(pasted)) {
+            // A reference to a thread copied elsewhere in the app.
+            const { text: words, mentions: found } = toDraft(pasted);
+            const { selectionStart: start, selectionEnd: end } = e.currentTarget;
+            e.preventDefault();
+            change((d) => ({ mentions: [...d.mentions.filter((m) => !found.some((f) => f.label === m.label)), ...found] }));
+            applyEdit(e.currentTarget, { start, end, text: words, select: start + words.length });
+          }
+        }}
+        onKeyUp={() => (pasteAsText.current = false)}
+        onKeyDown={(e) => {
+          const plain = !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+          if (e.shiftKey && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") {
+            pasteAsText.current = true;
+            return;
+          }
+
+          if (mentions.isOpen && !(mentions.finished && e.key === "Enter")) {
+            if (mentions.busy && plain && (e.key === "Tab" || e.key === "Enter")) {
+              mentions.pickWhenFound();
+              return e.preventDefault();
+            }
+            if (mentionKeys.onKey(e)) return;
+          }
+          if (stash.isOpen && stashKeys.onKey(e)) return;
+
+          // Escape works even when nothing matches.
+          if (slashOpen) {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeSlash();
+              return;
+            }
+            const activeList = visibleSlashItemsRef.current;
+            if (activeList.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSlashIdx((i) => (i + 1) % activeList.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIdx((i) => (i - 1 + activeList.length) % activeList.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+                e.preventDefault();
+                const chosen = activeList[Math.min(slashIdx, activeList.length - 1)];
+                if (chosen) handleSelectSlashItem(chosen);
+                return;
+              }
+            }
+          }
+
+          if (ghost && plain && (e.key === "Tab" || e.key === "ArrowRight")) {
+            e.preventDefault();
+            setText(ghost);
+            focusBox();
+            return;
+          }
+
+          if (e.key === "ArrowUp" && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && !hasDraftContent && queuedThoughts.length > 0) {
+            e.preventDefault();
+            onEditQueued(queuedThoughts[queuedThoughts.length - 1]);
+            return;
+          }
+          if (recall.onKey(e)) return;
+
+          if ((e.key === "PageUp" || e.key === "PageDown") && onScrollTimelinePage) {
+            e.preventDefault();
+            onScrollTimelinePage(e.key === "PageUp" ? -1 : 1);
+            return;
+          }
+
+          const command = e.metaKey || e.ctrlKey;
+          // Touch keyboards have no ⇧↵, so ↵ is a new line there and the button sends.
+          const sends = e.key === "Enter" && !e.altKey && (command || (!e.shiftKey && HAS_KEYBOARD));
+          if (sends) {
+            e.preventDefault();
+            send(command ? (e.shiftKey ? "subagent" : "queue") : "send");
+            return;
+          }
+          const { selectionStart, selectionEnd } = e.currentTarget;
+          const edit = editForKey(e, text, selectionStart, selectionEnd);
+          if (edit) {
+            e.preventDefault();
+            applyEdit(e.currentTarget, edit);
+            return;
+          }
+          // ⇧Tab switches between planning and building. With a question above, it goes to its answers.
+          if (e.key === "Tab" && e.shiftKey && !command && !e.altKey && !asked && !listOpen) {
+            if (onModeChange) {
+              e.preventDefault();
+              const next: TurnMode = mode === "plan" ? "build" : "plan";
+              onModeChange(next, "");
+            } else if (onPolicyChange) {
+              e.preventDefault();
+              const next = togglePolicy();
+              onNotify(`${policyName(next)}. ${policyDetail(next)}`);
+            }
+          }
+        }}
+        placeholder={
+          ghost
+            ? ""
+            : asked
+              ? asked.current.placeholder || (asked.current.options.length > 0 ? "Or type your own answer" : "Type your answer")
+              : streaming
+              ? HAS_KEYBOARD
+                ? `Steer this turn${KEYS.queue && `, or ${KEYS.queue} to queue`}`
+                : "Steer this turn"
+              : needsInput
+                ? "Type your answer"
+                : threadKey?.startsWith("thr_loop_")
+                  ? "Ask about the goal, progress or blockers"
+                : isMasterView
+                  ? `Ask ${projectTitle} Master`
+                  : planReady
+                    ? "What should change in the plan?"
+                    : mode === "lead"
+                      ? `What should get done${projectTitle && ` in ${projectTitle}`}?`
+                    : mode === "plan"
+                      ? `What should be planned${projectTitle && ` in ${projectTitle}`}?`
+                      : !projectTitle
+                        ? "Ask anything"
+                        : mode === "ask"
+                          ? `Ask about ${projectTitle}`
+                          : phone ? "Ask or build" : `Ask or build in ${projectTitle}`
+        }
+        className={`nb-composer-input relative max-h-[180px] min-h-[52px] w-full resize-none overflow-x-hidden overflow-y-auto bg-transparent ${BOX_TEXT} text-[var(--fg)] caret-[var(--accent)] placeholder-[var(--fg-subtle)] focus:outline-none focus-visible:outline-none`}
+      />
+    </div>
+  );
+
   return (
     <div
+      data-phone-dock={phone || undefined}
       className={
         centered
           ? "w-full"
@@ -1004,24 +1236,7 @@ export const ComposerDock = memo(function ComposerDock({
         )}
         {hasDiff && diffStats && !centered && (
           <div className="flex items-center justify-between px-1">
-            <Tooltip label="See what changed" hint={diffStats.branch ? `On ${diffStats.branch}` : undefined} side="top">
-              <button
-                type="button"
-                data-composer-diff-strip="true"
-                onClick={onOpenDiff}
-                className="nb-reveal nb-glass-chip group inline-flex items-center gap-2 rounded-full px-2.5 py-1 tabular-nums text-[10.5px] text-[var(--fg-muted)] transition-all duration-150 hover:text-[var(--fg)] active:scale-[0.98]"
-              >
-                <FileDiff className="size-3 shrink-0 text-[var(--fg-subtle)] transition-colors group-hover:text-[var(--accent)]" />
-                <span>
-                  {diffStats.filesChanged.toLocaleString()} {diffStats.filesChanged === 1 ? "file" : "files"}
-                </span>
-                <LineCounts added={diffStats.additions} removed={diffStats.deletions} className="font-medium" />
-                <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--fg-subtle)] transition-colors group-hover:text-[var(--fg)]">
-                  <span>Review</span>
-                  <ChevronRight className="size-2.5 transition-transform duration-150 group-hover:translate-x-0.5" />
-                </span>
-              </button>
-            </Tooltip>
+            <ReviewChanges diffStats={diffStats} onOpenDiff={onOpenDiff} />
           </div>
         )}
         {btwItems && btwItems.length > 0 && onDismissBtw && (
@@ -1234,203 +1449,19 @@ export const ComposerDock = memo(function ComposerDock({
           <p role="status" className="sr-only">
             {recall.place > 0 && `Earlier message ${recall.place}. Escape empties the box.`}
           </p>
-          <div className="relative">
-            <MentionLayer text={text} mentions={draft.mentions} box={textareaRef} className={BOX_TEXT} />
-            {ghost && (
-              <div data-suggestion="true" className={`nb-reveal pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center gap-2 text-[var(--fg-subtle)] ${BOX_TEXT}`}>
-                <span aria-hidden="true" dir="auto" className="min-w-0 truncate">{ghost}</span>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={`Use the suggestion: ${ghost}`}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => (setText(ghost), focusBox())}
-                  className="nb-inline-target pointer-events-auto relative shrink-0 rounded-md border border-[var(--border)] px-1.5 py-px text-[10.5px] leading-4 transition-colors hover:text-[var(--fg)] touch:px-2 touch:text-[12px] touch:after:absolute touch:after:-inset-3"
-                >
-                  {HAS_KEYBOARD ? "Tab" : "Use"}
-                </button>
-              </div>
-            )}
-          <textarea
-            ref={textareaRef}
-            aria-label={waiting ? "Your answer" : "Message"}
-            rows={1}
-            value={text}
-            aria-description={ghost ? `Suggested: ${ghost}. Tab takes it.` : undefined}
-            onChange={(e) => {
-              typed.current = true;
-              changedAt.current = -Infinity;
-              const next = e.target.value;
-              const nextCaret = e.target.selectionStart ?? next.length;
-              setText(next);
-              setCaret(nextCaret);
-              stash.close();
-              setSlashIdx(0);
-              const nextSlash = slashAt(next, nextCaret);
-              if (nextSlash) {
-                if (slashDismissedStart !== null && nextSlash.start !== slashDismissedStart) {
-                  setSlashDismissedStart(null);
-                }
-              } else {
-                setSlashDismissedStart(null);
-                setSlashManualOpen(false);
-              }
-            }}
-            onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
-            onPaste={(e) => {
-              const asText = pasteAsText.current;
-              pasteAsText.current = false;
-              const pasted = e.clipboardData.getData("text/plain");
-              if (asText && pasted) return;
-              const files = filesIn(e.clipboardData);
-              if (files.length > 0) {
-                e.preventDefault();
-                void attachFiles(files);
-                return;
-              }
-              if (new Blob([pasted]).size > FILE_PASTE_BYTES) {
-                e.preventDefault();
-                void attachFiles([new File([pasted], "pasted-text.txt", { type: "text/plain" })]);
-              } else if (pasted.length >= LONG_PASTE.characters || pasted.split("\n").length >= LONG_PASTE.lines) {
-                e.preventDefault();
-                addSnippet(pasted);
-              } else if (/\]\(nb-(?:thread|model):/.test(pasted)) {
-                // A reference to a thread copied elsewhere in the app.
-                const { text: words, mentions: found } = toDraft(pasted);
-                const { selectionStart: start, selectionEnd: end } = e.currentTarget;
-                e.preventDefault();
-                change((d) => ({ mentions: [...d.mentions.filter((m) => !found.some((f) => f.label === m.label)), ...found] }));
-                applyEdit(e.currentTarget, { start, end, text: words, select: start + words.length });
-              }
-            }}
-            onKeyUp={() => (pasteAsText.current = false)}
-            onKeyDown={(e) => {
-              const plain = !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
-              if (e.shiftKey && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") {
-                pasteAsText.current = true;
-                return;
-              }
-
-              if (mentions.isOpen && !(mentions.finished && e.key === "Enter")) {
-                if (mentions.busy && plain && (e.key === "Tab" || e.key === "Enter")) {
-                  mentions.pickWhenFound();
-                  return e.preventDefault();
-                }
-                if (mentionKeys.onKey(e)) return;
-              }
-              if (stash.isOpen && stashKeys.onKey(e)) return;
-
-              // Escape works even when nothing matches.
-              if (slashOpen) {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  closeSlash();
-                  return;
-                }
-                const activeList = visibleSlashItemsRef.current;
-                if (activeList.length > 0) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setSlashIdx((i) => (i + 1) % activeList.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setSlashIdx((i) => (i - 1 + activeList.length) % activeList.length);
-                    return;
-                  }
-                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
-                    e.preventDefault();
-                    const chosen = activeList[Math.min(slashIdx, activeList.length - 1)];
-                    if (chosen) handleSelectSlashItem(chosen);
-                    return;
-                  }
-                }
-              }
-
-              if (ghost && plain && (e.key === "Tab" || e.key === "ArrowRight")) {
-                e.preventDefault();
-                setText(ghost);
-                focusBox();
-                return;
-              }
-
-              if (e.key === "ArrowUp" && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && !hasDraftContent && queuedThoughts.length > 0) {
-                e.preventDefault();
-                onEditQueued(queuedThoughts[queuedThoughts.length - 1]);
-                return;
-              }
-              if (recall.onKey(e)) return;
-
-              if ((e.key === "PageUp" || e.key === "PageDown") && onScrollTimelinePage) {
-                e.preventDefault();
-                onScrollTimelinePage(e.key === "PageUp" ? -1 : 1);
-                return;
-              }
-
-              const command = e.metaKey || e.ctrlKey;
-              // Touch keyboards have no ⇧↵, so ↵ is a new line there and the button sends.
-              const sends = e.key === "Enter" && !e.altKey && (command || (!e.shiftKey && HAS_KEYBOARD));
-              if (sends) {
-                e.preventDefault();
-                send(command ? (e.shiftKey ? "subagent" : "queue") : "send");
-                return;
-              }
-              const { selectionStart, selectionEnd } = e.currentTarget;
-              const edit = editForKey(e, text, selectionStart, selectionEnd);
-              if (edit) {
-                e.preventDefault();
-                applyEdit(e.currentTarget, edit);
-                return;
-              }
-              // ⇧Tab switches between planning and building. With a question above, it goes to its answers.
-              if (e.key === "Tab" && e.shiftKey && !command && !e.altKey && !asked && !listOpen) {
-                if (onModeChange) {
-                  e.preventDefault();
-                  const next: TurnMode = mode === "plan" ? "build" : "plan";
-                  onModeChange(next, "");
-                } else if (onPolicyChange) {
-                  e.preventDefault();
-                  const next = togglePolicy();
-                  onNotify(`${policyName(next)}. ${policyDetail(next)}`);
-                }
-              }
-            }}
-            placeholder={
-              ghost
-                ? ""
-                : asked
-                  ? asked.current.placeholder || (asked.current.options.length > 0 ? "Or type your own answer" : "Type your answer")
-                  : streaming
-                  ? HAS_KEYBOARD
-                    ? `Steer this turn${KEYS.queue && `, or ${KEYS.queue} to queue`}`
-                    : "Steer this turn"
-                  : needsInput
-                    ? "Type your answer"
-                    : threadKey?.startsWith("thr_loop_")
-                      ? "Ask about the goal, progress or blockers"
-                    : isMasterView
-                      ? `Ask ${projectTitle} Master`
-                      : planReady
-                        ? "What should change in the plan?"
-                        : mode === "lead"
-                          ? `What should get done${projectTitle && ` in ${projectTitle}`}?`
-                        : mode === "plan"
-                          ? `What should be planned${projectTitle && ` in ${projectTitle}`}?`
-                          : !projectTitle
-                            ? "Ask anything"
-                            : mode === "ask"
-                              ? `Ask about ${projectTitle}`
-                              : `Ask or build in ${projectTitle}`
-            }
-            className={`nb-composer-input relative max-h-[180px] min-h-[52px] w-full resize-none overflow-x-hidden overflow-y-auto bg-transparent ${BOX_TEXT} text-[var(--fg)] caret-[var(--accent)] placeholder-[var(--fg-subtle)] focus:outline-none focus-visible:outline-none`}
-          />
-          </div>
+          {!phone && field}
           {speaking && <DictationBar dictation={dictation} elsewhere={dictation.draftKey !== effectiveKey} onDone={focusBox} />}
           <RikuMaterializeOverlay draftKey={effectiveKey} textareaRef={textareaRef} />
-          <div ref={toolbarRef} data-composer-toolbar="true" hidden={speaking} className="relative flex items-center gap-x-0.5 px-2.5 pb-2.5">
+          <div
+            ref={toolbarRef}
+            data-composer-toolbar="true"
+            hidden={speaking}
+            data-one-line={phone && !showControls && !waiting && !ghost && !wrappedDraft && !worksIn &&
+              policy !== "auto_bounded" && policy !== "full_bypass" ? "true" : undefined}
+            className="relative flex items-center gap-x-0.5 px-2.5 pb-2.5"
+          >
             <ComposerMoreMenu items={moreItems} onOpen={() => (askForCustomAgents(), show.refresh())} faster={speeds.find((one) => one.id === speed)} />
+            {phone && field}
             <ModelPicker
               providers={providers}
               modelsByProvider={modelsByProvider}

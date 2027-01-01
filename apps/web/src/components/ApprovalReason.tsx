@@ -4,7 +4,15 @@ import { ProposedChange } from "../composer/ProposedChange";
 const CHANGE = /^(Wants to change [\s\S]*? It needs your approval because [^\n]*)\n\n([\s\S]+)$/;
 
 /** Why an agent waits, with the command or tool it names shown as code. A command can have backticks of its own. */
-export function ApprovalReason({ text }: { text: string }) {
+export function ApprovalReason({ text, command }: { text: string; command?: string }) {
+  if (command && text.endsWith(command)) {
+    return (
+      <>
+        <span className="block font-semibold">{text.slice(0, -command.length).trimEnd().replace(/:$/, "")}</span>
+        <code className="mt-1 block whitespace-pre-wrap text-[13px] text-[var(--fg-muted)]">{command}</code>
+      </>
+    );
+  }
   const [, why, change] = CHANGE.exec(text) ?? [];
   if (change) {
     return (
@@ -14,8 +22,8 @@ export function ApprovalReason({ text }: { text: string }) {
       </>
     );
   }
-  const [, before, command, after] = /^((?:Wants to|You approved:) run )`([\s\S]*)`(|\. It needs your approval because [\s\S]*)$/.exec(text) ?? [];
-  const parts = command === undefined ? text.split("`") : [before, command, ...after.split("`")];
+  const [, before, quoted, after] = /^((?:Wants to|You approved:) run )`([\s\S]*)`(|\. It needs your approval because [\s\S]*)$/.exec(text) ?? [];
+  const parts = quoted === undefined ? text.split("`") : [before, quoted, ...after.split("`")];
   return parts.map((part, i) => (i % 2 ? <code key={i} className="rounded bg-[var(--code-bg)] px-1 py-px font-mono">{part}</code> : part));
 }
 

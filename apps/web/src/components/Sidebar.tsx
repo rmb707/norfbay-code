@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import type { Machine } from "../machines";
 import { projectName } from "../modelLabels";
+import { usePhone } from "../hooks/usePhone";
 import { useShortcuts } from "../keyboard/keys";
 import type { SidebarSettings } from "../api";
 import { useSidebarDrag } from "../hooks/useSidebarDrag";
@@ -268,6 +269,7 @@ export const Sidebar = memo(function Sidebar({
   onCollapseSidebar?: () => void;
 }) {
   useShortcuts();
+  const phone = usePhone();
   const now = useNow();
   const treeRef = useRef<HTMLElement>(null);
   const pressed = useRef<Element | null>(null);
@@ -601,9 +603,9 @@ export const Sidebar = memo(function Sidebar({
             </Tooltip>
           )}
           {onCollapseSidebar && (
-            <Tooltip label="Hide sidebar" shortcut={KEYS.sidebar} side="bottom">
+            <Tooltip label={phone ? "Close projects" : "Hide sidebar"} shortcut={KEYS.sidebar} side="bottom">
               <button type="button" data-hide-sidebar-btn="true" onClick={onCollapseSidebar} className={FOOT}>
-                <PanelLeftClose className="h-3.5 w-3.5" />
+                {phone ? <X className="size-4" /> : <PanelLeftClose className="h-3.5 w-3.5" />}
               </button>
             </Tooltip>
           )}

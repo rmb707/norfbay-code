@@ -37,7 +37,15 @@ export default async function ({ sandbox, chrome, check }) {
     const rows = (await saved(thread)).map((m) => `${m.role}: ${m.content.replace(/\s+/g, " ").slice(0, 17)}`);
     check(`${at}: the conversation is saved in that order`, rows.join() === "user: [[slow]] Plan the,assistant: Here is the plan.,user: [[slow]] Keep it ,assistant: Here is the plan.", rows);
     check(`${at}: it never jumped, doubled or vanished`, (await page.ev("window.__bad.length")) === 0, await page.ev("window.__bad.slice(0, 5)"));
-    check(`${at}: only the end of the reply is signed`, await page.until("[...document.querySelectorAll('article[aria-label^=Reply]')].slice(-2).map((e) => e.querySelectorAll('time').length).join() === '0,1'"));
+    const parts = "[...document.querySelectorAll('article[aria-label^=Reply]')].slice(-2)";
+    if (size === "phone") {
+      const trigger = 'button[aria-label="Reply actions"]';
+      check("phone: only the last part has reply actions", await page.until(`${parts}.map(e => e.querySelectorAll('${trigger}').length).join() === '0,1'`));
+      await page.ev(`${parts}.at(-1).querySelector('${trigger}').click()`);
+      check("phone: the last part has one timestamp", await page.until("document.querySelectorAll('[data-message-actions] time').length === 1"));
+    } else {
+      check(`${at}: only the end of the reply is signed`, await page.until(`${parts}.map(e => e.querySelectorAll('time').length).join() === '0,1'`));
+    }
     await page.close();
   }
 

@@ -1,3 +1,4 @@
+import { PhoneLayout } from "./hooks/usePhone";
 import { Fragment, StrictMode, Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
@@ -59,7 +60,7 @@ createRoot(document.getElementById("root")!).render(
             <CompanyGate>
               {browser ? <BrowserWindow sessionId={browser} /> : (
                 <>
-                  <App />
+                  <PhoneLayout><App /></PhoneLayout>
                   <LinkDeviceRequest />
                   <AnswersOnTheirWay />
                 </>

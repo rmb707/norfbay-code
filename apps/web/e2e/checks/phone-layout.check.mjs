@@ -1,0 +1,74 @@
+// The phone gets the whole project list. The conversation must stay readable while a request is pending.
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { poll } from "../helpers.mjs";
+
+export const options = { projects: 1, threads: 30, messages: 4 };
+
+export default async function ({ sandbox, chrome, check }) {
+  const { project, threads } = sandbox.projects[0];
+  const thread = threads[0], command = "npm run build:tiles -- --offline";
+  const title = "Dark mode for the timer screen";
+  await sandbox.api("PATCH", `/api/threads/${thread.id}`, { title });
+  const db = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  db.exec("PRAGMA busy_timeout=5000");
+  db.prepare("INSERT INTO approvals (id, project_id, thread_id, tool_name, canonical_args_json, call_digest, reason, status, created_at) VALUES (?,?,?,'run_command',?,?,?,'pending',?)")
+    .run("appr_tiles", project.id, thread.id, JSON.stringify({ command }), "tile_index", "Build the tile index: " + command, new Date().toISOString());
+  db.close();
+  await sandbox.restart("SIGTERM");
+
+  const phone = await chrome.page(sandbox.base, "phone");
+  await phone.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 59, bottom: 34 } });
+  const at = `/?project=${project.id}&thread=${thread.id}`;
+  await phone.goto(at);
+  const decision = "document.querySelector('[data-inline-approval-card]')";
+  const scroller = "document.querySelector('[data-timeline-scroll]')";
+  await phone.until(decision);
+  await phone.settled();
+  check("thread and project both fit in the header", await phone.ev(`(() => {
+    const t = document.querySelector('[data-header-thread-title]');
+    return t?.innerText === ${JSON.stringify(title)} && t.scrollWidth <= t.clientWidth && t.scrollHeight <= t.clientHeight + 1
+      && document.querySelector("header").innerText.includes(${JSON.stringify(project.title)});
+  })()`));
+  check("the exact command is visible before approval", await phone.ev(`${decision}.querySelector('code')?.innerText === ${JSON.stringify(command)}`));
+  const position = `(() => {
+    const rect = s => document.querySelector(s).getBoundingClientRect();
+    const box = rect('[data-composer-shell]'), card = rect('[data-inline-approval-card]');
+    return card.top >= rect('[data-timeline-scroll]').bottom && card.bottom <= box.top &&
+      box.bottom <= innerHeight - 34 && card.height >= 44 && card.width <= innerWidth && card.top;
+  })()`;
+  const before = await phone.ev(position);
+  await phone.ev(`${scroller}.scrollTop = 0`);
+  await phone.settled();
+  const after = await phone.ev(position);
+  check("the decision stays reachable without covering a message", before > 0 && before === after, { before, after });
+  await phone.click("[data-jump-bottom]");
+  await phone.settled();
+  check("Latest brings the reply back above the decision", await phone.ev(`${scroller}.scrollHeight - ${scroller}.scrollTop - ${scroller}.clientHeight <= 1`));
+  await phone.click("[data-show-sidebar-btn]");
+  await phone.settled();
+  check("the phone shows projects edge to edge", await phone.ev("document.querySelector('[data-drawer=nav]').offsetWidth === innerWidth"));
+  check("the project names the state that needs the owner", await phone.ev("document.querySelector('[data-project-attention-badge]')?.innerText.includes('Needs approval')"));
+  await phone.click("[data-find-project]");
+  await phone.type("Thread 24");
+  const other = threads.find(t => t.title.startsWith("Thread 24 "));
+  const row = `[data-thread-id="${other.id}"] [data-nav-row]`;
+  check("a thread among thirty can be found", await phone.until(`document.querySelector('${row}')?.offsetHeight >= 44`));
+  await phone.click(row);
+  check("selecting it opens the thread and leaves its neighbor's approval alone", await phone.until(`location.search.includes('${other.id}') && !${decision}`));
+  await phone.goto(at);
+  await phone.click("[data-deny-approval]");
+  const saved = new DatabaseSync(join(sandbox.home, "nb-code.sqlite"));
+  try {
+    const state = saved.prepare("SELECT status FROM approvals WHERE id='appr_tiles'");
+    check("denial reaches the computer", await poll(() => state.get()?.status === "denied"));
+  } finally {
+    saved.close();
+  }
+  check("the card goes away", await phone.until(`!${decision}`));
+  const desktop = await chrome.page(sandbox.base);
+  await desktop.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  await desktop.goto(at);
+  check("a desktop window of the same width keeps the desktop controls", await desktop.ev("!document.querySelector('[data-phone-header]') && !!document.querySelector('[data-topbar-sidepanel-btn]')"));
+  check("no browser errors", !phone.errors.length && !desktop.errors.length, [...phone.errors, ...desktop.errors]);
+}

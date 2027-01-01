@@ -380,6 +380,7 @@ export default function App() {
   const { sidebar } = useSidebarElement({
     updates, selectedThreadId, selectedProjectId, selectedLaneId, tree, profiles, activeProfileId, clusterDevices,
     defaultThreadHost, sys, arrangement, sidebarWidth, workspaceLoaded, zoom, sidebarOn, masterOn, noteInSidebar, updateNote,
+    pendingApprovals,
   });
 
   return (

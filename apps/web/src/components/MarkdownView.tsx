@@ -10,6 +10,8 @@ import { useDemoNotes } from "../visuals/useDemoNotes";
 import { keyed } from "../key";
 import { Coming, FRAME, HEAD, NAME, TOOL, Visual } from "../visuals/Visual";
 import browserPage from "../../../../crates/nb-providers/src/browser_page.js?raw";
+import { usePhone } from "../hooks/usePhone";
+import { PhoneActions } from "./PhoneActions";
 import { CopyButton } from "./CopyButton";
 import { InlineModel, MODEL_EXT_RE } from "./InlineModel";
 import { InlineVideo } from "./InlineVideo";
@@ -474,10 +476,34 @@ function csvCell(cell: string, defs: Definitions): string {
 }
 
 function TableCard({ block: { header, rows, align }, defs }: { block: Extract<Block, { kind: "table" }>; defs: Definitions }) {
+  const phone = usePhone();
+  const actions = (
+    <PhoneActions title="Table actions">
+      <CopyButton
+        data-table-copy-csv="true"
+        label="CSV"
+        title="Copy for a spreadsheet"
+        text={() => [header, ...rows].map((row) => row.map((cell) => csvCell(cell, defs)).join(",")).join("\n")}
+        className={TOOL_BUTTON}
+      />
+      <CopyButton
+        data-table-copy-md="true"
+        label="Markdown"
+        title="Copy as Markdown"
+        text={() =>
+          [header, header.map((_, k) => (align[k] ? { left: ":---", center: ":---:", right: "---:" }[align[k]] : "---")), ...rows]
+            .map((row) => `| ${row.map((cell) => cell.replaceAll("|", "\\|")).join(" | ")} |`)
+            .join("\n")
+        }
+        className={TOOL_BUTTON}
+      />
+    </PhoneActions>
+  );
   const cellStyle = (k: number) => ({ textAlign: align[k] });
   return (
-    <div className="w-fit max-w-full overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]/45">
-      <div tabIndex={0} role="region" aria-label="Table" className="overflow-x-auto">
+    <div data-table-card className="w-fit max-w-full overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]/45">
+      {phone && <div className="absolute top-0 right-0 z-10">{actions}</div>}
+      <div tabIndex={0} role="region" aria-label="Table" aria-description={phone ? `${rows.length} rows` : undefined} className="overflow-x-auto">
         <table className="min-w-full border-collapse text-start text-[13px]">
           <thead className="bg-[var(--surface-active)]/75">
             <tr>
@@ -504,27 +530,12 @@ function TableCard({ block: { header, rows, align }, defs }: { block: Extract<Bl
           </tbody>
         </table>
       </div>
-      <div className="flex select-none items-center gap-1 border-t border-[var(--border)] px-2 py-1 text-[11px] text-[var(--fg-subtle)]">
-        <span className="mr-auto px-1.5 tabular-nums">{rows.length === 1 ? "1 row" : `${rows.length} rows`}</span>
-        <CopyButton
-          data-table-copy-csv="true"
-          label="CSV"
-          title="Copy for a spreadsheet"
-          text={() => [header, ...rows].map((row) => row.map((cell) => csvCell(cell, defs)).join(",")).join("\n")}
-          className={TOOL_BUTTON}
-        />
-        <CopyButton
-          data-table-copy-md="true"
-          label="Markdown"
-          title="Copy as Markdown"
-          text={() =>
-            [header, header.map((_, k) => (align[k] ? { left: ":---", center: ":---:", right: "---:" }[align[k]] : "---")), ...rows]
-              .map((row) => `| ${row.map((cell) => cell.replaceAll("|", "\\|")).join(" | ")} |`)
-              .join("\n")
-          }
-          className={TOOL_BUTTON}
-        />
-      </div>
+      {!phone && (
+        <div className="flex select-none items-center gap-1 border-t border-[var(--border)] px-2 py-1 text-[11px] text-[var(--fg-subtle)]">
+          <span className="mr-auto px-1.5 tabular-nums">{rows.length === 1 ? "1 row" : `${rows.length} rows`}</span>
+          {actions}
+        </div>
+      )}
     </div>
   );
 }
@@ -847,7 +858,9 @@ function diffLineStyle(line: string): string {
 
 export const CodeBlock = memo(function CodeBlock({ lang, code, live = false }: { lang: string; code: string; live?: boolean }) {
   const [sent, setSent] = useState(false);
-  const [wrap, setWrap] = useState(false);
+  const phone = usePhone();
+  const [wrapOverride, setWrap] = useState<boolean>();
+  const wrap = wrapOverride ?? phone;
   const [numbered, setNumbered] = useState(false);
   // Code that was watched arriving stays open.
   const [open, setOpen] = useState(live);
@@ -869,50 +882,52 @@ export const CodeBlock = memo(function CodeBlock({ lang, code, live = false }: {
           {lang}
           {lines.length > 1 && <span className="tabular-nums text-[var(--fg-subtle)]">{lang && " · "}{lines.length} lines</span>}
         </span>
-        {lines.length > 1 && (
+        <PhoneActions title="Code actions">
+          {lines.length > 1 && (
+            <button
+              type="button"
+              data-code-lines-toggle="true"
+              aria-pressed={numbered}
+              aria-label="Line numbers"
+              title={numbered ? "Hide line numbers" : "Show line numbers"}
+              onClick={() => setNumbered((v) => !v)}
+              className={numbered ? TOOL_BUTTON_ON : TOOL_BUTTON}
+            >
+              <Hash className="h-3 w-3" />
+            </button>
+          )}
           <button
             type="button"
-            data-code-lines-toggle="true"
-            aria-pressed={numbered}
-            aria-label="Line numbers"
-            title={numbered ? "Hide line numbers" : "Show line numbers"}
-            onClick={() => setNumbered((v) => !v)}
-            className={numbered ? TOOL_BUTTON_ON : TOOL_BUTTON}
+            data-code-wrap-toggle="true"
+            aria-pressed={wrap}
+            aria-label="Wrap long lines"
+            title={wrap ? "Don't wrap long lines" : "Wrap long lines"}
+            onClick={() => setWrap(!wrap)}
+            className={wrap ? TOOL_BUTTON_ON : TOOL_BUTTON}
           >
-            <Hash className="h-3 w-3" />
+            <WrapText className="h-3 w-3" />
           </button>
-        )}
-        <button
-          type="button"
-          data-code-wrap-toggle="true"
-          aria-pressed={wrap}
-          aria-label="Wrap long lines"
-          title={wrap ? "Don't wrap long lines" : "Wrap long lines"}
-          onClick={() => setWrap((v) => !v)}
-          className={wrap ? TOOL_BUTTON_ON : TOOL_BUTTON}
-        >
-          <WrapText className="h-3 w-3" />
-        </button>
-        {SHELL_LANGS.has(lang) && clean && (
-          <button
-            type="button"
-            data-code-run-terminal="true"
-            title={folded ? "Show all lines before running" : "Run in the project terminal"}
-            onClick={() => {
-              // Nothing runs before all of it has been on screen.
-              if (folded) return setOpen(true);
-              window.dispatchEvent(new CustomEvent("nb-terminal-run", { detail: { command: clean } }));
-              setSent(true);
-              window.clearTimeout(sentTimer.current);
-              sentTimer.current = window.setTimeout(() => setSent(false), 1600);
-            }}
-            className={`${TOOL_BUTTON} !text-[var(--accent)]`}
-          >
-            {sent ? <Check className="h-3 w-3 text-[var(--success)]" /> : <Play className="h-2.5 w-2.5 fill-current" />}
-            {sent ? "Sent" : folded ? "Review to run" : "Run"}
-          </button>
-        )}
-        <CopyButton text={clean} title="Copy code" className={TOOL_BUTTON} />
+          {SHELL_LANGS.has(lang) && clean && (
+            <button
+              type="button"
+              data-code-run-terminal="true"
+              title={folded ? "Show all lines before running" : "Run in the project terminal"}
+              onClick={() => {
+                // Nothing runs before all of it has been on screen.
+                if (folded) return setOpen(true);
+                window.dispatchEvent(new CustomEvent("nb-terminal-run", { detail: { command: clean } }));
+                setSent(true);
+                window.clearTimeout(sentTimer.current);
+                sentTimer.current = window.setTimeout(() => setSent(false), 1600);
+              }}
+              className={`${TOOL_BUTTON} !text-[var(--accent)]`}
+            >
+              {sent ? <Check className="h-3 w-3 text-[var(--success)]" /> : <Play className="h-2.5 w-2.5 fill-current" />}
+              {sent ? "Sent" : folded ? "Review to run" : "Run"}
+            </button>
+          )}
+          <CopyButton text={clean} title="Copy code" className={TOOL_BUTTON} />
+        </PhoneActions>
       </div>
       <pre
         dir="ltr"

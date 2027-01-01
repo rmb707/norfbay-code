@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import { usePhone } from "../hooks/usePhone";
+import { MenuDivider, MenuItem } from "../components/RowMenu";
 import { openLoops } from "../openLoops";
 import { Infinity as LoopIcon, Compass, GitBranch, KeyRound, Lock, PanelLeft, PanelRight, ShieldAlert, Users } from "lucide-react";
 import { api, errorText } from "../api";
@@ -76,8 +78,45 @@ export function Toolbar({
     | "headerRenameRef" | "startRename" | "handleRenameThread" | "handleSettleThread"
   > &
   Pick<ReturnType<typeof useViewData>, "pendingApprovals" | "activeLanes">) {
+  const phone = usePhone() && !!activeThread && !!activeState && !editingHeaderTitle;
+  const approvals = phone ? pendingApprovals.filter(a => a.lane_id || a.project_id !== activeState.project.id ||
+    (a.thread_id && a.thread_id !== activeThread.id)) : pendingApprovals;
+  const reviewApprovals = () => {
+    const first = approvals[0];
+    const lane = first?.lane_id && activeState?.lanes.find(l => l.id === first.lane_id);
+    if (lane) return handleSelectLane(lane);
+    setPanelTab("workspace");
+    setWsSubTab("radar");
+    setPanelOpen(true);
+  };
+  const activity = (
+    <LiveActivityPill
+      running={running}
+      inline={phone}
+      dotOnly={tightHeader}
+      hasHintActive={hasAnyLiveWork}
+      onJumpToThread={(_pid, tid) => {
+        if (phone) window.dispatchEvent(new Event("nb-close-popovers"));
+        openById(tid);
+      }}
+      onJumpToLane={async (pid, lid) => {
+        if (phone) window.dispatchEvent(new Event("nb-close-popovers"));
+        try {
+          handleSelectLane((await api.laneTimeline(pid, lid)).lane);
+        } catch (e) {
+          notify(`Could not open the agent: ${errorText(e)}`, { tone: "danger" });
+        }
+      }}
+      onOpenBrowser={() => {
+        if (phone) window.dispatchEvent(new Event("nb-close-popovers"));
+        setPanelTab("browser");
+        setPanelOpen(true);
+      }}
+      onNotify={notify}
+    />
+  );
   const needsOwner =
-    pendingApprovals.length > 0 || waitingPages.length > 0 || Boolean(sys?.pending_secret_prompts?.length);
+    approvals.length > 0 || waitingPages.length > 0 || Boolean(sys?.pending_secret_prompts?.length);
   const threadHost: ThreadHostChoice | undefined = activeThread && !isMasterView && clusterDevices.length > 1
     ? {
         machines: clusterDevices,
@@ -93,6 +132,33 @@ export function Toolbar({
     <TitleMenu
       key={activeThread?.id ?? selectedProjectId}
       title={title}
+      phone={phone ? {
+        project: projectName(activeState.project.title),
+        status: activeStreaming && turnRunning ? <TurnStatus turn={activeStreaming} dotOnly={false} /> : null,
+        attention: needsOwner || !!teamState?.active_collisions?.length,
+        actions: (
+          <>
+            <MenuItem icon={PanelRight} data-topbar-sidepanel-btn="true" onSelect={() => setPanelOpen(!panelOpen)}>
+              {panelOpen ? "Close side panel" : "Open side panel"}
+            </MenuItem>
+            {approvals.length > 0 && <MenuItem icon={ShieldAlert} count={approvals.length} onSelect={reviewApprovals}>Waiting for approval</MenuItem>}
+            {waitingPages.length > 0 && (
+              <MenuItem icon={KeyRound} data-topbar-sign-in-pill="true" onSelect={() => setActiveSignIn(waitingPages[0].session_id)}>Sign in</MenuItem>
+            )}
+            {sys?.pending_secret_prompts?.[0] && (
+              <MenuItem icon={Lock} data-topbar-secret-pill="true" onSelect={() => setActiveSecretPrompt(sys.pending_secret_prompts![0])}>
+                Enter {sys.pending_secret_prompts[0].label || sys.pending_secret_prompts[0].service}
+              </MenuItem>
+            )}
+            {activity}
+            {leader && <MenuItem icon={Compass} data-open-leader={leader.id} onSelect={() => openById(leader.id)}>Back to {leaderName}</MenuItem>}
+            {activeThread.project_id !== NO_PROJECT && <MenuItem icon={LoopIcon} data-lead-loops="true" onSelect={() => openLoops(activeThread.project_id)}>Loops</MenuItem>}
+            {threadPulls[0] && <MenuItem icon={GitBranch} onSelect={() => showPullRequest(null)}>Pull request</MenuItem>}
+            <MenuItem icon={Users} count={teamState?.active_collisions?.length} onSelect={openTeamInspector}>Team</MenuItem>
+            <MenuDivider />
+          </>
+        ),
+      } : undefined}
       icon={icon}
       projectId={activeState!.project.id}
       worktreePath={activeThread?.worktree_path}
@@ -137,6 +203,18 @@ export function Toolbar({
       onNotify={notify}
     />
   );
+
+  if (phone) {
+    return (
+      <header data-phone-header className="nb-toolbar-glass z-20 flex shrink-0 items-center gap-1 px-2 py-1">
+        <button type="button" data-show-sidebar-btn="true" aria-label="Show sidebar" aria-expanded={navOpen}
+          className="nb-tool-btn" onClick={toggleSidebar}>
+          <PanelLeft className="size-[18px]" />
+        </button>
+        {titleMenu(isMasterView ? "Master" : activeThread.title)}
+      </header>
+    );
+  }
 
   return (
     <header className="nb-toolbar-glass nb-header-cq nb-app-header z-20 has-[[aria-expanded=true]]:z-40 flex h-12 shrink-0 items-center justify-between gap-3 px-3 sm:px-4">
@@ -316,44 +394,11 @@ export function Toolbar({
       {activeState && (
         <div className="flex shrink-0 items-center gap-1">
           {/* An open sidebar shows this already. A phone has no room for all of them, and what needs the owner goes first. */}
-          {!sidebarInline && !(compact && needsOwner) && (
-            <LiveActivityPill
-              running={running}
-              dotOnly={tightHeader}
-              hasHintActive={hasAnyLiveWork}
-              onJumpToThread={(_pid, tid) => {
-                openById(tid);
-              }}
-              onJumpToLane={async (pid, lid) => {
-                try {
-                  handleSelectLane((await api.laneTimeline(pid, lid)).lane);
-                } catch (e) {
-                  notify(`Could not open the agent: ${errorText(e)}`, { tone: "danger" });
-                }
-              }}
-              onOpenBrowser={() => {
-                setPanelTab("browser");
-                setPanelOpen(true);
-              }}
-              onNotify={notify}
-            />
-          )}
+          {!sidebarInline && !(compact && needsOwner) && activity}
 
           {pendingApprovals.length > 0 && (
             <button
-              onClick={() => {
-                const first = pendingApprovals[0];
-                if (first?.lane_id) {
-                  const matched = activeState.lanes.find((l) => l.id === first.lane_id);
-                  if (matched) {
-                    handleSelectLane(matched);
-                    return;
-                  }
-                }
-                setPanelTab("workspace");
-                setWsSubTab("radar");
-                setPanelOpen(true);
-              }}
+              onClick={reviewApprovals}
               className="nb-tool-btn bg-[var(--warning)]/15 text-[var(--warning)]"
               title="Review what waits for your approval"
               aria-label={`${pendingApprovals.length} waiting for your approval`}

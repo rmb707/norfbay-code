@@ -32,6 +32,8 @@ export function useRowFit<T extends HTMLElement>() {
     };
     const fit = () => {
       row.dataset.fit = "";
+      // The compact phone row has fixed controls and gives all remaining space to text.
+      if (row.hasAttribute("data-one-line") && getComputedStyle(row).display === "flex") return;
       for (let step = 1; step <= STEPS; step++) {
         if (!cut()) return;
         row.dataset.fit += ` ${step}`;
@@ -42,7 +44,7 @@ export function useRowFit<T extends HTMLElement>() {
     const size = new ResizeObserver(fit);
     size.observe(row);
     const labels = new MutationObserver(fit);
-    labels.observe(row, { childList: true, characterData: true, subtree: true });
+    labels.observe(row, { childList: true, characterData: true, subtree: true, attributeFilter: ["data-one-line", "data-usage-kind", "data-usage-alert"] });
     fit();
     return () => {
       size.disconnect();
