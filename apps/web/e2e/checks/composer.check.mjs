@@ -18,6 +18,11 @@ export default async function ({ sandbox, chrome, check }) {
     check(`${size}: where the send button was`, (await place("[data-stop-turn-btn]")) === sendAt && !(await place("[data-send-button]")), [sendAt, await place("[data-stop-turn-btn]")]);
     check(`${size}: starting a turn doesn't change the box's height`, (await height()) === before, [before, await height()]);
     if (size === "phone") {
+      check("phone: the resting prompt is centered on the model button", await page.ev(`(() => {
+        const field = document.querySelector(".nb-composer-input"), model = document.querySelector("[data-model-picker-trigger]").getBoundingClientRect();
+        const center = field.getBoundingClientRect().top + parseFloat(getComputedStyle(field).paddingTop) + parseFloat(getComputedStyle(field, "::placeholder").lineHeight) / 2;
+        return Math.abs(center - model.top - model.height / 2) <= 1;
+      })()`));
       check("phone: the steering prompt fits beside the model", await page.ev(`(() => {
         const box = document.querySelector(".nb-composer-input"), style = getComputedStyle(box, "::placeholder");
         const context = document.createElement("canvas").getContext("2d");
