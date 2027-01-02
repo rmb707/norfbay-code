@@ -123,6 +123,8 @@ export function ControlPane({
   const profileIdRef = useRef(profileId);
   profileIdRef.current = profileId;
   const profileTurn = useRef(0);
+  const profilesRefreshTurn = useRef(0);
+  const profileSwitchPending = useRef(false);
   /** Someone chose what is shown now, so their next keys are for it. */
   const takesKeys = useRef(false);
 
@@ -134,6 +136,7 @@ export function ControlPane({
       const pageProfile = rememberProfileSession(lastSessionByProfile, what.page);
       if (pageProfile !== profileIdRef.current) {
         profileTurn.current++;
+        profileSwitchPending.current = false;
         lastProfileId = pageProfile;
         profileIdRef.current = pageProfile;
         setProfileId(pageProfile);
@@ -143,11 +146,13 @@ export function ControlPane({
   }, []);
 
   const loadProfiles = useCallback(async () => {
-    const mine = ++profileTurn.current;
+    const mine = ++profilesRefreshTurn.current;
+    const switchBefore = profileTurn.current;
     const res = await api.browserProfiles();
-    if (mine !== profileTurn.current) return;
+    if (mine !== profilesRefreshTurn.current) return;
     setProfiles((lastProfiles = res.profiles));
     setChromeAccounts(res.chrome_profiles ?? []);
+    if (profileSwitchPending.current || switchBefore !== profileTurn.current) return;
     const active = last && "page" in last ? profileIdOf(last.page.profile_id) : profileIdOf(res.active_profile_id);
     lastProfileId = active;
     profileIdRef.current = active;
@@ -346,6 +351,7 @@ export function ControlPane({
   const switchProfile = async (nextId: string) => {
     const target = profileIdOf(nextId);
     const mine = ++profileTurn.current;
+    profileSwitchPending.current = true;
     const prevProfile = profileIdRef.current;
     const prevNow = now;
     const prevShowAll = showAllProfiles;
@@ -388,6 +394,8 @@ export function ControlPane({
         if (plan?.action === "show") show(prevNow);
       }
       throw err;
+    } finally {
+      if (mine === profileTurn.current) profileSwitchPending.current = false;
     }
   };
 

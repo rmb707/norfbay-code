@@ -13,7 +13,7 @@ use crate::browser_places::{Places, without_password};
 use crate::browser_save::{Download, Downloads, catch_downloads, keep, pdf};
 use crate::browser_sign_in::{AuthGate, GateKind, find_gate};
 use crate::browser_steps::Act;
-use crate::browser_storage::{Databases, Stored, databases_in, move_storage};
+use crate::browser_storage::{Databases, Stored, databases_in, move_partitioned_local_storage, move_storage};
 use crate::browser_typed::{TOOK_OUT, Typed, clear_typed};
 use crate::browser_window::{self, Held, acts, hold, ignores_input};
 use anyhow::{Context, Result, bail};
@@ -2640,7 +2640,8 @@ impl BrowserController {
         std::fs::create_dir_all(&folder)?;
         let account = profile_dir.to_path_buf();
         let (saved, stored) = off_thread(move || Saved::read(&account, engine)).await?;
-        let (moves, in_frames) = (saved.moves, saved.in_frames.clone());
+        let (moves, mut in_frames) = (saved.moves, saved.in_frames.clone());
+        let (partitioned_local, frame_stays) = (saved.partitioned_local.clone(), saved.frame_stays.clone());
         let (stored, is_readable) = match stored {
             Err(problem) if has_choice => return Err(problem),
             // Nothing else could open the account then.
@@ -2663,15 +2664,8 @@ impl BrowserController {
             keep_short_cookies(profile_dir);
         }
         let (chrome, mut child) = browser_engine::start(bin, &folder, size, in_window, "about:blank")?;
-        if self.nb_browser.is_some() {
-            let mut shown_by = why.map_or(engine.name().into(), |why| format!("{}, because {why}", engine.name()));
-            if !in_frames.is_empty() {
-                let more = if in_frames.len() > 3 { format!(" and {} more", in_frames.len() - 3) } else { String::new() };
-                let some: Vec<&str> = in_frames.iter().take(3).map(String::as_str).collect();
-                shown_by += &format!(". Only Chrome has what these frames stored: {}{more}", some.join(", "));
-            }
-            let _ = chrome.shown_by.set(shown_by);
-        }
+        let has_nb_browser = self.nb_browser.is_some();
+        let why_owned = why.map(str::to_string);
         let (daemons, profile_id, profile_dir) = (self.profile_daemons.clone(), profile_id.to_string(), profile_dir.to_path_buf());
         let starting = self.hold_start(&profile_id).await;
         // On a busy computer whoever asked can give up first. The next one then finds it here, instead of starting over.
@@ -2680,10 +2674,31 @@ impl BrowserController {
             let ready = async {
                 let id = first_page(&chrome, &mut child).await?;
                 if engine == Engine::NbBrowser {
-                    keeps_held_requests(&CdpClient::open(&chrome.whole()).await?).await?;
+                    let caps = keeps_held_requests(&CdpClient::open(&chrome.whole()).await?).await?;
+                    let _ = chrome.plays_video.set(caps.plays_video);
+                    let _ = chrome.keeps_partitioned_storage.set(caps.keeps_partitioned_storage);
                 }
                 let cookies = Cookies::keep(&chrome, &profile_dir, saved).await?;
                 let mut left = move_storage(&chrome, &cookies.chrome, &stored, &databases).await?;
+                if moves {
+                    let can_move_partitioned = engine == Engine::Chrome || chrome.keeps_partitioned_storage.get() == Some(&true);
+                    if can_move_partitioned {
+                        let failed_frames = move_partitioned_local_storage(&chrome, &cookies.chrome, &partitioned_local).await?;
+                        let mut remaining: std::collections::BTreeSet<String> = frame_stays.into_iter().collect();
+                        remaining.extend(failed_frames);
+                        in_frames = remaining.into_iter().collect();
+                    }
+                }
+                if has_nb_browser {
+                    let mut shown_by = why_owned.as_deref().map_or(engine.name().into(), |why| format!("{}, because {why}", engine.name()));
+                    if !in_frames.is_empty() {
+                        let other = if engine == Engine::NbBrowser { Engine::Chrome } else { Engine::NbBrowser };
+                        let more = if in_frames.len() > 3 { format!(" and {} more", in_frames.len() - 3) } else { String::new() };
+                        let some: Vec<&str> = in_frames.iter().take(3).map(String::as_str).collect();
+                        shown_by += &format!(". Only {} has what these frames stored: {}{more}", other.name(), some.join(", "));
+                    }
+                    let _ = chrome.shown_by.set(shown_by);
+                }
                 if !is_readable {
                     left.push(ALL_SITES.into());
                 }
@@ -5409,7 +5424,10 @@ pub(crate) async fn capture_observation(s: &mut ManagedBrowserSession, with_scre
         looked = s.cdp.evaluate_isolated(EXTRACT_DOM_JS).await;
     }
     let mut val = looked?;
-    if s.chrome.engine == Engine::NbBrowser && s.cdp.evaluate_isolated(SHOWS_VIDEO).await.is_ok_and(|shows| shows == true) {
+    if s.chrome.engine == Engine::NbBrowser
+        && s.chrome.plays_video.get() != Some(&true)
+        && s.cdp.evaluate_isolated(SHOWS_VIDEO).await.is_ok_and(|shows| shows == true)
+    {
         s.chrome.can_not_show("videos");
     }
     if val["url"].as_str().is_some_and(is_file) {

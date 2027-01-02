@@ -4,7 +4,7 @@
 use crate::browser::{AGENT_BROWSER_MARK, CdpClient};
 use crate::browser_engine::Engine;
 use crate::browser_pipe::Chrome;
-use crate::browser_storage::{IN, Site, Stored, stored_in, to_move};
+use crate::browser_storage::{IN, PartitionedSite, Site, Stored, frame_of, stored_in, to_move, to_move_partitioned};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use nb_core::{browser_profile_meta_dir, new_id};
@@ -205,8 +205,12 @@ pub(crate) struct Saved {
     is_whole: bool,
     /// The account was in the other browser last.
     pub(crate) moves: bool,
-    /// The frames whose data stays in Chrome while NB Browser has the account.
+    /// The frames whose data stays in the other browser unless moved.
     pub(crate) in_frames: Vec<String>,
+    /// Partitioned third-party iframe `localStorage` changes to apply to the destination browser.
+    pub(crate) partitioned_local: Vec<PartitionedSite>,
+    /// Frames whose partitioned data cannot move (e.g. partitioned IndexedDB or non-plain keys).
+    pub(crate) frame_stays: HashSet<String>,
     engine: Engine,
 }
 
@@ -248,19 +252,42 @@ impl Saved {
         let is_whole = moves || last.is_closed && cookies.is_some();
         let is_older = !is_whole && (engine == Engine::NbBrowser || its_own > written(&file));
         let mut in_frames: Vec<String> = last.left_behind.iter().filter(|left| !moves && left.contains(IN)).cloned().collect();
+        let mut partitioned_local = Vec::new();
+        let mut frame_stays = HashSet::new();
         let mut differs = || {
             let Some(there) = stored_in(last.engine, profile_dir)? else { return Ok(Stored::new()) };
+            let own_kept = stored_in(engine, profile_dir)?.unwrap_or_default();
             in_frames = there.in_frames;
-            let (mut stored, mut own) = (there.sites, stored_in(engine, profile_dir)?.unwrap_or_default().sites);
+            frame_stays = there.frame_stays;
+            let (mut stored, mut own) = (there.sites, own_kept.sites);
             let stays_here = |site: &&Site| last.left_behind.iter().any(|left| *left == site.address || left == ALL_SITES);
             let only_here: HashSet<String> = own.iter().filter(stays_here).map(|site| site.address.clone()).collect();
             for sites in [&mut stored, &mut own] {
                 sites.retain(|site| !only_here.contains(&site.address));
             }
+            let mut stored_part = there.partitioned_local;
+            let mut own_part = own_kept.partitioned_local;
+            // When leaving Chrome, keep a frame's localStorage with its Chrome IndexedDB/non-plain data instead of splitting them.
+            if last.engine == Engine::Chrome {
+                for parts in [&mut stored_part, &mut own_part] {
+                    parts.retain(|part| frame_of(&part.storage_key).is_none_or(|label| !frame_stays.contains(&label)));
+                }
+            }
+            let frame_stays_here = |part: &PartitionedSite| {
+                let label = frame_of(&part.storage_key);
+                last.left_behind.iter().any(|left| left == ALL_SITES || label.as_deref() == Some(left.as_str()))
+            };
+            for parts in [&mut stored_part, &mut own_part] {
+                parts.retain(|part| !frame_stays_here(part));
+            }
+            partitioned_local = to_move_partitioned(stored_part, &own_part);
             Ok(to_move(stored, &own))
         };
         let stored = if moves { differs() } else { Ok(Stored::new()) };
-        Ok((Self { cookies: cookies.unwrap_or_default(), is_older, is_whole, moves, in_frames, engine }, stored))
+        Ok((
+            Self { cookies: cookies.unwrap_or_default(), is_older, is_whole, moves, in_frames, partitioned_local, frame_stays, engine },
+            stored,
+        ))
     }
 
     fn lacking(&self, has: &[Value], is_older: bool) -> Vec<&Value> {
@@ -436,6 +463,8 @@ mod tests {
                 is_whole: moves,
                 moves,
                 in_frames: vec![],
+                partitioned_local: vec![],
+                frame_stays: HashSet::new(),
                 engine,
             };
             let folder = std::env::temp_dir().join(new_id("keep"));
@@ -498,6 +527,8 @@ mod tests {
                 is_whole: false,
                 moves: false,
                 in_frames: vec![],
+                partitioned_local: vec![],
+                frame_stays: HashSet::new(),
                 engine: Engine::NbBrowser,
             };
             let cookies = Cookies::keep(&chrome, &profile, saved).await.unwrap();
@@ -590,6 +621,90 @@ mod tests {
         assert!(script.contains(r#"origin === "https://a.example""#) && script.contains(r#"{"token":"</script>'\""}"#), "{script}");
         assert!(take_left_storage(&profile, "https://a.example/").is_none());
         assert!(take_left_storage(&profile, "https://b.example:8443/").is_some(), "the others stay");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn partitioned_storage_differs_bidirectionally_and_preserves_unmoved_chrome_frames() {
+        let folder = std::env::temp_dir().join(new_id("part-roundtrip"));
+        let profile = folder.join("chromium");
+        let ldb = profile.join("Default/Local Storage/leveldb");
+        std::fs::create_dir_all(&ldb).unwrap();
+        let mut db = rusty_leveldb::DB::open(&ldb, rusty_leveldb::Options::default()).unwrap();
+        db.put(b"_https://auth.example/^0https://app.example\0\x01tok", b"\x01v1").unwrap();
+        db.put(b"_https://cleared.example/^0https://app.example\0\x01tok", b"\x01old").unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        // Write NB Browser with updated auth.example (v2) and cleared.example removed.
+        let file = crate::browser_storage::kept_by_nb_browser(&profile);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file.with_file_name("blood-storage.json.0000000000000000000000000000000000000000000000000000000000000001.json"),
+            r#"{"storageKey":"https://auth.example/^0https://app.example","origin":"https://auth.example/^0https://app.example","storage":{"tok":"v2"},"databases":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &file,
+            r#"{"cookies":[],"sites":[],"partitionedSites":["https://auth.example/^0https://app.example"],"incompleteDatabases":[]}"#,
+        )
+        .unwrap();
+
+        // Case 1: NB Browser had both frames moved cleanly (empty left_behind), now returning to Chrome:
+        // auth.example updates to v2 and cleared.example clears to {}.
+        note_move(&profile, Engine::NbBrowser, &[]);
+        let (saved, _) = Saved::read(&profile, Engine::Chrome).unwrap();
+        assert_eq!(
+            saved.partitioned_local,
+            vec![
+                PartitionedSite { storage_key: "https://auth.example/^0https://app.example".into(), entries: r#"{"tok":"v2"}"#.into() },
+                PartitionedSite { storage_key: "https://cleared.example/^0https://app.example".into(), entries: "{}".into() },
+            ]
+        );
+
+        // Case 2: cleared.example stayed behind in Chrome (e.g. old NB Browser), now returning to Chrome:
+        // cleared.example must NOT be wiped!
+        note_move(&profile, Engine::NbBrowser, &["https://cleared.example in https://app.example".into()]);
+        let (saved, _) = Saved::read(&profile, Engine::Chrome).unwrap();
+        assert_eq!(
+            saved.partitioned_local,
+            vec![PartitionedSite { storage_key: "https://auth.example/^0https://app.example".into(), entries: r#"{"tok":"v2"}"#.into() }]
+        );
+
+        // Case 3: auth.example subsequently gains partitioned IndexedDB in Chrome (frame_stays) while NB Browser still has it:
+        // moving Chrome -> NB Browser must exclude it from both sides instead of emitting a destructive `{}` clear!
+        let of_frames = profile.join("Default/WebStorage");
+        std::fs::create_dir_all(of_frames.join("7/IndexedDB/indexeddb.leveldb")).unwrap();
+        let list = rusqlite::Connection::open(of_frames.join("QuotaManager")).unwrap();
+        list.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, storage_key TEXT);
+             INSERT INTO buckets VALUES (7, 'https://auth.example/^0https://app.example');",
+        )
+        .unwrap();
+        drop(list);
+        note_move(&profile, Engine::Chrome, &[]);
+        let (saved, _) = Saved::read(&profile, Engine::NbBrowser).unwrap();
+        assert!(saved.frame_stays.contains("https://auth.example in https://app.example"));
+        assert_eq!(
+            saved.partitioned_local,
+            vec![PartitionedSite {
+                storage_key: "https://cleared.example/^0https://app.example".into(),
+                entries: r#"{"tok":"old"}"#.into()
+            }]
+        );
+
+        // Case 4: Chrome cleared auth.example's localStorage (keeping only IndexedDB), and auth.example is in left_behind.
+        // Returning NB Browser -> Chrome must NOT resurrect NB Browser's stale auth.example entries!
+        let mut db = rusty_leveldb::DB::open(&ldb, rusty_leveldb::Options::default()).unwrap();
+        db.delete(b"_https://auth.example/^0https://app.example\0\x01tok").unwrap();
+        db.flush().unwrap();
+        drop(db);
+        note_move(&profile, Engine::NbBrowser, &["https://auth.example in https://app.example".into()]);
+        let (saved, _) = Saved::read(&profile, Engine::Chrome).unwrap();
+        assert_eq!(
+            saved.partitioned_local,
+            vec![PartitionedSite { storage_key: "https://cleared.example/^0https://app.example".into(), entries: "{}".into() }]
+        );
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
