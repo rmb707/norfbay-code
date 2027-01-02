@@ -17,6 +17,7 @@ pub mod clip;
 pub mod crashes;
 pub mod crew;
 pub mod deletion;
+pub mod directions;
 pub mod domain;
 pub mod files;
 pub mod fingerprint;

@@ -75,6 +75,8 @@ import type {
   SavedSignIn,
   SubagentLane,
   SwarmSnapshot,
+  DirectionView,
+  ProjectDirection,
   SystemStatusPayload,
   TeamEvent,
   TeamIntentLease,
@@ -764,6 +766,14 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/swarm/mission`, {
       method: "POST", body: JSON.stringify(data),
     }),
+  projectDirections: (projectId: string, view: DirectionView, q: string, before?: string) =>
+    jsonFetch<{items: ProjectDirection[]; next_before: string | null}>(
+      `/api/projects/${encodeURIComponent(projectId)}/directions?${new URLSearchParams({ view, q, ...(before && { before }) })}`
+    ),
+  projectDirection: (projectId: string, view: DirectionView, id: string) =>
+    jsonFetch<ProjectDirection>(`/api/projects/${encodeURIComponent(projectId)}/directions?${new URLSearchParams({ view, id })}`),
+  changeDirection: (projectId: string, change: {action: "save"; title: string; source_message?: string; body?: string; replaces?: string} | {action: "retire"; id: string}) =>
+    jsonFetch<{id: string}>(`/api/projects/${encodeURIComponent(projectId)}/directions`, { method: "POST", body: JSON.stringify(change) }),
   swarmSnapshot: (projectId: string) =>
     jsonFetch<SwarmSnapshot>(`/api/projects/${encodeURIComponent(projectId)}/swarm`),
   /** Uses one of the tools agents have for the board. */

@@ -338,8 +338,18 @@ pub(super) struct SwarmToolReq {
 pub(super) async fn swarm_tool_api(
     State(state): State<Arc<AppState>>,
     Path((id, tool)): Path<(String, String)>,
+    by: ByAgent,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SwarmToolReq>,
 ) -> Response {
+    if tool == "nb_swarm_read" && nb_core::directions::asks_for_direction(&req.args) && by.0 {
+        let Ok(Some(thread)) = crate::memory_api::chat_of_agent(&state, &headers, None) else {
+            return fail(StatusCode::FORBIDDEN, "Project directions require a project chat.");
+        };
+        if thread.project_id != id || req.thread_id.as_deref() != Some(&thread.id) || state.store.quotes_strangers(&thread.id) {
+            return fail(StatusCode::FORBIDDEN, "This chat cannot read those directions.");
+        }
+    }
     let caller = nb_core::SwarmCaller { thread_id: req.thread_id, lane_id: req.lane_id };
     let changes = nb_core::changes_board(&tool);
     let store = state.store.clone();

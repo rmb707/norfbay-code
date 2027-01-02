@@ -1032,6 +1032,7 @@ impl Store {
         conn.execute_batch(crate::crew::SCHEMA)?;
         conn.execute_batch(crate::lessons::SCHEMA)?;
         conn.execute_batch(crate::memory::SCHEMA)?;
+        conn.execute_batch(crate::directions::SCHEMA)?;
         conn.execute_batch(crate::swarm::SCHEMA)?;
         conn.execute_batch(crate::undone_parts::SCHEMA)?;
         conn.execute_batch(
@@ -1817,6 +1818,7 @@ impl Store {
                 "swarm_landed",
                 "lessons",
                 "memories",
+                "project_directions",
             ] {
                 tx.execute(&format!("UPDATE OR IGNORE {table} SET project_id = ?1 WHERE project_id = ?2"), params![primary_id, dup_id])?;
             }
@@ -2875,7 +2877,7 @@ impl Store {
         Ok(found)
     }
 
-    fn query_timeline(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<TimelineItem>> {
+    pub(crate) fn query_timeline(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<TimelineItem>> {
         let mut items = {
             let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(&format!(

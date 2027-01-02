@@ -237,3 +237,30 @@ async fn only_what_the_person_wrote_is_a_correction_also_when_they_send_the_queu
     assert_eq!(known(), ["Never deploy on a Friday."]);
     app.model.say("Done.");
 }
+
+#[tokio::test]
+async fn directions_belong_to_the_owner_and_reach_fresh_chats() {
+    let app = app().await;
+    let path = format!("/api/projects/{}/directions", app.project_id);
+    let body = json!({"action":"save","title":"Opening", "body":"A ship arrives at the western gate."});
+    assert_eq!(app.as_agent(reqwest::Method::POST, &path, body.clone()).await.0, StatusCode::FORBIDDEN);
+    let (status, item) = app.post(&path, body).await;
+    assert_eq!(status, StatusCode::OK, "{item}");
+    let id = item["id"].as_str().unwrap();
+    assert_eq!(app.as_agent(reqwest::Method::POST, &path, json!({"action":"retire","id":id})).await.0, StatusCode::FORBIDDEN);
+    let (heard, _) = app.talk("Where does the ship arrive?", 1).await;
+    assert!(heard.contains("A ship arrives at the western gate."));
+    let (status, _) =
+        app.post(&path, json!({"action":"save","title":"Opening","body":"A ship arrives at the eastern dock.","replaces":id})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, new) = app
+        .post(&format!("/api/projects/{}/threads", app.project_id), json!({"title":"Different chat","provider_id":"scripted","model":"m"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let other = new["thread"]["id"].as_str().unwrap();
+    app.model.say("Arrived.");
+    assert_eq!(app.post(&format!("/api/threads/{other}/send"), json!({"content":"What is the opening?"})).await.0, StatusCode::ACCEPTED);
+    app.until_asked(2).await;
+    let fresh = app.model.conversation.lock().unwrap().clone();
+    assert!(fresh.contains("eastern dock") && !fresh.contains("western gate"), "{fresh}");
+}

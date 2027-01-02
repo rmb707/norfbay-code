@@ -463,10 +463,12 @@ pub(super) async fn prepare_thread_turn(
     }
 
     let mut messages: Vec<ChatMessage> = Vec::new();
+    let retired = state.store.retired_sources(&project.id, &thread.id)?;
     let mut earlier_summary = None;
     for item in run.thread_items.iter().cloned() {
         match item.role.as_str() {
-            "summary" => earlier_summary = Some(item.content),
+            "summary" => earlier_summary = Some(crate::compaction::current_summary(item, &retired)),
+            "user" if retired.contains(&item.id) => continue,
             "user" | "assistant" => messages.push(ChatMessage {
                 content: item.told().into_owned(),
                 role: item.role,
@@ -578,7 +580,12 @@ pub(super) async fn prepare_thread_turn(
         crate::thread_prompt::about_task(state, project, thread, effective_workspace_root, &tools).await
     };
     if !from_outside {
-        let brief = state.store.mission_brief(&project.id, &thread.id)?;
+        let mut brief = state.store.mission_brief(&project.id, &thread.id)?;
+        if crate::memory_api::whose_work(state, Some(&thread.id), effective_workspace_root) == crate::memory_api::Work::Own
+            && !state.store.quotes_strangers(&thread.id)
+        {
+            brief.push_str(&state.store.direction_brief(&project.id, &run.task)?);
+        }
         if let Some(last) = messages.last_mut().filter(|m| m.role == "user") {
             last.content.push_str(&brief);
         } else {

@@ -1155,3 +1155,81 @@ async fn project_chat_keeps_the_person_separate_from_an_idle_agent_and_a_mixed_q
     app.model.say("Second reply.");
     app.until_idle().await;
 }
+
+#[tokio::test]
+async fn project_chat_send_now_preserves_authorship_when_a_steer_is_requeued() {
+    let app = project_chat().await;
+    app.thread("send", json!({"content":"Start work."})).await;
+    app.until_asked(1).await;
+    let store = &app.state.store;
+    for (n, agent_first) in [false, true].into_iter().enumerate() {
+        let own = format!("Keep the tunnel ✨ {n}");
+        let report = format!("[From Scout]: Report {n}");
+        for agent in [agent_first, !agent_first] {
+            store.enqueue_from(&app.project_id, &app.thread_id, if agent { &report } else { &own }, agent).unwrap();
+        }
+        assert_eq!(app.thread("queue/send", json!({})).await.1["mode"], "live_inject");
+        let item = app.timeline().into_iter().find(|i| i.content.contains(&own)).unwrap();
+        assert!(item.content.contains(&report));
+        assert_eq!(store.owner_source(&app.project_id, &item.id).unwrap().unwrap().1, own);
+        let saved = store.save_direction(&app.project_id, &format!("Rule {n}"), Some(&item.id), None, None).unwrap();
+        assert_eq!(store.direction(&app.project_id, &saved, false).unwrap().unwrap().body, own);
+    }
+    app.thread("stop", json!({})).await;
+    app.until_idle().await;
+    let waiting = store.list_queued_thoughts_for_thread(&app.project_id, &app.thread_id).unwrap();
+    assert_eq!(waiting.len(), 4);
+    for item in waiting {
+        assert_eq!(item.by_agent, item.content.starts_with("[From Scout]"));
+    }
+}
+
+#[tokio::test]
+async fn project_chat_replacement_wins_even_when_the_old_request_is_in_the_checkpoint() {
+    let app = project_chat().await;
+    let old = "Close the crossing before dark.";
+    let new = "The crossing stays open all night.";
+    app.model.say("Understood.");
+    app.thread("send", json!({"content":old})).await;
+    app.until_asked(1).await;
+    app.until_idle().await;
+    let store = &app.state.store;
+    let source = app.timeline().into_iter().find(|i| i.content == old).unwrap();
+    let saved = store.save_direction(&app.project_id, "Hours", Some(&source.id), None, None).unwrap();
+    let resume = || {
+        crate::compaction::make_room_and_go_on(
+            app.state.clone(),
+            crate::orchestrator::PendingResumeThread {
+                thread_id: app.thread_id.clone(),
+                project_id: app.project_id.clone(),
+                provider_id: "scripted".into(),
+                model: "m".into(),
+                effort: "high".into(),
+                max_output_tokens: None,
+                original_prompt: "Continue".into(),
+                progress_summary: String::new(),
+                completed_tools: 1,
+            },
+            None,
+        )
+    };
+    app.model.say("Checked.");
+    resume();
+    app.until_asked(2).await;
+    app.until_idle().await;
+    assert!(app.timeline().iter().any(|i| i.role == "summary" && i.content.contains(old)));
+    store.save_direction(&app.project_id, "Hours", None, Some(new), Some(&saved)).unwrap();
+    app.model.say("Checked again.");
+    app.thread("send", json!({"content":"Check the crossing hours."})).await;
+    app.until_asked(3).await;
+    app.until_idle().await;
+    let heard = app.model.conversation.lock().unwrap().clone();
+    assert!(heard.contains(new) && !heard.contains(old), "{heard}");
+    app.model.say("Done.");
+    resume();
+    app.until_asked(4).await;
+    app.until_idle().await;
+    let last = app.timeline().into_iter().filter(|i| i.role == "summary").next_back().unwrap();
+    assert!(!last.content.contains(old) && !last.metadata_json.contains(&source.id));
+    assert_eq!(store.owner_source(&app.project_id, &source.id).unwrap().unwrap().1, old);
+}

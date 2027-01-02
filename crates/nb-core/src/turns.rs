@@ -133,14 +133,24 @@ impl Store {
     pub fn requeue_steer(&self, thread_id: &str, message_id: &str, text: &str) -> Result<()> {
         let message = self.get_message(message_id)?;
         let content = message.as_ref().map_or(text, |message| message.content.as_str());
+        let meta =
+            message.as_ref().map(|item| serde_json::from_str::<serde_json::Value>(&item.metadata_json)).transpose()?.unwrap_or_default();
+        let parts: Vec<(usize, usize, bool)> = match meta.get("queue_parts") {
+            Some(parts) => serde_json::from_value(parts.clone())?,
+            None => vec![(0, content.len(), meta["by_agent"] == true)],
+        };
+        anyhow::ensure!(!parts.is_empty(), "Missing queue contents");
         let mut conn = self.connection();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM timeline_items WHERE id = ?1", params![message_id])?;
-        tx.execute(
-            "INSERT INTO thought_queue (id, project_id, thread_id, content, status, created_at)
-             SELECT ?1, project_id, id, ?3, 'queued', ?4 FROM threads WHERE id = ?2",
-            params![new_id("tht"), thread_id, content, Utc::now().to_rfc3339()],
-        )?;
+        tx.execute("DELETE FROM timeline_items WHERE id = ?1 AND thread_id=?2", params![message_id, thread_id])?;
+        for (start, end, agent) in parts {
+            let words = content.get(start..end).ok_or_else(|| anyhow::anyhow!("Invalid queue offsets"))?;
+            tx.execute(
+                "INSERT INTO thought_queue (id, project_id, thread_id, content, status, created_at, by_agent)
+                 SELECT ?1, project_id, id, ?3, 'queued', ?4, ?5 FROM threads WHERE id = ?2",
+                params![new_id("tht"), thread_id, words, Utc::now().to_rfc3339(), agent],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

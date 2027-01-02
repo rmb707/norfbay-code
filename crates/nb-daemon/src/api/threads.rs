@@ -802,7 +802,7 @@ pub(crate) async fn steer_thread_api(
     if let Some(done) = crate::memory_api::listen(&state, &thread_id, &steer_text, by.0 || req.by_agent) {
         return done;
     }
-    steer(state, thread, by, req).await
+    steer(state, thread, by, req, &[], &[]).await
 }
 
 /// Gives a message to the agent at work. `steer_thread_api` has listened to it before: what comes from the queue can be of
@@ -812,25 +812,60 @@ pub(super) async fn steer(
     thread: nb_core::Thread,
     by: ByAgent,
     req: MasterMessageReq,
+    queued: &[nb_core::QueuedThought],
+    parts: &[(usize, usize, bool)],
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let (thread_id, steer_text) = (thread.id.clone(), req.content.trim().to_string());
+    let thread_id = thread.id.clone();
+    // Offsets refer to the exact UTF-8 text of the combined queue.
+    let steer_text = if queued.is_empty() { req.content.trim().to_string() } else { req.content.clone() };
     let is_by_agent = by.0 || req.by_agent;
     let req = MasterMessageReq { by_agent: is_by_agent, ..req };
+    let failed = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    let consumed = || {
+        if queued.is_empty() {
+            return Ok(());
+        }
+        state.store.end_taken_thoughts(queued).map_err(failed)
+    };
+    let details = |mut meta: Value| {
+        if !queued.is_empty() {
+            meta["owner_ranges"] = json!(owner_ranges(parts));
+            meta["queue_parts"] = json!(parts);
+        }
+        meta
+    };
+    // If the reply ends or cannot accept a steer, put the originals back. Sending
+    // their concatenation as a new message would lose the individual senders.
+    let next = async |route: MasterMessageReq| {
+        if queued.is_empty() {
+            return send_or_queue(&state, &thread_id, route).await;
+        }
+        for item in queued {
+            state.store.put_thoughts_back(Some(&item.id)).map_err(failed)?;
+        }
+        if state.is_busy(&thread_id) {
+            return Ok(None);
+        }
+        send_queued(&state, &thread_id, route).await
+    };
     if let Some(done) = named_agents_answer(&state, &thread_id, &steer_text, is_by_agent).await {
+        if done.is_ok() {
+            consumed()?;
+        }
         return done;
     }
     let _kept_first = if is_by_agent { None } else { person_goes_on(&state, &thread_id) };
 
     // Nothing to steer: it is a normal message.
     let Some(active_steer) = state.get_run_steering(&thread_id) else {
-        let sent = send_or_queue(&state, &thread_id, req).await?;
+        let sent = next(req).await?;
         return Ok(sent_reply(&state, &thread_id, sent, "started"));
     };
 
     // Where the agent can take a message mid-turn, it gets one: nothing is stopped and nothing is lost.
     if active_steer.supports_live_inject && !runs_on_an_old_codex(&state, &thread_id) {
         if is_by_agent && let Some(why) = why_an_agent_waits(&state, &thread, &steer_text) {
-            return Ok(next_with_reason(&state, &thread_id, send_or_queue(&state, &thread_id, req).await?, why));
+            return Ok(next_with_reason(&state, &thread_id, next(req).await?, why));
         }
         // The reply at work stays on its model, and the next one is on the new one.
         reroute(&state, &thread, &req)?;
@@ -846,9 +881,10 @@ pub(super) async fn steer(
             lane_id: None,
             role: "user".into(),
             content: steer_text.clone(),
-            metadata_json:
-                json!({ "kind": "steer", "mode": "live_inject", "by_agent": is_by_agent, "hands_back": active_steer.hands_back })
-                    .to_string(),
+            metadata_json: details(
+                json!({ "kind": "steer", "mode": "live_inject", "by_agent": is_by_agent, "hands_back": active_steer.hands_back }),
+            )
+            .to_string(),
             tokens_in: 0,
             tokens_out: 0,
             cached_tokens: 0,
@@ -860,9 +896,10 @@ pub(super) async fn steer(
         };
         let from = if is_by_agent { nb_providers::MessageFrom::Agent } else { nb_providers::MessageFrom::Person };
         if !state.push_steer(&thread_id, &message, from) {
-            let sent = send_or_queue(&state, &thread_id, req).await?;
+            let sent = next(req).await?;
             return Ok(sent_reply(&state, &thread_id, sent, "started"));
         }
+        consumed()?;
         state.set_thread_activity(&thread_id, "working", "Reading your message…");
         state.emit_ws_event(
             &thread_id,
@@ -892,7 +929,7 @@ pub(super) async fn steer(
             || provider.driver == nb_core::ProviderDriverKind::MuseCli
     }) {
         let why = format!("{} can't read messages while it works, so this one is next.", agent.display_name);
-        return Ok(next_with_reason(&state, &thread_id, send_or_queue(&state, &thread_id, req).await?, &why));
+        return Ok(next_with_reason(&state, &thread_id, next(req).await?, &why));
     }
 
     // Before anything is stopped, because a model that isn't there would leave the thread with neither.
@@ -900,7 +937,7 @@ pub(super) async fn steer(
     // The others (Grok, Cursor and an old Codex) have to be stopped and resumed. What they had
     // written and done is saved first.
     let Some((s, Some(active_steer))) = state.stop_run(&thread_id) else {
-        let sent = send_or_queue(&state, &thread_id, req).await?;
+        let sent = next(req).await?;
         return Ok(sent_reply(&state, &thread_id, sent, "started"));
     };
 
@@ -926,11 +963,14 @@ pub(super) async fn steer(
 
     let bubble = TurnMessage::Shown {
         text: steer_text.clone(),
-        details: json!({ "kind": "steer", "mode": "checkpoint_handoff", "by_agent": is_by_agent }),
+        details: details(json!({ "kind": "steer", "mode": "checkpoint_handoff", "by_agent": is_by_agent })),
         task: format!("{}\n\n{steer_text}", active_steer.original_prompt.trim()),
     };
     let sent = match spawn_thread_turn_with(state.clone(), thread_id.clone(), handoff_req, None, bubble).await {
         Err((StatusCode::CONFLICT | StatusCode::LOCKED, _)) => {
+            if !queued.is_empty() {
+                return Ok(sent_reply(&state, &thread_id, next(req).await?, "started"));
+            }
             queue_message_with(
                 &state,
                 &thread.project_id,
@@ -941,7 +981,11 @@ pub(super) async fn steer(
             .await?;
             None
         }
-        started => Some(started?),
+        started => {
+            let sent = started?;
+            consumed()?;
+            Some(sent)
+        }
     };
     Ok(sent_reply(&state, &thread_id, sent, "checkpoint_handoff"))
 }

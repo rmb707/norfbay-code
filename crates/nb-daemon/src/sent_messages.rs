@@ -27,28 +27,7 @@ struct ListQuery {
     limit: Option<usize>,
 }
 
-/// A mid-reply correction belongs to the project just as much as a new prompt.
-pub(crate) fn project_request(item: &TimelineItem) -> Option<String> {
-    if item.role != "user" || item.lane_id.is_some() {
-        return None;
-    }
-    let meta = serde_json::from_str::<Value>(&item.metadata_json).ok()?;
-    if meta["by_agent"] == true || (!meta["kind"].is_null() && meta["kind"] != "steer") {
-        return None;
-    }
-    if let Some(parts) = meta.get("owner_ranges") {
-        let ranges: Vec<(usize, usize)> = serde_json::from_value(parts.clone()).ok()?;
-        let own = ranges.into_iter().map(|(a, b)| item.content.get(a..b)).collect::<Option<Vec<_>>>()?.join("\n\n");
-        return (!own.is_empty()).then(|| nb_core::redact_text(&own));
-    }
-    if item.content.starts_with("[From ")
-        || item.content.starts_with("[System:")
-        || item.content.starts_with("[Queued messages captured") && item.content.contains("[From ")
-    {
-        return None;
-    }
-    Some(nb_core::redact_text(&item.told()))
-}
+pub(crate) use nb_core::directions::project_request;
 
 /// Newest first, without what NB Code keeps with a message for itself.
 async fn list_api(State(state): State<Arc<AppState>>, Path(thread_id): Path<String>, Query(q): Query<ListQuery>) -> Response {

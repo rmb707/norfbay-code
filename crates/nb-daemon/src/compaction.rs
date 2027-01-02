@@ -656,6 +656,25 @@ async fn end_background_for_new_session(state: &AppState, thread_id: &str) {
     state.say(thread_id, &text, json!({ "kind": "background_stopped" }));
 }
 
+fn retired_request(entry: &str, retired: &HashSet<String>) -> bool {
+    entry.strip_prefix('[').and_then(|s| s.split_once("] ")).is_some_and(|(id, _)| retired.contains(id))
+}
+
+/// An owner can replace a direction *after* a checkpoint was written. Filter
+/// only its identified request in the model input, leaving history intact.
+pub(crate) fn current_summary(mut item: TimelineItem, retired: &HashSet<String>) -> String {
+    if !retired.is_empty()
+        && let Ok(meta) = serde_json::from_str::<Value>(&item.metadata_json)
+        && meta["kind"] == "project_handoff"
+        && let Some(entries) = meta["requests"].as_array()
+    {
+        for entry in entries.iter().filter_map(Value::as_str).filter(|s| retired_request(s, retired)) {
+            item.content = item.content.replace(entry, "[Earlier project instruction withdrawn or replaced.]");
+        }
+    }
+    item.content
+}
+
 /// A project already has an owner-written brief and a durable queue. Only carry forward
 /// the latest steering and decision here. Re-read assignments and evidence on the next turn.
 fn checkpoint_project(state: &Arc<AppState>, thread: &Thread, items: &[TimelineItem], revision: i64, mode: CompactMode) -> Result<usize> {
@@ -688,9 +707,14 @@ fn checkpoint_project(state: &Arc<AppState>, thread: &Thread, items: &[TimelineI
         .unwrap_or_default();
     let mut requests: Vec<String> = serde_json::from_value(prior["requests"].clone()).unwrap_or_default();
     let mut corrections: Vec<String> = serde_json::from_value(prior["corrections"].clone()).unwrap_or_default();
+    let retired = state.store.retired_sources(&thread.project_id, &thread.id)?;
+    requests.retain(|s| !retired_request(s, &retired));
     let mut additions: Vec<_> = recent.clone().filter(|i| i.role == "user").collect();
     additions.reverse();
     for item in additions {
+        if retired.contains(&item.id) {
+            continue;
+        }
         let Some(text) = crate::sent_messages::project_request(item) else { continue };
         if text.trim().is_empty() {
             continue;

@@ -777,6 +777,21 @@ export interface SwarmLandedEntry extends SwarmReview {
   created_at: string;
 }
 
+export type DirectionView = "current" | "messages" | "history";
+
+export interface ProjectDirection {
+  id: string;
+  title: string;
+  body: string;
+  thread?: string;
+  created_at: string;
+  source_time?: string | null;
+  source_message?: string | null;
+  source_thread?: string | null;
+  retired_at?: string | null;
+  replaces?: string | null;
+}
+
 export interface ProjectMission {
   work_goal: string;
   revision: number;

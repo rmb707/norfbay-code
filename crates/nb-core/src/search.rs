@@ -107,7 +107,7 @@ fn unspaced(c: char) -> bool {
 
 /// The words of a query in the search engine's syntax: the end of each may be missing, and `"quoted words"`
 /// have to stand together.
-fn search_terms(query: &str) -> Vec<String> {
+pub(crate) fn search_terms(query: &str) -> Vec<String> {
     let query = query.replace(['\u{201c}', '\u{201d}', '\u{201e}'], "\"").replace('\0', " ");
     let pieces: Vec<&str> = query.split('"').collect();
     let mut terms = Vec::new();
@@ -128,7 +128,7 @@ fn search_terms(query: &str) -> Vec<String> {
 }
 
 /// The part of each text around its matches. Works on a copy in memory, because the index holds no text.
-fn snippets(texts: &[&str], terms: &str, marks: [&str; 3], words: usize) -> Result<Vec<String>> {
+pub(crate) fn snippets(texts: &[&str], terms: &str, marks: [&str; 3], words: usize) -> Result<Vec<String>> {
     let conn = Connection::open_in_memory()?;
     conn.execute_batch(&format!("CREATE VIRTUAL TABLE found USING fts5(content, tokenize='{TOKENIZER}')"))?;
     let mut add = conn.prepare("INSERT INTO found (rowid, content) VALUES (?1, ?2)")?;

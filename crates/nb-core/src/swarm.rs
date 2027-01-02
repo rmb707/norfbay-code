@@ -155,7 +155,13 @@ pub fn swarm_tools() -> Vec<Value> {
         tool(
             "nb_swarm_read",
             "What the agents of this project share: messages, files in use, notes, tasks and merged work. Pass `query` before you research something: it searches all of it, also what is too old for the plain list.",
-            json!({ "query": text("Words to look for, best match first") }),
+            json!({
+                "query": text("Words to look for, best match first"),
+                "direction_query":text("Find current owner-approved project directions by phrase. An empty string lists them."),
+                "direction_id":text("Read the owner's current wording by ID, in 4,000 character pages."),
+                "offset":{"type":"integer","minimum":0,"description":"Use next_offset for the rest of a direction"},
+                "before":text("Use next_before for older matching directions")
+            }),
             &[],
         ),
         tool(
@@ -241,6 +247,7 @@ impl Store {
             return refuse(format!("`{key}` is too long. Keep it under {MAX_CHARS} characters, and name a file for the rest."));
         }
         match (tool, text(args, "action")) {
+            ("nb_swarm_read", _) if crate::directions::asks_for_direction(args) => self.read_directions(project_id, caller, args),
             ("nb_swarm_read", _) => self.swarm_board(project_id, text(args, "query"), LISTED).map(Ok),
             ("nb_swarm_announce", _) => self.swarm_announce(project_id, caller, args),
             ("nb_swarm_note", _) => self.swarm_note(project_id, caller, args),

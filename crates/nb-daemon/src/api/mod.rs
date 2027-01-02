@@ -364,6 +364,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::crew::routes())
         .merge(crate::making_agents::routes())
         .merge(crate::sent_messages::routes())
+        .merge(crate::directions::routes())
         .merge(crate::environments::routes())
         .merge(crate::computers::routes())
         .merge(crate::stash::routes())

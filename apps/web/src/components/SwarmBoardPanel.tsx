@@ -1,3 +1,4 @@
+import { ProjectDirections } from "./ProjectDirections";
 import type { ProjectChat } from "./ProjectTabs";
 import { MissionControl } from "./MissionControl";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -125,7 +126,10 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
 
   if (!board && !error) return <div role="status" className="py-6 text-center text-xs text-[var(--fg-subtle)]">Loading the board…</div>;
 
-  if (chat && openChat && board) return <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} chat={chat} openChat={openChat} loadError={error} />;
+  if (chat && openChat && board) return <>
+    <ProjectDirections key={projectId + "-direction"} projectId={projectId} />
+    <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} chat={chat} openChat={openChat} loadError={error} />
+  </>;
 
   const row = "rounded-lg bg-[var(--bg)] px-2 py-1";
   return (

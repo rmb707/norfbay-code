@@ -3277,6 +3277,15 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
     };
     let instructions = crate::crew::instructions(member.as_ref(), &profile, &lane, &here);
     let mission = state.store.mission_brief(&project.id, &lane.id).unwrap_or_default();
+    if whose == memory_api::Work::Own
+        && lane.parent_thread_id.as_deref().is_some_and(|id| !state.store.quotes_strangers(id))
+        && let Some(last) = messages.last_mut()
+    {
+        match state.store.direction_brief(&project.id, &format!("{} {}", lane.title, lane.prompt)) {
+            Ok(brief) => last.content.push_str(&brief),
+            Err(error) => tracing::warn!("Could not load project directions: {error}"),
+        }
+    }
     let mut system_prompt = [&format!("{instructions}{learned}"), &guidance.always, &shared].map(|part| part.trim()).join("\n\n");
     system_prompt.push_str(&mission);
 

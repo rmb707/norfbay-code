@@ -91,7 +91,7 @@ fn status_by(by_agent: bool) -> MemoryStatus {
 
 /// The chat of the agent that asks, or an error when it may not know what is remembered: files that a stranger wrote can
 /// tell it to pass that on, unless the person allows it. When nobody can say where it works, that can't be told either.
-fn chat_of_agent(state: &AppState, headers: &HeaderMap, folder: Option<&str>) -> Result<Option<Thread>, Response> {
+pub(crate) fn chat_of_agent(state: &AppState, headers: &HeaderMap, folder: Option<&str>) -> Result<Option<Thread>, Response> {
     let asker = headers.get(crate::nb_mcp::ASKER_HEADER).and_then(|asker| asker.to_str().ok());
     if asker == Some(crate::nb_mcp::ANOTHER_COMPUTER) {
         return Ok(None);
@@ -110,7 +110,7 @@ fn chat_of_agent(state: &AppState, headers: &HeaderMap, folder: Option<&str>) ->
     }
 }
 
-fn only_the_person(ByAgent(by_agent): ByAgent) -> Result<(), Response> {
+pub(crate) fn only_the_person(ByAgent(by_agent): ByAgent) -> Result<(), Response> {
     if by_agent {
         Err(fail(StatusCode::FORBIDDEN, "Only the person changes what is remembered. Suggest a new memory instead."))
     } else {

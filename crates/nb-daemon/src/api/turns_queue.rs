@@ -242,25 +242,8 @@ pub(super) async fn send_queued(
             return refused.filter(|_| !ids.is_empty()).map_or(Ok(None), Err);
         }
         let list = thread.kind == ThreadKind::Master && crate::goals::command(&items[0].content).is_none();
-        let mut content = String::new();
-        let mut ranges = Vec::new();
-        if list {
-            content.push_str("[Queued messages captured while you were working — organize and address cleanly]:\n");
-        }
-        // Keep owner spans before combining the queue. Do not infer authorship
-        // later by parsing arbitrary lines within an agent's report.
-        for (n, (item, marked)) in items.iter().zip(crate::fleet_harness::with_senders(&items)).enumerate() {
-            if n > 0 {
-                content.push_str(if list { "\n" } else { "\n\n" });
-            }
-            if list {
-                content.push_str("- ");
-            }
-            content.push_str(&marked);
-            if !item.by_agent && crate::fleet_harness::sender_mark(&item.content).is_none() && !item.content.starts_with("[System:") {
-                ranges.push((content.len() - item.content.len(), content.len()));
-            }
-        }
+        let (content, parts) = queue_text(&items, list);
+        let ranges = owner_ranges(&parts);
         let req = MasterMessageReq { content, by_agent: ranges.is_empty(), ..route.clone() };
         let message = TurnMessage::Queued(ids.clone(), ranges);
         match spawn_thread_turn_with(state.clone(), thread_id.to_string(), req, None, message).await {
@@ -272,6 +255,32 @@ pub(super) async fn send_queued(
         }
         tried = ids;
     }
+}
+
+fn queue_text(items: &[nb_core::QueuedThought], list: bool) -> (String, Vec<(usize, usize, bool)>) {
+    let mut content = String::new();
+    let mut parts = Vec::new();
+    if list {
+        content.push_str("[Queued messages captured while you were working — organize and address cleanly]:\n");
+    }
+    // Keep owner spans before combining the queue. Do not infer authorship
+    // later by parsing arbitrary lines within an agent's report.
+    for (n, (item, marked)) in items.iter().zip(crate::fleet_harness::with_senders(items)).enumerate() {
+        if n > 0 {
+            content.push_str(if list { "\n" } else { "\n\n" });
+        }
+        if list {
+            content.push_str("- ");
+        }
+        content.push_str(&marked);
+        let agent = item.by_agent || crate::fleet_harness::sender_mark(&item.content).is_some() || item.content.starts_with("[System:");
+        parts.push((content.len() - item.content.len(), content.len(), agent));
+    }
+    (content, parts)
+}
+
+pub(super) fn owner_ranges(parts: &[(usize, usize, bool)]) -> Vec<(usize, usize)> {
+    parts.iter().filter_map(|&(start, end, agent)| (!agent).then_some((start, end))).collect()
 }
 
 /// Sends the queue now: as the next message, or to the agent at work. What can't go out stays queued.
@@ -318,13 +327,12 @@ pub(super) async fn steer_with_queue(
             continue;
         }
         let end = queued.iter().position(|message| is_goal(message) || calls(message)).unwrap_or(queued.len());
-        let content = crate::fleet_harness::with_senders(&queued[..end]).join("\n\n");
-        let message = MasterMessageReq { content, ..req.clone() };
-        sent = steer(state.clone(), thread.clone(), by, message).await;
+        let (content, parts) = queue_text(&queued[..end], false);
+        let message = MasterMessageReq { content, by_agent: parts.iter().all(|part| part.2), ..req.clone() };
+        sent = steer(state.clone(), thread.clone(), by, message, &queued[..end], &parts).await;
         if sent.is_err() {
             break;
         }
-        state.store.end_taken_thoughts(&queued[..end]).map_err(failed)?;
         queued.drain(..end);
     }
     for message in &queued {
