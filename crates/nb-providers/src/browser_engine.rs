@@ -75,9 +75,13 @@ const PASSED: &[(&str, &str)] = &[
     ("linux", "8c4f1822d294599f05da64967c47dbc5c49dfd450cd2608394cb3ff9755c8b53"),
     // Linux x64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("linux", "e9c94274aa62d7bc1a2b99ba3781de586db4ef95f7dae180af59fb040c85374d"),
-    // Mac arm64 engine 3effeaa88ebb
+    // Mac arm64 engine 50c596ce2b3d (engine/beat-chrome: PDFs shown, canvases handed to workers, large scripts)
+    ("macos", "f1a2419d4f8d4ded950375596f7a97e08706f69121e9e6d22d623809c8150766"),
+    // Mac arm64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("macos", "b502bc9a60e4838b03ec14e4f121733862e73b6bb07557adf61030586e70c2bb"),
-    // Windows x64 engine 3effeaa88ebb
+    // Windows x64 engine 50c596ce2b3d (engine/beat-chrome: PDFs shown, canvases handed to workers, large scripts)
+    ("windows", "8a8776d1248a74bf0ffd3782afda6852478cebb7a71852a7abe3178b62cd3b68"),
+    // Windows x64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("windows", "bb3001611b8b6554fb4473b551d09a7a7e95e896e32743ad088dc8b1b4a144f7"),
 ];
 
