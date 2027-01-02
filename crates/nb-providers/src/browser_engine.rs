@@ -71,19 +71,25 @@ pub(crate) fn refusal(error: &Value) -> anyhow::Error {
 /// The programs of NB Browser with which NB Code's own checks passed, by the SHA-256 of their file, one for each system.
 /// What a program calls itself doesn't count: two different ones have had the same version. Signing changes the file.
 const PASSED: &[(&str, &str)] = &[
-    // Linux x64 engine 1acd5f6 (engine/beat-chrome: HTML5 video/audio & MSE, partitioned iframe storage, iframe budgets, PDFs, worker canvases, large scripts)
+    // Linux x64 engine dd7023f (engine/beat-chrome Pass 3: JS/Wasm turbo, SIMD/parallel raster + 60fps scroll screencast, third-party adblock + disk cache, 1080p HW video + CDP audio + HLS + blob/PDF toolbar)
+    ("linux", "3688d1ad98c777b7d5827e6a9051c39a4dd5ec069d3405a1b61bd44d1794712c"),
+    // Linux x64 engine 1acd5f6 (engine/beat-chrome Pass 2)
     ("linux", "d1fdde089c42d47932cfaf2c8d92b1acdaed025aba43d361ede25c05977734f5"),
     // Linux x64 engine 50c596ce2b3d, still installed on computers that update NB Code before their engine
     ("linux", "8c4f1822d294599f05da64967c47dbc5c49dfd450cd2608394cb3ff9755c8b53"),
     // Linux x64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("linux", "e9c94274aa62d7bc1a2b99ba3781de586db4ef95f7dae180af59fb040c85374d"),
-    // Mac arm64 engine 1acd5f6 (engine/beat-chrome: HTML5 video/audio & MSE, partitioned iframe storage, iframe budgets, PDFs, worker canvases, large scripts)
+    // Mac arm64 engine dd7023f (engine/beat-chrome Pass 3)
+    ("macos", "64d44e6195537288a2bd49ce41ea53eff1c2bae300a5556403a23901ff5050c8"),
+    // Mac arm64 engine 1acd5f6 (engine/beat-chrome Pass 2)
     ("macos", "590fbc99214556545dd80babf8b9c725bfc36058d7040ba781cad9b94b1c0f62"),
     // Mac arm64 engine 50c596ce2b3d, still installed on computers that update NB Code before their engine
     ("macos", "f1a2419d4f8d4ded950375596f7a97e08706f69121e9e6d22d623809c8150766"),
     // Mac arm64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("macos", "b502bc9a60e4838b03ec14e4f121733862e73b6bb07557adf61030586e70c2bb"),
-    // Windows x64 engine 1acd5f6 (engine/beat-chrome: HTML5 video/audio & MSE, partitioned iframe storage, iframe budgets, PDFs, worker canvases, large scripts)
+    // Windows x64 engine dd7023f (engine/beat-chrome Pass 3)
+    ("windows", "b6c8bac3c881e1a7931adfa42506d4e6c58f5f31cdb8b3196c0f92207531884c"),
+    // Windows x64 engine 1acd5f6 (engine/beat-chrome Pass 2)
     ("windows", "fd5137fa62d3187104a2729432211a6fe8a85d594d4f5daf83b63bcff9826b0d"),
     // Windows x64 engine 50c596ce2b3d, still installed on computers that update NB Code before their engine
     ("windows", "8a8776d1248a74bf0ffd3782afda6852478cebb7a71852a7abe3178b62cd3b68"),

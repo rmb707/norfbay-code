@@ -1,6 +1,8 @@
 import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type Ref } from "react";
+import { Volume2, VolumeX } from "lucide-react";
 import { errorText } from "../api";
 import { ControlPill, type PageControl } from "../browser/ControlPill";
+import { LiveAudioPlayer } from "../browser/liveAudio";
 import type { RecordingNow } from "../browser/RecordingBar";
 import { see, seenOf } from "../browser/pageMemory";
 import type { PageSpot } from "../browser/PageContextMenu";
@@ -57,7 +59,8 @@ type Note =
   /** What the pointer is over: its look, where a click leads, and whether the text one types there can be bold. */
   | { type: "pointer"; cursor: string; link: string; formats: boolean }
   | ({ type: "menu" } & PageSpot)
-  | ({ type: "choices" } & PageChoices);
+  | ({ type: "choices" } & PageChoices)
+  | { type: "audio"; data: string; sampleRate: number; channels: number; timestamp: number };
 
 /** Where the page is in the room it has, for what is drawn over it. */
 export interface PageFrame {
@@ -96,6 +99,7 @@ const PAGE_SHORTCUTS = new Set(["a", "z", ...(MAC ? [] : ["y"]), "arrowleft", "a
 /** They make text bold, italic and underlined where that is possible, and are NB Code's own elsewhere. */
 const FORMATS = new Set(["b", "i", "u"]);
 const POINTER_EVERY = 50;
+const AUDIO_IDLE_MS = 4000;
 const modifiers = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) =>
   (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 
@@ -172,6 +176,12 @@ export function BrowserLiveView({
   const [nudge, setNudge] = useState(0);
   const [asksToLoad, setAsksToLoad] = useState<false | "read" | "closed">(false);
   const [under, setUnder] = useState({ cursor: "default", link: "" });
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [audioActive, setAudioActive] = useState(false);
+  const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const audioMutedRef = useRef(false);
+  const audioPlayerRef = useRef<LiveAudioPlayer | null>(null);
+  const audioIdleRef = useRef<number | null>(null);
   const formatsRef = useRef(false);
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -222,6 +232,50 @@ export function BrowserLiveView({
     if (socketRef.current?.readyState !== WebSocket.OPEN) return;
     socketRef.current.send(JSON.stringify(message));
     if (message.kind === "pressed" || message.kind === "released" || PAGE_CHANGERS.has(String(message.type))) callbacks.current.onInput?.();
+  };
+
+  useEffect(() => {
+    const player = new LiveAudioPlayer();
+    audioPlayerRef.current = player;
+    player.setHidden(document.hidden);
+    player.setMuted(audioMutedRef.current);
+    return () => {
+      if (audioIdleRef.current !== null) window.clearTimeout(audioIdleRef.current);
+      audioIdleRef.current = null;
+      player.dispose();
+      audioPlayerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    audioPlayerRef.current?.setHidden(hidden);
+  }, [hidden]);
+
+  useEffect(() => {
+    audioMutedRef.current = false;
+    setAudioMuted(false);
+    setAudioActive(false);
+    audioPlayerRef.current?.setMuted(false);
+  }, [sessionId]);
+
+  const unlockAudio = () => {
+    const player = audioPlayerRef.current;
+    if (!player || player.isUnlocked) return;
+    if (player.unlock()) setAudioUnlocked(true);
+  };
+
+  const toggleAudio = () => {
+    const player = audioPlayerRef.current;
+    if (!audioMutedRef.current && !player?.isUnlocked) {
+      unlockAudio();
+      return;
+    }
+    const nextMuted = !audioMutedRef.current;
+    audioMutedRef.current = nextMuted;
+    setAudioMuted(nextMuted);
+    if (!nextMuted) unlockAudio();
+    player?.setMuted(nextMuted);
+    send({ type: "mute", muted: nextMuted });
   };
 
   useEffect(() => {
@@ -293,6 +347,7 @@ export function BrowserLiveView({
       socketRef.current = socket;
       socket.onopen = () => {
         if (sharpnessRef.current > 0) send({ type: "view", width: sharpnessRef.current });
+        if (audioMutedRef.current) send({ type: "mute", muted: true });
       };
       socket.onmessage = ({ data }: MessageEvent<ArrayBuffer | string>) => {
         wait = 500;
@@ -304,6 +359,14 @@ export function BrowserLiveView({
         if (note.type === "size") {
           setSize(note);
           see(sessionId, { size: { width: note.width, height: note.height } });
+        } else if (note.type === "audio") {
+          setAudioActive(true);
+          if (audioIdleRef.current !== null) window.clearTimeout(audioIdleRef.current);
+          audioIdleRef.current = window.setTimeout(() => {
+            audioIdleRef.current = null;
+            if (!audioMutedRef.current) setAudioActive(false);
+          }, AUDIO_IDLE_MS);
+          audioPlayerRef.current?.push(note);
         } else if (note.type === "pointer") {
           formatsRef.current = note.formats;
           setUnder((before) => (before.cursor === note.cursor && before.link === note.link ? before : { cursor: note.cursor, link: note.link }));
@@ -323,6 +386,7 @@ export function BrowserLiveView({
         setQuestion(null);
         setControl({ who: "nobody" });
         setAsksToLoad(false);
+        if (!audioMutedRef.current) setAudioActive(false);
         setLink("lost");
         callbacks.current.onLive?.(false);
         timer = window.setTimeout(open, wait);
@@ -333,6 +397,11 @@ export function BrowserLiveView({
     return () => {
       done = true;
       there(false);
+      if (audioIdleRef.current !== null) {
+        window.clearTimeout(audioIdleRef.current);
+        audioIdleRef.current = null;
+      }
+      setAudioActive(false);
       window.clearTimeout(timer);
       socketRef.current?.close();
       if (!threadId) callbacks.current.onLive?.(false);
@@ -367,6 +436,7 @@ export function BrowserLiveView({
 
   const onMouseDown = (e: MouseEvent) => {
     e.preventDefault();
+    unlockAudio();
     if (control.who === "agent") {
       setNudge((n) => n + 1);
       return;
@@ -476,6 +546,7 @@ export function BrowserLiveView({
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const down = e.type === "keydown";
+    if (down) unlockAudio();
     // An input method or a phone's keyboard: the finished text arrives with the input event.
     if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Dead" || e.key === "Unidentified") return;
     if (e.key === "Escape" && e.shiftKey) {
@@ -547,7 +618,10 @@ export function BrowserLiveView({
           onContextMenu={(e) => e.preventDefault()}
           onMouseDown={onMouseDown}
           onMouseMove={onMouseMove}
-          onPointerDown={(e) => (touchRef.current = e.pointerType === "touch" ? { x: e.clientX, y: e.clientY } : null)}
+          onPointerDown={(e) => {
+            unlockAudio();
+            touchRef.current = e.pointerType === "touch" ? { x: e.clientX, y: e.clientY } : null;
+          }}
           onPointerMove={onPointerMove}
         >
           <canvas
@@ -559,6 +633,21 @@ export function BrowserLiveView({
           />
           {link === "connecting" && picture && (
             <img src={`data:image/jpeg;base64,${picture}`} alt="" draggable={false} className="pointer-events-none absolute inset-0 h-full w-full" />
+          )}
+          {(audioActive || audioMuted) && (
+            <button
+              type="button"
+              data-page-audio={audioMuted ? "muted" : audioUnlocked ? "playing" : "locked"}
+              aria-label={audioMuted ? "Unmute page audio" : audioUnlocked ? "Mute page audio" : "Enable page audio"}
+              aria-pressed={audioMuted}
+              onMouseDown={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={toggleAudio}
+              className="nb-glass-popover absolute right-2.5 top-2.5 z-10 flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium text-[var(--fg)] transition-opacity hover:brightness-110"
+            >
+              {audioMuted || !audioUnlocked ? <VolumeX className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : <Volume2 className="h-3.5 w-3.5 text-[var(--accent)]" />}
+              <span>{audioMuted ? "Muted" : audioUnlocked ? "Sound" : "Unmute"}</span>
+            </button>
           )}
           {children}
           <textarea

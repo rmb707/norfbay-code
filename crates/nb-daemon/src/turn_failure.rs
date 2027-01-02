@@ -526,11 +526,15 @@ mod tests {
 
     #[test]
     fn a_nearly_empty_plan_says_so_instead_of_asking_to_wait_a_moment() {
+        let reset = chrono::Utc::now() + chrono::Duration::hours(48);
+        let reset_utc = reset.to_rfc3339();
+        let expected_prefix =
+            format!("Claude Hub has only 3% left across its 3 accounts. More comes {}", reset.with_timezone(&chrono::Local).format("%b "));
         let pool = |left: &[f64]| -> PoolQuota {
             let account = |left: &f64| {
                 let window = |left: f64, model: Option<&str>| {
                     serde_json::json!({ "id": "seven_day", "label": "Weekly", "model": model, "used_percent": 100.0 - left, "left_percent": left,
-                        "duration_minutes": 10080, "resets_at_utc": "2027-01-02T12:00:00Z", "will_deplete_before_reset": false, "pace_state": "" })
+                        "duration_minutes": 10080, "resets_at_utc": reset_utc, "will_deplete_before_reset": false, "pace_state": "" })
                 };
                 serde_json::json!({ "name": "a", "on": true, "left_percent": left, "windows": [window(*left, None), window(54.0, Some("Fable"))] })
             };
@@ -540,7 +544,7 @@ mod tests {
         let refused = || TurnFailure::from_error("Claude Hub", None, "Claude Code stopped: rate_limit: API Error: Request rejected (429)");
         let failure = refused().with_limits("Claude Hub", Some(&pool(&[0.0, 3.0, 0.0])));
         assert_eq!(failure.cause, "usage_limit");
-        assert!(failure.reason.starts_with("Claude Hub has only 3% left across its 3 accounts. More comes Jan "), "{}", failure.reason);
+        assert!(failure.reason.starts_with(&expected_prefix), "{}", failure.reason);
         assert!(refused().with_limits("Claude Hub", Some(&pool(&[0.0]))).reason.starts_with("Claude Hub has nothing left. "));
         for enough in [Some(pool(&[0.0, 40.0])), None] {
             assert_eq!(refused().with_limits("Claude Hub", enough.as_ref()), refused());
