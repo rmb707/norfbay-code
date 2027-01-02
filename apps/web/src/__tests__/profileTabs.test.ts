@@ -51,52 +51,52 @@ describe("seamless browser profile switching", () => {
     const pages = [
       page("def-1", DEFAULT_PROFILE_ID, "GitHub"),
       page("def-2", DEFAULT_PROFILE_ID, "Docs"),
-      page("rob-1", "prof_rob-norfbay-com", "Gmail"),
-      page("rob-2", "prof_rob-norfbay-com", "Cloudflare"),
+      page("work-1", "prof_work", "Gmail"),
+      page("work-2", "prof_work", "Cloudflare"),
     ];
     const remembered = new Map<string, string>();
 
-    // Viewing Docs in Default, then switching to rob@norfbay.com (no history yet -> first tab).
+    // Viewing Docs in Default, then switching to work@example.com (no history yet -> first tab).
     rememberProfileSession(remembered, pages[1]);
-    const toRob = resolveProfileTarget(pages, "prof_rob-norfbay-com", remembered);
-    expect(toRob).toEqual({ action: "show", profileId: "prof_rob-norfbay-com", page: pages[2] });
+    const toWork = resolveProfileTarget(pages, "prof_work", remembered);
+    expect(toWork).toEqual({ action: "show", profileId: "prof_work", page: pages[2] });
 
-    // User switches to Cloudflare inside rob@norfbay.com, then switches back to Default.
+    // User switches to Cloudflare inside work@example.com, then switches back to Default.
     rememberProfileSession(remembered, pages[3]);
     const backToDefault = resolveProfileTarget(pages, DEFAULT_PROFILE_ID, remembered);
     expect(backToDefault).toEqual({ action: "show", profileId: DEFAULT_PROFILE_ID, page: pages[1] });
 
-    // Switching back to rob@norfbay.com restores Cloudflare, not Gmail.
-    const backToRob = resolveProfileTarget(pages, "prof_rob-norfbay-com", remembered);
-    expect(backToRob).toEqual({ action: "show", profileId: "prof_rob-norfbay-com", page: pages[3] });
+    // Switching back to work@example.com restores Cloudflare, not Gmail.
+    const backToWork = resolveProfileTarget(pages, "prof_work", remembered);
+    expect(backToWork).toEqual({ action: "show", profileId: "prof_work", page: pages[3] });
   });
 
   test("falls back to first open tab when the remembered tab was closed and prunes stale entries", () => {
     const pages = [
-      page("rob-1", "prof_rob-norfbay-com", "Gmail"),
-      page("rob-2", "prof_rob-norfbay-com", "Cloudflare"),
+      page("work-1", "prof_work", "Gmail"),
+      page("work-2", "prof_work", "Cloudflare"),
     ];
     const remembered = new Map<string, string>();
     rememberProfileSession(remembered, pages[1]);
 
-    // Close rob-2, leaving only rob-1 open.
+    // Close work-2, leaving only work-1 open.
     const remaining = [pages[0]];
-    const next = resolveProfileTarget(remaining, "prof_rob-norfbay-com", remembered);
-    expect(next).toEqual({ action: "show", profileId: "prof_rob-norfbay-com", page: pages[0] });
+    const next = resolveProfileTarget(remaining, "prof_work", remembered);
+    expect(next).toEqual({ action: "show", profileId: "prof_work", page: pages[0] });
 
     pruneRememberedSessions(remembered, remaining.map((p) => p.session_id));
-    expect(remembered.has("prof_rob-norfbay-com")).toBe(false);
+    expect(remembered.has("prof_work")).toBe(false);
   });
 
   test("opens a fresh tab in-place when switching to a profile that has no open tabs", () => {
     const pages = [
       page("def-1", DEFAULT_PROFILE_ID, "GitHub"),
-      page("rob-1", "prof_rob-norfbay-com", "Gmail"),
+      page("work-1", "prof_work", "Gmail"),
     ];
-    const remembered = new Map<string, string>([["prof_robseris-gmail-com", "closed-tab"]]);
+    const remembered = new Map<string, string>([["prof_personal", "closed-tab"]]);
 
-    const plan = resolveProfileTarget(pages, "prof_robseris-gmail-com", remembered);
-    expect(plan).toEqual({ action: "open", profileId: "prof_robseris-gmail-com" });
+    const plan = resolveProfileTarget(pages, "prof_personal", remembered);
+    expect(plan).toEqual({ action: "open", profileId: "prof_personal" });
 
     // Existing profiles' tabs remain untouched in the list.
     expect(pages).toHaveLength(2);
@@ -107,9 +107,9 @@ describe("seamless browser profile switching", () => {
     expect(rememberProfileSession(remembered, page("s-default", undefined, "Home"))).toBe(DEFAULT_PROFILE_ID);
     expect(remembered.get(DEFAULT_PROFILE_ID)).toBe("s-default");
 
-    const synced = rememberProfileSession(remembered, page("s-work", "prof_rob-norfbay-com", "Inbox"));
-    expect(synced).toBe("prof_rob-norfbay-com");
-    expect(remembered.get("prof_rob-norfbay-com")).toBe("s-work");
+    const synced = rememberProfileSession(remembered, page("s-work", "prof_work", "Inbox"));
+    expect(synced).toBe("prof_work");
+    expect(remembered.get("prof_work")).toBe("s-work");
     expect(profileIdOf(null)).toBe(DEFAULT_PROFILE_ID);
     expect(profileIdOf("")).toBe(DEFAULT_PROFILE_ID);
   });
@@ -118,22 +118,22 @@ describe("seamless browser profile switching", () => {
     const pages = [
       page("def-1", undefined, "Home", { by_person: true }),
       page("def-2", DEFAULT_PROFILE_ID, "Multi", { by_person: true, tabs: [{ id: "a" }, { id: "b" }] }),
-      page("rob-1", "prof_rob-norfbay-com", "Inbox", { by_person: true }),
-      page("rob-2", "prof_rob-norfbay-com", "Agent scrape", { by_person: false }),
-      page("gmail-1", "prof_robseris-gmail-com", "YouTube", { by_person: true }),
+      page("work-1", "prof_work", "Inbox", { by_person: true }),
+      page("work-2", "prof_work", "Agent scrape", { by_person: false }),
+      page("personal-1", "prof_personal", "YouTube", { by_person: true }),
     ];
 
     const stats = summarizeProfileTabs(pages);
     expect(stats[DEFAULT_PROFILE_ID]).toEqual({ tabs: 3, sessions: 2, agentTabs: 0 });
-    expect(stats["prof_rob-norfbay-com"]).toEqual({ tabs: 2, sessions: 2, agentTabs: 1 });
-    expect(stats["prof_robseris-gmail-com"]).toEqual({ tabs: 1, sessions: 1, agentTabs: 0 });
+    expect(stats["prof_work"]).toEqual({ tabs: 2, sessions: 2, agentTabs: 1 });
+    expect(stats["prof_personal"]).toEqual({ tabs: 1, sessions: 1, agentTabs: 0 });
 
     expect(otherProfilesActivity(stats, DEFAULT_PROFILE_ID)).toEqual({
       otherTabs: 3,
       otherProfiles: 2,
       otherAgentTabs: 1,
     });
-    expect(otherProfilesActivity(stats, "prof_rob-norfbay-com")).toEqual({
+    expect(otherProfilesActivity(stats, "prof_work")).toEqual({
       otherTabs: 4,
       otherProfiles: 2,
       otherAgentTabs: 0,
@@ -143,23 +143,23 @@ describe("seamless browser profile switching", () => {
   test("scopes PageTabs cleanly to the active profile while supporting All profiles view and profileMenu slot", () => {
     const allTabs: PageTab[] = [
       tab("def-1", DEFAULT_PROFILE_ID, "Default Tab", true),
-      tab("rob-1", "prof_rob-norfbay-com", "Norfbay Mail", false),
-      tab("rob-2", "prof_rob-norfbay-com", "Norfbay Admin", false),
+      tab("work-1", "prof_work", "Work Mail", false),
+      tab("work-2", "prof_work", "Work Admin", false),
     ];
 
-    expect(filterTabsForProfile(allTabs, "prof_rob-norfbay-com", false).map((t) => t.name)).toEqual([
-      "Norfbay Mail",
-      "Norfbay Admin",
+    expect(filterTabsForProfile(allTabs, "prof_work", false).map((t) => t.name)).toEqual([
+      "Work Mail",
+      "Work Admin",
     ]);
-    expect(filterTabsForProfile(allTabs, "prof_rob-norfbay-com", true).map((t) => t.name)).toEqual([
+    expect(filterTabsForProfile(allTabs, "prof_work", true).map((t) => t.name)).toEqual([
       "Default Tab",
-      "Norfbay Mail",
-      "Norfbay Admin",
+      "Work Mail",
+      "Work Admin",
     ]);
 
     const pages = [
       page("def-1", undefined, "Default Tab"),
-      page("rob-1", "prof_rob-norfbay-com", "Norfbay Mail"),
+      page("work-1", "prof_work", "Work Mail"),
     ];
     expect(filterPagesForProfile(pages, DEFAULT_PROFILE_ID, false).map((p) => p.session_id)).toEqual(["def-1"]);
     expect(filterPagesForProfile(pages, "prof_empty", false)).toEqual([]);
@@ -168,9 +168,9 @@ describe("seamless browser profile switching", () => {
     const scopedHtml = renderToStaticMarkup(
       createElement(PageTabs, {
         tabs: allTabs,
-        activeProfileId: "prof_rob-norfbay-com",
+        activeProfileId: "prof_work",
         showAllProfiles: false,
-        profileMenu: createElement("button", { type: "button", "aria-label": "Browser profile: rob@norfbay.com" }, "rob@norfbay.com"),
+        profileMenu: createElement("button", { type: "button", "aria-label": "Browser profile: work@example.com" }, "work@example.com"),
         opening: false,
         canReopen: false,
         full: false,
@@ -188,10 +188,10 @@ describe("seamless browser profile switching", () => {
       }),
     );
 
-    expect(scopedHtml).toContain("Norfbay Mail");
-    expect(scopedHtml).toContain("Norfbay Admin");
+    expect(scopedHtml).toContain("Work Mail");
+    expect(scopedHtml).toContain("Work Admin");
     expect(scopedHtml).not.toContain("Default Tab");
-    expect(scopedHtml).toContain('aria-label="Browser profile: rob@norfbay.com"');
+    expect(scopedHtml).toContain('aria-label="Browser profile: work@example.com"');
     expect(scopedHtml).toContain('aria-label="Open pages"');
     expect(scopedHtml).toContain('aria-label="New tab"');
     expect(scopedHtml).toContain('aria-label="Full window"');
@@ -200,7 +200,7 @@ describe("seamless browser profile switching", () => {
     const allHtml = renderToStaticMarkup(
       createElement(PageTabs, {
         tabs: allTabs,
-        activeProfileId: "prof_rob-norfbay-com",
+        activeProfileId: "prof_work",
         showAllProfiles: true,
         opening: false,
         canReopen: false,
@@ -220,14 +220,14 @@ describe("seamless browser profile switching", () => {
     );
 
     expect(allHtml).toContain("Default Tab");
-    expect(allHtml).toContain("Norfbay Mail");
-    expect(allHtml).toContain("Norfbay Admin");
+    expect(allHtml).toContain("Work Mail");
+    expect(allHtml).toContain("Work Admin");
   });
 
   test("BrowserProfileMenu trigger keeps accessible labels and exposes other-profile tab & agent indicators", () => {
     const profiles = [
       { id: DEFAULT_PROFILE_ID, name: "NB Code Default", source: "builtin", path: "/tmp/def", active: true, note: "", color: "#3b82f6" },
-      { id: "prof_rob-norfbay-com", name: "rob@norfbay.com", source: "custom", path: "/tmp/rob", active: false, note: "", color: "#10b981", is_custom: true },
+      { id: "prof_work", name: "work@example.com", source: "custom", path: "/tmp/work", active: false, note: "", color: "#10b981", is_custom: true },
     ];
     const asyncNoop = async () => {};
     const htmlWithOtherTabs = renderToStaticMarkup(
@@ -238,7 +238,7 @@ describe("seamless browser profile switching", () => {
         compact: true,
         tabCounts: {
           [DEFAULT_PROFILE_ID]: { tabs: 1, sessions: 1, agentTabs: 0 },
-          "prof_rob-norfbay-com": { tabs: 3, sessions: 3, agentTabs: 0 },
+          "prof_work": { tabs: 3, sessions: 3, agentTabs: 0 },
         },
         onChanged: asyncNoop,
         onAddChromeAccount: asyncNoop,
@@ -259,7 +259,7 @@ describe("seamless browser profile switching", () => {
         compact: true,
         tabCounts: {
           [DEFAULT_PROFILE_ID]: { tabs: 1, sessions: 1, agentTabs: 0 },
-          "prof_rob-norfbay-com": { tabs: 2, sessions: 2, agentTabs: 1 },
+          "prof_work": { tabs: 2, sessions: 2, agentTabs: 1 },
         },
         onChanged: asyncNoop,
         onAddChromeAccount: asyncNoop,
@@ -273,12 +273,12 @@ describe("seamless browser profile switching", () => {
       createElement(BrowserProfileMenu, {
         profiles,
         chromeAccounts: [],
-        activeId: "prof_rob-norfbay-com",
+        activeId: "prof_work",
         compact: true,
         showAllProfiles: true,
         tabCounts: {
           [DEFAULT_PROFILE_ID]: { tabs: 1, sessions: 1, agentTabs: 0 },
-          "prof_rob-norfbay-com": { tabs: 2, sessions: 2, agentTabs: 0 },
+          "prof_work": { tabs: 2, sessions: 2, agentTabs: 0 },
         },
         onChanged: asyncNoop,
         onAddChromeAccount: asyncNoop,
