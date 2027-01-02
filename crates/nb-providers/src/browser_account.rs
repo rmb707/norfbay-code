@@ -277,10 +277,8 @@ impl Saved {
                 let label = frame_of(&part.storage_key);
                 last.left_behind.iter().any(|left| left == ALL_SITES || label.as_deref() == Some(left.as_str()))
             };
-            let only_here_frames: HashSet<String> =
-                own_part.iter().filter(|part| frame_stays_here(part)).map(|part| part.storage_key.clone()).collect();
             for parts in [&mut stored_part, &mut own_part] {
-                parts.retain(|part| !only_here_frames.contains(&part.storage_key));
+                parts.retain(|part| !frame_stays_here(part));
             }
             partitioned_local = to_move_partitioned(stored_part, &own_part);
             Ok(to_move(stored, &own))
@@ -693,6 +691,19 @@ mod tests {
                 storage_key: "https://cleared.example/^0https://app.example".into(),
                 entries: r#"{"tok":"old"}"#.into()
             }]
+        );
+
+        // Case 4: Chrome cleared auth.example's localStorage (keeping only IndexedDB), and auth.example is in left_behind.
+        // Returning NB Browser -> Chrome must NOT resurrect NB Browser's stale auth.example entries!
+        let mut db = rusty_leveldb::DB::open(&ldb, rusty_leveldb::Options::default()).unwrap();
+        db.delete(b"_https://auth.example/^0https://app.example\0\x01tok").unwrap();
+        db.flush().unwrap();
+        drop(db);
+        note_move(&profile, Engine::NbBrowser, &["https://auth.example in https://app.example".into()]);
+        let (saved, _) = Saved::read(&profile, Engine::Chrome).unwrap();
+        assert_eq!(
+            saved.partitioned_local,
+            vec![PartitionedSite { storage_key: "https://cleared.example/^0https://app.example".into(), entries: "{}".into() }]
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }
