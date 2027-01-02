@@ -46,8 +46,8 @@ export function ProjectTabs({ projectId, chat, children }: { projectId: string; 
     <div id={id + "-chat-view"} role={chat ? "tabpanel" : undefined} aria-labelledby={chat ? id + "-chat" : undefined}
       style={{ display: vision ? "none" : "contents" }}>{children}</div>
     {chat && <div role="tabpanel" tabIndex={0} aria-labelledby={id + "-vision"} id={id + "-vision-view"} hidden={!vision}
-      className="min-h-0 flex-1 overflow-y-auto">
-      {chat.needsYou && <div className="mx-auto flex max-w-[760px] items-center gap-3 px-5 pt-4 text-sm" role="status">
+      className="nb-board-view min-h-0 min-w-0 flex-1 overflow-y-auto">
+      {chat.needsYou && <div className="nb-decision" role="status">
         <span className="text-[var(--warning)]">A question or approval needs you.</span>
         <button type="button" className="ml-auto shrink-0 rounded-lg border border-[var(--border)] px-3 py-2" onClick={() => select(false)}>Open chat</button>
       </div>}

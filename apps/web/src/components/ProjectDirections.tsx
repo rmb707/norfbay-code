@@ -17,7 +17,17 @@ const kindLabel = (kind?: DirectionKind) => kinds.find(k => k.id === kind)?.labe
 const date = (stamp: string) => new Date(stamp).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 
 /** Saving a message uses its ID. The displayed search excerpt is never the saved text. */
-export function ProjectDirections({ projectId }: { projectId: string }) {
+export function ProjectDirections({
+  projectId,
+  onReadout,
+}: {
+  projectId: string;
+  onReadout: (value: string) => void;
+}) {
+  const toggle = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef("");
+  const [feature, setFeature] = useState<ProjectDirection>();
+  const [stale, setStale] = useState(false);
   const [view, setView] = useState<DirectionView>("current");
   const [kindFilter, setKindFilter] = useState<DirectionKind | "">("");
   const [summary, setSummary] = useState<DirectionSummary | null>(null);
@@ -38,13 +48,43 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
   const previous = useRef<string | null>(null);
   const results = useRef<HTMLDivElement>(null);
   const source = view === "messages";
+
   useEffect(() => {
-    let alive = true;
-    api.projectDirections(projectId, "current", "").then(result => {
-      if (alive && result.summary) setSummary(result.summary);
-    }).catch(() => {});
-    return () => { alive = false; };
-  }, [projectId]);
+    let serial = 0;
+    const read = async () => {
+      const id = ++serial;
+      try {
+        const data = await api.projectDirections(projectId, "current", "");
+        if (id !== serial) return;
+        setSummary(data.summary ?? null);
+        setStale(!data.summary);
+        setFeature(data.items.find(direction => direction.pinned) ?? data.items[0]);
+      } catch {
+        if (id === serial) setStale(true);
+      }
+    };
+    const update = (event: Event) => {
+      const id = (event as CustomEvent<{ project_id?: string }>).detail?.project_id;
+      if (!id || id === projectId) void read();
+    };
+    void read();
+    window.addEventListener("nb-swarm-updated", update);
+    return () => {
+      ++serial;
+      window.removeEventListener("nb-swarm-updated", update);
+    };
+  }, [projectId, refresh]);
+
+  useEffect(() => {
+    onReadout(
+      stale
+        ? "Unavailable"
+        : !summary
+          ? "Loading…"
+          : `${summary.total} active · ${summary.pinned} pinned`,
+    );
+  }, [summary, stale, onReadout]);
+
   useEffect(() => {
     if (!open || editing || selected) return;
     const request = ++ticket.current;
@@ -57,7 +97,6 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
         if (request !== ticket.current) return;
         setItems(result.items);
         setCursor(result.next_before);
-        if (result.summary) setSummary(result.summary);
       }).catch(err => { if (request === ticket.current) setError(errorText(err)); })
         .finally(() => { if (request === ticket.current) setBusy(false); });
     }, query ? 180 : 0);
@@ -66,14 +105,27 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
 
   useEffect(() => {
     if (!open) return;
-    if (editing) title.current?.focus();
-    else if (selected) focus.current?.focus();
-    else if (!busy && previous.current && items.length) {
-      const button = Array.from(results.current?.querySelectorAll("button") ?? []).find(b => b.dataset.id === previous.current);
-      button?.focus();
-      previous.current = null;
+    const root = toggle.current?.parentElement;
+    if (returnTo.current) {
+      const button = root?.querySelector<HTMLButtonElement>(returnTo.current);
+      returnTo.current = "";
+      (button ?? toggle.current)?.focus();
+    } else if (retiring) {
+      root?.querySelector<HTMLButtonElement>(".cancel-retire")?.focus();
+    } else if (editing) {
+      title.current?.focus();
+    } else if (selected) {
+      focus.current?.focus();
+    } else if (!busy && previous.current) {
+      const frame = requestAnimationFrame(() => {
+        const button = Array.from(results.current?.querySelectorAll("button") ?? []).find(b => b.dataset.id === previous.current);
+        (button ?? toggle.current)?.focus();
+        previous.current = null;
+      });
+      return () => cancelAnimationFrame(frame);
     }
-  }, [editing, selected, busy, open, items]);
+  }, [open, editing, selected, retiring, busy, items]);
+
   const run = async (work: (request: number) => Promise<void>) => {
     if (busy) return;
     setError("");
@@ -95,13 +147,28 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
     setView(tab);
     setRefresh(n => n + 1);
   };
-  const reset = () => { setReplacing(null); show("current"); };
+  const reset = () => {
+    returnTo.current = '.direction-actions [aria-pressed="true"]';
+    setReplacing(null);
+    show("current");
+  };
   const back = () => {
     if (busy) return;
     setError("");
-    if (retiring) setRetiring(false);
-    else if (editing) { setEditing(false); if (!source) setReplacing(null); }
-    else setSelected(null);
+    if (retiring) {
+      returnTo.current = ".retire";
+      setRetiring(false);
+    } else if (editing) {
+      returnTo.current = !selected
+        ? ".add"
+        : source
+          ? ".direction-actions .save"
+          : ".revise";
+      setEditing(false);
+      if (!source) setReplacing(null);
+    } else {
+      setSelected(null);
+    }
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -132,12 +199,34 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
         summary.by_kind.design ? `${summary.by_kind.design} design` : "",
       ].filter(Boolean).join(" · ")
     : "Original messages, design & rules";
-  return <div className="nb-directions" onKeyDown={e => {
-    if (e.key === "Escape" && (editing || selected)) { e.stopPropagation(); back(); }
-  }}>
-    <button className="direction-toggle" aria-expanded={open} type="button" onClick={() => setOpen(!open)}>
-      <BookOpen size={16} /><strong>Project direction</strong>
-      <span>{summaryText}</span><ChevronRight size={15} />
+  return <div
+    className="nb-directions"
+    onKeyDown={e => {
+      if (!open || e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (editing || selected) {
+        back();
+      } else if (replacing) {
+        reset();
+      } else {
+        setOpen(false);
+        toggle.current?.focus();
+      }
+    }}
+  >
+    <button ref={toggle} className="direction-toggle" aria-expanded={open} type="button" onClick={() => setOpen(!open)}>
+      <BookOpen size={18} aria-hidden /><strong>Project direction</strong>
+      <span>{stale ? "Refresh failed" : !summary ? "Loading…" : summaryText}</span><ChevronRight size={15} aria-hidden />
+      {!open && feature && !stale && (
+        <em className={`excerpt kind-${feature.kind ?? "general"}`}>
+          <b>
+            {feature.pinned ? "Pinned · " : ""}
+            {kindLabel(feature.kind)}
+          </b>
+          {feature.title}
+        </em>
+      )}
     </button>
     {(open || editing || selected) && <section hidden={!open} aria-label="Project direction" aria-busy={busy}>
       {error && <p role="alert">{error} {!editing && !selected && <button type="button" onClick={() => setRefresh(n => n + 1)}>Reload</button>}</p>}
@@ -157,8 +246,11 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
               <span>Always brief agents (pinned)</span>
             </label>
           </div>
-          {source && selected ? <div className="words">{selected.body}</div> :
-            <label>Your wording<textarea required rows={7} name="body" defaultValue={replacing?.body} readOnly={busy} /></label>}
+          {source && selected ? (
+            <blockquote className="words" dir="auto">{selected.body}</blockquote>
+          ) : (
+            <label>Your wording<textarea required rows={7} name="body" defaultValue={replacing?.body} readOnly={busy} /></label>
+          )}
           <label>Reference files (optional, one project-relative path per line)
             <textarea rows={2} name="references" placeholder="docs/design-system.md&#10;design/moodboard.png" defaultValue={(replacing?.references ?? []).join("\n")} readOnly={busy} />
           </label>
@@ -172,7 +264,7 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
             <span>{view === "history" ? "Previous version" : source ? "Original message" : "Current direction"} · {date(selected.created_at)}
               {selected.source_time && <> · Original sent {date(selected.source_time)}</>}</span>
           </div>
-          <div className="words">{selected.body}</div>
+          <blockquote className={`words kind-${selected.kind ?? "general"}`} dir="auto">{selected.body}</blockquote>
           {!!selected.references?.length && <div className="direction-refs">
             <strong>Reference files</strong>
             <ul>{selected.references.map(ref => <li key={ref}><FileText size={13} /><code>{ref}</code></li>)}</ul>
@@ -186,7 +278,7 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
                 await api.changeDirection(projectId, { action: "retire", id: selected.id });
                 reset();
               })}>Move to history</button>
-              <button type="button" disabled={busy} onClick={back}>Cancel</button>
+              <button type="button" className="cancel-retire" disabled={busy} onClick={back}>Cancel</button>
             </> : <>
               <button type="button" disabled={busy} onClick={() => void run(async request => {
                 const nextPinned = !selected.pinned;
@@ -195,9 +287,9 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
                 setSelected({ ...selected, pinned: nextPinned });
                 setRefresh(n => n + 1);
               })}><Pin size={13} />{selected.pinned ? "Unpin" : "Always brief"}</button>
-              <button type="button" onClick={() => { setReplacing(selected); setEditing(true); }}>Revise</button>
+              <button type="button" className="revise" onClick={() => { setReplacing(selected); setEditing(true); }}>Revise</button>
               <button type="button" onClick={() => { setReplacing(selected); show("messages"); }}>Replace from chat</button>
-              <button type="button" onClick={() => setRetiring(true)}>Retire</button>
+              <button type="button" className="retire" onClick={() => setRetiring(true)}>Retire</button>
             </>)}
           </div>
         </>}
@@ -212,7 +304,7 @@ export function ProjectDirections({ projectId }: { projectId: string }) {
           <button type="button" aria-pressed={kindFilter === ""} onClick={() => { ++ticket.current; setKindFilter(""); }}>All</button>
           {kinds.map(k => {
             const count = view === "current" ? summary?.by_kind[k.id] : undefined;
-            return <button type="button" key={k.id} aria-pressed={kindFilter === k.id}
+            return <button type="button" key={k.id} className={`kind-${k.id}`} aria-pressed={kindFilter === k.id}
               onClick={() => { ++ticket.current; setKindFilter(kindFilter === k.id ? "" : k.id); }}>
               {k.label}{count ? <small>{count}</small> : null}
             </button>;

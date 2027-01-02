@@ -82,7 +82,13 @@ export default async function ({ sandbox, chrome, check }) {
   check("manager check-in receives live Project Manager Pulse with all project threads, direction, and milestone", heardPulse);
 
   if (process.env.PROJECT_MANAGER_CAPTURE) {
+    await page.ev("document.querySelector('.nb-board-view')?.scrollTo({ top: 0 })");
     await page.shot(process.env.PROJECT_MANAGER_CAPTURE);
+  }
+  if (process.env.PROJECT_MANAGER_LIGHT_CAPTURE) {
+    await page.ev("document.querySelector('.nb-board-view')?.scrollTo({ top: 0 }); document.documentElement.setAttribute('data-theme', 'light')");
+    await page.shot(process.env.PROJECT_MANAGER_LIGHT_CAPTURE);
+    await page.ev("document.documentElement.setAttribute('data-theme', 'obsidian')");
   }
 
   // Test nb_thread_tree with scope: "project" from Master (which sees Manager + managed threads in other_threads).
@@ -145,6 +151,9 @@ export default async function ({ sandbox, chrome, check }) {
   await phone.click(".nb-manager .direction-toggle");
   await phone.until("document.querySelector('.nb-manager button.save')");
   check("phone manager card has no horizontal overflow", await phone.ev("document.querySelector('.nb-manager').scrollWidth <= document.querySelector('.nb-manager').clientWidth + 1"));
+  if (process.env.PROJECT_MANAGER_PHONE_CAPTURE) {
+    await phone.shot(process.env.PROJECT_MANAGER_PHONE_CAPTURE);
+  }
   check("no phone errors", phone.errors.length === 0, phone.errors.join("; "));
   await phone.close();
 }

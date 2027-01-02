@@ -20,7 +20,19 @@ function resolveRoute(data: ProjectManagerStatus): { providerId: string; model: 
 }
 
 /** Dedicated Manager Bot (e.g. Grok or Helium) that tracks and coordinates every thread in the project. */
-export function ProjectManagerCard({ projectId, inspect }: { projectId: string; inspect: (id: string) => void }) {
+export function ProjectManagerCard({
+  projectId,
+  inspect,
+  onReadout,
+}: {
+  projectId: string;
+  inspect: (id: string) => void;
+  onReadout: (value: string) => void;
+}) {
+  const toggle = useRef<HTMLButtonElement>(null);
+  const writing = useRef(false);
+  const pending = useRef(false);
+  const [stale, setStale] = useState(false);
   const [status, setStatus] = useState<ProjectManagerStatus | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -43,17 +55,23 @@ export function ProjectManagerCard({ projectId, inspect }: { projectId: string; 
   };
 
   const load = useCallback(async () => {
+    if (writing.current) {
+      pending.current = true;
+      return;
+    }
     const request = ++ticket.current;
     try {
       const data = await api.projectManager(projectId);
       if (request !== ticket.current) return;
       setStatus(data);
-      setError("");
+      setStale(false);
       if (!initialized.current || !dirty.current) {
         applyFormFrom(data);
       }
-    } catch (e) {
-      if (request === ticket.current) setError(errorText(e));
+    } catch {
+      if (request === ticket.current) {
+        setStale(true);
+      }
     }
   }, [projectId]);
 
@@ -72,8 +90,30 @@ export function ProjectManagerCard({ projectId, inspect }: { projectId: string; 
     };
   }, [projectId, load]);
 
+  useEffect(() => {
+    let reading = false;
+    const sync = async () => {
+      if (reading || document.hidden || !toggle.current?.getClientRects().length) return;
+      reading = true;
+      try {
+        await load();
+      } finally {
+        reading = false;
+      }
+    };
+    const timer = window.setInterval(sync, 15_000);
+    window.addEventListener("nb-daemon-reconnected", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("nb-daemon-reconnected", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [load]);
+
   const act = async (work: () => Promise<ProjectManagerStatus>, opts?: { message?: string; syncForm?: boolean }) => {
-    if (busy) return;
+    if (writing.current) return;
+    writing.current = true;
     const request = ++ticket.current;
     setBusy(true);
     setError("");
@@ -82,12 +122,20 @@ export function ProjectManagerCard({ projectId, inspect }: { projectId: string; 
       const next = await work();
       if (request !== ticket.current) return;
       setStatus(next);
+      setStale(false);
       if (opts?.syncForm) applyFormFrom(next);
       if (opts?.message) setNotice(opts.message);
     } catch (e) {
       if (request === ticket.current) setError(errorText(e));
     } finally {
-      if (request === ticket.current) setBusy(false);
+      writing.current = false;
+      if (request === ticket.current) {
+        setBusy(false);
+        if (pending.current) {
+          pending.current = false;
+          void load();
+        }
+      }
     }
   };
 
@@ -112,29 +160,97 @@ export function ProjectManagerCard({ projectId, inspect }: { projectId: string; 
     );
   };
 
-  const badge = mgr
+  const state = stale
+    ? "Unavailable"
+    : !status
+      ? "Loading…"
+      : !mgr
+        ? "Not set up"
+        : !status.thread_active
+          ? "Offline"
+          : mgr.enabled
+            ? "Active"
+            : "Paused";
+
+  const badge = status && !stale
     ? [
-        mgr.enabled ? "Active" : "Paused",
-        mgr.model,
-        `${status?.managed_count ?? 0} managed`,
-        status?.unled_count ? `${status.unled_count} unmanaged` : "",
+        state,
+        mgr?.model,
+        `${status.managed_count} managed`,
+        status.unled_count ? `${status.unled_count} unmanaged` : "",
       ].filter(Boolean).join(" · ")
-    : "Assign a bot (e.g. Grok or Helium) to watch all threads";
+    : state;
+
+  const readout = !status || stale
+    ? state
+    : `${state} · ${
+        status.needs_input_count
+          ? `${status.needs_input_count} awaiting input`
+          : status.errored_count
+            ? `${status.errored_count} failed`
+            : `${status.working_count} working`
+      }`;
+
+  useEffect(() => {
+    onReadout(readout);
+  }, [onReadout, readout]);
+
+  const labels: Record<string, string> = {
+    approval: "Approval",
+    input: "Needs input",
+    working: "Working",
+    idle: "Idle",
+    error: "Error",
+  };
+  const rank: Record<string, number> = {
+    approval: 0,
+    input: 1,
+    error: 2,
+    working: 3,
+  };
+  const rows = [...(status?.threads ?? [])].sort(
+    (a, b) => (rank[a.live_status] ?? 4) - (rank[b.live_status] ?? 4),
+  );
 
   return (
-    <div className="nb-directions nb-manager">
-      <button className="direction-toggle" aria-expanded={open} type="button" onClick={() => setOpen(!open)}>
-        <Bot size={16} />
+    <div
+      className="nb-directions nb-manager"
+      data-state={state}
+      onKeyDown={e => {
+        if (!open || e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        toggle.current?.focus();
+      }}
+    >
+      <button
+        ref={toggle}
+        className="direction-toggle"
+        aria-expanded={open}
+        type="button"
+        onClick={() => {
+          if (!open) void load();
+          setOpen(!open);
+        }}
+      >
+        <Bot size={18} aria-hidden />
         <strong>Project manager</strong>
         <span>{badge}</span>
-        <ChevronRight size={15} />
+        <ChevronRight size={15} aria-hidden />
       </button>
       {open && (
         <section aria-label="Project manager" aria-busy={busy}>
           {error && <p role="alert">{error}</p>}
           {notice && <p role="status">{notice}</p>}
+          {stale && (
+            <p role="alert">
+              Fleet refresh failed.{" "}
+              <button type="button" onClick={() => void load()}>Retry</button>
+            </p>
+          )}
           <p>
-            A dedicated manager thread watches every thread in this project, stays grounded in Vision &amp; Tracker and Current Project Direction, and adopts standalone threads so nothing drifts or gets lost.
+            Coordinate threads against this milestone and the current direction.
           </p>
           {status && (
             <div className="direction-meta manager-stats">
@@ -233,6 +349,40 @@ export function ProjectManagerCard({ projectId, inspect }: { projectId: string; 
             </div>
           </form>
         </section>
+      )}
+      {status && !stale && (
+        <div className="fleet">
+          <h3>
+            Thread fleet
+            <small>{status.total_threads}</small>
+          </h3>
+          {!rows.length && <p>No project threads to show.</p>}
+          <ul>
+            {(open ? rows : rows.slice(0, 3)).map(thread => (
+              <li key={thread.id}>
+                <button type="button" data-live={thread.live_status} onClick={() => inspect(thread.id)}>
+                  <i className="beacon" aria-hidden />
+                  <strong>{thread.title || thread.id}</strong>
+                  <ArrowUpRight size={14} aria-hidden />
+                  <span>
+                    <b>{labels[thread.live_status] ?? thread.live_status}</b>
+                    <em data-managed={thread.managed}>
+                      {thread.managed
+                        ? "Managed"
+                        : thread.unled
+                          ? "Unmanaged"
+                          : thread.kind === "master"
+                            ? "Master"
+                            : "Other lead"}
+                    </em>
+                    <code>{thread.model || thread.provider_id}</code>
+                  </span>
+                  {open && thread.live_detail && <small>{thread.live_detail}</small>}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </div>
   );

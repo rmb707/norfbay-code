@@ -1,5 +1,6 @@
 import { ProjectDirections } from "./ProjectDirections";
 import { ProjectManagerCard } from "./ProjectManagerCard";
+import { NorfBayMonogram } from "./NBCodeLogo";
 import type { ProjectChat } from "./ProjectTabs";
 import { MissionControl } from "./MissionControl";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -80,6 +81,8 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
   const [board, setBoard] = useState<SwarmSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [direction, setDirection] = useState("Loading…");
+  const [fleet, setFleet] = useState("Loading…");
 
   // A worker return and a local action can both refresh the tracker.
   const request = useRef(0);
@@ -127,11 +130,53 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
 
   if (!board && !error) return <div role="status" className="py-6 text-center text-xs text-[var(--fg-subtle)]">Loading the board…</div>;
 
-  if (chat && openChat && board) return <>
-    <ProjectDirections key={projectId + "-direction"} projectId={projectId} />
-    <ProjectManagerCard key={projectId + "-manager"} projectId={projectId} inspect={chat.inspect} />
-    <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} chat={chat} openChat={openChat} loadError={error} />
-  </>;
+  if (chat && openChat && board) {
+    const m = board.mission;
+    return (
+      <div className="nb-deck">
+        <header className="studio-head">
+          <div className="studio-brand">
+            <i aria-hidden>
+              <NorfBayMonogram className="h-5 w-7" />
+            </i>
+            <div>
+              <small>NorfBay Studio</small>
+              <h1>{chat.title}</h1>
+            </div>
+          </div>
+          <dl aria-label="Project overview">
+            <div>
+              <dt>{m ? `Milestone ${m.revision}` : "Milestone"}</dt>
+              <dd>
+                {error
+                  ? "Refresh failed"
+                  : !m
+                    ? "Set vision"
+                    : m.accepted
+                      ? "Accepted"
+                      : `${m.done}/${m.tasks.length} verified`}
+              </dd>
+            </div>
+            <div>
+              <dt>Direction</dt>
+              <dd>{direction}</dd>
+            </div>
+            <div>
+              <dt>Manager</dt>
+              <dd>{fleet}</dd>
+            </div>
+          </dl>
+        </header>
+        <div className="studio-grid">
+          <aside className="studio-rail" aria-label="Project direction and management">
+            <ProjectDirections projectId={projectId} onReadout={setDirection} />
+            <ProjectManagerCard projectId={projectId} inspect={chat.inspect} onReadout={setFleet} />
+          </aside>
+          <MissionControl projectId={projectId} mission={m} reload={load} chat={chat} openChat={openChat} loadError={error} />
+        </div>
+      </div>
+    );
+  }
 
   const row = "rounded-lg bg-[var(--bg)] px-2 py-1";
   return (

@@ -1,69 +1,1251 @@
+/* ==========================================================================
+   NORFBAY STUDIO — PROJECT NAVIGATION
+   ========================================================================== */
+
 .nb-project-tabs {
-  display: flex; align-items: stretch; gap: 20px; padding: 0 20px;
-  border-bottom: 1px solid var(--border); flex-shrink: 0;
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  gap: 20px;
+  min-width: 0;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border);
 }
+
 .nb-project-tabs button {
-  display: inline-flex; gap: 7px; align-items: center;
-  min-height: 41px; margin-bottom: -1px; font-size: 12px; font-weight: 500;
-  color: var(--fg-muted); border-bottom: 2px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 42px;
+  margin-bottom: -1px;
+  padding: 0 2px;
+  border-bottom: 2px solid transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
 }
-.nb-project-tabs button:hover { color: var(--fg); }
-.nb-project-tabs button[aria-selected=true] { color: var(--fg); border-color: var(--accent); }
+
+.nb-project-tabs button:hover {
+  color: var(--fg);
+}
+
+.nb-project-tabs button[aria-selected="true"] {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+
+.nb-project-tabs button[aria-selected="true"] svg {
+  color: var(--accent);
+}
+
+.nb-project-tabs svg {
+  flex: none;
+}
+
+.nb-board-view {
+  container: board-view / size;
+}
+
+.nb-decision {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: 100%;
+  max-width: 1180px;
+  margin-inline: auto;
+  padding: 16px 20px 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+   STUDIO SHELL
+   ========================================================================== */
+
+.nb-deck {
+  --studio-ok: var(--success, var(--chart-3));
+  --studio-warn: var(--warning, var(--chart-4));
+  --studio-bad: var(--danger, var(--chart-8));
+  --studio-input: var(--status-input, var(--chart-7));
+  --studio-rim: var(--glass-highlight, var(--glass-rim));
+  --studio-card: var(--glass-card, var(--surface));
+  --studio-ease: var(--ease-apple, ease-out);
+  --studio-spring: var(--ease-spring, ease-out);
+
+  --studio-shadow: var(
+    --shadow-card,
+    0 4px 16px -8px var(--border-strong)
+  );
+
+  container: studio / inline-size;
+  isolation: isolate;
+  position: relative;
+  box-sizing: border-box;
+
+  width: 100%;
+  max-width: 1180px;
+  min-width: 0;
+
+  margin-inline: auto;
+  padding-bottom: 72px;
+
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.nb-deck *,
+.nb-deck *::before,
+.nb-deck *::after {
+  box-sizing: border-box;
+}
+
+.nb-deck :where(
+  header, section, aside, div, form, label,
+  input, textarea, select, button, details, summary,
+  span, p, h1, h2, h3, strong, em, code, ul, li,
+  dl, dt, dd, blockquote
+) {
+  min-width: 0;
+}
+
+.nb-deck :where(h1, h2, h3, p, dl, dd, ul, blockquote) {
+  margin: 0;
+}
+
+.nb-deck svg {
+  flex: none;
+}
+
+.nb-deck [hidden] {
+  display: none !important;
+}
+
+.nb-deck::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 auto;
+  height: 340px;
+  pointer-events: none;
+
+  background: radial-gradient(
+    ellipse 55% 80% at 18% 0%,
+    color-mix(in srgb, var(--accent-glow) 42%, transparent),
+    transparent 88%
+  );
+}
+
+/* ==========================================================================
+   STUDIO MASTHEAD
+   ========================================================================== */
+
+.nb-deck .studio-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 18px;
+
+  margin-inline: clamp(14px, 2.7cqi, 32px);
+  padding: 24px 0 20px;
+
+  border-bottom: 1px solid var(--border);
+}
+
+.nb-deck .studio-brand {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.nb-deck .studio-brand > i {
+  display: grid;
+  place-items: center;
+  flex: none;
+
+  width: 44px;
+  height: 44px;
+
+  border-radius: 14px;
+  border: 1px solid var(--glass-rim);
+
+  color: var(--accent);
+  background: var(--surface-elevated);
+
+  box-shadow:
+    0 8px 24px -12px var(--accent-glow),
+    inset 0 1px 0 var(--studio-rim);
+}
+
+.nb-deck .studio-brand small,
+.nb-deck .studio-head dt,
+.nb-mission .canvas > header,
+.nb-mission .criterion strong,
+.nb-manager .fleet h3 {
+  font-size: 11px;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: .085em;
+  text-transform: uppercase;
+}
+
+.nb-deck .studio-brand small {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--accent);
+}
+
+.nb-deck .studio-brand h1 {
+  color: var(--fg);
+  font-size: clamp(19px, 2.3cqi, 24px);
+  font-weight: 600;
+  line-height: 1.22;
+  letter-spacing: -.035em;
+  text-wrap: balance;
+}
+
+.nb-deck .studio-head dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  font-variant-numeric: tabular-nums;
+}
+
+.nb-deck .studio-head dl > div {
+  padding-inline: 14px;
+  border-inline-start: 1px solid var(--border-strong);
+}
+
+.nb-deck .studio-head dl > div:first-child {
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+
+.nb-deck .studio-head dl > div:last-child {
+  padding-inline-end: 0;
+}
+
+.nb-deck .studio-head dt {
+  color: var(--fg-subtle);
+  letter-spacing: .055em;
+}
+
+.nb-deck .studio-head dd {
+  margin-top: 5px;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.45;
+}
+
+/* ==========================================================================
+   SPATIAL ARCHITECTURE
+   ========================================================================== */
+
+.nb-deck .studio-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+  padding: 20px clamp(14px, 2.7cqi, 32px) 0;
+}
+
+.nb-deck .studio-rail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+}
+
+@container studio (min-width: 740px) {
+  .nb-deck .studio-head {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
+    padding-block: 30px 23px;
+  }
+}
+
+@container studio (min-width: 960px) {
+  .nb-deck .studio-grid {
+    grid-template-columns: minmax(0, 1.45fr) minmax(320px, .95fr);
+    grid-template-areas: "mission rail";
+    gap: 24px;
+    padding-top: 26px;
+  }
+
+  .nb-deck .nb-mission {
+    grid-area: mission;
+  }
+
+  .nb-deck .studio-rail {
+    grid-area: rail;
+    position: sticky;
+    top: 16px;
+    align-self: start;
+    gap: 14px;
+
+    max-height: calc(100cqh - 32px);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scroll-padding-block: 12px;
+
+    padding: 3px 5px 10px 3px;
+  }
+}
+
+@container studio (max-width: 480px) {
+  .nb-deck .studio-head {
+    gap: 15px;
+    padding-block: 19px 16px;
+  }
+
+  .nb-deck .studio-head dl > div {
+    padding-inline: 8px;
+  }
+
+  .nb-deck .studio-head dt {
+    font-size: 10px;
+    letter-spacing: .025em;
+  }
+
+  .nb-deck .studio-head dd {
+    font-size: 11px;
+  }
+
+  .nb-deck .studio-grid {
+    gap: 15px;
+    padding-top: 15px;
+  }
+}
+
+/* ==========================================================================
+   SHARED CONTROLS
+   ========================================================================== */
+
+.nb-deck :is(button, input, textarea, select) {
+  max-width: 100%;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--fg);
+}
+
+.nb-deck button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  justify-self: start;
+  gap: 7px;
+
+  min-height: 36px;
+  padding: 8px 12px;
+
+  border: 1px solid var(--glass-rim);
+  border-radius: 10px;
+
+  background: var(--studio-card);
+  color: var(--fg);
+
+  font-weight: 550;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 var(--studio-rim);
+
+  transition:
+    transform 150ms var(--studio-spring),
+    background-color 150ms var(--studio-ease),
+    border-color 150ms var(--studio-ease),
+    box-shadow 150ms var(--studio-ease);
+}
+
+.nb-deck button:is(.primary, .save) {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+  font-weight: 600;
+
+  box-shadow:
+    0 4px 14px -7px var(--accent-glow),
+    inset 0 1px 0 var(--studio-rim);
+}
+
+.nb-deck :is(button, input, select, textarea):disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.nb-deck button:enabled:active {
+  transform: scale(.98);
+}
+
+.nb-deck :is(input:not([type="checkbox"]), textarea, select) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 39px;
+  padding: 9px 11px;
+
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+
+  background-color: color-mix(
+    in srgb, var(--bg) 55%, var(--surface)
+  );
+
+  box-shadow: inset 0 1px 0 var(--glass-rim);
+  line-height: 1.5;
+}
+
+.nb-deck textarea {
+  resize: vertical;
+}
+
+.nb-deck input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.nb-deck select {
+  appearance: none;
+  -webkit-appearance: none;
+
+  padding-inline-end: 36px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+
+  background-image:
+    linear-gradient(
+      45deg,
+      transparent 48%,
+      var(--fg-muted) 50% 66%,
+      transparent 68%
+    ),
+    linear-gradient(
+      135deg,
+      transparent 48%,
+      var(--fg-muted) 50% 66%,
+      transparent 68%
+    );
+
+  background-position:
+    right 17px center,
+    right 12px center;
+
+  background-size: 6px 6px, 6px 6px;
+  background-repeat: no-repeat;
+}
+
+.nb-deck select option {
+  background: var(--surface-elevated);
+  color: var(--fg);
+}
+
+.nb-deck :is(input, textarea, select):focus {
+  border-color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 var(--studio-rim),
+    0 0 0 3px var(--accent-soft);
+}
+
+.nb-deck [aria-invalid="true"] {
+  border-color: var(--studio-bad);
+}
+
+.nb-deck :focus-visible,
+.nb-project-tabs button:focus-visible,
+.nb-decision button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.nb-deck :is(button, summary, input, textarea, select) {
+  scroll-margin-block: 18px;
+}
+
+.nb-deck [role="alert"] {
+  color: color-mix(in srgb, var(--studio-bad) 74%, var(--fg));
+}
+
+.nb-deck p[role="alert"] {
+  padding: 11px 13px;
+  border: 1px solid color-mix(
+    in srgb, var(--studio-bad) 34%, var(--border)
+  );
+  border-radius: 11px;
+  background: color-mix(
+    in srgb, var(--studio-bad) 8%, var(--surface)
+  );
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nb-deck button:enabled:hover {
+    transform: translateY(-1px);
+    background-color: var(--surface-elevated);
+    border-color: var(--border-strong);
+    box-shadow: var(--studio-shadow);
+  }
+
+  .nb-deck button:is(.primary, .save):enabled:hover {
+    background-color: color-mix(
+      in srgb, var(--accent) 91%, var(--fg)
+    );
+    border-color: var(--accent);
+
+    box-shadow:
+      0 6px 18px -7px var(--accent-glow),
+      inset 0 1px 0 var(--studio-rim);
+  }
+
+  .nb-deck select:enabled:hover {
+    border-color: color-mix(
+      in srgb, var(--accent) 46%, var(--border-strong)
+    );
+  }
+}
+
+/* ==========================================================================
+   HERO MILESTONE CANVAS
+   ========================================================================== */
+
 .nb-mission {
-  margin-inline: auto; max-width: 760px; min-width: 0; padding: clamp(24px, 5vw, 56px) 20px 64px;
-  font-size: 14px; color: var(--fg); overflow-wrap: anywhere; line-height: 1.55;
+  container: mission / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 16px;
+
+  min-width: 0;
+  max-width: 100%;
+  color: var(--fg);
+  overflow-wrap: anywhere;
 }
-.nb-mission :is(header, .numbers, .launch, .criterion, .work summary) {
-  display: flex; align-items: center; gap: 10px;
+
+.nb-mission .canvas {
+  position: relative;
+  padding: clamp(19px, 4.7cqi, 30px);
+
+  border: 1px solid var(--glass-rim);
+  border-radius: 21px;
+
+  background:
+    radial-gradient(
+      ellipse 95% 72% at 0% 0%,
+      var(--accent-soft),
+      transparent 85%
+    ),
+    var(--glass-surface);
+
+  box-shadow:
+    var(--shadow-composer, var(--studio-shadow)),
+    inset 0 1px 0 var(--studio-rim);
 }
-.nb-mission svg { flex-shrink: 0; }
-.nb-mission header { color: var(--accent); font-size: 13px; font-weight: 500; }
-.nb-mission h2 { margin: 10px 0; line-height: 1.2; font-size: clamp(24px, 3vw, 32px); font-weight: 600; letter-spacing: -.03em; }
-.nb-mission h3 { font-size: 17px; color: var(--fg); font-weight: 600; }
-.nb-mission p { margin: 4px 0; color: var(--fg-muted); white-space: pre-line; }
-.nb-mission .vision { font-size: 16px; margin-bottom: 24px; }
-.nb-mission .criterion { align-items: flex-start; background: var(--surface); padding: 16px 18px; border-radius: 12px; }
-.nb-mission .criterion svg { margin-top: 3px; color: var(--accent); }
-.nb-mission .criterion p { margin: 3px 0 0; }
-.nb-mission .launch { flex-wrap: wrap; margin-top: 18px; font-size: 12px; }
-.nb-mission .numbers { justify-content: space-between; color: var(--fg-muted); margin-top: 32px; font-variant-numeric: tabular-nums; font-size: 13px; }
-.nb-mission progress { display: block; width: 100%; height: 5px; margin: 10px 0 14px; border: none; border-radius: 5px; overflow: hidden; accent-color: var(--accent); }
-.nb-mission progress::-webkit-progress-bar { background: var(--surface-elevated); }
-.nb-mission progress::-webkit-progress-value { background: var(--accent); }
-.nb-mission .work details { border-bottom: 1px solid var(--border); padding: 5px 0; }
-.nb-mission summary { cursor: pointer; padding: 11px 0; font-weight: 500; }
-.nb-mission .work summary { line-height: 1.4; }
-.nb-mission .work summary::after { content: "›"; color: var(--fg-muted); font-size: 18px; }
-.nb-mission .work details[open] summary::after { transform: rotate(90deg); }
-.nb-mission .work small { font-size: 12px; color: var(--fg-muted); flex-shrink: 0; margin-left: auto; max-width: 35%; }
-.nb-mission .work p { margin-left: 25px; font-size: 13px; }
-.nb-mission .work button { margin: 6px 0 12px 25px; }
-.nb-mission .work .blocked, .nb-mission [role=alert] { color: var(--danger); }
-.nb-mission .work .review { color: var(--warning); }
-.nb-mission .work .done, .nb-mission .done { color: var(--success); }
-.nb-mission .work .active, .nb-mission .add-task summary { color: var(--accent); }
-.nb-mission .capacity { font-size: 12px; margin-top: 14px; }
-.nb-mission form, .nb-mission label { display: grid; gap: 6px; min-width: 0; }
-.nb-mission form { gap: 15px; padding: 8px 0; max-width: 640px; }
-.nb-mission :is(input, textarea, select, button) {
-  max-width: 100%; min-width: 0; min-height: 36px; padding: 9px 13px;
-  border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--fg);
+
+.nb-mission .canvas > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
 }
-.nb-mission .agent-pickers { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
-.nb-mission .work .agent-badge {
-  font-style: normal; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
-  background: var(--surface-elevated); color: var(--accent); border: 1px solid var(--border); flex-shrink: 0;
+
+.nb-mission .canvas > header > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+
+  margin-inline-start: auto;
+  padding: 4px 8px;
+
+  border: 1px solid var(--glass-rim);
+  border-radius: 999px;
+
+  background: var(--studio-card);
+  color: var(--fg-muted);
+  font-size: 11px;
+  text-transform: none;
+  letter-spacing: 0;
 }
-.nb-mission textarea { resize: vertical; }
-.nb-mission input { width: 6rem; }
-.nb-mission button { display: inline-flex; align-items: center; gap: 7px; justify-self: start; cursor: pointer; font-size: 13px; font-weight: 500; }
-.nb-mission button:hover { background: var(--surface-hover); }
-.nb-mission button.primary { background: var(--fg); color: var(--bg); }
-.nb-mission button:disabled { opacity: .55; cursor: default; }
-.nb-mission :focus-visible, .nb-project-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.nb-mission [data-phase]::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--phase-color, var(--fg-subtle));
+}
+
+.nb-mission [data-phase="Running"] {
+  --phase-color: var(--accent);
+}
+
+.nb-mission [data-phase="Accepted"] {
+  --phase-color: var(--studio-ok);
+}
+
+.nb-mission :is(
+  [data-phase="Paused"],
+  [data-phase="Awaiting acceptance"]
+) {
+  --phase-color: var(--studio-warn);
+}
+
+.nb-mission [data-phase="Needs you"] {
+  --phase-color: var(--studio-input);
+}
+
+.nb-mission h2 {
+  max-width: 25ch;
+  margin: 18px 0 12px;
+
+  color: var(--fg);
+  font-size: clamp(26px, 5.7cqi, 36px);
+  font-weight: 600;
+  line-height: 1.13;
+  letter-spacing: -.043em;
+  text-wrap: balance;
+}
+
+.nb-mission .vision {
+  max-width: 64ch;
+  margin-bottom: 23px;
+
+  color: var(--fg-muted);
+  font-size: 16px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.nb-mission .criterion {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+
+  padding: 15px 16px;
+
+  border: 1px solid var(--glass-rim);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 12px;
+
+  background: color-mix(
+    in srgb, var(--surface-elevated) 68%, transparent
+  );
+
+  box-shadow: inset 0 1px 0 var(--studio-rim);
+}
+
+.nb-mission .criterion svg {
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.nb-mission .criterion strong {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--fg-muted);
+  letter-spacing: .065em;
+}
+
+.nb-mission .criterion p {
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.nb-mission .policy {
+  margin-top: 20px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.nb-mission .launch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-top: 9px;
+}
+
+.nb-mission .launch button {
+  min-height: 40px;
+  padding-inline: 15px;
+  border-radius: 12px;
+}
+
+.nb-mission .launch p {
+  flex: 1 0 100%;
+  margin-top: 3px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-line;
+}
+
+/* ==========================================================================
+   TRACKER AND SLOT OCCUPANCY
+   ========================================================================== */
+
+.nb-mission .tracker {
+  padding: 9px 3px 1px;
+}
+
+.nb-mission .numbers,
+.nb-mission .capacity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nb-mission .numbers h3 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+
+.nb-mission .numbers > span {
+  color: var(--fg-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.nb-mission progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  margin: 12px 0 13px;
+
+  appearance: none;
+  overflow: hidden;
+
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  accent-color: var(--accent);
+}
+
+.nb-mission progress::-webkit-progress-bar {
+  background: var(--surface-elevated);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.nb-mission progress::-webkit-progress-value {
+  border-radius: 999px;
+
+  background: linear-gradient(
+    90deg,
+    var(--accent),
+    color-mix(in srgb, var(--accent) 70%, var(--studio-ok))
+  );
+
+  transition: width 300ms var(--studio-ease);
+}
+
+.nb-mission progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.nb-mission .capacity {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.nb-mission .slots {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.nb-mission .slots i {
+  display: block;
+  width: 13px;
+  height: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--surface);
+}
+
+.nb-mission .slots i[data-used="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 7px var(--accent-soft);
+}
+
+.nb-mission .next {
+  margin-top: 12px;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+/* ==========================================================================
+   TASK CARDS AND DISCLOSURES
+   ========================================================================== */
+
+.nb-mission .work {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+}
+
+.nb-mission .work:empty {
+  display: none;
+}
+
+.nb-mission details {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.nb-mission summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 10px 0;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 550;
+}
+
+.nb-mission summary::-webkit-details-marker {
+  display: none;
+}
+
+.nb-mission summary::after {
+  content: "";
+  display: block;
+  flex: none;
+
+  width: 7px;
+  height: 7px;
+  margin-inline-start: auto;
+
+  border-inline-end: 1.5px solid var(--fg-subtle);
+  border-bottom: 1.5px solid var(--fg-subtle);
+
+  transform: rotate(-45deg);
+  transition: transform 180ms var(--studio-spring);
+}
+
+.nb-mission details[open] > summary::after {
+  transform: rotate(45deg);
+}
+
+.nb-mission .work details {
+  --tone: var(--fg-subtle);
+
+  border-radius: 14px;
+  border: 1px solid var(--glass-rim);
+  background: var(--studio-card);
+
+  box-shadow:
+    var(--studio-shadow),
+    inset 0 1px 0 var(--studio-rim);
+
+  transition:
+    border-color 160ms var(--studio-ease),
+    background-color 160ms var(--studio-ease);
+}
+
+.nb-mission .work details[open] {
+  padding-bottom: 12px;
+  background: var(--glass-surface);
+
+  border-color: color-mix(
+    in srgb, var(--tone) 30%, var(--border-strong)
+  );
+}
+
+.nb-mission .work :is(
+  [data-stage="active"],
+  [data-stage="starting"]
+) {
+  --tone: var(--accent);
+}
+
+.nb-mission .work :is(
+  [data-stage="assigned"],
+  [data-stage="review"],
+  [data-stage="reviewing"]
+) {
+  --tone: var(--studio-input);
+}
+
+.nb-mission .work :is(
+  [data-stage="changes"],
+  [data-stage="waiting"]
+) {
+  --tone: var(--studio-warn);
+}
+
+.nb-mission .work :is(
+  [data-stage="blocked"],
+  [data-stage="review_blocked"]
+) {
+  --tone: var(--studio-bad);
+}
+
+.nb-mission .work :is(
+  [data-stage="done"],
+  [data-stage="integrate"]
+) {
+  --tone: var(--studio-ok);
+}
+
+.nb-mission .work summary {
+  display: grid;
+
+  grid-template-columns:
+    9px minmax(0, 1fr) minmax(0, auto) 9px;
+
+  grid-template-areas:
+    "dot title stage arrow"
+    ". pipeline pipeline .";
+
+  align-items: center;
+  gap: 7px 11px;
+  padding: 15px 16px;
+  border-radius: 13px;
+}
+
+.nb-deck .beacon {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+
+  background: var(--tone, var(--fg-subtle));
+
+  box-shadow: 0 0 0 3px color-mix(
+    in srgb, var(--tone, var(--fg-subtle)) 13%, transparent
+  );
+}
+
+.nb-mission .work summary .beacon {
+  grid-area: dot;
+}
+
+.nb-mission .work summary strong {
+  grid-area: title;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.4;
+}
+
+.nb-mission .work summary small {
+  grid-area: stage;
+  color: color-mix(in srgb, var(--tone) 68%, var(--fg));
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.35;
+  text-align: end;
+}
+
+.nb-mission .work summary::after {
+  grid-area: arrow;
+}
+
+.nb-mission .pipeline {
+  grid-area: pipeline;
+
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+
+  color: var(--fg-subtle);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.nb-mission .pipeline em {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+
+  background: var(--surface-elevated);
+  color: var(--fg-muted);
+
+  font-style: normal;
+  font-weight: 500;
+}
+
+.nb-mission .pipeline .agent-badge {
+  background: var(--accent-soft);
+  border-color: color-mix(
+    in srgb, var(--accent) 27%, var(--border)
+  );
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.nb-mission .work details[open] > summary {
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.nb-mission .work details > p {
+  margin: 7px 16px;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.nb-mission .work details > p strong {
+  color: var(--fg);
+  font-weight: 550;
+}
+
+.nb-mission .work details > button {
+  max-width: calc(100% - 32px);
+  min-height: 33px;
+  margin: 5px 0 4px 16px;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.nb-mission .work :is(code, pre) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nb-mission .work details:hover {
+    background-color: var(--surface);
+    border-color: color-mix(
+      in srgb, var(--tone) 25%, var(--border-strong)
+    );
+  }
+}
+
+/* ==========================================================================
+   TASK AND ACCEPTANCE COMPOSERS
+   ========================================================================== */
+
+.nb-mission form,
+.nb-mission form label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+}
+
+.nb-mission form {
+  gap: 15px;
+}
+
+.nb-mission form label {
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.nb-mission form p,
+.nb-mission form [role="alert"] {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+}
+
+.nb-mission form p {
+  color: var(--fg-muted);
+}
+
+.nb-mission form :is(input, textarea, select) {
+  font-weight: 400;
+}
+
+.nb-mission input[type="number"] {
+  width: min(100%, 8rem);
+}
+
+.nb-mission .agent-pickers {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fit, minmax(min(100%, 190px), 1fr)
+  );
+  gap: 12px;
+}
+
+.nb-mission > details,
+.nb-mission > form {
+  border-radius: 15px;
+  border: 1px solid var(--glass-rim);
+  background: var(--studio-card);
+}
+
+.nb-mission .add-task:not([open]) {
+  border-style: dashed;
+  background: transparent;
+}
+
+.nb-mission > details > summary {
+  padding: 13px 16px;
+  color: var(--accent);
+  border-radius: 14px;
+}
+
+.nb-mission .add-task > summary::before {
+  content: "+";
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1;
+}
+
+.nb-mission > details[open] {
+  background: var(--glass-surface);
+  box-shadow: var(--studio-shadow);
+}
+
+.nb-mission > details > form {
+  padding: 4px 16px 17px;
+}
+
+.nb-mission > form {
+  padding: 17px;
+  background: var(--glass-surface);
+}
+
+.nb-mission .vision-editor details {
+  border-block: 1px solid var(--border);
+}
+
+.nb-mission .vision-editor details[open] {
+  padding-bottom: 12px;
+}
+
+.nb-mission .vision-editor details p {
+  margin-top: 8px;
+}
+
+.nb-mission > p.done {
+  padding: 14px 16px;
+  border: 1px solid color-mix(
+    in srgb, var(--studio-ok) 28%, var(--border)
+  );
+  border-radius: 13px;
+  background: color-mix(
+    in srgb, var(--studio-ok) 8%, var(--surface)
+  );
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+
+.nb-mission > p.done strong {
+  color: var(--studio-ok);
+}
+
+@container mission (max-width: 440px) {
+  .nb-mission .canvas {
+    padding: 18px;
+    border-radius: 17px;
+  }
+
+  .nb-mission .vision {
+    font-size: 15px;
+    margin-bottom: 18px;
+  }
+
+  .nb-mission .criterion {
+    padding: 13px;
+  }
+
+  .nb-mission .work summary {
+    grid-template-columns: 8px minmax(0, 1fr) 8px;
+
+    grid-template-areas:
+      "dot title arrow"
+      ". stage ."
+      ". pipeline .";
+
+    gap: 7px 10px;
+    padding: 14px;
+  }
+
+  .nb-mission .work summary small {
+    text-align: start;
+  }
+
+  .nb-mission .agent-pickers {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ==========================================================================
+   ACCESSIBILITY
+   ========================================================================== */
+
 @media (pointer: coarse) {
-  .nb-project-tabs button, .nb-mission :is(input,textarea,select,button,summary) { min-height: 44px; }
+  .nb-project-tabs button,
+  .nb-decision button,
+  .nb-deck :is(button, summary, select, textarea),
+  .nb-deck input:not([type="checkbox"]),
+  .nb-deck .direction-pin-check,
+  .nb-mission .launch button,
+  .nb-mission .work details > button {
+    min-height: 44px;
+  }
+
+  .nb-deck button {
+    min-width: 44px;
+  }
+
+  .nb-deck :is(input:not([type="checkbox"]), textarea, select) {
+    font-size: 16px;
+  }
 }
-.nb-mission input.scope { width: 100%; }
-.nb-mission .work :is(.reviewing, .integrate) { color: var(--accent); }
-.nb-mission .work :is(.changes, .review_blocked) { color: var(--warning); }
+
+@media (prefers-reduced-motion: reduce) {
+  .nb-project-tabs *,
+  .nb-deck *,
+  .nb-deck *::before,
+  .nb-deck *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+
+  .nb-deck button:enabled:is(:hover, :active) {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .nb-deck select {
+    appearance: auto;
+    background-image: none;
+  }
+
+  .nb-deck .beacon,
+  .nb-mission .slots i {
+    border: 1px solid currentColor;
+  }
+
+  .nb-deck :focus-visible {
+    outline: 2px solid currentColor;
+  }
+}
