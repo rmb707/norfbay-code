@@ -38,16 +38,25 @@ pub(crate) struct Site {
 
 pub(crate) type Stored = Vec<Site>;
 
+/// What a cross-site frame stored in its partitioned `localStorage`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PartitionedSite {
+    /// `<origin>/^0<top_site>`, e.g. `https://frame.example/^0https://top.example`.
+    pub(crate) storage_key: String,
+    /// Its `localStorage` as the text of a JSON object. The texts in it need not be valid Unicode.
+    pub(crate) entries: String,
+}
+
 /// All that is stored in a browser.
 #[derive(Default)]
 pub(crate) struct Kept {
     pub(crate) sites: Stored,
-    /// The frames that have something of their own, as `<site> in <site around it>`. That can't leave Chrome unless moved.
+    /// The frames that have something of their own, as `<site> in <site around it>`. That can't leave its browser unless moved.
     pub(crate) in_frames: Vec<String>,
-    /// Partitioned third-party iframe `localStorage` entries from Chrome, keyed by `<origin>/^0<top_site>`.
-    pub(crate) partitioned_local: Vec<(String, Vec<(String, String)>)>,
-    /// Frames (`<site> in <site around it>`) that have partitioned IndexedDB databases in Chrome.
-    pub(crate) frame_dbs: HashSet<String>,
+    /// Partitioned third-party iframe `localStorage` entries (`<origin>/^0<top_site>`), readable from either browser.
+    pub(crate) partitioned_local: Vec<PartitionedSite>,
+    /// Frames (`<site> in <site around it>`) whose partitioned data cannot move (partitioned IndexedDB or non-plain keys).
+    pub(crate) frame_stays: HashSet<String>,
 }
 
 /// The databases of each site, and why those of the others can't be read.
@@ -75,9 +84,7 @@ impl Databases {
 /// signed out.
 pub(crate) fn stored_in(engine: Engine, profile_dir: &Path) -> Result<Option<Kept>> {
     let mut kept = match engine {
-        Engine::NbBrowser => {
-            in_nb_browser(&kept_by_nb_browser(profile_dir)).map(|sites| sites.map(|sites| Kept { sites, ..Kept::default() }))
-        }
+        Engine::NbBrowser => in_nb_browser(&kept_by_nb_browser(profile_dir)),
         Engine::Chrome => in_chrome(profile_dir),
     }
     .with_context(|| format!("what sites stored in {} can't be read", engine.name()))?;
@@ -99,6 +106,20 @@ pub(crate) fn to_move(mut stored: Stored, own: &Stored) -> Stored {
     stored
 }
 
+/// What a browser that had `own` partitioned iframe `localStorage` before needs to be told to match `stored` in the other one.
+/// A partition that disappeared in the other browser is emitted with `"{}"` so the destination clears it.
+pub(crate) fn to_move_partitioned(mut stored: Vec<PartitionedSite>, own: &[PartitionedSite]) -> Vec<PartitionedSite> {
+    let of = |sites: &[PartitionedSite], key: &str| sites.iter().find(|site| site.storage_key == key).cloned();
+    let gone: Vec<PartitionedSite> = own
+        .iter()
+        .filter(|own| of(&stored, &own.storage_key).is_none())
+        .map(|own| PartitionedSite { storage_key: own.storage_key.clone(), entries: "{}".into() })
+        .collect();
+    stored.extend(gone);
+    stored.retain(|site| of(own, &site.storage_key).is_none_or(|own| own != *site));
+    stored
+}
+
 /// The file in which it keeps cookies and what sites stored.
 pub(crate) fn kept_by_nb_browser(profile_dir: &Path) -> PathBuf {
     Engine::NbBrowser.folder(profile_dir).join("blood-storage.json")
@@ -106,11 +127,13 @@ pub(crate) fn kept_by_nb_browser(profile_dir: &Path) -> PathBuf {
 
 /// It has one more file for each site, `blood-storage.json.<checksum of its address>.json`. Of all of them it keeps the last
 /// good one as well.
-fn in_nb_browser(file: &Path) -> Result<Option<Stored>> {
+fn in_nb_browser(file: &Path) -> Result<Option<Kept>> {
     #[derive(serde::Deserialize)]
     struct All {
         /// Without this list the file is of a version that NB Code doesn't know, and says nothing about who signed out.
         sites: Vec<String>,
+        #[serde(default, rename = "partitionedSites")]
+        partitioned_sites: Vec<String>,
         #[serde(default, rename = "incompleteDatabases")]
         incomplete: Vec<Incomplete>,
     }
@@ -119,8 +142,10 @@ fn in_nb_browser(file: &Path) -> Result<Option<Stored>> {
         origin: String,
     }
     #[derive(serde::Deserialize)]
-    struct Kept {
+    struct KeptFile {
         origin: String,
+        #[serde(default, rename = "storageKey")]
+        storage_key: Option<String>,
         storage: BTreeMap<String, String>,
         databases: Vec<serde::de::IgnoredAny>,
     }
@@ -130,8 +155,9 @@ fn in_nb_browser(file: &Path) -> Result<Option<Stored>> {
     let all: All = last_good(file)?;
     let mut kept = HashMap::new();
     for file in files_of_sites(file)? {
-        let site: Kept = last_good(&file)?;
-        kept.insert(site.origin.clone(), site);
+        let site: KeptFile = last_good(&file)?;
+        let key = site.storage_key.clone().unwrap_or_else(|| site.origin.clone());
+        kept.insert(key, site);
     }
     // It writes a text that is not valid Unicode as its bytes.
     let as_json = |text: &str| match text.strip_prefix("\0u16:").and_then(|bytes| STANDARD.decode(bytes).ok()) {
@@ -144,7 +170,35 @@ fn in_nb_browser(file: &Path) -> Result<Option<Stored>> {
         let entries = json_object(kept.storage.iter().map(|(name, text)| (as_json(name), as_json(text))).collect());
         Ok(Site { has_databases: stays || !kept.databases.is_empty(), stays, address, entries })
     };
-    all.sites.into_iter().map(site).collect::<Result<_>>().map(Some)
+    let sites: Stored = all.sites.into_iter().map(site).collect::<Result<_>>()?;
+    let mut in_frames = BTreeSet::new();
+    let mut frame_stays = HashSet::new();
+    let mut partitioned = BTreeMap::new();
+    for storage_key in all.partitioned_sites {
+        let site = kept.get(&storage_key).with_context(|| format!("the file of {storage_key} is missing"))?;
+        let has_databases = !site.databases.is_empty() || all.incomplete.iter().any(|database| database.origin == storage_key);
+        let label = frame_of(&storage_key);
+        if has_databases {
+            let entry = label.clone().unwrap_or_else(|| format!("a frame{IN}another site"));
+            in_frames.insert(entry.clone());
+            frame_stays.insert(entry);
+        }
+        if !site.storage.is_empty() {
+            if split_plain_partitioned_key(&storage_key).is_some() {
+                let entries = json_object(site.storage.iter().map(|(name, text)| (as_json(name), as_json(text))).collect());
+                partitioned.insert(storage_key, entries);
+                if let Some(label) = label {
+                    in_frames.insert(label);
+                }
+            } else {
+                let entry = label.unwrap_or_else(|| format!("a frame{IN}another site"));
+                in_frames.insert(entry.clone());
+                frame_stays.insert(entry);
+            }
+        }
+    }
+    let partitioned_local = partitioned.into_iter().map(|(storage_key, entries)| PartitionedSite { storage_key, entries }).collect();
+    Ok(Some(Kept { sites, in_frames: in_frames.into_iter().collect(), partitioned_local, frame_stays }))
 }
 
 fn files_of_sites(file: &Path) -> Result<Vec<PathBuf>> {
@@ -189,16 +243,19 @@ fn in_chrome(profile_dir: &Path) -> Result<Option<Kept>> {
     let mut partitioned: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let frame_dbs_set = frames_with_databases(&of_frames);
     let mut in_frames = frame_dbs_set.clone();
+    let mut frame_stays: HashSet<String> = frame_dbs_set.into_iter().collect();
     for (key, text) in read? {
         let mut parts = key.strip_prefix(b"_").unwrap_or_default().splitn(2, |byte| *byte == 0);
         let (Some(site), Some(name)) = (parts.next(), parts.next()) else { continue };
         let Ok(site) = std::str::from_utf8(site) else { continue };
         if let Some(frame) = frame_of(site) {
-            in_frames.insert(frame);
-            if is_plain_partitioned_key(site)
-                && let (Some(name), Some(val)) = (as_utf8(name), as_utf8(&text))
+            in_frames.insert(frame.clone());
+            if split_plain_partitioned_key(site).is_some()
+                && let (Some(name), Some(val)) = (as_json(name), as_json(&text))
             {
                 partitioned.entry(site.into()).or_default().insert(name, val);
+            } else {
+                frame_stays.insert(frame);
             }
         } else if let (Some(name), Some(text)) = (as_json(name), as_json(&text)) {
             sites.entry(site.into()).or_default().insert(name, text);
@@ -218,35 +275,28 @@ fn in_chrome(profile_dir: &Path) -> Result<Option<Kept>> {
         let has_databases = with_databases.contains(&address);
         Site { address, entries: json_object(entries), has_databases, stays: false }
     };
-    let partitioned_local = partitioned.into_iter().map(|(k, entries)| (k, entries.into_iter().collect())).collect();
+    let partitioned_local =
+        partitioned.into_iter().map(|(storage_key, entries)| PartitionedSite { storage_key, entries: json_object(entries) }).collect();
     Ok(Some(Kept {
         sites: sites.into_iter().map(site).collect(),
         in_frames: in_frames.into_iter().collect(),
         partitioned_local,
-        frame_dbs: frame_dbs_set.into_iter().collect(),
+        frame_stays,
     }))
 }
 
-/// Whether `key` is a plain `<origin>/^0<top_site>` partitioned StorageKey without extra nonce/ancestor flags.
-fn is_plain_partitioned_key(key: &str) -> bool {
-    let Some((origin, rest)) = key.split_once("/^0") else { return false };
-    (origin.starts_with("http://") || origin.starts_with("https://"))
-        && (rest.starts_with("http://") || rest.starts_with("https://"))
-        && !rest.contains('^')
-}
-
-/// Decodes a Chrome LevelDB localStorage key/value into a plain UTF-8 string when valid Unicode.
-fn as_utf8(text: &[u8]) -> Option<String> {
-    match text.split_first()? {
-        (0, bytes) => {
-            if !bytes.len().is_multiple_of(2) {
-                return None;
-            }
-            String::from_utf16(&wide(bytes).collect::<Vec<_>>()).ok()
-        }
-        (1, bytes) => Some(bytes.iter().map(|&b| char::from(b)).collect()),
-        _ => None,
+/// Splits a plain `<origin>/^0<top_site>` partitioned StorageKey (without extra nonce/ancestor flags)
+/// into `(frame_origin, top_site)`.
+pub(crate) fn split_plain_partitioned_key(key: &str) -> Option<(&str, &str)> {
+    let (origin, top_site) = key.split_once("/^0")?;
+    if top_site.contains('^') || origin == top_site {
+        return None;
     }
+    let valid_origin = |s: &str| {
+        let url = reqwest::Url::parse(s).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization() == s)
+    };
+    (valid_origin(origin) == Some(true) && valid_origin(top_site) == Some(true)).then_some((origin, top_site))
 }
 
 /// Of a frame inside another site: `https://frame.example/^0https://around.example`.
@@ -396,44 +446,42 @@ fn json_object(entries: BTreeMap<String, String>) -> String {
     format!("{{{}}}", entries.join(","))
 }
 
-/// Migrates Chrome's partitioned third-party iframe `localStorage` entries into an NB Browser that supports partitioned
-/// `storageKey` in `DOMStorage.setDOMStorageItem`. Returns the display labels (`frame_of`) of frames that moved cleanly.
+/// Migrates partitioned third-party iframe `localStorage` entries into either Chrome or a capable NB Browser using an
+/// offline `OwnPage` with a cross-site iframe, replacing each partition's contents (`localStorage.clear()` then `setItem`).
+/// Returns the display labels (`frame_of`) of any frames that refused or failed to store.
 pub(crate) async fn move_partitioned_local_storage(
     chrome: &Arc<Chrome>,
     whole: &CdpClient,
-    partitioned: &[(String, Vec<(String, String)>)],
-) -> Result<HashSet<String>> {
+    partitioned: &[PartitionedSite],
+) -> Result<Vec<String>> {
     if partitioned.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(Vec::new());
     }
     let page = whole.call("Target.createTarget", json!({ "url": "about:blank", "background": true })).await?;
     let page_id = page["targetId"].as_str().context("the browser opened no page")?;
-    let moved = tokio::time::timeout(MOVES_WITHIN, async {
-        let cdp = CdpClient::open(&chrome.page(page_id)).await?;
-        let mut ok_frames = HashSet::new();
-        for (storage_key, entries) in partitioned {
-            let mut all_ok = true;
-            for (key, value) in entries {
-                let res = cdp
-                    .call(
-                        "DOMStorage.setDOMStorageItem",
-                        json!({ "storageId": { "storageKey": storage_key, "isLocalStorage": true }, "key": key, "value": value }),
-                    )
-                    .await;
-                if res.is_err() {
-                    all_ok = false;
-                    break;
-                }
+    let done = tokio::time::timeout(MOVES_WITHIN, store_partitioned_in(chrome, page_id, partitioned)).await;
+    chrome.close_page(page_id).await;
+    done.context("moving partitioned iframe storage took too long")?
+}
+
+async fn store_partitioned_in(chrome: &Arc<Chrome>, page_id: &str, partitioned: &[PartitionedSite]) -> Result<Vec<String>> {
+    let mut page = OwnPage::open(chrome, page_id).await?;
+    let mut refused = Vec::new();
+    for (index, part) in partitioned.iter().enumerate() {
+        let Some((frame_origin, top_site)) = split_plain_partitioned_key(&part.storage_key) else {
+            if let Some(label) = frame_of(&part.storage_key) {
+                refused.push(label);
             }
-            if all_ok && let Some(label) = frame_of(storage_key) {
-                ok_frames.insert(label);
+            continue;
+        };
+        let (top_html, frame_html) = frame_pages_that_store(frame_origin, &part.entries);
+        if !page.shows_in_frame(top_site, &top_html, &frame_html, index).await? || page.says("self.isStored").await? != true {
+            if let Some(label) = frame_of(&part.storage_key) {
+                refused.push(label);
             }
         }
-        Ok::<HashSet<String>, anyhow::Error>(ok_frames)
-    })
-    .await;
-    chrome.close_page(page_id).await;
-    moved.context("moving partitioned iframe storage took too long")?
+    }
+    Ok(refused)
 }
 
 /// Gives it to a browser that has just started. `whole` is the connection to all of it. Returns the sites that did not take
@@ -491,6 +539,38 @@ impl OwnPage {
         Ok(true)
     }
 
+    /// Opens `top_site` with a single cross-site iframe so `frame_html` runs under `<frame_origin>/^0<top_site>`.
+    async fn shows_in_frame(&mut self, top_site: &str, top_html: &str, frame_html: &str, index: usize) -> Result<bool> {
+        self.tell("Page.navigate", json!({ "url": format!("{top_site}/?nb-storage={index}") }))?;
+        let is_doc = |said: &Value| said["method"] == "Fetch.requestPaused" && said["params"]["resourceType"] == "Document";
+        let asked = until(&mut self.says, |said| is_doc(said) || said["result"]["errorText"].is_string()).await?;
+        if !is_doc(&asked) {
+            return Ok(false);
+        }
+        let fulfill = |request_id: &Value, html: &str| {
+            json!({
+                "requestId": request_id, "responseCode": 200, "body": STANDARD.encode(html),
+                "responseHeaders": [{ "name": "Content-Type", "value": "text/html; charset=utf-8" }],
+            })
+        };
+        self.tell("Fetch.fulfillRequest", fulfill(&asked["params"]["requestId"], top_html))?;
+        let mut frame_fulfilled = false;
+        loop {
+            let said =
+                until(&mut self.says, |said| said["method"] == "Fetch.requestPaused" || said["method"] == "Page.loadEventFired").await?;
+            if said["method"] == "Page.loadEventFired" {
+                break;
+            }
+            if said["params"]["resourceType"] == "Document" && !frame_fulfilled {
+                self.tell("Fetch.fulfillRequest", fulfill(&said["params"]["requestId"], frame_html))?;
+                frame_fulfilled = true;
+            } else {
+                self.tell("Fetch.failRequest", json!({ "requestId": said["params"]["requestId"], "errorReason": "BlockedByClient" }))?;
+            }
+        }
+        Ok(frame_fulfilled)
+    }
+
     /// What a script gives back, once it is done.
     async fn says(&mut self, script: &str) -> Result<Value> {
         self.tell("Runtime.evaluate", json!({ "expression": script, "returnByValue": true, "awaitPromise": true }))?;
@@ -539,6 +619,42 @@ fn page_that_stores(site: &str, entries: &str, databases: &str) -> String {
             return all.every(([name, text]) => localStorage.getItem(name) === text) && (await databases.write({databases}));
         }})().catch(() => false);</script>"
     )
+}
+
+fn frame_pages_that_store(frame_origin: &str, entries: &str) -> (String, String) {
+    let frame_url = Value::from(format!("{frame_origin}/")).to_string().replace('<', "\\u003c");
+    let [frame_origin_js, entries_js] = [frame_origin, entries].map(|text| Value::from(text).to_string().replace('<', "\\u003c"));
+    let top_html = format!(
+        "<link rel=icon href='data:,'><script>
+        self.isStored = new Promise((done) => {{
+            const timer = setTimeout(() => done(false), 5000);
+            addEventListener('message', (e) => {{
+                if (e.data && e.data.nbStorage === 1 && typeof e.data.ok === 'boolean') {{
+                    clearTimeout(timer);
+                    done(e.data.ok);
+                }}
+            }});
+        }});
+        </script><iframe src={frame_url}></iframe>"
+    );
+    let frame_html = format!(
+        "<link rel=icon href='data:,'><script>
+        try {{
+            if (origin !== {frame_origin_js}) {{
+                parent.postMessage({{ nbStorage: 1, ok: true }}, '*');
+            }} else {{
+                localStorage.clear();
+                const all = Object.entries(JSON.parse({entries_js}));
+                for (const [name, text] of all) localStorage.setItem(name, text);
+                const ok = all.every(([name, text]) => localStorage.getItem(name) === text);
+                parent.postMessage({{ nbStorage: 1, ok }}, '*');
+            }}
+        }} catch {{
+            parent.postMessage({{ nbStorage: 1, ok: false }}, '*');
+        }}
+        </script>"
+    );
+    (top_html, frame_html)
 }
 
 #[cfg(test)]
@@ -699,7 +815,9 @@ pub(crate) mod tests {
         let file = kept_by_nb_browser(&profile);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let top_sidecar = r#"{"origin":"https://a.example","storage":{"tok":"top"},"databases":[]}"#;
-        let part_sidecar = r#"{"storageKey":"https://c.example/^0https://a.example","origin":"https://c.example/^0https://a.example","storage":{"k":"v"},"databases":[]}"#;
+        let part_sidecar = r#"{"storageKey":"https://c.example/^0https://a.example","origin":"https://c.example/^0https://a.example","storage":{"k":"v","half":"\u0000u16:ANhBAA=="},"databases":[]}"#;
+        let db_part_sidecar = r#"{"storageKey":"https://db.example/^0https://a.example","origin":"https://db.example/^0https://a.example","storage":{"x":"1"},"databases":[{"name":"app"}]}"#;
+        let empty_part_sidecar = r#"{"storageKey":"https://gone.example/^0https://a.example","origin":"https://gone.example/^0https://a.example","storage":{},"databases":[]}"#;
         std::fs::write(
             file.with_file_name("blood-storage.json.0000000000000000000000000000000000000000000000000000000000000001.json"),
             top_sidecar,
@@ -711,12 +829,66 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(
+            file.with_file_name("blood-storage.json.0000000000000000000000000000000000000000000000000000000000000003.json"),
+            db_part_sidecar,
+        )
+        .unwrap();
+        std::fs::write(
+            file.with_file_name("blood-storage.json.0000000000000000000000000000000000000000000000000000000000000004.json"),
+            empty_part_sidecar,
+        )
+        .unwrap();
+        std::fs::write(
             &file,
-            r#"{"cookies":[],"sites":["https://a.example"],"partitionedSites":["https://c.example/^0https://a.example"],"incompleteDatabases":[]}"#,
+            r#"{"cookies":[],"sites":["https://a.example"],"partitionedSites":["https://c.example/^0https://a.example","https://db.example/^0https://a.example","https://gone.example/^0https://a.example"],"incompleteDatabases":[]}"#,
         )
         .unwrap();
         let kept = stored_in(Engine::NbBrowser, &profile).unwrap().unwrap();
         assert_eq!(kept.sites, vec![site("https://a.example", r#"{"tok":"top"}"#, false)]);
+        assert_eq!(
+            kept.partitioned_local,
+            vec![
+                PartitionedSite {
+                    storage_key: "https://c.example/^0https://a.example".into(),
+                    entries: r#"{"half":"\ud800A","k":"v"}"#.into(),
+                },
+                PartitionedSite { storage_key: "https://db.example/^0https://a.example".into(), entries: r#"{"x":"1"}"#.into() },
+            ]
+        );
+        assert!(kept.frame_stays.contains("https://db.example in https://a.example"));
+        assert!(!kept.frame_stays.contains("https://c.example in https://a.example"));
+        assert!(!kept.in_frames.contains(&"https://gone.example in https://a.example".to_string()));
         std::fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
+    fn partitioned_diff_reconciles_adds_updates_and_deletions() {
+        let part = |key: &str, entries: &str| PartitionedSite { storage_key: key.into(), entries: entries.into() };
+        let stored = vec![
+            part("https://same.example/^0https://top.example", r#"{"a":"1"}"#),
+            part("https://updated.example/^0https://top.example", r#"{"a":"2"}"#),
+            part("https://added.example/^0https://top.example", r#"{"b":"3"}"#),
+        ];
+        let own = vec![
+            part("https://same.example/^0https://top.example", r#"{"a":"1"}"#),
+            part("https://updated.example/^0https://top.example", r#"{"a":"1","old":"gone"}"#),
+            part("https://cleared.example/^0https://top.example", r#"{"c":"4"}"#),
+        ];
+        let moved = to_move_partitioned(stored, &own);
+        assert_eq!(
+            moved,
+            vec![
+                part("https://updated.example/^0https://top.example", r#"{"a":"2"}"#),
+                part("https://added.example/^0https://top.example", r#"{"b":"3"}"#),
+                part("https://cleared.example/^0https://top.example", "{}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn partitioned_frame_script_can_not_break_out_of_script_tag() {
+        let (top, frame) = frame_pages_that_store("https://c.example", r#"{"a":"</script><script>alert(1)"}"#);
+        assert_eq!((top.matches("<script>").count(), top.matches("</script>").count()), (1, 1), "{top}");
+        assert_eq!((frame.matches("<script>").count(), frame.matches("</script>").count()), (1, 1), "{frame}");
     }
 }
