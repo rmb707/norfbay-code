@@ -4,8 +4,9 @@
 use crate::browser::{BrowserController, message};
 use crate::browser_by_hand::types_openly;
 use crate::browser_desk::{Control, Desk, Held, OpenPage, Viewer};
+use crate::browser_engine::Engine;
 use crate::browser_notes::Spot;
-use crate::browser_pipe::Message;
+use crate::browser_pipe::{Message, ToPage};
 use crate::browser_places::without_password;
 use crate::browser_sign_in::Ready;
 use crate::tools::file_to_upload;
@@ -121,6 +122,10 @@ pub enum LiveInput {
     },
     /// The oldest unanswered picture is on screen. New ones wait for this, so a slow link never falls behind.
     Drawn,
+    /// Silences or restores audio streamed from the page.
+    Mute {
+        muted: bool,
+    },
 }
 
 /// What an input does to the page.
@@ -308,8 +313,8 @@ const STOPPED: &str = "The browser stopped, or its window was closed.";
 /// What `browser_page.js` is part of, beside the page's own scripts.
 pub(crate) const PAGE_JS: &str = include_str!("browser_page.js");
 
-/// Pictures on their way to the viewer. A second one hides the time each needs, a third would only be older.
-const ON_THE_WAY: u32 = 2;
+/// Pictures on their way to the viewer. Three in flight lets 60 fps scrolling and video pipeline without waiting an RTT per frame.
+const ON_THE_WAY: u32 = 3;
 /// How long the person waits for a page that is loaded again before they type in it.
 const READY_WITHIN: Duration = Duration::from_secs(20);
 pub(crate) const LOADED_AGAIN: &str =
@@ -336,6 +341,87 @@ const MOST_EARLY: usize = 16;
 
 fn call(id: u32, method: &str, params: Value) -> Message {
     Message(json!({ "id": id, "method": method, "params": params }))
+}
+
+fn start_screencast(view: u32) -> Message {
+    message(
+        None,
+        "Page.startScreencast",
+        json!({ "format": "jpeg", "quality": 60, "maxWidth": view, "maxHeight": view * 4, "maxFramesInFlight": ON_THE_WAY }),
+    )
+}
+
+/// Validates a `Media.audioFrame` CDP event and wraps it as a live audio note for the viewer.
+fn audio_note(params: &Value) -> Option<Value> {
+    let data = params["data"].as_str().filter(|data| !data.is_empty())?;
+    let sample_rate = params["sampleRate"]
+        .as_u64()
+        .or_else(|| params["sampleRate"].as_f64().filter(|rate| rate.is_finite() && *rate > 0.0).map(|rate| rate.round() as u64))
+        .filter(|rate| *rate > 0)?;
+    let channels = params["channels"]
+        .as_u64()
+        .or_else(|| params["channels"].as_f64().filter(|ch| ch.is_finite() && *ch >= 1.0).map(|ch| ch.round() as u64))
+        .filter(|ch| (1..=8).contains(ch))?;
+    let timestamp = params["timestamp"].as_f64().filter(|ts| ts.is_finite()).unwrap_or(0.0);
+    Some(json!({ "type": "audio", "data": data, "sampleRate": sample_rate, "channels": channels, "timestamp": timestamp }))
+}
+
+/// Tracks whether `Media.startAudioStream` is active on an NB Browser CDP session.
+struct AudioStream {
+    engine: Engine,
+    active: bool,
+}
+
+impl AudioStream {
+    fn new(engine: Engine) -> Self {
+        Self { engine, active: false }
+    }
+
+    fn sync(&mut self, muted: bool) -> Option<&'static str> {
+        if self.engine != Engine::NbBrowser {
+            return None;
+        }
+        let want = !muted;
+        if want == self.active {
+            return None;
+        }
+        self.active = want;
+        Some(if want { "Media.startAudioStream" } else { "Media.stopAudioStream" })
+    }
+
+    fn stop(&mut self) -> Option<&'static str> {
+        self.active.then(|| {
+            self.active = false;
+            "Media.stopAudioStream"
+        })
+    }
+}
+
+/// Holds a live CDP page connection and stops NB Browser audio streaming cleanly before detaching on drop.
+struct LivePage {
+    to_page: ToPage,
+    audio: AudioStream,
+}
+
+impl LivePage {
+    fn send(&self, msg: Message) -> Result<()> {
+        self.to_page.send(msg).context(STOPPED)
+    }
+
+    fn sync_audio(&mut self, muted: bool) -> Result<()> {
+        if let Some(method) = self.audio.sync(muted) {
+            self.send(message(None, method, json!({})))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LivePage {
+    fn drop(&mut self) {
+        if let Some(method) = self.audio.stop() {
+            let _ = self.to_page.send(message(None, method, json!({})));
+        }
+    }
 }
 
 /// When to send which picture.
@@ -371,6 +457,29 @@ impl Pictures {
             self.still_at = Some(Instant::now() + STILL);
         }
         new
+    }
+
+    /// Decides whether to send a newly arrived screencast frame now or hold only the newest waiting frame while the viewer catches up.
+    /// Returns `(send_now, ack_session_id)`.
+    fn receive(&mut self, data: &str, session_id: Value) -> (bool, Option<Value>) {
+        if !self.is_new(data) {
+            return (false, Some(session_id));
+        }
+        if self.undrawn < ON_THE_WAY {
+            self.undrawn += 1;
+            return (true, Some(session_id));
+        }
+        // Only the newest one waits; any stale waiting frame is dropped and acked immediately.
+        let stale = self.waiting.replace((data.into(), session_id)).map(|(_, name)| name);
+        (false, stale)
+    }
+
+    /// Marks one in-flight picture drawn and returns the newest waiting picture, if any, to send and ack next.
+    fn on_drawn(&mut self) -> Option<(String, Value)> {
+        self.undrawn = self.undrawn.saturating_sub(1);
+        let next = self.waiting.take()?;
+        self.undrawn += 1;
+        Some(next)
     }
 
     /// What to ask Chrome for. A page without a size of its own is in a real window, which Chrome would resize for a
@@ -427,12 +536,13 @@ impl BrowserController {
         let viewer = desk.viewer();
         let mut page = desk.page.subscribe();
         let mut view = 0;
+        let mut muted = false;
         loop {
             let shown = page.borrow_and_update().clone();
             tokio::select! {
                 // A link opened another page, or this one closed and an older one is shown.
                 Ok(()) = page.changed() => {}
-                ended = watch_one(self, &desk, &viewer, &shown, &mut view, &mut input, &output) => return ended,
+                ended = watch_one(self, &desk, &viewer, &shown, &mut view, &mut muted, &mut input, &output) => return ended,
             }
         }
     }
@@ -466,6 +576,7 @@ async fn watch_one(
     viewer: &Viewer,
     page: &OpenPage,
     view: &mut u32,
+    muted: &mut bool,
     input: &mut Inputs,
     output: &mpsc::Sender<LiveEvent>,
 ) -> Result<()> {
@@ -481,21 +592,21 @@ async fn watch_one(
     crashed.mark_changed();
     let main_frame = page.cdp.target();
     let (to_page, mut from_page) = page.cdp.place.connect().await.context(STOPPED)?;
+    let mut to_page = LivePage { to_page, audio: AudioStream::new(page.cdp.place.chrome.engine) };
     let world = || call(WORLD, "Page.createIsolatedWorld", json!({ "frameId": main_frame, "worldName": "nb-live" }));
-    let screencast = |view: u32| {
-        message(None, "Page.startScreencast", json!({ "format": "jpeg", "quality": 60, "maxWidth": view, "maxHeight": view * 4 }))
-    };
     for next in [
         message(None, "Page.enable", json!({})),
         // Chrome draws nothing for a tab in the background. This keeps the page drawing without bringing its window forward.
         message(None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })),
         world(),
     ] {
-        to_page.send(next).context(STOPPED)?;
+        to_page.send(next)?;
     }
+    // Opt into NB Browser's PCM audio stream; older engines that lack the method return -32601 which is ignored.
+    to_page.sync_audio(*muted)?;
     let mut pictures = Pictures { view: *view, ..Pictures::default() };
     if *view > 0 {
-        to_page.send(screencast(*view)).context(STOPPED)?;
+        to_page.send(start_screencast(*view))?;
         pictures.blank_until = Some(Instant::now() + DRAWS_WITHIN);
     }
     let (arrived, mut sharp) = mpsc::unbounded_channel();
@@ -581,7 +692,7 @@ async fn watch_one(
                 if action.presses() {
                     let hears = may_ask_until.replace(Instant::now() + ASKS_FOR_FILE).is_some();
                     if !hears {
-                        to_page.send(call(HEARS_OF_FILES, "Page.setInterceptFileChooserDialog", json!({ "enabled": true }))).context(STOPPED)?;
+                        to_page.send(call(HEARS_OF_FILES, "Page.setInterceptFileChooserDialog", json!({ "enabled": true })))?;
                         waits_until = Some(Instant::now() + HEARS_WITHIN);
                         input.kept.push_front(action);
                         continue;
@@ -590,7 +701,7 @@ async fn watch_one(
                 }
                 if let Some(question) = action.question() {
                     match context {
-                        Some(context) => to_page.send(ask(context, &question)).context(STOPPED)?,
+                        Some(context) => to_page.send(ask(context, &question))?,
                         None if !matches!(action, LiveInput::Hover { .. }) && early.len() < MOST_EARLY => early.push(question),
                         None => {}
                     }
@@ -617,30 +728,32 @@ async fn watch_one(
                             }
                         };
                         if let Some(field) = asked_for_file.take() {
-                            to_page.send(message(None, "DOM.setFileInputFiles", json!({ "files": paths, "backendNodeId": field }))).context(STOPPED)?;
+                            to_page.send(message(None, "DOM.setFileInputFiles", json!({ "files": paths, "backendNodeId": field })))?;
                         }
                     }
                     LiveInput::View { width } => {
                         let width = width.clamp(100, 3840);
                         if std::mem::replace(view, width) != width {
                             pictures.view = width;
-                            to_page.send(screencast(width)).context(STOPPED)?;
+                            to_page.send(start_screencast(width))?;
                             pictures.blank_until = Some(Instant::now() + DRAWS_WITHIN);
                         }
                     }
                     LiveInput::Drawn => {
-                        pictures.undrawn = pictures.undrawn.saturating_sub(1);
-                        if let Some((data, name)) = pictures.waiting.take() {
+                        if let Some((data, name)) = pictures.on_drawn() {
                             output.send(picture(&data)?).await?;
-                            pictures.undrawn += 1;
-                            to_page.send(message(None, "Page.screencastFrameAck", json!({ "sessionId": name }))).context(STOPPED)?;
+                            to_page.send(message(None, "Page.screencastFrameAck", json!({ "sessionId": name })))?;
                         }
+                    }
+                    LiveInput::Mute { muted: next } => {
+                        *muted = next;
+                        to_page.sync_audio(*muted)?;
                     }
                     action => {
                         if action.matches_viewport(pictures.size, page.cdp.size())
                             && let Some((method, params)) = action.command()
                         {
-                            to_page.send(message(None, method, params)).context(STOPPED)?;
+                            to_page.send(message(None, method, params))?;
                         }
                     }
                 }
@@ -686,7 +799,7 @@ async fn watch_one(
             }
             () = tokio::time::sleep_until(pictures.blank_until.unwrap_or_else(Instant::now)), if pictures.blank_until.is_some() => {
                 pictures.blank_until = None;
-                to_page.send(screencast(*view)).context(STOPPED)?;
+                to_page.send(start_screencast(*view))?;
             }
             Some(data) = sharp.recv() => {
                 if pictures.sharp {
@@ -697,7 +810,7 @@ async fn watch_one(
             () = tokio::time::sleep_until(waits_until.unwrap_or_else(Instant::now)), if waits_until.is_some() => waits_until = None,
             () = tokio::time::sleep_until(may_ask_until.unwrap_or_else(Instant::now)), if may_ask_until.is_some() => {
                 may_ask_until = None;
-                to_page.send(message(None, "Page.setInterceptFileChooserDialog", json!({ "enabled": false }))).context(STOPPED)?;
+                to_page.send(message(None, "Page.setInterceptFileChooserDialog", json!({ "enabled": false })))?;
             }
             text = from_page.recv() => {
                 let Some(text) = text else { return Ok(()) };
@@ -718,7 +831,7 @@ async fn watch_one(
                         let size = (about("deviceWidth"), about("deviceHeight"));
                         // Chrome gives the page another size while it draws a part of it. Nobody should see that.
                         if page.cdp.size().is_some_and(|own| own != (size.0.round() as u32, size.1.round() as u32)) {
-                            to_page.send(message(None, "Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] }))).context(STOPPED)?;
+                            to_page.send(message(None, "Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] })))?;
                             continue;
                         }
                         pictures.scrolled = (about("scrollOffsetX"), about("scrollOffsetY"));
@@ -726,25 +839,26 @@ async fn watch_one(
                             output.send(LiveEvent::Note(json!({ "type": "size", "width": size.0, "height": size.1 }))).await?;
                         }
                         let data = params["data"].as_str().unwrap_or_default();
-                        let mut done = Some(params["sessionId"].clone());
-                        if pictures.is_new(data) {
-                            if pictures.undrawn < ON_THE_WAY {
-                                output.send(picture(data)?).await?;
-                                pictures.undrawn += 1;
-                            } else {
-                                // Only the newest one waits, and Chrome draws no more until it is on its way.
-                                done = pictures.waiting.replace((data.into(), params["sessionId"].clone())).map(|(_, name)| name);
-                            }
+                        let (send_now, done) = pictures.receive(data, params["sessionId"].clone());
+                        if send_now {
+                            output.send(picture(data)?).await?;
                         }
                         if let Some(name) = done {
-                            to_page.send(message(None, "Page.screencastFrameAck", json!({ "sessionId": name }))).context(STOPPED)?;
+                            to_page.send(message(None, "Page.screencastFrameAck", json!({ "sessionId": name })))?;
                         }
                         continue;
+                    }
+                    Some("Media.audioFrame") => {
+                        if *muted {
+                            continue;
+                        }
+                        let Some(note) = audio_note(params) else { continue };
+                        note
                     }
                     Some("Page.frameNavigated") if params["frame"]["id"] == main_frame => {
                         context = None;
                         early.clear(); // It was about the page before.
-                        to_page.send(world()).context(STOPPED)?;
+                        to_page.send(world())?;
                         if *view > 0 {
                             pictures.blank_until = Some(Instant::now() + DRAWS_WITHIN);
                         }
@@ -765,9 +879,9 @@ async fn watch_one(
                     None if event["id"] == WORLD => {
                         context = event["result"]["executionContextId"].as_i64();
                         if let Some(context) = context {
-                            to_page.send(message(None, "Runtime.evaluate", json!({ "expression": PAGE_JS, "contextId": context }))).context(STOPPED)?;
+                            to_page.send(message(None, "Runtime.evaluate", json!({ "expression": PAGE_JS, "contextId": context })))?;
                             for question in early.drain(..) {
-                                to_page.send(ask(context, &question)).context(STOPPED)?;
+                                to_page.send(ask(context, &question))?;
                             }
                         }
                         continue;
@@ -887,5 +1001,87 @@ mod tests {
         assert!(!wheel.matches_viewport(stale.0, stale.1));
         assert!(release.matches_viewport(stale.0, stale.1), "release must still be delivered after a resize");
         assert!(press.matches_viewport(Some((470.0, 656.0)), Some((470, 656))));
+    }
+
+    #[test]
+    fn screencast_pipelines_three_frames_and_drops_stale_backlog() {
+        let Message(start) = start_screencast(1280);
+        assert_eq!(start["method"], "Page.startScreencast");
+        assert_eq!(start["params"]["maxFramesInFlight"], 3);
+
+        let mut pictures = Pictures::default();
+        assert_eq!(pictures.receive("f1", json!(1)), (true, Some(json!(1))));
+        assert_eq!(pictures.receive("f2", json!(2)), (true, Some(json!(2))));
+        assert_eq!(pictures.receive("f3", json!(3)), (true, Some(json!(3))));
+        assert_eq!(pictures.undrawn, 3);
+
+        // Fourth frame queues while viewer is catching up; fifth replaces fourth and acks stale fourth immediately.
+        assert_eq!(pictures.receive("f4", json!(4)), (false, None));
+        assert_eq!(pictures.receive("f5", json!(5)), (false, Some(json!(4))));
+
+        // Once the viewer draws one frame, only the newest waiting frame is flushed.
+        assert_eq!(pictures.on_drawn(), Some(("f5".into(), json!(5))));
+        assert_eq!(pictures.undrawn, 3);
+        assert_eq!(pictures.on_drawn(), None);
+        assert_eq!(pictures.undrawn, 2);
+    }
+
+    #[test]
+    fn audio_frame_forwarding_and_validation() {
+        let forwarded = audio_note(&json!({
+            "data": "AAECAw==",
+            "sampleRate": 48000,
+            "channels": 2,
+            "timestamp": 0.42
+        }))
+        .expect("valid audio frame");
+        assert_eq!(
+            forwarded,
+            json!({
+                "type": "audio",
+                "data": "AAECAw==",
+                "sampleRate": 48000,
+                "channels": 2,
+                "timestamp": 0.42
+            })
+        );
+
+        // Negative cases: missing/empty PCM, invalid rate, or invalid channel count are ignored cleanly.
+        assert!(audio_note(&json!({ "data": "", "sampleRate": 48000, "channels": 2, "timestamp": 0.1 })).is_none());
+        assert!(audio_note(&json!({ "data": "AAEC", "sampleRate": 0, "channels": 2, "timestamp": 0.1 })).is_none());
+        assert!(audio_note(&json!({ "data": "AAEC", "sampleRate": 48000, "channels": 0, "timestamp": 0.1 })).is_none());
+        assert!(audio_note(&json!({ "data": "AAEC", "sampleRate": 48000, "channels": 9, "timestamp": 0.1 })).is_none());
+    }
+
+    #[tokio::test]
+    async fn mute_input_controls_nb_browser_audio_stream_and_never_acts_on_page() {
+        let mute: LiveInput = serde_json::from_str(r#"{"type":"mute","muted":true}"#).unwrap();
+        let unmute: LiveInput = serde_json::from_str(r#"{"type":"mute","muted":false}"#).unwrap();
+        assert!(mute.effect() == Effect::None && unmute.effect() == Effect::None);
+        assert!(mute.command().is_none() && unmute.command().is_none());
+
+        let (sends, arrives) = mpsc::unbounded_channel();
+        let mut inputs = Inputs { arrives, kept: VecDeque::new() };
+        sends.send(serde_json::from_str(r#"{"type":"text","text":"dropped"}"#).unwrap()).unwrap();
+        sends.send(serde_json::from_str(r#"{"type":"mute","muted":true}"#).unwrap()).unwrap();
+        inputs.drop_acts();
+        assert!(matches!(inputs.next().await, Some(LiveInput::Mute { muted: true })));
+
+        // NB Browser starts streaming on connect, stops on mute, restarts on unmute, and stops on disconnect.
+        let mut nb = AudioStream::new(Engine::NbBrowser);
+        assert_eq!(nb.sync(false), Some("Media.startAudioStream"));
+        assert_eq!(nb.sync(false), None);
+        assert_eq!(nb.sync(true), Some("Media.stopAudioStream"));
+        assert_eq!(nb.sync(true), None);
+        assert_eq!(nb.stop(), None);
+        assert_eq!(nb.sync(false), Some("Media.startAudioStream"));
+        assert_eq!(nb.stop(), Some("Media.stopAudioStream"));
+        assert_eq!(nb.stop(), None);
+
+        // Chrome never receives Media.startAudioStream or Media.stopAudioStream.
+        let mut chrome = AudioStream::new(Engine::Chrome);
+        assert_eq!(chrome.sync(false), None);
+        assert_eq!(chrome.sync(true), None);
+        assert_eq!(chrome.stop(), None);
     }
 }
