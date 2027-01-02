@@ -20,12 +20,93 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 #[derive(Deserialize)]
 struct ListQuery {
+    message_id: Option<String>,
+    request_query: Option<String>,
+    offset: Option<usize>,
     before: Option<String>,
     limit: Option<usize>,
 }
 
+/// A mid-reply correction belongs to the project just as much as a new prompt.
+pub(crate) fn project_request(item: &TimelineItem) -> Option<String> {
+    if item.role != "user" || item.lane_id.is_some() {
+        return None;
+    }
+    let meta = serde_json::from_str::<Value>(&item.metadata_json).ok()?;
+    if meta["by_agent"] == true || (!meta["kind"].is_null() && meta["kind"] != "steer") {
+        return None;
+    }
+    if let Some(parts) = meta.get("owner_ranges") {
+        let ranges: Vec<(usize, usize)> = serde_json::from_value(parts.clone()).ok()?;
+        let own = ranges.into_iter().map(|(a, b)| item.content.get(a..b)).collect::<Option<Vec<_>>>()?.join("\n\n");
+        return (!own.is_empty()).then(|| nb_core::redact_text(&own));
+    }
+    if item.content.starts_with("[From ")
+        || item.content.starts_with("[System:")
+        || item.content.starts_with("[Queued messages captured") && item.content.contains("[From ")
+    {
+        return None;
+    }
+    Some(nb_core::redact_text(&item.told()))
+}
+
 /// Newest first, without what NB Code keeps with a message for itself.
 async fn list_api(State(state): State<Arc<AppState>>, Path(thread_id): Path<String>, Query(q): Query<ListQuery>) -> Response {
+    if let Some(query) = q.request_query {
+        // Bound each lookup even in project chats with thousands of worker replies.
+        let query = query.trim().to_lowercase();
+        let store = state.store.clone();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+            let mut hits = Vec::new();
+            let mut before = q.before;
+            let mut next = None;
+            let limit = q.limit.unwrap_or(8).clamp(1, 20);
+            'pages: for _ in 0..8 {
+                let batch = store.list_sent_messages(&thread_id, before.as_deref(), 50)?;
+                let full = batch.len() == 50;
+                for item in batch {
+                    before = Some(item.id.clone());
+                    if let Some(text) = project_request(&item)
+                        && text.to_lowercase().contains(&query)
+                    {
+                        hits.push(json!({"id":item.id,"created_at":item.created_at,"content":nb_core::clip(&text,320)}));
+                        if hits.len() == limit {
+                            next = before;
+                            break 'pages;
+                        }
+                    }
+                }
+                if !full {
+                    next = None;
+                    break;
+                }
+                next = before.clone();
+            }
+            Ok(json!({"thread_id":thread_id,"messages":hits,"next_before":next}))
+        })
+        .await;
+        return match result {
+            Ok(Ok(body)) => Json(body).into_response(),
+            _ => fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not search project requests."),
+        };
+    }
+    if let Some(id) = q.message_id {
+        let item = match sent_message(&state, &thread_id, &id) {
+            Ok(item) => item,
+            Err(gone) => return gone,
+        };
+        let Some(safe) = project_request(&item) else { return fail(StatusCode::NOT_FOUND, "No such project request in this thread.") };
+        let total = safe.chars().count();
+        let offset = q.offset.unwrap_or(0);
+        if offset > total {
+            return fail(StatusCode::BAD_REQUEST, "Offset is beyond the end of the request.");
+        }
+        let content: String = safe.chars().skip(offset).take(4000).collect();
+        let end = offset + content.chars().count();
+        return Json(json!({"thread_id":thread_id,"message_id":id,"created_at":item.created_at,"offset":offset,"characters":total,
+            "next_offset":(end<total).then_some(end),"content":content}))
+        .into_response();
+    }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     match state.store.list_sent_messages(&thread_id, q.before.as_deref(), limit) {
         Ok(messages) => Json(json!({ "messages": messages })).into_response(),

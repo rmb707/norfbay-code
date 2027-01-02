@@ -18,7 +18,7 @@ pub(crate) enum TurnMessage {
     /// words, in case it's interrupted too.
     Shown { text: String, details: Value, task: String },
     /// Queued messages, by id. They leave the queue as this one is saved.
-    Queued(Vec<String>),
+    Queued(Vec<String>, Vec<(usize, usize)>),
 }
 
 /// Everything one turn needs once its message is saved.
@@ -93,7 +93,7 @@ pub(crate) fn spawn_thread_turn_with(
             TurnMessage::Shown { details, .. } => {
                 !["goal_check", crate::background::KIND, crate::retries::KIND].contains(&details["kind"].as_str().unwrap_or_default())
             }
-            TurnMessage::Queued(_) => false,
+            TurnMessage::Queued(..) => false,
         };
         if thread.place.snoozed_until.is_some() && written {
             let _ = state.store.organize_thread(&thread.id, &nb_core::Organize::Wake);
@@ -228,11 +228,15 @@ pub(crate) fn spawn_thread_turn_with(
         }
 
         let queued_ids = match &message {
-            TurnMessage::Queued(ids) => ids.clone(),
+            TurnMessage::Queued(ids, _) => ids.clone(),
             _ => Vec::new(),
         };
         let (shown_text, shown_details, task) = match message {
             TurnMessage::Shown { text, details, task } => (text, details, task),
+            TurnMessage::Queued(_, ranges) => {
+                (req.content.clone(), json!({"owner_ranges":ranges,"by_agent":req.by_agent}), req.content.clone())
+            }
+            _ if req.by_agent => (req.content.clone(), json!({"by_agent":true}), req.content.clone()),
             _ => (req.content.clone(), json!({}), req.content.clone()),
         };
 

@@ -720,7 +720,10 @@ pub(super) async fn enqueue_thought_api(
     {
         return refused.into_response();
     }
-    match queue_message(&state, &id, &req.thread_id, &req.content).await {
+    match queue_message_with(&state, &id, &req.thread_id, &req.content, MasterMessageReq { by_agent: is_by_agent, ..Default::default() })
+        .await
+        .map(|(queued, _)| queued)
+    {
         Ok(t) if is_stopped(&state, &req.thread_id) => Json(json!({ "thought": t, "mode": "kept", "note": KEPT })).into_response(),
         Ok(t) => Json(json!({ "thought": t })).into_response(),
         Err((code, msg)) => (code, msg).into_response(),

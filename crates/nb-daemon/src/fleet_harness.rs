@@ -1063,6 +1063,7 @@ mod tests {
     #[tokio::test]
     async fn another_thread_that_mentions_a_command_starts_nothing() {
         let queued = |content: &str| nb_core::QueuedThought {
+            by_agent: false,
             id: String::new(),
             project_id: String::new(),
             thread_id: String::new(),

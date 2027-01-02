@@ -1053,3 +1053,105 @@ async fn project_chat_recovers_the_queue_and_keeps_earlier_directions_across_two
     assert_eq!(app.timeline().iter().filter(|i| i.role == "summary").count(), 2);
     assert!(app.state.store.list_queued_thoughts_for_thread(&app.project_id, &app.thread_id).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn project_chat_retains_mid_reply_direction_and_can_read_the_omitted_middle() {
+    let app = project_chat().await;
+    let send = |words: &str, meta: Value| {
+        let id = nb_core::new_id("msg");
+        app.state
+            .store
+            .append_timeline(&TimelineItem {
+                id: id.clone(),
+                project_id: app.project_id.clone(),
+                thread_id: Some(app.thread_id.clone()),
+                epoch_id: app.state.store.get_active_epoch(&app.project_id).unwrap().id,
+                lane_id: None,
+                role: "user".into(),
+                content: words.into(),
+                metadata_json: meta.to_string(),
+                tokens_in: 0,
+                tokens_out: 0,
+                cached_tokens: 0,
+                provider_id: None,
+                model: None,
+                node: None,
+                latency_ms: None,
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        id
+    };
+    send("Keep both routes.", json!({}));
+    let long = format!("Begin here. {}The bridge stays open. {}End at the dock.", "a ".repeat(800), "b ".repeat(800));
+    let original = send(&long, json!({"kind":"steer","mode":"live_inject"}));
+    let agent = send("Worker message must stay out.", json!({"kind":"steer","by_agent":true}));
+    send("[From Worker] Report only.", json!({"kind":"steer"}));
+    send("Keep the original gate.", json!({"kind":"steer","mode":"checkpoint_handoff"}));
+    send("Okay thanks.", json!({"kind":"steer"}));
+    for _ in 0..10 {
+        send("Continue please.", json!({}));
+    }
+    for n in 0..9 {
+        send(&format!("Next request {n}"), json!({}));
+    }
+    for _ in 0..9 {
+        send("Keep going.", json!({}));
+    }
+    for turn in 0..2 {
+        crate::compaction::make_room_and_go_on(
+            app.state.clone(),
+            crate::orchestrator::PendingResumeThread {
+                thread_id: app.thread_id.clone(),
+                project_id: app.project_id.clone(),
+                provider_id: "scripted".into(),
+                model: "m".into(),
+                effort: "high".into(),
+                max_output_tokens: None,
+                original_prompt: "Continue".into(),
+                progress_summary: String::new(),
+                completed_tools: 1,
+            },
+            None,
+        );
+        app.until_asked(turn + 1).await;
+        let context = app.state.store.list_thread_context(&app.thread_id, 50).unwrap();
+        let msg = &context[0];
+        let details: Value = serde_json::from_str(&msg.metadata_json).unwrap();
+        assert_eq!(details["requests"].as_array().unwrap().len(), 6);
+        assert!(msg.content.contains("Keep both routes.") && msg.content.contains("End at the dock."));
+        assert!(msg.content.contains(&original) && msg.content.contains("Next request 8"));
+        assert!(msg.content.contains("Keep the original gate.") && msg.content.contains("Okay thanks."));
+        assert_eq!(msg.content.matches("Keep going.").count(), 1);
+        assert!(
+            !msg.content.contains("bridge stays open") && !msg.content.contains("Worker message") && !msg.content.contains("Report only.")
+        );
+        app.model.say("Continued.");
+        app.until_idle().await;
+    }
+    let read = |id: &str| own_client().get(format!("{}/api/threads/{}/messages?message_id={}", app.base, app.thread_id, id)).send();
+    assert_eq!(read(&original).await.unwrap().json::<Value>().await.unwrap()["content"], long);
+    assert_eq!(read(&agent).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn project_chat_keeps_the_person_separate_from_an_idle_agent_and_a_mixed_queue() {
+    let app = project_chat().await;
+    let req = crate::api::MasterMessageReq { content: "Unmarked agent note".into(), ..Default::default() };
+    let _reply = crate::api::send_by_steer(&app.state, &app.thread_id, req, crate::access::ByAgent(true), crate::in_sandbox::Asker::FREE)
+        .await
+        .unwrap();
+    app.until_asked(1).await;
+    let note = app.timeline().into_iter().find(|item| item.content == "Unmarked agent note").unwrap();
+    assert!(crate::sent_messages::project_request(&note).is_none());
+    for (body, agent) in [("Agent report", true), ("Keep the tunnel ✨", false), ("Extra report", true), ("And the river", false)] {
+        app.thread("send", json!({"content":body,"by_agent":agent})).await;
+    }
+    app.model.say("First reply.");
+    app.until_asked(2).await;
+    let queued = app.timeline().into_iter().find(|item| item.content.contains("Keep the tunnel")).unwrap();
+    assert!(queued.content.contains("Agent report") && queued.content.contains("Extra report"));
+    assert_eq!(crate::sent_messages::project_request(&queued).as_deref(), Some("Keep the tunnel ✨\n\nAnd the river"));
+    app.model.say("Second reply.");
+    app.until_idle().await;
+}

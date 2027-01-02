@@ -789,6 +789,9 @@ pub struct MasterBoard {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedThought {
+    /// Authorship stays with the queued item, even when other messages are batched with it.
+    #[serde(skip)]
+    pub by_agent: bool,
     pub id: String,
     pub project_id: String,
     pub thread_id: String,

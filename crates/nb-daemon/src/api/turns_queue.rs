@@ -67,7 +67,7 @@ pub(crate) async fn send_or_queue(
         // What waits is sent on the thread's own route.
         reroute(state, thread, &req)?;
     }
-    queue_message(state, &project_id, thread_id, &content).await?;
+    queue_message_with(state, &project_id, thread_id, &content, MasterMessageReq { by_agent: req.by_agent, ..Default::default() }).await?;
     Ok(None)
 }
 
@@ -181,7 +181,7 @@ pub(super) async fn queue_message_with(
 ) -> Result<(nb_core::QueuedThought, Option<SpawnedTurnMeta>), (StatusCode, Json<Value>)> {
     let thought = state
         .store
-        .enqueue_thought(project_id, thread_id, content)
+        .enqueue_from(project_id, thread_id, content, route.by_agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?;
     state.emit_ws_event(thread_id, project_id, json!({ "type": "queue_updated" }));
     // When the turn can't start it stays queued, which the page shows.
@@ -241,14 +241,28 @@ pub(super) async fn send_queued(
         if ids.is_empty() || ids == tried {
             return refused.filter(|_| !ids.is_empty()).map_or(Ok(None), Err);
         }
-        let content = if thread.kind == ThreadKind::Master && crate::goals::command(&items[0].content).is_none() {
-            let list: Vec<String> = crate::fleet_harness::with_senders(&items).iter().map(|message| format!("- {message}")).collect();
-            format!("[Queued messages captured while you were working — organize and address cleanly]:\n{}", list.join("\n"))
-        } else {
-            crate::fleet_harness::with_senders(&items).join("\n\n")
-        };
-        let req = MasterMessageReq { content, ..route.clone() };
-        let message = TurnMessage::Queued(ids.clone());
+        let list = thread.kind == ThreadKind::Master && crate::goals::command(&items[0].content).is_none();
+        let mut content = String::new();
+        let mut ranges = Vec::new();
+        if list {
+            content.push_str("[Queued messages captured while you were working — organize and address cleanly]:\n");
+        }
+        // Keep owner spans before combining the queue. Do not infer authorship
+        // later by parsing arbitrary lines within an agent's report.
+        for (n, (item, marked)) in items.iter().zip(crate::fleet_harness::with_senders(&items)).enumerate() {
+            if n > 0 {
+                content.push_str(if list { "\n" } else { "\n\n" });
+            }
+            if list {
+                content.push_str("- ");
+            }
+            content.push_str(&marked);
+            if !item.by_agent && crate::fleet_harness::sender_mark(&item.content).is_none() && !item.content.starts_with("[System:") {
+                ranges.push((content.len() - item.content.len(), content.len()));
+            }
+        }
+        let req = MasterMessageReq { content, by_agent: ranges.is_empty(), ..route.clone() };
+        let message = TurnMessage::Queued(ids.clone(), ranges);
         match spawn_thread_turn_with(state.clone(), thread_id.to_string(), req, None, message).await {
             Ok(started) => {
                 state.emit_ws_event(thread_id, &thread.project_id, json!({ "type": "queue_updated" }));
@@ -512,6 +526,7 @@ pub(super) async fn thread_message_async(
         return done;
     }
     let is_by_agent = by.0 || req.by_agent;
+    let req = MasterMessageReq { by_agent: is_by_agent, ..req };
     if let Some(done) = named_agents_answer(&state, &thread_id, &req.content, is_by_agent).await {
         return done;
     }
@@ -533,6 +548,7 @@ pub(super) async fn thread_message_sse(
         return Err(done.unwrap_or_else(|refused| refused));
     }
     let is_by_agent = by.0 || req.by_agent;
+    let req = MasterMessageReq { by_agent: is_by_agent, ..req };
     if let Some(done) = named_agents_answer(&state, &thread_id, &req.content, is_by_agent).await {
         return Err(done.unwrap_or_else(|refused| refused));
     }

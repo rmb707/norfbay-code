@@ -679,37 +679,45 @@ fn checkpoint_project(state: &Arc<AppState>, thread: &Thread, items: &[TimelineI
     let recent = items.iter().rev().take_while(|item| item.role != "summary");
     // Carry the original request and recent corrections independently from agent chatter.
     // Never recursively include an entire previous checkpoint.
-    let mut requests: Vec<String> = items
+    let prior = items
         .iter()
         .rev()
         .find(|i| i.role == "summary")
         .and_then(|i| serde_json::from_str::<Value>(&i.metadata_json).ok())
         .filter(|m| m["kind"] == "project_handoff" && m["revision"] == revision)
-        .and_then(|m| serde_json::from_value(m["requests"].clone()).ok())
         .unwrap_or_default();
-    let mut additions: Vec<_> = recent
-        .clone()
-        .filter(|item| {
-            item.role == "user"
-                && !item.content.starts_with("[From ")
-                && !item.content.starts_with("[System:")
-                && serde_json::from_str::<Value>(&item.metadata_json)
-                    .ok()
-                    .is_none_or(|meta| meta["kind"].is_null() && meta["by_agent"] != true)
-        })
-        .collect();
+    let mut requests: Vec<String> = serde_json::from_value(prior["requests"].clone()).unwrap_or_default();
+    let mut corrections: Vec<String> = serde_json::from_value(prior["corrections"].clone()).unwrap_or_default();
+    let mut additions: Vec<_> = recent.clone().filter(|i| i.role == "user").collect();
     additions.reverse();
     for item in additions {
-        let words = nb_core::clip(&nb_core::redact_text(&item.told()), 800);
-        if !words.trim().is_empty() && requests.last() != Some(&words) {
-            requests.push(words);
+        let Some(text) = crate::sent_messages::project_request(item) else { continue };
+        if text.trim().is_empty() {
+            continue;
         }
+        let steering = serde_json::from_str::<Value>(&item.metadata_json).is_ok_and(|meta| meta["kind"] == "steer");
+        let duplicate = requests.iter().position(|s| s.split_once("] ").map_or(s.as_str(), |(_, words)| words) == text);
+        if let Some(n) = duplicate {
+            if steering && !corrections.contains(&requests[n]) {
+                corrections.push(requests[n].clone());
+            }
+            continue;
+        }
+        let words = format!("[{}] {}", item.id, nb_core::clip(&text, 800));
+        if steering {
+            corrections.push(words.clone());
+        }
+        requests.push(words);
     }
-    if requests.len() > 6 {
-        requests.drain(1..requests.len() - 5);
+    // Keep the first request and give corrections priority over routine follow-ups.
+    // The full set remains searchable in the original timeline.
+    while requests.len() > 6 {
+        let remove = (1..requests.len() - 1).find(|&n| !corrections.contains(&requests[n])).unwrap_or(1);
+        requests.remove(remove);
     }
+    corrections.retain(|c| requests.contains(c));
     if !requests.is_empty() {
-        summary.push_str("\n\n**Project requests, oldest first**\n");
+        summary.push_str(&format!("\n\n**Project requests, oldest first**\nFor the original wording use nb_thread_read with thread_id={} and message_id from the brackets. Follow next_offset when present. Search earlier directions with request_query and use next_before for older results. Later corrections take priority.\n",thread.id));
         summary.push_str(&requests.join("\n\n"));
     }
     if let Some(item) = recent.clone().find(|item| item.role == "assistant" && !nb_core::is_quiet_reply(&item.content)) {
@@ -722,7 +730,7 @@ fn checkpoint_project(state: &Arc<AppState>, thread: &Thread, items: &[TimelineI
         epoch_id: state.store.get_active_epoch(&thread.project_id)?.id,
         lane_id: None,
         role: "summary".into(),
-        metadata_json: json!({"kind":"project_handoff","revision":revision,"requests":requests,"compacted_messages":items.len()})
+        metadata_json: json!({"kind":"project_handoff","revision":revision,"requests":requests,"corrections":corrections,"compacted_messages":items.len()})
             .to_string(),
         tokens_in: 0,
         tokens_out: 0,

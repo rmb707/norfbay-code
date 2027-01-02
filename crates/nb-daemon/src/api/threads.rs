@@ -815,6 +815,7 @@ pub(super) async fn steer(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let (thread_id, steer_text) = (thread.id.clone(), req.content.trim().to_string());
     let is_by_agent = by.0 || req.by_agent;
+    let req = MasterMessageReq { by_agent: is_by_agent, ..req };
     if let Some(done) = named_agents_answer(&state, &thread_id, &steer_text, is_by_agent).await {
         return done;
     }
@@ -845,7 +846,9 @@ pub(super) async fn steer(
             lane_id: None,
             role: "user".into(),
             content: steer_text.clone(),
-            metadata_json: json!({ "kind": "steer", "mode": "live_inject", "hands_back": active_steer.hands_back }).to_string(),
+            metadata_json:
+                json!({ "kind": "steer", "mode": "live_inject", "by_agent": is_by_agent, "hands_back": active_steer.hands_back })
+                    .to_string(),
             tokens_in: 0,
             tokens_out: 0,
             cached_tokens: 0,
@@ -923,12 +926,19 @@ pub(super) async fn steer(
 
     let bubble = TurnMessage::Shown {
         text: steer_text.clone(),
-        details: json!({ "kind": "steer", "mode": "checkpoint_handoff" }),
+        details: json!({ "kind": "steer", "mode": "checkpoint_handoff", "by_agent": is_by_agent }),
         task: format!("{}\n\n{steer_text}", active_steer.original_prompt.trim()),
     };
     let sent = match spawn_thread_turn_with(state.clone(), thread_id.clone(), handoff_req, None, bubble).await {
         Err((StatusCode::CONFLICT | StatusCode::LOCKED, _)) => {
-            queue_message(&state, &thread.project_id, &thread_id, &steer_text).await?;
+            queue_message_with(
+                &state,
+                &thread.project_id,
+                &thread_id,
+                &steer_text,
+                MasterMessageReq { by_agent: is_by_agent, ..Default::default() },
+            )
+            .await?;
             None
         }
         started => Some(started?),

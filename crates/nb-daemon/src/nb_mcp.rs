@@ -1177,11 +1177,15 @@ fn core_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nb_thread_read",
-            "description": "Read the latest messages from another NB Code thread (default 15 messages, each capped at 2,400 characters).",
+            "description": "Read thread previews. Use before for older pages, or message_id for one original project request in 4,000-character pages. Follow next_offset until null.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread_id": { "type": "string", "description": "From nb_threads_list" },
+                    "request_query": { "type": "string", "description": "Search the person's requests, including older corrections. Use next_before as before until null, even for empty pages." },
+                    "before": { "type": "string", "description": "List messages older than this message ID" },
+                    "message_id": { "type": "string", "description": "Read a particular user request in this thread, including mid-reply corrections" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Character position from next_offset when reading one request" },
                     "limit": { "type": "integer", "description": "Number of latest messages to return (default 15, max 100)" }
                 },
                 "required": ["thread_id"]
@@ -2051,10 +2055,41 @@ async fn execute_mcp_tool(base_url: &str, name: &str, args: &Value, images: &mut
         }
         "nb_thread_read" => {
             let tid = req_str(args, "thread_id")?;
+            let before = opt_str(args, "before");
+            if let Some(query) = opt_str(args, "request_query") {
+                if args.get("message_id").is_some() || args.get("offset").is_some() {
+                    bail!("Search or read one message at a time.")
+                }
+                let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20);
+                let mut path =
+                    format!("/api/threads/{}/messages?request_query={}&limit={limit}", percent_encode(&tid), percent_encode(&query));
+                if let Some(id) = &before {
+                    path.push_str(&format!("&before={}", percent_encode(id)));
+                }
+                return api_json_ok(base_url, Method::GET, &path, None).await;
+            }
+            if let Some(id) = opt_str(args, "message_id") {
+                if before.is_some() {
+                    bail!("Choose either before or message_id.")
+                }
+                let offset =
+                    args.get("offset").map(|v| v.as_u64().context("offset must be a nonnegative integer")).transpose()?.unwrap_or(0);
+                let path = format!("/api/threads/{}/messages?message_id={}&offset={offset}", percent_encode(&tid), percent_encode(&id));
+                return api_json_ok(base_url, Method::GET, &path, None).await;
+            }
+            if args.get("offset").is_some() {
+                bail!("offset requires message_id.")
+            }
             let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n.clamp(1, 100) as usize).unwrap_or(15);
-            let path = format!("/api/threads/{}/state?limit={}", percent_encode(&tid), limit);
+            let mut path = format!("/api/threads/{}/state?limit={}", percent_encode(&tid), limit);
+            if let Some(id) = &before {
+                path.push_str(&format!("&before={}", percent_encode(id)));
+            }
             let resp = api_json_ok(base_url, Method::GET, &path, None).await?;
-            crate::nb_mcp_app::i_heard(base_url, &tid).await;
+            // Reading history is not acknowledgement of the newest worker return.
+            if before.is_none() {
+                crate::nb_mcp_app::i_heard(base_url, &tid).await;
+            }
             let thread = resp.get("thread");
             let timeline = resp.get("timeline").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             let messages: Vec<Value> = timeline
@@ -2566,7 +2601,7 @@ USAGE:\n\
   nb tools                       every tool agents can call\n\
   nb call <tool> ['{\"json\":\"args\"}']\n\
   nb threads [--project <id>] [--query <q>] [--limit N] [--json]\n\
-  nb read <thread_id> [--limit N]\n\
+  nb read <thread_id> [--limit N] [--query WORDS] [--before ID | --message ID [--offset N]]\n\
   nb send <thread_id> [--from <label>] <message...>\n\
   nb subagents list [project_id]\n\
   nb subagents spawn <project_id> <role> <title> <prompt> [--verify <cmd>] [--provider <id>] [--model <m>] [--effort <e>]\n\
@@ -2664,22 +2699,34 @@ fn parse_nb_cli_args(args: &[String]) -> Result<ParsedCliAction> {
             Ok(ParsedCliAction::ToolCall { name: "nb_threads_list", args: payload })
         }
         "read" => {
-            let tid = args.get(1).filter(|s| !s.starts_with('-')).context("Usage: nb read <thread_id> [--limit N]")?;
-            let mut limit: Option<u64> = None;
+            let tid = args
+                .get(1)
+                .filter(|s| !s.starts_with('-'))
+                .context("Usage: nb read <thread_id> [--limit N] [--query WORDS] [--before ID | --message ID [--offset N]]")?;
+            let mut payload = json!({ "thread_id": tid });
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--query" => {
+                        payload["request_query"] = json!(args.get(i + 1).context("Expected search words")?);
+                        i += 2;
+                    }
+                    "--before" | "--message" => {
+                        let key = if args[i] == "--before" { "before" } else { "message_id" };
+                        payload[key] = json!(args.get(i + 1).context("Expected a message ID")?);
+                        i += 2;
+                    }
+                    "--offset" => {
+                        payload["offset"] = json!(args.get(i + 1).context("Expected a character offset")?.parse::<u64>()?);
+                        i += 2;
+                    }
                     "--limit" | "-n" => {
                         let val = args.get(i + 1).context("--limit requires a number")?;
-                        limit = Some(val.parse::<u64>().context("--limit must be an integer")?);
+                        payload["limit"] = json!(val.parse::<u64>().context("--limit must be an integer")?);
                         i += 2;
                     }
                     other => bail!("Unknown option for `nb read`: {other}"),
                 }
-            }
-            let mut payload = json!({ "thread_id": tid });
-            if let Some(l) = limit {
-                payload["limit"] = json!(l);
             }
             Ok(ParsedCliAction::ToolCall { name: "nb_thread_read", args: payload })
         }

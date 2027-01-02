@@ -327,6 +327,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("swarm_landed", "verdict", "TEXT NOT NULL DEFAULT ''"),
     ("swarm_landed", "reviewer", "TEXT NOT NULL DEFAULT ''"),
     ("swarm_landed", "review", "TEXT NOT NULL DEFAULT ''"),
+    ("thought_queue", "by_agent", "INTEGER NOT NULL DEFAULT 0"),
     // A pre-existing code review did not attest to the task's acceptance check.
     ("mission_reviews", "passed_check", "TEXT NOT NULL DEFAULT ''"),
     ("outside_copies", "changed_at", "TEXT NOT NULL DEFAULT ''"),
@@ -3750,7 +3751,12 @@ impl Store {
     }
 
     pub fn enqueue_thought(&self, project_id: &str, thread_id: &str, content: &str) -> Result<QueuedThought> {
+        self.enqueue_from(project_id, thread_id, content, false)
+    }
+
+    pub fn enqueue_from(&self, project_id: &str, thread_id: &str, content: &str, by_agent: bool) -> Result<QueuedThought> {
         let t = QueuedThought {
+            by_agent,
             id: new_id("tht"),
             project_id: project_id.to_string(),
             thread_id: thread_id.to_string(),
@@ -3760,9 +3766,9 @@ impl Store {
         };
         let conn = self.connection();
         conn.execute(
-            "INSERT INTO thought_queue (id, project_id, thread_id, content, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![t.id, t.project_id, t.thread_id, t.content, t.status, t.created_at.to_rfc3339()],
+            "INSERT INTO thought_queue (id, project_id, thread_id, content, status, created_at, by_agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![t.id, t.project_id, t.thread_id, t.content, t.status, t.created_at.to_rfc3339(), by_agent],
         )?;
         Ok(t)
     }
@@ -3770,13 +3776,14 @@ impl Store {
     pub fn list_queued_thoughts(&self, project_id: &str) -> Result<Vec<QueuedThought>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
-            "SELECT id, project_id, thread_id, content, status, created_at
+            "SELECT id, project_id, thread_id, content, status, created_at, by_agent
              FROM thought_queue WHERE project_id = ?1 AND status = 'queued'
              ORDER BY created_at ASC LIMIT 40",
         )?;
         let rows = stmt.query_map(params![project_id], |r| {
             let c: String = r.get(5)?;
             Ok(QueuedThought {
+                by_agent: r.get(6)?,
                 id: r.get(0)?,
                 project_id: r.get(1)?,
                 thread_id: r.get(2)?,
@@ -3795,7 +3802,7 @@ impl Store {
     pub fn list_queued_thoughts_for_thread(&self, project_id: &str, thread_id: &str) -> Result<Vec<QueuedThought>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
-            "SELECT id, project_id, thread_id, content, status, created_at
+            "SELECT id, project_id, thread_id, content, status, created_at, by_agent
              FROM thought_queue
              WHERE project_id = ?1 AND thread_id = ?2 AND status = 'queued'
              ORDER BY created_at ASC LIMIT 40",
@@ -3803,6 +3810,7 @@ impl Store {
         let rows = stmt.query_map(params![project_id, thread_id], |r| {
             let c: String = r.get(5)?;
             Ok(QueuedThought {
+                by_agent: r.get(6)?,
                 id: r.get(0)?,
                 project_id: r.get(1)?,
                 thread_id: r.get(2)?,
