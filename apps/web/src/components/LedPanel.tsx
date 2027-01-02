@@ -52,7 +52,7 @@ export const LedPanel = memo(function LedPanel({ leader, led, catalog, feed, onF
   const line = ledLine(led);
 
   useEffect(() => {
-    const stage = ref.current!.parentElement!;
+    const stage = ref.current!.closest<HTMLElement>(".nb-stage-cq") ?? ref.current!.parentElement!;
     const watch = new ResizeObserver(() => setBeside(stage.clientWidth >= BESIDE));
     watch.observe(stage);
     return () => watch.disconnect();
