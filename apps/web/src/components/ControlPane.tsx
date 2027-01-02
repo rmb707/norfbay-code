@@ -5,12 +5,22 @@ import { sameSite, shortAddress, shown, toUrl } from "../browser/address";
 import { openBrowserWindow } from "../browser/BrowserWindow";
 import { keepOnly } from "../browser/pageMemory";
 import { PageTabs, type PageTab } from "../browser/PageTabs";
+import {
+  DEFAULT_PROFILE_ID,
+  filterPagesForProfile,
+  profileIdOf,
+  pruneRememberedSessions,
+  rememberProfileSession,
+  resolveProfileTarget,
+  summarizeProfileTabs,
+} from "../browser/profileTabs";
 import { inOrder, moveTab, opensBehind } from "../browser/tabOrder";
 import { useLostKeys } from "../hooks/useKeysAround";
 import { combinationOf, MAC } from "../keyboard/keys";
+import { browserProfileName } from "../modelLabels";
 import type { BrowserProfileInfo, BrowserSessionSummary, ClusterTarget, SignInCheckpoint, SystemChromeProfileHint } from "../types";
 import { BrowserPane, sizeOfNew, type BrowserTask, type PageKeys } from "./BrowserPane";
-import { BrowserProfileMenu, profileColor } from "./BrowserProfileMenu";
+import { BrowserProfileMenu, profileColor, type BrowserProfileMenuHandle } from "./BrowserProfileMenu";
 import { ComputerPane } from "./ComputerPane";
 import { FullWindow } from "./FullWindow";
 import { SignIns } from "./SignIns";
@@ -34,6 +44,10 @@ type Shown = { page: Page } | { computer: ClusterTarget };
 let last: Shown | null = null;
 let lastSessions: BrowserSessionSummary[] | null = null;
 let lastProfiles: BrowserProfileInfo[] = [];
+let lastProfileId = DEFAULT_PROFILE_ID;
+let lastShowAllProfiles = false;
+/** Remembers the last viewed tab session per profile for instant in-place switching. */
+const lastSessionByProfile = new Map<string, string>();
 /** The tabs that were closed here, the newest at the end. */
 const closed: Array<{ url: string; profile?: string }> = [];
 
@@ -83,7 +97,8 @@ export function ControlPane({
 }) {
   const [profiles, setProfiles] = useState(lastProfiles);
   const [chromeAccounts, setChromeAccounts] = useState<SystemChromeProfileHint[]>([]);
-  const [profileId, setProfileId] = useState("nb-default");
+  const [profileId, setProfileId] = useState(() => (last && "page" in last ? profileIdOf(last.page.profile_id) : lastProfileId));
+  const [showAllProfiles, setShowAllProfiles] = useState(lastShowAllProfiles);
   const [sessions, setSessions] = useState(lastSessions);
   const [chromeFound, setChromeFound] = useState(true);
   const [reachable, setReachable] = useState(true);
@@ -104,6 +119,10 @@ export function ControlPane({
   const closing = useRef(new Set<string>());
   const pageRef = useRef<PageKeys>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<BrowserProfileMenuHandle>(null);
+  const profileIdRef = useRef(profileId);
+  profileIdRef.current = profileId;
+  const profileTurn = useRef(0);
   /** Someone chose what is shown now, so their next keys are for it. */
   const takesKeys = useRef(false);
 
@@ -111,13 +130,28 @@ export function ControlPane({
     setTool(null);
     last = what;
     setNow(what);
+    if (what && "page" in what) {
+      const pageProfile = rememberProfileSession(lastSessionByProfile, what.page);
+      if (pageProfile !== profileIdRef.current) {
+        profileTurn.current++;
+        lastProfileId = pageProfile;
+        profileIdRef.current = pageProfile;
+        setProfileId(pageProfile);
+        void api.browserSetProfile(pageProfile).catch(() => {});
+      }
+    }
   }, []);
 
   const loadProfiles = useCallback(async () => {
+    const mine = ++profileTurn.current;
     const res = await api.browserProfiles();
+    if (mine !== profileTurn.current) return;
     setProfiles((lastProfiles = res.profiles));
     setChromeAccounts(res.chrome_profiles ?? []);
-    setProfileId(res.active_profile_id);
+    const active = last && "page" in last ? profileIdOf(last.page.profile_id) : profileIdOf(res.active_profile_id);
+    lastProfileId = active;
+    profileIdRef.current = active;
+    setProfileId(active);
   }, []);
 
   /** Only the newest answer counts: an older one doesn't know what was opened or closed meanwhile. */
@@ -133,7 +167,11 @@ export function ControlPane({
 
   useEffect(() => {
     lastSessions = sessions;
-    if (sessions) keepOnly(sessions.map((s) => s.session_id));
+    if (sessions) {
+      const openIds = sessions.map((s) => s.session_id);
+      keepOnly(openIds);
+      pruneRememberedSessions(lastSessionByProfile, openIds);
+    }
   }, [sessions]);
 
   /** `check` connects to every computer to see which ones answer, so it only happens when asked for. */
@@ -171,12 +209,14 @@ export function ControlPane({
   }, [loadSessions, selected]);
 
   const work = async (what: string, failed: string, action: () => Promise<void>) => {
-    if (busy) return;
+    if (busy) return false;
     setBusy(what);
     try {
       await action();
+      return true;
     } catch (err) {
       onNotify(`${failed}: ${errorText(err)}`, { tone: "danger" });
+      return false;
     } finally {
       setBusy("");
     }
@@ -188,7 +228,7 @@ export function ControlPane({
   };
 
   /** The tab is there at once, and its page loads in it. `from` is the page whose link it is. */
-  const openPage = (url = "", profile = profileId, from: string | null = null) =>
+  const openPage = (url = "", profile = profileIdRef.current, from: string | null = null) =>
     work("open", "The page didn't open", async () => {
       opensBehind(from);
       const { observation: page } = await api.browserCreate({ label: "Tab", profile_id: profile, ...sizeOfNew(panelRoom()) }, parentThreadId);
@@ -277,8 +317,11 @@ export function ControlPane({
 
   const pages = (sessions ?? []).filter((s) => !s.beside && !s.profile_id?.startsWith("prof_comparison-"));
   const shownId = now && "page" in now ? now.page.session_id : "";
-  const accounts = new Set(pages.map((page) => page.profile_id)).size;
-  const tabs = pages.flatMap((page): PageTab[] => {
+  const profileStats = summarizeProfileTabs(pages);
+  const accounts = Object.keys(profileStats).length;
+  const allTabsCount = Object.values(profileStats).reduce((sum, entry) => sum + entry.tabs, 0);
+  const visiblePages = filterPagesForProfile(pages, profileId, showAllProfiles);
+  const tabs = visiblePages.flatMap((page): PageTab[] => {
     const own = page.tabs ?? [{ id: "", title: page.title, url: page.url, current: true }];
     const chosenHere = own.some((tab) => tab.id && tab.id === chosen);
     return own.map((tab) => {
@@ -287,10 +330,11 @@ export function ControlPane({
         key: page.session_id + tab.id,
         session: page.session_id,
         tab: tab.id || undefined,
+        profileId: profileIdOf(page.profile_id),
         name: shown(url) ? title || shortAddress(url) : "New tab",
         url: shown(url),
         icon: (tab.current && page.icon) || undefined,
-        color: accounts > 1 ? profileColor(profiles, page.profile_id) : undefined,
+        color: showAllProfiles && accounts > 1 ? profileColor(profiles, page.profile_id) : undefined,
         shown: page.session_id === shownId && (chosenHere ? tab.id === chosen : tab.current),
         loading: loading && page.session_id === shownId && tab.current,
         byAgent: !page.by_person,
@@ -298,6 +342,90 @@ export function ControlPane({
       };
     });
   });
+
+  const switchProfile = async (nextId: string) => {
+    const target = profileIdOf(nextId);
+    const mine = ++profileTurn.current;
+    const prevProfile = profileIdRef.current;
+    const prevNow = now;
+    const prevShowAll = showAllProfiles;
+    const inBrowser = Boolean(now && "page" in now);
+    if (now && "page" in now) rememberProfileSession(lastSessionByProfile, now.page);
+
+    lastProfileId = target;
+    profileIdRef.current = target;
+    setProfileId(target);
+    lastShowAllProfiles = false;
+    setShowAllProfiles(false);
+
+    const plan = inBrowser ? resolveProfileTarget(pages, target, lastSessionByProfile) : null;
+    if (plan?.action === "show") {
+      takesKeys.current = true;
+      show({ page: plan.page });
+    }
+
+    try {
+      await api.browserSetProfile(target);
+      if (plan?.action === "open" && mine === profileTurn.current) {
+        const opened = await openPage("", target);
+        if (!opened && mine === profileTurn.current && prevNow && "page" in prevNow) {
+          const restored = profileIdOf(prevNow.page.profile_id);
+          lastProfileId = restored;
+          profileIdRef.current = restored;
+          setProfileId(restored);
+          lastShowAllProfiles = prevShowAll;
+          setShowAllProfiles(prevShowAll);
+          void api.browserSetProfile(restored).catch(() => {});
+        }
+      }
+    } catch (err) {
+      if (mine === profileTurn.current) {
+        lastProfileId = prevProfile;
+        profileIdRef.current = prevProfile;
+        setProfileId(prevProfile);
+        lastShowAllProfiles = prevShowAll;
+        setShowAllProfiles(prevShowAll);
+        if (plan?.action === "show") show(prevNow);
+      }
+      throw err;
+    }
+  };
+
+  const toggleAllProfiles = () => {
+    const next = !showAllProfiles;
+    lastShowAllProfiles = next;
+    setShowAllProfiles(next);
+  };
+
+  const profileMenu = (compact: boolean) => (
+    <BrowserProfileMenu
+      ref={profileMenuRef}
+      profiles={profiles}
+      chromeAccounts={chromeAccounts}
+      activeId={profileId}
+      tabCounts={profileStats}
+      showAllProfiles={showAllProfiles}
+      compact={compact}
+      keepOpenOnCreate={!compact}
+      onSwitchProfile={switchProfile}
+      onToggleAllProfiles={toggleAllProfiles}
+      onChanged={loadProfiles}
+      onAddChromeAccount={async (account, color) => {
+        const name = account.email && !account.name.includes(account.email) ? `${account.name} (${account.email})` : account.name;
+        const id = api.browserCreateProfile({ name: name.slice(0, 78), color }).then(async ({ profile }) => {
+          await api.browserSetProfile(profile.id);
+          return profile.id;
+        });
+        await openWindow(id, "https://accounts.google.com");
+      }}
+      onCloseTabsOf={async (id) => {
+        const target = profileIdOf(id);
+        const ids = (sessions ?? []).filter((s) => profileIdOf(s.profile_id) === target).map((s) => s.session_id);
+        if (ids.length > 0) await closePages(ids);
+      }}
+      onNotify={onNotify}
+    />
+  );
   useEffect(() => {
     if (!takesKeys.current) return;
     takesKeys.current = false;
@@ -344,6 +472,7 @@ export function ControlPane({
     const does: Record<string, (() => void) | null | undefined> = {
       "mod+t": () => void openPage(),
       "mod+shift+t": reopen,
+      "mod+shift+m": chromeFound ? () => profileMenuRef.current?.toggle() : undefined,
       "mod+w": tabs[at] && (() => closeTab(tabs[at])),
       "mod+tab": next(1),
       "mod+shift+tab": next(-1),
@@ -412,30 +541,7 @@ export function ControlPane({
       )}
 
       <section aria-label="Pages">
-        {heading(
-          "Pages",
-          chromeFound && (
-            <BrowserProfileMenu
-              profiles={profiles}
-              chromeAccounts={chromeAccounts}
-              activeId={profileId}
-              onChanged={loadProfiles}
-              onAddChromeAccount={async (account, color) => {
-                const name = account.email && !account.name.includes(account.email) ? `${account.name} (${account.email})` : account.name;
-                const id = api.browserCreateProfile({ name: name.slice(0, 78), color }).then(async ({ profile }) => {
-                  await api.browserSetProfile(profile.id);
-                  return profile.id;
-                });
-                await openWindow(id, "https://accounts.google.com");
-              }}
-              onCloseTabsOf={async (id) => {
-                await Promise.all((sessions ?? []).filter((s) => s.profile_id === id).map((s) => api.browserClose(s.session_id)));
-                await loadSessions();
-              }}
-              onNotify={onNotify}
-            />
-          ),
-        )}
+        {heading("Pages", chromeFound && profileMenu(false))}
         {!chromeFound ? (
           <p className="leading-relaxed text-[var(--fg-muted)]">Install Google Chrome or Chromium on the computer NB Code runs on, then restart NB Code.</p>
         ) : (
@@ -474,11 +580,15 @@ export function ControlPane({
               {pages.map((page) => {
                 const name = shown(page.url) ? page.title || shortAddress(page.url) : "New tab";
                 const window = page.mode === "window" || page.mode === "real_chrome";
+                const pageProfile = profiles.find((p) => p.id === profileIdOf(page.profile_id));
+                const profileLabel = accounts > 1 && pageProfile ? browserProfileName(pageProfile.name) : "";
+                const where = window ? "In a separate window" : shortAddress(shown(page.url));
+                const about = profileLabel && where ? `${profileLabel} · ${where}` : profileLabel || where;
                 return row(
                   page.session_id,
                   <span className="mx-1 h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: profileColor(profiles, page.profile_id) }} />,
                   name,
-                  window ? "In a separate window" : shortAddress(shown(page.url)),
+                  about,
                   <>
                     {window && (
                       <button type="button" disabled={Boolean(busy)} title="Closes the window. Your agents stay signed in" onClick={() => void windowDone(page.session_id)} className="nb-tool-btn">
@@ -571,9 +681,12 @@ export function ControlPane({
           NB Code doesn't answer. Trying again…
         </div>
       )}
-      {(shownId || (!now && tabs.length > 0)) && (
+      {(shownId || busy === "open" || (!now && tabs.length > 0)) && (
         <PageTabs
           tabs={tabs}
+          activeProfileId={profileId}
+          showAllProfiles={showAllProfiles}
+          profileMenu={shownId && chromeFound ? profileMenu(true) : undefined}
           opening={busy === "open"}
           canReopen={closed.length > 0}
           full={full}
@@ -659,5 +772,5 @@ export function ControlPane({
       </form>
     </div>
   );
-  return full && tabs.length > 0 ? <FullWindow label="Browser" onClose={() => setFull(false)}>{view}</FullWindow> : view;
+  return full && (allTabsCount > 0 || Boolean(shownId) || busy === "open") ? <FullWindow label="Browser" onClose={() => setFull(false)}>{view}</FullWindow> : view;
 }

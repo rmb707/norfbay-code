@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, Bot, Copy, CopyPlus, LayoutList, Loader2, Maximize2, Minimize2, Plus, RotateCw, Undo2, X } from "lucide-react";
 import { anchorAtPointer, MenuDivider, MenuItem, RowMenu, type MenuAnchor } from "../components/RowMenu";
 import { Tooltip } from "../components/Tooltip";
 import { keepTabInView, moveBetweenTabs } from "../tabKeys";
+import { filterTabsForProfile } from "./profileTabs";
 import { SiteIcon } from "./SiteIcon";
 
 export interface PageTab {
@@ -10,6 +11,8 @@ export interface PageTab {
   session: string;
   /** Which one, when its session has several. */
   tab?: string;
+  /** The browser profile this tab belongs to. */
+  profileId?: string;
   name: string;
   url: string;
   icon?: string;
@@ -39,6 +42,9 @@ function TabIcon({ tab }: { tab: PageTab }) {
 /** The open pages, as in any browser. */
 export function PageTabs({
   tabs,
+  activeProfileId,
+  showAllProfiles = false,
+  profileMenu,
   opening,
   canReopen,
   full,
@@ -55,6 +61,11 @@ export function PageTabs({
   onCopy,
 }: {
   tabs: PageTab[];
+  /** When set (and `showAllProfiles` is false), scopes the tab strip to this profile. */
+  activeProfileId?: string;
+  showAllProfiles?: boolean;
+  /** Optional profile switcher control rendered inside the tab bar. */
+  profileMenu?: ReactNode;
   opening: boolean;
   canReopen: boolean;
   /** The browser has the whole window. */
@@ -74,10 +85,11 @@ export function PageTabs({
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ tab: PageTab; anchor: MenuAnchor } | null>(null);
-  const shown = tabs.find((tab) => tab.shown)?.key;
-  useEffect(() => keepTabInView(listRef.current), [shown, tabs.length]);
+  const visibleTabs = activeProfileId ? filterTabsForProfile(tabs, activeProfileId, showAllProfiles) : tabs;
+  const shown = visibleTabs.find((tab) => tab.shown)?.key;
+  useEffect(() => keepTabInView(listRef.current), [shown, visibleTabs.length]);
 
-  const sessions = [...new Set(tabs.map((tab) => tab.session))];
+  const sessions = [...new Set(visibleTabs.map((tab) => tab.session))];
   const neighbour = (tab: PageTab, step: number) => sessions[sessions.indexOf(tab.session) + step];
   /** The tab under the mouse button, and whether it moves already: until then it can be a click. */
   const [dragged, setDragged] = useState("");
@@ -106,14 +118,14 @@ export function PageTabs({
   };
 
   return (
-    <div className="flex shrink-0 items-center gap-0.5 px-2 pt-1.5">
+    <div className="@container/tabs relative z-20 flex shrink-0 items-center gap-0.5 px-2 pt-1.5">
       <Tooltip label="All pages, sign-ins and computers" side="bottom">
         <button type="button" aria-label="Back to all pages and computers" aria-pressed={!shown} onClick={onHome} className="nb-tool-btn">
           <LayoutList className="h-3.5 w-3.5" />
         </button>
       </Tooltip>
       <div ref={listRef} role="tablist" aria-label="Open pages" onKeyDown={moveBetweenTabs} onPointerMove={onDrag} onLostPointerCapture={onDropped} className="nb-no-scrollbar flex min-w-0 flex-1 gap-0.5 overflow-x-auto text-[11.5px]">
-        {tabs.map((tab, at) => (
+        {visibleTabs.map((tab, at) => (
           <div
             key={tab.key}
             data-session={tab.session}
@@ -167,6 +179,7 @@ export function PageTabs({
           {opening ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
         </button>
       </Tooltip>
+      {profileMenu}
       <Tooltip label={full ? "Back to the side panel" : "Full window"} side="bottom">
         <button type="button" aria-label="Full window" aria-pressed={full} onClick={onFull} className="nb-tool-btn">
           {full ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
@@ -183,7 +196,7 @@ export function PageTabs({
           <MenuItem icon={ArrowRight} disabled={!neighbour(menu.tab, 1)} onSelect={() => onMove(menu.tab.session, neighbour(menu.tab, 1)!)}>Move right</MenuItem>
           <MenuDivider />
           <MenuItem icon={X} shortcut={menu.tab.shown ? "⌘W" : undefined} onSelect={() => onClose(menu.tab)}>Close</MenuItem>
-          <MenuItem disabled={tabs.length < 2} onSelect={() => onCloseOthers(menu.tab)}>Close the other tabs</MenuItem>
+          <MenuItem disabled={visibleTabs.length < 2} onSelect={() => onCloseOthers(menu.tab)}>Close the other tabs</MenuItem>
           <MenuItem icon={Undo2} shortcut="⇧⌘T" disabled={!canReopen} onSelect={onReopen}>Reopen closed tab</MenuItem>
         </RowMenu>
       )}

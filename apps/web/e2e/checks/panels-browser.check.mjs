@@ -80,6 +80,52 @@ export default async function ({ sandbox, chrome, check }) {
     await page.ev(`${button("Open it again")}.click()`);
     check("and opens again on the same page", await live());
 
+    // Seamless native in-tab profile switching: create/switch profiles in-place without separate windows.
+    await inPage(`localStorage.setItem("who", "default-user")`);
+    await page.until(`document.querySelector('[aria-label="Browser profile: Default"]')`, 10_000);
+    await page.click('[aria-label="Browser profile: Default"]');
+    await page.until(`document.querySelector('[role="dialog"][aria-label="Browser profiles"]')`);
+    await page.click('[aria-label="Name of the new profile"]');
+    await page.type("NorfBay");
+    await page.key("Enter");
+    check(
+      "creating a profile from the tab bar switches in-place to a fresh tab",
+      (await page.until(`document.querySelector('[aria-label="Browser profile: NorfBay"]')`, 10_000))
+        && (await page.until(`document.querySelector('[aria-label="Address"]')`, 10_000))
+        && (await page.ev(`[...document.querySelectorAll('[aria-label="Open pages"] [role="tab"]')].map((t) => t.innerText.trim()).join(",")`)) === "New tab",
+    );
+    await page.click('[aria-label="Address"]');
+    await page.type(`127.0.0.1:${web.address().port}`);
+    await page.key("Enter");
+    check("the switched profile loads its own page in-place", await live());
+    const bothSessions = (await sandbox.api("GET", "/api/browser/sessions")).sessions;
+    const norfSession = bothSessions.find((s) => s.profile_id !== "nb-default");
+    const norfWho = norfSession
+      ? (await sandbox.api("POST", `/api/browser/sessions/${norfSession.session_id}/evaluate`, { script: `localStorage.getItem("who")` })).result?.value
+      : "missing";
+    check("profiles stay isolated with no separate OS windows", Boolean(norfSession) && norfWho === null && bothSessions.every((s) => s.mode !== "window" && s.mode !== "real_chrome"), { norfWho, modes: bothSessions.map((s) => s.mode) });
+
+    // Switch back to Default in-place and confirm its tab & sign-in state were kept alive.
+    await page.click('[aria-label="Browser profile: NorfBay"]');
+    await page.until(`document.querySelector('[data-profile-row="nb-default"]')`);
+    await page.ev(`document.querySelector('[data-profile-row="nb-default"]').click()`);
+    check(
+      "switching back restores the previous profile's tab immediately",
+      (await page.until(`document.querySelector('[aria-label="Browser profile: Default"]')`, 10_000))
+        && (await live())
+        && (await inPage(`localStorage.getItem("who")`)) === "default-user",
+    );
+
+    // Toggle All profiles view and confirm tabs from both profiles show together.
+    await page.click('[aria-label="Browser profile: Default"]');
+    await page.until(`document.querySelector('[data-profile-row="__all__"]')`);
+    await page.ev(`document.querySelector('[data-profile-row="__all__"]').click()`);
+    check(
+      "All profiles shows tabs from every profile together",
+      (await page.until(`document.querySelector('[aria-label="Browser profile: All profiles"]')`, 10_000))
+        && (await page.ev(`document.querySelectorAll('[aria-label="Open pages"] [role="tab"]').length === 2`)),
+    );
+
     await page.click('[aria-label="Back to all pages and computers"]');
     await page.until(`document.querySelector('[aria-label^="Browser profile"]')`);
     await page.click('[aria-label^="Browser profile"]');
