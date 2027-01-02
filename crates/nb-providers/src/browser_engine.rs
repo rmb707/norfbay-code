@@ -71,7 +71,9 @@ pub(crate) fn refusal(error: &Value) -> anyhow::Error {
 /// The programs of NB Browser with which NB Code's own checks passed, by the SHA-256 of their file, one for each system.
 /// What a program calls itself doesn't count: two different ones have had the same version. Signing changes the file.
 const PASSED: &[(&str, &str)] = &[
-    // Linux x64 engine 3effeaa88ebb
+    // Linux x64 engine 50c596ce2b3d (engine/beat-chrome: PDFs shown, canvases handed to workers, large scripts)
+    ("linux", "8c4f1822d294599f05da64967c47dbc5c49dfd450cd2608394cb3ff9755c8b53"),
+    // Linux x64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("linux", "e9c94274aa62d7bc1a2b99ba3781de586db4ef95f7dae180af59fb040c85374d"),
     // Mac arm64 engine 3effeaa88ebb
     ("macos", "b502bc9a60e4838b03ec14e4f121733862e73b6bb07557adf61030586e70c2bb"),
