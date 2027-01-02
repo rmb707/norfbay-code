@@ -269,7 +269,9 @@ impl Saved {
             let mut own_part = own_kept.partitioned_local;
             // When leaving Chrome, keep a frame's localStorage with its Chrome IndexedDB/non-plain data instead of splitting them.
             if last.engine == Engine::Chrome {
-                stored_part.retain(|part| frame_of(&part.storage_key).is_none_or(|label| !frame_stays.contains(&label)));
+                for parts in [&mut stored_part, &mut own_part] {
+                    parts.retain(|part| frame_of(&part.storage_key).is_none_or(|label| !frame_stays.contains(&label)));
+                }
             }
             let frame_stays_here = |part: &PartitionedSite| {
                 let label = frame_of(&part.storage_key);
@@ -669,6 +671,28 @@ mod tests {
         assert_eq!(
             saved.partitioned_local,
             vec![PartitionedSite { storage_key: "https://auth.example/^0https://app.example".into(), entries: r#"{"tok":"v2"}"#.into() }]
+        );
+
+        // Case 3: auth.example subsequently gains partitioned IndexedDB in Chrome (frame_stays) while NB Browser still has it:
+        // moving Chrome -> NB Browser must exclude it from both sides instead of emitting a destructive `{}` clear!
+        let of_frames = profile.join("Default/WebStorage");
+        std::fs::create_dir_all(of_frames.join("7/IndexedDB/indexeddb.leveldb")).unwrap();
+        let list = rusqlite::Connection::open(of_frames.join("QuotaManager")).unwrap();
+        list.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, storage_key TEXT);
+             INSERT INTO buckets VALUES (7, 'https://auth.example/^0https://app.example');",
+        )
+        .unwrap();
+        drop(list);
+        note_move(&profile, Engine::Chrome, &[]);
+        let (saved, _) = Saved::read(&profile, Engine::NbBrowser).unwrap();
+        assert!(saved.frame_stays.contains("https://auth.example in https://app.example"));
+        assert_eq!(
+            saved.partitioned_local,
+            vec![PartitionedSite {
+                storage_key: "https://cleared.example/^0https://app.example".into(),
+                entries: r#"{"tok":"old"}"#.into()
+            }]
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }
