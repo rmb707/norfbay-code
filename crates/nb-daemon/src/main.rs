@@ -622,6 +622,9 @@ async fn run_daemon() -> anyhow::Result<()> {
         }
     });
 
+    // Autonomous scheduled check-in loop for Project Bots with cadence_minutes > 0 (Grok Bot / Muse / Terry cadence).
+    project_manager::spawn_bot_scheduler(state.clone());
+
     // Background proactive Project Master sweep ticker — strictly OPT-IN via Settings -> Custom Harness
     // so NB Code NEVER runs mysterious background scans without the owner's explicit toggle!
     let sweep_state = state.clone();

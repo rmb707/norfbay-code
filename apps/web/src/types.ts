@@ -786,6 +786,61 @@ export interface DirectionSummary {
   by_kind: Partial<Record<DirectionKind, number>>;
 }
 
+export type ProjectBotRole = "manager" | "terry" | "director" | "qa" | "builder" | "scout" | "ops" | "custom";
+export type ProjectBotAvatar = "bot" | "terry" | "director" | "sentinel" | "spark" | "ops";
+export type ProjectBotMood = "focused" | "working" | "satisfied" | "alert" | "paused";
+
+export interface BotMemoryFact {
+  key: string;
+  content: string;
+  updated_at: string;
+}
+
+export interface BotDiaryEntry {
+  content: string;
+  mood: ProjectBotMood | string;
+  updated_at: string;
+}
+
+export interface ProjectBotSnapshot {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  name: string;
+  role: ProjectBotRole | string;
+  avatar: ProjectBotAvatar | string;
+  mandate: string;
+  provider_id: string;
+  model: string;
+  effort: string;
+  cadence_minutes: number;
+  auto_adopt: boolean;
+  enabled: boolean;
+  mood: ProjectBotMood | string;
+  last_checkin_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  thread_active: boolean;
+  live_status: string;
+  live_detail: string;
+  managed_count: number;
+  working_count: number;
+  needs_input_count: number;
+  errored_count: number;
+  facts: BotMemoryFact[];
+  diary: BotDiaryEntry[];
+}
+
+export interface ProjectBotPreset {
+  id: string;
+  name: string;
+  role: ProjectBotRole | string;
+  avatar: ProjectBotAvatar | string;
+  cadence_minutes: number;
+  auto_adopt: boolean;
+  mandate: string;
+}
+
 export interface ProjectManagerConfig {
   project_id: string;
   thread_id: string;
@@ -802,6 +857,8 @@ export interface ProjectManagerThreadRow {
   title: string;
   kind: string;
   led_by?: string | null;
+  bot_id?: string | null;
+  bot_name?: string | null;
   managed: boolean;
   unled: boolean;
   live_status: string;
@@ -815,6 +872,10 @@ export interface ProjectManagerThreadRow {
 export interface ProjectManagerStatus {
   manager: ProjectManagerConfig | null;
   thread_active: boolean;
+  bots?: ProjectBotSnapshot[];
+  bot_count?: number;
+  active_bot_count?: number;
+  presets?: ProjectBotPreset[];
   managed_count: number;
   unled_count: number;
   working_count: number;
@@ -825,6 +886,7 @@ export interface ProjectManagerStatus {
   available_providers: { id: string; display_name: string; default_model: string; models: string[] }[];
   adopted?: string[];
   started?: boolean;
+  bot_id?: string;
 }
 
 export interface ProjectDirection {

@@ -139,6 +139,70 @@ export default async function ({ sandbox, chrome, check }) {
   const resumed = await api("POST", `${root}/manager`, { action: "resume" });
   check("resuming manager re-adopts unmanaged threads", resumed.managed_count === 4 && resumed.unled_count === 0, JSON.stringify(resumed.managed_count));
 
+  // Multi-bot expansion: add Terry (Batman Beyond steward) and Visual Director to the same project.
+  const withTerry = await api("POST", `${root}/manager`, {
+    action: "create_bot",
+    name: "Terry",
+    role: "terry",
+    avatar: "terry",
+    mandate: "Watch cluster hosts, disk space, and quick local fixes.",
+    provider_id: "mock",
+    model: "mock-1",
+    cadence_minutes: 60,
+    auto_adopt: false,
+    enabled: true,
+  });
+  const terryId = withTerry.bot_id;
+  const terryBot = withTerry.bots?.find(b => b.id === terryId);
+  check("adding Terry creates a second independent bot without being adopted by Manager", !!terryBot && withTerry.bot_count === 2 && withTerry.managed_count === 4 && withTerry.unled_count === 0);
+
+  const withDirector = await api("POST", `${root}/manager`, {
+    action: "create_bot",
+    name: "Visual Director",
+    role: "director",
+    avatar: "director",
+    mandate: "Enforce visual fidelity and before/after renders.",
+    provider_id: "mock",
+    model: "mock-1",
+    cadence_minutes: 0,
+    auto_adopt: false,
+    enabled: true,
+  });
+  const directorId = withDirector.bot_id;
+  const directorBot = withDirector.bots?.find(b => b.id === directorId);
+  check("project supports unlimited named bots (3 active bots in roster)", withDirector.bot_count === 3 && withDirector.active_bot_count === 3);
+
+  // Terry-style standing memory fact + thread reassignment + negative peer-nesting check.
+  await api("POST", `${root}/manager`, { action: "remember", bot_id: terryId, key: "gpu_host", value: "BLD RTX 3080 Ti" });
+  const assigned = await api("POST", `${root}/manager`, { action: "assign_thread", bot_id: terryId, thread_id: fourth.id });
+  check("can reassign a project thread to Terry cleanly", assigned.threads.some(t => t.id === fourth.id && t.bot_id === terryId));
+  await assert.rejects(api("POST", `${root}/manager`, { action: "assign_thread", bot_id: terryId, thread_id: directorBot.thread_id }), /400/);
+
+  // Check in Terry and confirm Terry receives its own role, mandate, standing fact, and peer bots in Pulse.
+  await api("POST", `${root}/manager`, { action: "check_in", bot_id: terryId, note: "Audit host disk headroom" });
+  const terryHeard = await poll(() => {
+    return sandbox.model.requests.some(r => {
+      const text = JSON.stringify(r.messages ?? []);
+      return (
+        text.includes("You are **Terry**") &&
+        text.includes("gpu_host: BLD RTX 3080 Ti") &&
+        text.includes("Peer project bots:") &&
+        text.includes("Visual Director")
+      );
+    });
+  }, 15000);
+  check("Terry check-in injects role, standing memory fact, and peer bots into Pulse", terryHeard);
+
+  // UI renders all 3 bots in the roster including Terry's crimson emblem.
+  check(
+    "Command Deck bot roster renders all 3 bots and Terry emblem",
+    await page.until("document.querySelectorAll('.nb-manager .bot-row').length === 3 && !!document.querySelector('.nb-manager .bot-avatar-terry')"),
+  );
+
+  // Removing Visual Director preserves remaining bots and threads (4 worker threads + 1 master = 5).
+  const afterDelete = await api("POST", `${root}/manager`, { action: "delete_bot", bot_id: directorId });
+  check("removing a bot keeps remaining bots and threads intact", afterDelete.bot_count === 2 && afterDelete.total_threads === 5 && afterDelete.managed_count === 4, JSON.stringify({ bots: afterDelete.bot_count, total: afterDelete.total_threads, managed: afterDelete.managed_count }));
+
   check("no desktop errors", page.errors.length === 0, page.errors.join("; "));
   await page.close();
 

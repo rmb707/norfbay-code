@@ -788,11 +788,54 @@ export const api = {
   changeProjectManager: (
     projectId: string,
     action:
-      | { action: "configure"; provider_id: string; model: string; effort?: string; auto_adopt?: boolean; enabled?: boolean }
-      | { action: "adopt_all" }
-      | { action: "check_in"; note?: string }
-      | { action: "pause" }
-      | { action: "resume" }
+      | {
+          action: "configure";
+          bot_id?: string;
+          name?: string;
+          role?: string;
+          avatar?: string;
+          mandate?: string;
+          provider_id: string;
+          model: string;
+          effort?: string;
+          cadence_minutes?: number;
+          auto_adopt?: boolean;
+          enabled?: boolean;
+        }
+      | {
+          action: "create_bot";
+          name: string;
+          role?: string;
+          avatar?: string;
+          mandate?: string;
+          provider_id: string;
+          model: string;
+          effort?: string;
+          cadence_minutes?: number;
+          auto_adopt?: boolean;
+          enabled?: boolean;
+        }
+      | {
+          action: "update_bot";
+          bot_id: string;
+          name?: string;
+          role?: string;
+          avatar?: string;
+          mandate?: string;
+          provider_id?: string;
+          model?: string;
+          effort?: string;
+          cadence_minutes?: number;
+          auto_adopt?: boolean;
+          enabled?: boolean;
+        }
+      | { action: "delete_bot"; bot_id: string }
+      | { action: "adopt_all"; bot_id?: string }
+      | { action: "assign_thread"; bot_id: string; thread_id: string }
+      | { action: "check_in"; bot_id?: string; note?: string }
+      | { action: "pause"; bot_id?: string }
+      | { action: "resume"; bot_id?: string }
+      | { action: "remember"; bot_id: string; key: string; value: string }
   ) =>
     jsonFetch<ProjectManagerStatus>(`/api/projects/${encodeURIComponent(projectId)}/manager`, {
       method: "POST",

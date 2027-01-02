@@ -1826,6 +1826,7 @@ impl Store {
                 "memories",
                 "project_directions",
                 "project_managers",
+                "project_bots",
             ] {
                 tx.execute(&format!("UPDATE OR IGNORE {table} SET project_id = ?1 WHERE project_id = ?2"), params![primary_id, dup_id])?;
             }

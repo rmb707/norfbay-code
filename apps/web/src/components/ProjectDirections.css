@@ -790,6 +790,282 @@
 }
 
 /* ==========================================================================
+   MULTI-BOT ROSTER, TERRY AVATAR & MEMORY
+   ========================================================================== */
+
+.nb-manager .bot-avatar-terry {
+  color: #e11d48;
+  flex: none;
+}
+
+.nb-manager .bot-roster {
+  display: grid;
+  gap: 6px;
+  padding: 0 14px 12px;
+}
+
+.nb-manager .bot-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--studio-card);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.nb-manager .bot-row[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+
+.nb-manager .bot-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+
+.nb-manager .bot-row-avatar {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg-muted);
+}
+
+.nb-manager .bot-row-avatar[data-avatar="terry"] {
+  border-color: color-mix(in srgb, #e11d48 45%, var(--border));
+  background: color-mix(in srgb, #e11d48 12%, var(--surface));
+}
+
+.nb-manager .bot-row-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.nb-manager .bot-row-body strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nb-manager .bot-role-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 10px;
+  font-weight: 500;
+  font-style: normal;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.nb-manager .bot-row-body small {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nb-manager .bot-mood-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--fg-subtle);
+}
+
+.nb-manager .bot-mood-dot[data-mood="focused"],
+.nb-manager .bot-mood-dot[data-mood="satisfied"] {
+  background: var(--studio-ok);
+}
+
+.nb-manager .bot-mood-dot[data-mood="working"] {
+  background: var(--accent);
+}
+
+.nb-manager .bot-mood-dot[data-mood="alert"] {
+  background: var(--studio-bad);
+}
+
+.nb-manager .bot-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nb-manager .bot-row-actions button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.nb-manager .bot-row-actions button:hover:not(:disabled) {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+
+.nb-manager .bot-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.nb-manager .bot-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.nb-manager .bot-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.nb-manager .bot-presets button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--studio-card);
+  color: var(--fg-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.nb-manager .bot-presets button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--fg);
+}
+
+.nb-manager .bot-label-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nb-manager .bot-memory-box {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: 6px;
+}
+
+.nb-manager .bot-memory-box h4 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.nb-manager .bot-memory-box h4 small {
+  font-weight: 400;
+  color: var(--fg-subtle);
+}
+
+.nb-manager .bot-diary,
+.nb-manager .bot-facts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.nb-manager .bot-diary li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.nb-manager .bot-facts li strong {
+  color: var(--fg);
+  font-weight: 550;
+}
+
+.nb-manager .bot-fact-form {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr) auto;
+  gap: 5px;
+}
+
+.nb-manager .bot-fact-form input {
+  min-width: 0;
+  height: 30px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11.5px;
+}
+
+.nb-manager .bot-fact-form button {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+/* ==========================================================================
    RESPONSIVE RAIL
    ========================================================================== */
 

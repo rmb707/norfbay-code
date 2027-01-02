@@ -192,12 +192,11 @@ pub(super) async fn create_project_thread(
             } else if !opener.is_agent
                 && thread.kind != ThreadKind::Master
                 && !state.store.quotes_strangers(&thread.id)
-                && let Ok(Some(manager)) = state.store.project_manager(&id)
-                && manager.enabled
-                && manager.auto_adopt
-                && manager.thread_id != thread.id
-                && state.store.get_thread(&manager.thread_id).ok().flatten().is_some_and(|m| m.project_id == id && m.status != "archived")
-                && let Ok(Some(updated)) = state.store.set_leader(&thread.id, Some(&manager.thread_id))
+                && state.store.project_bot_by_thread(&thread.id).ok().flatten().is_none()
+                && let Ok(Some(bot)) = state.store.auto_adopt_bot(&id)
+                && bot.thread_id != thread.id
+                && state.store.get_thread(&bot.thread_id).ok().flatten().is_some_and(|m| m.project_id == id && m.status != "archived")
+                && let Ok(Some(updated)) = state.store.set_leader(&thread.id, Some(&bot.thread_id))
             {
                 thread = updated;
             }

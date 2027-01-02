@@ -172,14 +172,16 @@ async fn tree_api(
         pending.sort_by_key(|it| it.need.created_at);
         let mission = state.store.mission(&project_id).ok().flatten();
         let directions = state.store.direction_summary(&project_id).unwrap_or_else(|_| json!({}));
-        let manager = state.store.project_manager(&project_id).ok().flatten();
+        let bots = state.store.list_project_bots(&project_id).unwrap_or_default();
+        let manager = bots.first();
         let project_pulse = json!({
             "milestone": mission.as_ref().and_then(|m| m["milestone"].as_str()),
             "done": mission.as_ref().and_then(|m| m["done"].as_u64()).unwrap_or(0),
             "total_tasks": mission.as_ref().and_then(|m| m["tasks"].as_array()).map_or(0, Vec::len),
             "active_directions": directions["total"].as_i64().unwrap_or(0),
             "pinned_directions": directions["pinned"].as_i64().unwrap_or(0),
-            "manager_thread_id": manager.as_ref().map(|m| m.thread_id.as_str()),
+            "manager_thread_id": manager.map(|m| m.thread_id.as_str()),
+            "bots": bots.iter().map(|b| json!({"id": b.id, "name": b.name, "role": b.role, "thread_id": b.thread_id, "enabled": b.enabled, "mood": b.mood, "cadence_minutes": b.cadence_minutes})).collect::<Vec<_>>(),
             "other_threads_count": other_threads.len(),
         });
         return Json(json!({

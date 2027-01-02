@@ -585,7 +585,7 @@ pub(super) async fn prepare_thread_turn(
             && !state.store.quotes_strangers(&thread.id)
         {
             brief.push_str(&state.store.direction_brief_for(&project.id, &run.task, &["vision", "design", "rules"])?);
-            if state.store.project_manager_by_thread(&thread.id)?.is_some_and(|m| m.project_id == project.id && m.enabled) {
+            if state.store.project_bot_by_thread(&thread.id)?.is_some_and(|b| b.project_id == project.id && b.enabled) {
                 brief.push_str(&crate::project_manager::pulse_brief(state, &project.id, &thread.id));
             }
         }
