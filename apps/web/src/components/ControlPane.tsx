@@ -136,6 +136,7 @@ export function ControlPane({
       const pageProfile = rememberProfileSession(lastSessionByProfile, what.page);
       if (pageProfile !== profileIdRef.current) {
         profileTurn.current++;
+        profileSwitchPending.current = false;
         lastProfileId = pageProfile;
         profileIdRef.current = pageProfile;
         setProfileId(pageProfile);
