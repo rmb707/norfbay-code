@@ -778,11 +778,62 @@ export interface SwarmLandedEntry extends SwarmReview {
 }
 
 export type DirectionView = "current" | "messages" | "history";
+export type DirectionKind = "general" | "vision" | "design" | "rules" | "architecture" | "lore";
+
+export interface DirectionSummary {
+  total: number;
+  pinned: number;
+  by_kind: Partial<Record<DirectionKind, number>>;
+}
+
+export interface ProjectManagerConfig {
+  project_id: string;
+  thread_id: string;
+  provider_id: string;
+  model: string;
+  effort: string;
+  auto_adopt: boolean;
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface ProjectManagerThreadRow {
+  id: string;
+  title: string;
+  kind: string;
+  led_by?: string | null;
+  managed: boolean;
+  unled: boolean;
+  live_status: string;
+  live_detail: string;
+  provider_id: string;
+  model: string;
+  branch?: string | null;
+  updated_at: string;
+}
+
+export interface ProjectManagerStatus {
+  manager: ProjectManagerConfig | null;
+  thread_active: boolean;
+  managed_count: number;
+  unled_count: number;
+  working_count: number;
+  needs_input_count: number;
+  errored_count: number;
+  total_threads: number;
+  threads: ProjectManagerThreadRow[];
+  available_providers: { id: string; display_name: string; default_model: string; models: string[] }[];
+  adopted?: string[];
+  started?: boolean;
+}
 
 export interface ProjectDirection {
   id: string;
   title: string;
   body: string;
+  kind?: DirectionKind;
+  pinned?: boolean;
+  references?: string[];
   thread?: string;
   created_at: string;
   source_time?: string | null;
@@ -804,6 +855,8 @@ export interface ProjectMission {
   done: number;
   tasks: (SwarmSubtaskEntry & {
     waiting_for?: string[];
+    agent?: string;
+    reviewer_agent?: string;
     reviewer?: string;
     review_note?: string;
     review_round?: number;

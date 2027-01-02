@@ -97,13 +97,14 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nb_thread_tree",
-            "description": "Your thread, the threads it leads, those they lead, and the subagents of all of them, in one tree: status, model, branch, changed lines, tokens, price and latest reply of each. `totals` adds them up, and `pending_inputs` are the questions and approvals that someone waits for.",
+            "description": "Your thread, the threads it leads, those they lead, and the subagents of all of them, in one tree: status, model, branch, changed lines, tokens, price and latest reply of each. Pass `scope: \"project\"` to also include all other active threads in the project and a `project_pulse` summary (milestone, directions, manager).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread_id": { "type": "string", "description": "The thread at the top (default: yours)" },
                     "project_id": { "type": "string", "description": "Project ID or name, to start at the Master of that project" },
-                    "include_completed_subagents": { "type": "boolean", "description": "Also subagents that are through (default true)" }
+                    "include_completed_subagents": { "type": "boolean", "description": "Also subagents that are through (default true)" },
+                    "scope": { "type": "string", "enum": ["led", "project"], "description": "led (default): only led descendants. project: also include other active threads in the same project plus project_pulse." }
                 }
             }
         }),
@@ -826,7 +827,10 @@ async fn tree(base_url: &str, args: &Value) -> Result<Value> {
         calling_thread_id().context("Say which thread with `thread_id`, or which project with `project_id`.")?
     };
     let completed = args["include_completed_subagents"].as_bool().unwrap_or(true);
-    let path = format!("/api/threads/{}/tree?include_completed_subagents={completed}", percent_encode(&top));
+    let mut path = format!("/api/threads/{}/tree?include_completed_subagents={completed}", percent_encode(&top));
+    if let Some(scope) = opt_str(args, "scope") {
+        path.push_str(&format!("&scope={}", percent_encode(&scope)));
+    }
     api_json_ok(base_url, Method::GET, &path, None).await
 }
 

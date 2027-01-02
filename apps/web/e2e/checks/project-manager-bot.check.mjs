@@ -1,0 +1,150 @@
+// End-to-end proof for the dedicated Project Manager Bot: adoption, auto-adoption, live Project Manager Pulse,
+// project-wide nb_thread_tree(scope: "project"), pause/resume, and owner-only configuration boundaries.
+import assert from "node:assert/strict";
+import { connect, poll } from "../helpers.mjs";
+import { daemon } from "../sandbox.mjs";
+
+export const options = { projects: 2, threads: 2, messages: 0 };
+
+export default async function ({ sandbox, chrome, check }) {
+  const [{ project, threads }, foreign] = sandbox.projects;
+  const root = `/api/projects/${project.id}`;
+  const { api } = sandbox;
+  const { thread: master } = await api("POST", `${root}/master/enable`, {});
+
+  // Add a pinned Design Direction + active Vision milestone so the Manager Bot receives full project context.
+  await api("POST", `${root}/directions`, {
+    action: "save",
+    title: "Visual Craft Anchor",
+    body: "Keep warm parchment surfaces and never ship generic dark cards.",
+    kind: "design",
+    pinned: true,
+    references: ["docs/brand.md"],
+  });
+  await api("POST", `${root}/swarm/mission`, {
+    action: "start",
+    revision: 0,
+    capacity: 2,
+    vision: "Coordinate all project threads around one cohesive vision.",
+    milestone: "Ship coordinated release",
+    acceptance: "All threads aligned and verified.",
+  });
+
+  // Open Vision & Tracker in Chrome and enable the Project Manager Bot via the real UI.
+  const page = await chrome.page(sandbox.base, "desktop");
+  await page.goto(`/?project=${project.id}&thread=${master.id}`);
+  await page.until("document.querySelector('.nb-project-tabs button:last-child')");
+  await page.click(".nb-project-tabs button:last-child");
+  await page.until("document.querySelector('.nb-manager .direction-toggle')");
+  await page.click(".nb-manager .direction-toggle");
+  await page.until("document.querySelector('.nb-manager select[name=provider_id] option[value=mock]')");
+  await page.ev(`(() => {
+    const p = document.querySelector('.nb-manager select[name=provider_id]');
+    p.value = 'mock';
+    p.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await page.until("document.querySelector('.nb-manager select[name=model]')?.value === 'mock-1'");
+  await page.click(".nb-manager button.save");
+
+  check(
+    "enabling project manager adopts existing standalone threads without touching master or foreign projects",
+    await page.until("document.querySelector('.nb-manager .direction-toggle span')?.textContent.includes('Active') && document.querySelector('.nb-manager .direction-toggle span')?.textContent.includes('2 managed')"),
+  );
+
+  const initial = await api("GET", `${root}/manager`);
+  const mgrThreadId = initial.manager?.thread_id;
+  check("manager thread created in lead mode with 2 managed and 0 unmanaged threads", !!mgrThreadId && initial.managed_count === 2 && initial.unled_count === 0);
+
+  // Verify foreign project threads were not touched.
+  const foreignState = await api("GET", `/api/threads/${foreign.threads[0].id}/state`);
+  check("foreign project thread remains untouched", foreignState.thread.led_by == null);
+
+  // Create a 3rd standalone thread in this project; auto-adopt should immediately attach it to the Manager Bot.
+  const { thread: third } = await api("POST", `${root}/threads`, { title: "Shader polish pass" });
+  check("new standalone thread is auto-adopted by the active Project Manager Bot", third.led_by === mgrThreadId, JSON.stringify(third.led_by));
+
+  // Click "Check in now" and verify the Manager Bot receives the live Project Manager Pulse + Design Direction.
+  await page.ev("document.querySelector('.nb-manager button.save').scrollIntoView({ block: 'center' })");
+  await page.ev(`[...document.querySelectorAll('.nb-manager button')].find(b => b.textContent.includes('Check in now')).click()`);
+
+  const heardPulse = await poll(() => {
+    return sandbox.model.requests.some(r => {
+      const text = JSON.stringify(r.messages ?? []);
+      return (
+        text.includes("## Project Manager Pulse") &&
+        text.includes("Shader polish pass") &&
+        text.includes(threads[0].id) &&
+        text.includes("Visual Craft Anchor") &&
+        text.includes("Ship coordinated release")
+      );
+    });
+  }, 15000);
+  check("manager check-in receives live Project Manager Pulse with all project threads, direction, and milestone", heardPulse);
+
+  if (process.env.PROJECT_MANAGER_CAPTURE) {
+    await page.shot(process.env.PROJECT_MANAGER_CAPTURE);
+  }
+
+  // Test nb_thread_tree with scope: "project" from Master (which sees Manager + managed threads in other_threads).
+  const mcp = connect(daemon(), ["mcp-stdio"], {
+    NB_CODE_URL: sandbox.base,
+    NB_CODE_HOME: sandbox.home,
+    NB_CODE_THREAD_ID: master.id,
+    HOME: sandbox.home,
+  });
+  try {
+    await mcp.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "check", version: "1" } });
+    const projTree = await mcp.call("nb_thread_tree", { scope: "project" });
+    check(
+      "nb_thread_tree scope=project returns other project threads and project_pulse",
+      !projTree.failed &&
+        Array.isArray(projTree.data?.other_threads) &&
+        projTree.data.other_threads.some(t => t.thread_id === third.id) &&
+        projTree.data?.project_pulse?.manager_thread_id === mgrThreadId &&
+        projTree.data?.project_pulse?.pinned_directions === 1,
+      JSON.stringify(projTree.data?.project_pulse),
+    );
+  } finally {
+    mcp.close();
+  }
+
+  // Negative check: an agent from another project cannot inspect this project's threads via scope=project.
+  const foreignMcp = connect(daemon(), ["mcp-stdio"], {
+    NB_CODE_URL: sandbox.base,
+    NB_CODE_HOME: sandbox.home,
+    NB_CODE_THREAD_ID: foreign.threads[0].id,
+    HOME: sandbox.home,
+  });
+  try {
+    await foreignMcp.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "check", version: "1" } });
+    const denied = await foreignMcp.call("nb_thread_tree", { thread_id: master.id, scope: "project" });
+    check("foreign project agent is refused nb_thread_tree scope=project", denied.failed);
+  } finally {
+    foreignMcp.close();
+  }
+
+  // Negative checks: pausing blocks check-in (409) and stops auto-adoption of newly created threads.
+  await api("POST", `${root}/manager`, { action: "pause" });
+  await assert.rejects(api("POST", `${root}/manager`, { action: "check_in" }), /409/);
+  const { thread: fourth } = await api("POST", `${root}/threads`, { title: "Standalone while paused" });
+  check("paused manager does not auto-adopt new standalone threads", fourth.led_by == null);
+
+  // Resuming + adopt_all picks up the 4th thread cleanly.
+  const resumed = await api("POST", `${root}/manager`, { action: "resume" });
+  check("resuming manager re-adopts unmanaged threads", resumed.managed_count === 4 && resumed.unled_count === 0, JSON.stringify(resumed.managed_count));
+
+  check("no desktop errors", page.errors.length === 0, page.errors.join("; "));
+  await page.close();
+
+  // Phone responsive check.
+  const phone = await chrome.page(sandbox.base, "phone");
+  await phone.goto(`/?project=${project.id}&thread=${master.id}`);
+  await phone.until("document.querySelector('.nb-project-tabs button:last-child')");
+  await phone.click(".nb-project-tabs button:last-child");
+  await phone.until("document.querySelector('.nb-manager .direction-toggle')");
+  await phone.click(".nb-manager .direction-toggle");
+  await phone.until("document.querySelector('.nb-manager button.save')");
+  check("phone manager card has no horizontal overflow", await phone.ev("document.querySelector('.nb-manager').scrollWidth <= document.querySelector('.nb-manager').clientWidth + 1"));
+  check("no phone errors", phone.errors.length === 0, phone.errors.join("; "));
+  await phone.close();
+}

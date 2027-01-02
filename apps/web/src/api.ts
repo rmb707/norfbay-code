@@ -75,8 +75,11 @@ import type {
   SavedSignIn,
   SubagentLane,
   SwarmSnapshot,
+  DirectionKind,
+  DirectionSummary,
   DirectionView,
   ProjectDirection,
+  ProjectManagerStatus,
   SystemStatusPayload,
   TeamEvent,
   TeamIntentLease,
@@ -766,14 +769,35 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/swarm/mission`, {
       method: "POST", body: JSON.stringify(data),
     }),
-  projectDirections: (projectId: string, view: DirectionView, q: string, before?: string) =>
-    jsonFetch<{items: ProjectDirection[]; next_before: string | null}>(
-      `/api/projects/${encodeURIComponent(projectId)}/directions?${new URLSearchParams({ view, q, ...(before && { before }) })}`
+  projectDirections: (projectId: string, view: DirectionView, q: string, before?: string, kind?: DirectionKind | "") =>
+    jsonFetch<{items: ProjectDirection[]; next_before: string | null; summary?: DirectionSummary}>(
+      `/api/projects/${encodeURIComponent(projectId)}/directions?${new URLSearchParams({ view, q, ...(before && { before }), ...(kind && { kind }) })}`
     ),
   projectDirection: (projectId: string, view: DirectionView, id: string) =>
     jsonFetch<ProjectDirection>(`/api/projects/${encodeURIComponent(projectId)}/directions?${new URLSearchParams({ view, id })}`),
-  changeDirection: (projectId: string, change: {action: "save"; title: string; source_message?: string; body?: string; replaces?: string} | {action: "retire"; id: string}) =>
+  changeDirection: (
+    projectId: string,
+    change:
+      | { action: "save"; title: string; source_message?: string; body?: string; replaces?: string; kind?: DirectionKind; pinned?: boolean; references?: string[] }
+      | { action: "pin"; id: string; pinned: boolean }
+      | { action: "retire"; id: string }
+  ) =>
     jsonFetch<{id: string}>(`/api/projects/${encodeURIComponent(projectId)}/directions`, { method: "POST", body: JSON.stringify(change) }),
+  projectManager: (projectId: string) =>
+    jsonFetch<ProjectManagerStatus>(`/api/projects/${encodeURIComponent(projectId)}/manager`),
+  changeProjectManager: (
+    projectId: string,
+    action:
+      | { action: "configure"; provider_id: string; model: string; effort?: string; auto_adopt?: boolean; enabled?: boolean }
+      | { action: "adopt_all" }
+      | { action: "check_in"; note?: string }
+      | { action: "pause" }
+      | { action: "resume" }
+  ) =>
+    jsonFetch<ProjectManagerStatus>(`/api/projects/${encodeURIComponent(projectId)}/manager`, {
+      method: "POST",
+      body: JSON.stringify(action),
+    }),
   swarmSnapshot: (projectId: string) =>
     jsonFetch<SwarmSnapshot>(`/api/projects/${encodeURIComponent(projectId)}/swarm`),
   /** Uses one of the tools agents have for the board. */

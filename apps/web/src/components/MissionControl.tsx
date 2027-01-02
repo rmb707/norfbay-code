@@ -1,7 +1,8 @@
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { ArrowUpRight, CheckCircle2, Circle, Pause, Play, Target } from "lucide-react";
 import type { ProjectChat } from "./ProjectTabs";
 import { api, errorText } from "../api";
+import { isOffered, loadCrew, useCrew } from "../crew/crew";
 import type { ProjectMission } from "../types";
 import "./MissionControl.css";
 
@@ -44,6 +45,12 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
 }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const crew = useCrew();
+  useEffect(() => {
+    if (crew.length === 0) void loadCrew().catch(() => {});
+  }, [crew.length]);
+  const builders = crew.filter(member => isOffered(member, projectId) && member.hands === "change");
+  const reviewers = crew.filter(member => isOffered(member, projectId) && member.hands === "look");
   const save = async (act: () => Promise<unknown>, form?: HTMLFormElement) => {
     if (saving) return;
     setSaving(true);
@@ -70,8 +77,16 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
     const value = (name: string) => String(data.get(name) ?? "").trim();
     const revision = mission?.revision ?? 0;
     if (action === "task") {
+      const agent = value("agent");
+      const reviewer = value("reviewer");
       void save(() => api.swarmTool(projectId, "nb_swarm_claim", {
-        action: "create_subtask", title: value("title"), verify_cmd: value("check"), parent_scope: value("scope"), revision: String(revision),
+        action: "create_subtask",
+        title: value("title"),
+        verify_cmd: value("check"),
+        parent_scope: value("scope"),
+        revision: String(revision),
+        ...(agent ? { agent } : {}),
+        ...(reviewer ? { reviewer } : {}),
       }), form);
     } else {
       void save(() => api.setMission(projectId, action === "accept"
@@ -163,8 +178,16 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
         <div className="work">
           {mission.tasks.map(task => <details key={task.id}>
             <summary>{task.stage === "done" ? <CheckCircle2 size={16} className="done" /> : <Circle size={15} className={task.stage} />}
-              <span>{task.title}</span><small className={task.stage}>{states[task.stage]}</small></summary>
+              <span>{task.title}</span>
+              {task.agent && <em className="agent-badge">@{task.agent}</em>}
+              <small className={task.stage}>{states[task.stage]}</small></summary>
             {task.waiting_for && <p>Waiting for {task.waiting_for.join(", ")}</p>}
+            {(task.agent || task.reviewer_agent) && <p>
+              <strong>Agents</strong>{" "}
+              {task.agent ? `@${task.agent}` : "Default builder"}
+              {" → "}
+              {task.reviewer_agent ? `@${task.reviewer_agent}` : task.agent === "design" ? "@director (auto)" : "Independent review"}
+            </p>}
             <p><strong>Check</strong> {task.verify_cmd}</p>
             {task.parent_scope && <p><strong>Scope</strong> {task.parent_scope}</p>}
             {task.worker && !task.worker.startsWith("slot_") &&
@@ -192,7 +215,21 @@ export function MissionControl({ projectId, mission, reload, chat, openChat, loa
               <Field saving={saving} label="Task" name="title" limit={180} />
               <Field saving={saving} label="How to verify it" name="check" limit={400} />
               <label>File or folder (optional)<input className="scope" name="scope" placeholder="For example, src/accounts" readOnly={saving} /></label>
-              <p>Tasks in separate folders can run together. Leave this blank to work on this task alone.</p>
+              <div className="agent-pickers">
+                <label>Agent
+                  <select name="agent" disabled={saving} defaultValue="">
+                    <option value="">Default builder</option>
+                    {builders.map(m => <option key={m.id} value={m.name}>@{m.name} — {m.does}</option>)}
+                  </select>
+                </label>
+                <label>Reviewer
+                  <select name="reviewer" disabled={saving} defaultValue="">
+                    <option value="">Auto (Director for Design, Review otherwise)</option>
+                    {reviewers.map(m => <option key={m.id} value={m.name}>@{m.name} — {m.does}</option>)}
+                  </select>
+                </label>
+              </div>
+              <p>Tasks in separate folders can run together. Leave the folder blank to work on this task alone.</p>
               <button disabled={saving}>Queue task</button>
             </form>
           </details>

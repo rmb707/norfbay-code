@@ -330,6 +330,11 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("thought_queue", "by_agent", "INTEGER NOT NULL DEFAULT 0"),
     // A pre-existing code review did not attest to the task's acceptance check.
     ("mission_reviews", "passed_check", "TEXT NOT NULL DEFAULT ''"),
+    ("mission_tasks", "agent", "TEXT NOT NULL DEFAULT ''"),
+    ("mission_tasks", "reviewer_agent", "TEXT NOT NULL DEFAULT ''"),
+    ("project_directions", "kind", "TEXT NOT NULL DEFAULT 'general'"),
+    ("project_directions", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ("project_directions", "refs_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("outside_copies", "changed_at", "TEXT NOT NULL DEFAULT ''"),
     ("outside_copies", "whose", "TEXT NOT NULL DEFAULT ''"),
     ("outside_copies", "branch", "TEXT NOT NULL DEFAULT ''"),
@@ -1033,6 +1038,7 @@ impl Store {
         conn.execute_batch(crate::lessons::SCHEMA)?;
         conn.execute_batch(crate::memory::SCHEMA)?;
         conn.execute_batch(crate::directions::SCHEMA)?;
+        conn.execute_batch(crate::manager::SCHEMA)?;
         conn.execute_batch(crate::swarm::SCHEMA)?;
         conn.execute_batch(crate::undone_parts::SCHEMA)?;
         conn.execute_batch(
@@ -1819,6 +1825,7 @@ impl Store {
                 "lessons",
                 "memories",
                 "project_directions",
+                "project_managers",
             ] {
                 tx.execute(&format!("UPDATE OR IGNORE {table} SET project_id = ?1 WHERE project_id = ?2"), params![primary_id, dup_id])?;
             }

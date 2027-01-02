@@ -14,7 +14,7 @@ export interface AgentName {
   name: string;
 }
 
-/** An agent with a name and one job. Seven come with the app, and the person makes others. */
+/** An agent with a name and one job. Eight come with the app, and the person makes others. */
 export interface CrewMember extends AgentName {
   /** Its job in a few words. */
   does: string;

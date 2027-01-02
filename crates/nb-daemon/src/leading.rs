@@ -163,6 +163,13 @@ pub(crate) async fn pass_on(state: &Arc<AppState>, mut ids: Vec<String>) {
             None
         };
         let Some(leader) = leader.or_else(|| leader_of(state, &thread)) else { continue };
+        // A paused Project Manager Bot stays quiet for ordinary managed threads,
+        // but never drops a mission worker's return if the same thread is also Master.
+        if !state.store.is_mission_worker(&thread.id)
+            && state.store.project_manager_by_thread(&leader.id).ok().flatten().is_some_and(|m| !m.enabled)
+        {
+            continue;
+        }
         // One of its own can have ended a moment ago, and its message is still on the way.
         for led in state.store.led_threads(&id).unwrap_or_default() {
             if !ids.contains(&led.id) {

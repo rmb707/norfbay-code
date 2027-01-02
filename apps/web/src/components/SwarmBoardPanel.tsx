@@ -1,4 +1,5 @@
 import { ProjectDirections } from "./ProjectDirections";
+import { ProjectManagerCard } from "./ProjectManagerCard";
 import type { ProjectChat } from "./ProjectTabs";
 import { MissionControl } from "./MissionControl";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -128,6 +129,7 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
 
   if (chat && openChat && board) return <>
     <ProjectDirections key={projectId + "-direction"} projectId={projectId} />
+    <ProjectManagerCard key={projectId + "-manager"} projectId={projectId} inspect={chat.inspect} />
     <MissionControl key={projectId} projectId={projectId} mission={board.mission} reload={load} chat={chat} openChat={openChat} loadError={error} />
   </>;
 

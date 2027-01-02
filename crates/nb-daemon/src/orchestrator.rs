@@ -1798,7 +1798,7 @@ pub async fn spawn_lane(
         updated_at: now,
     };
     // A read-only review of a returned task uses that task's slot even at capacity one.
-    let review = if by_agent && role == AgentRole::Reviewer && parent_lane_id.is_none() && member.is_none() {
+    let review = if by_agent && role == AgentRole::Reviewer && parent_lane_id.is_none() {
         state.store.reserve_task_review(project_id, lane.parent_thread_id.as_deref().unwrap_or_default(), &title)?
     } else {
         None
@@ -3281,7 +3281,16 @@ async fn execute_lane_body(args: Box<LaneExecArgs>, _lane_permit: Option<crate::
         && lane.parent_thread_id.as_deref().is_some_and(|id| !state.store.quotes_strangers(id))
         && let Some(last) = messages.last_mut()
     {
-        match state.store.direction_brief(&project.id, &format!("{} {}", lane.title, lane.prompt)) {
+        let focus_kinds: &[&str] = match (member.as_ref().map(|m| m.name.as_str()), lane.agent_role) {
+            (Some("design"), _) => &["design", "vision", "lore", "rules"],
+            (Some("director"), _) => &["design", "vision", "rules", "lore"],
+            (Some("review"), _) | (None, AgentRole::Reviewer) => &["rules", "design", "vision", "architecture"],
+            (Some("tester"), _) | (_, AgentRole::Operator) => &["vision", "design", "rules"],
+            (Some("build" | "bugs" | "speed"), _) | (_, AgentRole::Builder) => &["architecture", "rules", "design"],
+            (_, AgentRole::Reviewer) => &["rules", "design", "vision", "lore"],
+            _ => &["vision", "design", "rules"],
+        };
+        match state.store.direction_brief_for(&project.id, &format!("{} {}", lane.title, lane.prompt), focus_kinds) {
             Ok(brief) => last.content.push_str(&brief),
             Err(error) => tracing::warn!("Could not load project directions: {error}"),
         }

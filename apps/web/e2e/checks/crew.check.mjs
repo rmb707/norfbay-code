@@ -44,7 +44,7 @@ export default async function ({ sandbox, chrome, check }) {
 
   await page.type("/agents");
   await page.key("Enter");
-  check("/agents shows everyone who can be called", await page.until("document.querySelector('[data-crew-roster=\"7\"]')"));
+  check("/agents shows everyone who can be called", await page.until("document.querySelector('[data-crew-roster=\"8\"]')"));
   await page.click("[data-crew-roster] [data-crew-pick=scout]");
   check("a click there calls one into the open thread", await page.until(`${box}.value === '@scout ' && document.activeElement === ${box}`), await page.ev(`${box}.value`));
   check("and the send button says so", (await page.ev("document.querySelector('[data-send-button]').getAttribute('aria-label')")) === "Call in");

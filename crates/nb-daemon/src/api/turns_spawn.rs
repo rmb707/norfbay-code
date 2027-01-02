@@ -584,7 +584,10 @@ pub(super) async fn prepare_thread_turn(
         if crate::memory_api::whose_work(state, Some(&thread.id), effective_workspace_root) == crate::memory_api::Work::Own
             && !state.store.quotes_strangers(&thread.id)
         {
-            brief.push_str(&state.store.direction_brief(&project.id, &run.task)?);
+            brief.push_str(&state.store.direction_brief_for(&project.id, &run.task, &["vision", "design", "rules"])?);
+            if state.store.project_manager_by_thread(&thread.id)?.is_some_and(|m| m.project_id == project.id && m.enabled) {
+                brief.push_str(&crate::project_manager::pulse_brief(state, &project.id, &thread.id));
+            }
         }
         if let Some(last) = messages.last_mut().filter(|m| m.role == "user") {
             last.content.push_str(&brief);

@@ -116,6 +116,7 @@ mod project_brief;
 mod project_file;
 mod project_folder;
 mod project_keys;
+mod project_manager;
 mod project_setup;
 mod project_work;
 mod provider_models;

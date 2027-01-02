@@ -36,6 +36,7 @@ pub mod lessons;
 pub mod loops;
 mod machine;
 pub mod makers;
+pub mod manager;
 pub mod memory;
 pub mod model_catalog;
 #[cfg(test)]

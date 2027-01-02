@@ -24,7 +24,8 @@ pub(crate) const SCHEMA: &str = "
         revision INTEGER NOT NULL, worker TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT 'open',
         result TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
         base_sha TEXT NOT NULL DEFAULT '', base_ref TEXT NOT NULL DEFAULT '',
-        commit_sha TEXT NOT NULL DEFAULT '', review TEXT NOT NULL DEFAULT ''
+        commit_sha TEXT NOT NULL DEFAULT '', review TEXT NOT NULL DEFAULT '',
+        agent TEXT NOT NULL DEFAULT '', reviewer_agent TEXT NOT NULL DEFAULT ''
     );
     -- Each task keeps its slot through its independent review. A verdict is not acceptance evidence.
     CREATE TABLE IF NOT EXISTS mission_followups (
@@ -158,6 +159,7 @@ pub fn swarm_tools() -> Vec<Value> {
             json!({
                 "query": text("Words to look for, best match first"),
                 "direction_query":text("Find current owner-approved project directions by phrase. An empty string lists them."),
+                "direction_kind":text("Filter current project directions by category: general, vision, design, rules, architecture, or lore."),
                 "direction_id":text("Read the owner's current wording by ID, in 4,000 character pages."),
                 "offset":{"type":"integer","minimum":0,"description":"Use next_offset for the rest of a direction"},
                 "before":text("Use next_before for older matching directions")
@@ -189,6 +191,8 @@ pub fn swarm_tools() -> Vec<Value> {
                 "depends_on": texts("create_subtask: ids of tasks that have to be done first"),
                 "parent_scope": text("create_subtask: the file or folder it is about"),
                 "verify_cmd": text("create_subtask: command that shows it is done"),
+                "agent": text("create_subtask: specialist builder agent name (for example build, design, bugs, speed, or a custom project agent)"),
+                "reviewer": text("create_subtask: independent read-only reviewer agent name (for example review, director, or a custom read-only agent)"),
                 "landed_id": text("update_subtask done: independently confirmed merged work for this mission task"),
                 "task_id": text("update_subtask: the task's id"),
                 "status": { "type": "string", "enum": ["open", "claimed", "blocked", "done"], "description": "update_subtask: the new status" },
@@ -1571,5 +1575,73 @@ mod tests {
         assert_eq!(m["tasks"][0]["worker"], "lane_original");
         assert_eq!(m["used"], 1);
         assert_eq!(m["done"], 0);
+    }
+
+    #[test]
+    fn mission_tasks_validate_specialist_agents_and_reviewers() {
+        let (store, p) = board();
+        store
+            .set_mission(
+                &p,
+                &json!({"action":"start","vision":"Distinct visual craft","milestone":"Polish","acceptance":"Verified","capacity":2,"revision":0}),
+            )
+            .unwrap()
+            .unwrap();
+        let ok = run(
+            &store,
+            &p,
+            &chat("thr_a"),
+            "nb_swarm_claim",
+            json!({"action":"create_subtask","title":"Refine HUD","verify_cmd":"Screenshot HUD","agent":"@design","reviewer":"director"}),
+        )
+        .unwrap();
+        assert_eq!(ok["ok"], true);
+        let m = store.mission(&p).unwrap().unwrap();
+        assert_eq!(m["tasks"][0]["agent"], "design");
+        assert_eq!(m["tasks"][0]["reviewer_agent"], "director");
+        assert!(store.mission_brief(&p, "thr_a").unwrap().contains("[@design -> @director]"));
+
+        // Negative cases: unknown agent, wrong hands (read-only as builder, mutating as reviewer), foreign project agent.
+        for bad in [
+            json!({"action":"create_subtask","title":"Unknown","verify_cmd":"ok","agent":"ghost"}),
+            json!({"action":"create_subtask","title":"Readonly builder","verify_cmd":"ok","agent":"director"}),
+            json!({"action":"create_subtask","title":"Screen builder","verify_cmd":"ok","agent":"tester"}),
+            json!({"action":"create_subtask","title":"Mutating reviewer","verify_cmd":"ok","reviewer":"design"}),
+        ] {
+            assert!(run(&store, &p, &chat("thr_a"), "nb_swarm_claim", bad).is_err());
+        }
+
+        // Custom project-scoped agent is allowed in its project and refused elsewhere.
+        let custom: crate::CrewMember = serde_json::from_value(json!({
+            "id": "crew_loreguard",
+            "name": "loreguard",
+            "does": "Checks lore continuity",
+            "hands": "look",
+            "project_id": "other_project"
+        }))
+        .unwrap();
+        store.save_crew_member(&custom).unwrap();
+        assert!(
+            run(
+                &store,
+                &p,
+                &chat("thr_a"),
+                "nb_swarm_claim",
+                json!({"action":"create_subtask","title":"Foreign reviewer","verify_cmd":"ok","reviewer":"loreguard"})
+            )
+            .is_err()
+        );
+        let own_custom = crate::CrewMember { id: "crew_craft".into(), name: "craft".into(), project_id: Some(p.clone()), ..custom };
+        store.save_crew_member(&own_custom).unwrap();
+        assert!(
+            run(
+                &store,
+                &p,
+                &chat("thr_a"),
+                "nb_swarm_claim",
+                json!({"action":"create_subtask","title":"Own reviewer","verify_cmd":"ok","agent":"bugs","reviewer":"craft"})
+            )
+            .is_ok()
+        );
     }
 }

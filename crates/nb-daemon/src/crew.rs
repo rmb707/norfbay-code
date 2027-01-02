@@ -101,7 +101,7 @@ pub fn everyone(state: &AppState) -> Vec<CrewMember> {
 }
 
 /// An agent that came with the app stays from its first task on. A draft waits for the person.
-fn joins(state: &AppState, member: &CrewMember) -> Result<()> {
+pub(crate) fn joins(state: &AppState, member: &CrewMember) -> Result<()> {
     if state.store.crew_member(&member.id)?.is_none() {
         state.store.save_crew_member(member)?;
         crew_changed(state);

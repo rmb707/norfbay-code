@@ -108,22 +108,34 @@ struct Pending {
 #[derive(Deserialize)]
 struct TreeQuery {
     include_completed_subagents: Option<bool>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
-async fn tree_api(State(state): State<Arc<AppState>>, Path(id): Path<String>, asker: Asker, Query(q): Query<TreeQuery>) -> Response {
+async fn tree_api(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    by: ByAgent,
+    headers: axum::http::HeaderMap,
+    asker: Asker,
+    Query(q): Query<TreeQuery>,
+) -> Response {
     let root = match state.store.get_thread(&id) {
         Ok(Some(root)) => root,
         Ok(None) => return fail(StatusCode::NOT_FOUND, "thread not found"),
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
+    let project_id = root.project_id.clone();
     // Someone else may lead it. Here it is the top, and those below come before the ones under them.
     let below = led_below(&state, &id).into_iter().filter(|thread| asker.stays_in(&thread.project_id).is_ok());
     let threads: Vec<Thread> = std::iter::once(root).chain(below).collect();
+    let seen: std::collections::HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
     let approvals = state.store.list_pending_approvals().unwrap_or_default();
     let (mut totals, mut pending) = (Totals::default(), Vec::new());
+    let with_completed = q.include_completed_subagents.unwrap_or(true);
     let mut nodes = Vec::with_capacity(threads.len());
     for thread in &threads {
-        nodes.push(node(&state, thread, &approvals, q.include_completed_subagents.unwrap_or(true), &mut totals, &mut pending).await);
+        nodes.push(node(&state, thread, &approvals, with_completed, &mut totals, &mut pending).await);
     }
     // From the end, so that a thread has all of its own by the time it goes under its leader.
     let mut below: HashMap<String, Vec<Node>> = HashMap::new();
@@ -135,6 +147,49 @@ async fn tree_api(State(state): State<Arc<AppState>>, Path(id): Path<String>, as
             Some(leader) => below.entry(leader).or_default().push(node),
             None => top = Some(node),
         }
+    }
+    let project_scope = q.scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("project"));
+    if project_scope {
+        if by.0 {
+            let Ok(Some(caller)) = crate::memory_api::chat_of_agent(&state, &headers, None) else {
+                return fail(StatusCode::FORBIDDEN, "Project scope requires a project chat.");
+            };
+            if caller.project_id != project_id || state.store.quotes_strangers(&caller.id) {
+                return fail(StatusCode::FORBIDDEN, "This chat cannot read project-wide threads.");
+            }
+        }
+        if asker.stays_in(&project_id).is_err() || state.store.quotes_strangers(&id) {
+            return fail(StatusCode::FORBIDDEN, "This thread cannot read project-wide threads.");
+        }
+        let mut other_totals = Totals::default();
+        let mut other_threads = Vec::new();
+        for thread in state.store.list_threads(&project_id, false).unwrap_or_default() {
+            if thread.status == "archived" || seen.contains(&thread.id) || state.store.quotes_strangers(&thread.id) {
+                continue;
+            }
+            other_threads.push(node(&state, &thread, &approvals, with_completed, &mut other_totals, &mut pending).await);
+        }
+        pending.sort_by_key(|it| it.need.created_at);
+        let mission = state.store.mission(&project_id).ok().flatten();
+        let directions = state.store.direction_summary(&project_id).unwrap_or_else(|_| json!({}));
+        let manager = state.store.project_manager(&project_id).ok().flatten();
+        let project_pulse = json!({
+            "milestone": mission.as_ref().and_then(|m| m["milestone"].as_str()),
+            "done": mission.as_ref().and_then(|m| m["done"].as_u64()).unwrap_or(0),
+            "total_tasks": mission.as_ref().and_then(|m| m["tasks"].as_array()).map_or(0, Vec::len),
+            "active_directions": directions["total"].as_i64().unwrap_or(0),
+            "pinned_directions": directions["pinned"].as_i64().unwrap_or(0),
+            "manager_thread_id": manager.as_ref().map(|m| m.thread_id.as_str()),
+            "other_threads_count": other_threads.len(),
+        });
+        return Json(json!({
+            "root": top,
+            "totals": totals,
+            "pending_inputs": pending,
+            "other_threads": other_threads,
+            "project_pulse": project_pulse
+        }))
+        .into_response();
     }
     pending.sort_by_key(|it| it.need.created_at);
     Json(json!({ "root": top, "totals": totals, "pending_inputs": pending })).into_response()

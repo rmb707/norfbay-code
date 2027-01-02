@@ -62,10 +62,11 @@ macro_rules! job {
 
 /// The agents that are there from the start, in the order they are offered. Each has something that shows whether its job
 /// was done. A job without that is part of another one.
-pub static JOBS: [Playbook; 7] = [
+pub static JOBS: [Playbook; 8] = [
     job!("bugs", Change, FailedFirst, "Finds out why it breaks, and fixes the cause"),
     job!("build", Change, Works, "Builds what you ask for, from end to end"),
     job!("review", Look, Disproved, "Finds what will go wrong, before it lands"),
+    job!("director", Look, Disproved, "Guards your vision, design direction and craft before work lands"),
     job!("speed", Change, Faster, "Makes it faster, and proves it with numbers"),
     job!("design", Change, Picture, "Makes it look and feel right"),
     job!("tester", Screens, Picture, "Uses it like a person, and says what happened"),
