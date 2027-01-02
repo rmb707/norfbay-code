@@ -17,6 +17,7 @@ mod automation_triggers;
 mod automations;
 mod away;
 mod background;
+mod bot_brain;
 mod branching;
 mod browser_api;
 mod browser_pairs;

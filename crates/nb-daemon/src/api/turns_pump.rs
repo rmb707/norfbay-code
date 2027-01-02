@@ -474,8 +474,7 @@ pub(super) async fn finish_thread_turn(
     }
     let sending_queue = succeeded.then(|| SendingQueue::of(&state, &thread.id));
     state.end_run(&thread.id, run_id);
-    let failed_note = (!succeeded).then(|| attention_detail.as_str());
-    crate::project_manager::record_turn_reflection(&state, &thread.id, failed_note);
+    crate::project_manager::after_thread_turn(&state, &thread, &said, succeeded, attention_kind, &attention_detail);
     // They can answer while the reply still ends. A yes then waits in the queue, and after a no nothing is open any more.
     // Whoever answers from here on finds the thread free, and goes on from there.
     let answer = if succeeded && awaiting_approval { state.store.last_answer(&thread.id).unwrap_or_default() } else { None };

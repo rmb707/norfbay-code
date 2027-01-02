@@ -109,7 +109,7 @@ const PASSED_ON_WAIT: Duration = Duration::from_secs(3_600);
 const RESTART_WAIT: Duration = Duration::from_secs(10);
 
 /// What an agent in the sandbox may use. The others start a program outside, write a file there or change how agents work.
-pub(crate) const FROM_SANDBOX: [&str; 69] = [
+pub(crate) const FROM_SANDBOX: [&str; 72] = [
     "computer_act",
     "computer_close",
     "computer_observe",
@@ -139,6 +139,9 @@ pub(crate) const FROM_SANDBOX: [&str; 69] = [
     "nb_mcp_list",
     "nb_memory_save",
     "nb_memory_search",
+    "nb_bot_memory",
+    "nb_bot_remind",
+    "nb_bot_handoff",
     "nb_merge_subagent",
     "nb_models_list",
     "nb_notify",
@@ -3644,6 +3647,9 @@ mod tests {
             "nb_goal",
             "nb_memory_save",
             "nb_memory_search",
+            "nb_bot_memory",
+            "nb_bot_remind",
+            "nb_bot_handoff",
             "nb_thread_compare",
             "nb_automations",
             "nb_notify",

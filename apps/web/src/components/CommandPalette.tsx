@@ -1,5 +1,6 @@
 import { Infinity as LoopIcon } from "lucide-react";
 import { openLoops } from "../openLoops";
+import { openBots } from "../openBots";
 import { flushSync } from "react-dom";
 import { Fragment, useMemo, useRef, useState } from "react";
 import {
@@ -287,6 +288,7 @@ export function CommandPalette({
           act("Call an agent", "Everyone who can take a task here, and what each does", Bot, onShowAgents, KEYS.subagent),
         ]
       : []),
+    act("Bots Command Center", "Terry & always-on AI coworkers, brain files, routines & live activity", Bot, () => openBots({ projectId: projectId ?? undefined })),
     act("Show or hide the sidebar", "Projects and threads", PanelLeft, onToggleSidebar, KEYS.sidebar),
     act("Automations", "Prompts sent at set times, or when something happens", CalendarClock, onOpenAutomations, KEYS.automations),
     act("Integrations", "GitHub, GitLab, Linear, Jira, Slack and connectors", Plug, onOpenConnectors, KEYS.connectors),

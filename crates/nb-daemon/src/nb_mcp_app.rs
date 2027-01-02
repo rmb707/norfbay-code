@@ -200,6 +200,43 @@ pub fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "nb_bot_memory",
+            "description": "For Project Bots (Terry, Manager, Director, QA, etc.): read your persistent SOUL.md / HEARTBEAT.md / MEMORY.md files, append a durable takeaway to MEMORY.md that survives all context-window rollovers, or update a brain file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "append", "set"], "description": "read (default), append (add durable line to MEMORY.md), or set (replace soul/heartbeat/memory)" },
+                    "note": { "type": "string", "description": "For append: concise durable takeaway to remember across context rollovers" },
+                    "file": { "type": "string", "enum": ["soul", "heartbeat", "memory"], "description": "For set: which brain file to replace" },
+                    "content": { "type": "string", "description": "For set: full Markdown content" }
+                }
+            }
+        }),
+        json!({
+            "name": "nb_bot_remind",
+            "description": "For Project Bots: schedule a dynamic self-reminder so NB Code wakes you automatically in N minutes to check a build, PR, test run, or blocked worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "in_minutes": { "type": "integer", "description": "Minutes from now to wake up (1 to 10080)" },
+                    "note": { "type": "string", "description": "What to inspect or do when the reminder fires" }
+                },
+                "required": ["in_minutes", "note"]
+            }
+        }),
+        json!({
+            "name": "nb_bot_handoff",
+            "description": "For Project Bots: hand off a task, infra blocker, or visual QA check directly to a peer bot in the same project (by bot ID, name like `Terry`, or role like `director`), waking them and logging the handoff in both Live Activity Feeds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_bot": { "type": "string", "description": "Target peer bot name (e.g. `Terry`, `Visual Director`), role, or bot ID" },
+                    "message": { "type": "string", "description": "Clear handoff brief with exact files, thread IDs, or check to verify" }
+                },
+                "required": ["target_bot", "message"]
+            }
+        }),
+        json!({
             "name": "nb_thread_compare",
             "description": "Run one prompt on up to 4 models at once. Each gets a copy of the thread and its own git worktree with the same files. Follow each returned thread_id with nb_thread_wait.",
             "inputSchema": {
@@ -315,6 +352,9 @@ pub async fn execute(base_url: &str, name: &str, args: &Value, images: &mut Vec<
         "nb_goal" => goal(base_url, args).await,
         "nb_memory_save" => memory_save(base_url, args).await,
         "nb_memory_search" => memory_search(base_url, args).await,
+        "nb_bot_memory" => bot_memory_tool(base_url, args).await,
+        "nb_bot_remind" => bot_remind_tool(base_url, args).await,
+        "nb_bot_handoff" => bot_handoff_tool(base_url, args).await,
         "nb_thread_compare" => compare(base_url, args).await,
         "nb_automations" => automations(base_url, args).await,
         "nb_notify" => notify(base_url, args).await,
@@ -371,6 +411,41 @@ async fn memory_search(base_url: &str, args: &Value) -> Result<Value> {
         [("project_id", memory_project(base_url, args).await?), ("q", opt_str(args, "query")), ("agent_folder", Some(own_folder()?))];
     let query: Vec<String> = words.into_iter().filter_map(|(name, value)| Some(format!("{name}={}", percent_encode(&value?)))).collect();
     api_json_ok(base_url, Method::GET, &format!("/api/memories?{}", query.join("&")), None).await
+}
+
+async fn bot_memory_tool(base_url: &str, args: &Value) -> Result<Value> {
+    let action = opt_str(args, "action").unwrap_or_else(|| "read".into());
+    let body = match action.as_str() {
+        "read" => json!({ "action": "memory_read" }),
+        "append" => json!({ "action": "memory_append", "note": req_str(args, "note")? }),
+        "set" => json!({ "action": "memory_set", "file": req_str(args, "file")?, "content": req_str(args, "content")? }),
+        other => bail!("Unknown action `{other}`. Use read, append, or set."),
+    };
+    api_json_ok(base_url, Method::POST, "/api/bots/agent-action", Some(body)).await
+}
+
+async fn bot_remind_tool(base_url: &str, args: &Value) -> Result<Value> {
+    let in_minutes = args["in_minutes"].as_i64().context("Give `in_minutes` as a positive integer.")?;
+    let note = req_str(args, "note")?;
+    api_json_ok(
+        base_url,
+        Method::POST,
+        "/api/bots/agent-action",
+        Some(json!({ "action": "remind", "in_minutes": in_minutes, "note": note })),
+    )
+    .await
+}
+
+async fn bot_handoff_tool(base_url: &str, args: &Value) -> Result<Value> {
+    let target_bot = req_str(args, "target_bot")?;
+    let message = req_str(args, "message")?;
+    api_json_ok(
+        base_url,
+        Method::POST,
+        "/api/bots/agent-action",
+        Some(json!({ "action": "handoff", "target_bot": target_bot, "message": message })),
+    )
+    .await
 }
 
 async fn status(base_url: &str, args: &Value) -> Result<Value> {

@@ -1,5 +1,6 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useLoopNavigation } from "./openLoops";
+import type { BotsTarget } from "./openBots";
 import { ActionsHost } from "./actions/ActionsHost";
 import { api } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -85,6 +86,7 @@ import { AppCommandPalette } from "./app/AppCommandPalette";
 import { FileOverlays } from "./app/FileOverlays";
 
 const LoopThread = lazy(() => import("./components/LoopThread"));
+const BotsHub = lazy(() => import("./components/BotsHub"));
 
 export default function App() {
   const { setToast, toast, announcement, readOut, notify, copyText } = useNotify();
@@ -265,6 +267,29 @@ export default function App() {
     threadIsOpen, visitedRef,
   });
   const [replyHost, setReplyHost] = useState<HTMLDivElement | null>(null);
+  const [botsHub, setBotsHub] = useState<BotsTarget | null>(null);
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<BotsTarget>).detail ?? {};
+      setNavOpen(false);
+      setBotsHub(detail);
+    };
+    const onClose = () => setBotsHub(null);
+    window.addEventListener("nb-open-bots", onOpen);
+    window.addEventListener("nb-close-bots", onClose);
+    window.addEventListener("nb-open-loops", onClose);
+    window.addEventListener("nb-thread-started", onClose);
+    return () => {
+      window.removeEventListener("nb-open-bots", onOpen);
+      window.removeEventListener("nb-close-bots", onClose);
+      window.removeEventListener("nb-open-loops", onClose);
+      window.removeEventListener("nb-thread-started", onClose);
+    };
+  }, [setNavOpen]);
+  useEffect(() => {
+    // Selecting another thread or project returns to conversation cleanly.
+    if (selectedThreadId || selectedProjectId) setBotsHub(null);
+  }, [selectedThreadId, selectedProjectId]);
   const loopView = useLoopNavigation({
     selectedProjectId, selectedThreadId, select, openStartPage, setNavOpen, setSelectedLaneId, refreshAllSoon, notify,
   });
@@ -499,6 +524,16 @@ export default function App() {
           >
             {splitShown.length > 0 && worktreeBar}
           <div className="nb-stage-cq relative flex min-h-0 min-w-0 flex-1 flex-col">
+            {botsHub ? (
+              <Suspense fallback={<div className="p-4 text-xs text-[var(--fg-muted)]">Opening Bots Command Center…</div>}>
+                <BotsHub
+                  currentProjectId={botsHub.projectId ?? selectedProjectId}
+                  initialBotId={botsHub.botId}
+                  onOpenThread={openById}
+                  onClose={() => setBotsHub(null)}
+                />
+              </Suspense>
+            ) : (
             <ProjectTabs projectId={activeState?.project.id ?? ""} chat={activeState && activeThread && isMasterView && !PANE ? {
               id: activeThread.id, title: activeState.project.title, goal, busy: turnRunning, assign: handleDispatchThread, policy,
               inspect: (workerId) => {
@@ -555,6 +590,7 @@ export default function App() {
             )}
             </ErrorBoundary>
             </ProjectTabs>
+            )}
           </div>
           </SplitView>
 

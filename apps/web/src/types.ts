@@ -2331,3 +2331,138 @@ export interface EditorChoice {
   editor: string;
   editors: { id: string; name: string }[];
 }
+
+export interface BotContextHealth {
+  used_tokens: number;
+  window_tokens: number;
+  percent: number;
+  turns_since_rollover: number;
+  auto_rollover_percent: number;
+  shield_enabled: boolean;
+}
+
+export interface BotSettings {
+  bot_id: string;
+  fallback_provider_id: string;
+  fallback_model: string;
+  auto_rollover_percent: number;
+  react_on_error: boolean;
+  react_on_review: boolean;
+  last_event_at?: string | null;
+  updated_at: string;
+}
+
+export interface BotRoutine {
+  id: string;
+  bot_id: string;
+  name: string;
+  prompt: string;
+  interval_minutes: number;
+  enabled: boolean;
+  last_run_at?: string | null;
+  created_at: string;
+}
+
+export interface BotReminder {
+  id: string;
+  bot_id: string;
+  note: string;
+  due_at: string;
+  status: string;
+  created_at: string;
+  fired_at?: string | null;
+}
+
+export interface BotActivityEntry {
+  ts: string;
+  kind: string;
+  title: string;
+  detail: string;
+  mood: string;
+  thread_id?: string | null;
+  target_bot?: string | null;
+}
+
+export interface BotBrainFiles {
+  dir: string;
+  soul: string;
+  heartbeat: string;
+  memory: string;
+}
+
+export interface GlobalBotRow {
+  id: string;
+  project_id: string;
+  project_title: string;
+  thread_id: string;
+  name: string;
+  role: string;
+  avatar: string;
+  mandate: string;
+  provider_id: string;
+  model: string;
+  cadence_minutes: number;
+  auto_adopt: boolean;
+  enabled: boolean;
+  mood: string;
+  thread_active: boolean;
+  live_status: string;
+  live_detail: string;
+  managed_count: number;
+  routines_count: number;
+  pending_reminders_count: number;
+  context_health: BotContextHealth;
+  settings: BotSettings;
+  latest_activity?: BotActivityEntry | null;
+  last_checkin_at?: string | null;
+}
+
+export interface AllBotsSnapshot {
+  bots: GlobalBotRow[];
+  projects: { id: string; title: string }[];
+  presets: ProjectBotPreset[];
+  available_providers: ProjectManagerStatus["available_providers"];
+  summary: {
+    total: number;
+    active: number;
+    working: number;
+    errored: number;
+    routines_count: number;
+    pending_reminders: number;
+  };
+}
+
+export interface BotBrainSnapshot {
+  bot: {
+    id: string;
+    project_id: string;
+    project_title: string;
+    thread_id: string;
+    name: string;
+    role: string;
+    avatar: string;
+    mandate: string;
+    provider_id: string;
+    model: string;
+    effort: string;
+    cadence_minutes: number;
+    auto_adopt: boolean;
+    enabled: boolean;
+    mood: string;
+    thread_active: boolean;
+    live_status: string;
+    live_detail: string;
+    last_checkin_at?: string | null;
+  };
+  brain: BotBrainFiles;
+  activity: BotActivityEntry[];
+  routines: BotRoutine[];
+  reminders: BotReminder[];
+  settings: BotSettings;
+  context_health: BotContextHealth;
+  facts: { key: string; content: string; updated_at: string }[];
+  peers: { id: string; name: string; role: string; avatar: string; model: string; enabled: boolean }[];
+  threads: ProjectManagerStatus["threads"];
+  available_providers: ProjectManagerStatus["available_providers"];
+  presets: ProjectBotPreset[];
+}

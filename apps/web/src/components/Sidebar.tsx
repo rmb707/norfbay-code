@@ -1,5 +1,6 @@
 import { Infinity as LoopIcon } from "lucide-react";
 import { openLoops, useLoopSummaries, runningLoop, needsOwner, type LoopSummary } from "../openLoops";
+import { openBots, useBotsSummary } from "../openBots";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlarmClock,
@@ -269,6 +270,7 @@ export const Sidebar = memo(function Sidebar({
 }) {
   useShortcuts();
   const now = useNow();
+  const botsSummary = useBotsSummary();
   const treeRef = useRef<HTMLElement>(null);
   const pressed = useRef<Element | null>(null);
   const revealed = useRef<string | null>(null);
@@ -610,32 +612,68 @@ export const Sidebar = memo(function Sidebar({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5 px-2.5 pb-2">
-        <Tooltip label="New thread" hint={here ? `In ${projectName(here.project.title)}` : "Add a project first"} shortcut={KEYS.newThread} side="bottom">
-          <button
-            type="button"
-            data-sidebar-new-thread="true"
-            onClick={() => (here ? handlers.onNewThread(here.project.id) : onAddProject())}
-            className="nb-side-action group/new min-w-0 flex-1 gap-2 pl-2.5 pr-2 text-left font-medium"
-          >
-            <SquarePen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-            <span className="min-w-0 flex-1 truncate">New thread</span>
-            <span className="text-[10.5px] font-normal text-[var(--fg-subtle)] touch:hidden">{KEYS.newThread}</span>
-          </button>
-        </Tooltip>
-        {here && here.project.id !== NO_PROJECT && (
-          <Tooltip label="Loops" hint={`Goals and tasks in ${projectName(here.project.title)}`} side="bottom">
-            <button type="button" data-open-loops aria-label="Loops" onClick={() => openLoops(here.project.id)}
-              className="nb-side-action shrink-0 justify-center gap-1.5 px-2 font-medium text-[var(--fg-muted)]">
-              <LoopIcon className="h-4 w-4" /> Loops
+      <div className="flex shrink-0 flex-col gap-1.5 px-2.5 pb-2">
+        <div className="flex items-center gap-1.5">
+          <Tooltip label="New thread" hint={here ? `In ${projectName(here.project.title)}` : "Add a project first"} shortcut={KEYS.newThread} side="bottom">
+            <button
+              type="button"
+              data-sidebar-new-thread="true"
+              onClick={() => (here ? handlers.onNewThread(here.project.id) : onAddProject())}
+              className="nb-side-action group/new min-w-0 flex-1 gap-2 pl-2.5 pr-2 text-left font-medium"
+            >
+              <SquarePen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span className="min-w-0 flex-1 truncate">New thread</span>
+              <span className="text-[10.5px] font-normal text-[var(--fg-subtle)] touch:hidden">{KEYS.newThread}</span>
             </button>
           </Tooltip>
-        )}
-        <Tooltip label="Search and commands" hint="Jump to any project, thread or action" shortcut={KEYS.palette} side="bottom">
-          <button type="button" data-open-cmdk-btn="true" onClick={onOpenCommandPalette} className="nb-side-action w-8 shrink-0 justify-center text-[var(--fg-muted)] touch:w-11">
-            <Search className="h-3.5 w-3.5 touch:h-4 touch:w-4" />
-          </button>
-        </Tooltip>
+          <Tooltip label="Search and commands" hint="Jump to any project, thread or action" shortcut={KEYS.palette} side="bottom">
+            <button type="button" data-open-cmdk-btn="true" onClick={onOpenCommandPalette} className="nb-side-action w-8 shrink-0 justify-center text-[var(--fg-muted)] touch:w-11">
+              <Search className="h-3.5 w-3.5 touch:h-4 touch:w-4" />
+            </button>
+          </Tooltip>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Tooltip
+            label="Bots"
+            hint={botsSummary.total > 0 ? `${botsSummary.active} active · ${botsSummary.working} working across your projects` : "Deploy Terry & autonomous project assistants"}
+            side="bottom"
+          >
+            <button
+              type="button"
+              data-open-bots
+              aria-label={botsSummary.total > 0 ? `Bots, ${botsSummary.active} active` : "Bots"}
+              onClick={() => openBots({ projectId: here && here.project.id !== NO_PROJECT ? here.project.id : undefined })}
+              className="nb-side-action min-w-0 flex-1 justify-center gap-1.5 px-2 font-medium text-[var(--fg-muted)]"
+            >
+              <svg className="h-3.5 w-3.5 shrink-0 text-[#e11d48]" viewBox="0 0 24 24" aria-hidden>
+                <path
+                  fill="currentColor"
+                  d="M12 7.5 10.6 6 9.5 7.7 4.2 6.3 6.8 9.8 2.5 10.8 7.8 13l2-1.2L12 17.5l2.2-5.7 2 1.2 5.3-2.2-4.3-1 2.6-3.5-5.3 1.4-1.1-1.7z"
+                />
+              </svg>
+              <span className="truncate">Bots</span>
+              {botsSummary.total > 0 && (
+                <span className="rounded-full bg-[color-mix(in_srgb,var(--accent)_16%,transparent)] px-1 text-[10px] tabular-nums text-[var(--fg)]">
+                  {botsSummary.total}
+                </span>
+              )}
+            </button>
+          </Tooltip>
+          {here && here.project.id !== NO_PROJECT && (
+            <Tooltip label="Loops" hint={`Goals and tasks in ${projectName(here.project.title)}`} side="bottom">
+              <button
+                type="button"
+                data-open-loops
+                aria-label="Loops"
+                onClick={() => openLoops(here.project.id)}
+                className="nb-side-action min-w-0 flex-1 justify-center gap-1.5 px-2 font-medium text-[var(--fg-muted)]"
+              >
+                <LoopIcon className="h-4 w-4 shrink-0" />
+                <span className="truncate">Loops</span>
+              </button>
+            </Tooltip>
+          )}
+        </div>
       </div>
 
       {nodes.length > 0 && (

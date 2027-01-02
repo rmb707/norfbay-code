@@ -22,7 +22,20 @@ pub fn is_orchestration_tool(name: &str) -> bool {
 /// Each tool is in one set, by its name or by how its name begins, which then ends in `_`. `core` comes with every choice,
 /// and has the tools of `is_orchestration_tool` as well.
 const TOOLSETS: &[(&str, &[&str])] = &[
-    (CORE, &["nb_ask_user", "nb_post_media", "nb_changes", "nb_actions", "nb_action_run", "nb_stop_command"]),
+    (
+        CORE,
+        &[
+            "nb_ask_user",
+            "nb_post_media",
+            "nb_changes",
+            "nb_actions",
+            "nb_action_run",
+            "nb_stop_command",
+            "nb_bot_memory",
+            "nb_bot_remind",
+            "nb_bot_handoff",
+        ],
+    ),
     (
         "app",
         &[

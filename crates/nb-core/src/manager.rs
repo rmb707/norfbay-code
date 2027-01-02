@@ -63,6 +63,40 @@ pub(crate) const SCHEMA: &str = "
         updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS bot_memory_bot ON bot_memory(bot_id, kind, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS bot_settings(
+        bot_id TEXT PRIMARY KEY REFERENCES project_bots(id) ON DELETE CASCADE,
+        fallback_provider_id TEXT NOT NULL DEFAULT '',
+        fallback_model TEXT NOT NULL DEFAULT '',
+        auto_rollover_percent INTEGER NOT NULL DEFAULT 65,
+        react_on_error INTEGER NOT NULL DEFAULT 1,
+        react_on_review INTEGER NOT NULL DEFAULT 1,
+        last_event_at TEXT,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_routines(
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES project_bots(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS bot_routines_bot ON bot_routines(bot_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS bot_reminders(
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES project_bots(id) ON DELETE CASCADE,
+        note TEXT NOT NULL,
+        due_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        fired_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS bot_reminders_due ON bot_reminders(status, due_at);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +141,56 @@ pub struct BotMemoryEntry {
     pub content: String,
     pub mood: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSettings {
+    pub bot_id: String,
+    pub fallback_provider_id: String,
+    pub fallback_model: String,
+    pub auto_rollover_percent: i64,
+    pub react_on_error: bool,
+    pub react_on_review: bool,
+    pub last_event_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl BotSettings {
+    pub fn default_for(bot_id: &str) -> Self {
+        Self {
+            bot_id: bot_id.to_string(),
+            fallback_provider_id: String::new(),
+            fallback_model: String::new(),
+            auto_rollover_percent: 65,
+            react_on_error: true,
+            react_on_review: true,
+            last_event_at: None,
+            updated_at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotRoutine {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub interval_minutes: i64,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotReminder {
+    pub id: String,
+    pub bot_id: String,
+    pub note: String,
+    pub due_at: String,
+    pub status: String,
+    pub created_at: String,
+    pub fired_at: Option<String>,
 }
 
 impl From<&ProjectBot> for ProjectManager {
@@ -196,6 +280,44 @@ fn map_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotMemoryEntry> {
     })
 }
 
+fn map_settings(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotSettings> {
+    Ok(BotSettings {
+        bot_id: r.get(0)?,
+        fallback_provider_id: r.get(1)?,
+        fallback_model: r.get(2)?,
+        auto_rollover_percent: r.get(3)?,
+        react_on_error: r.get::<_, i64>(4)? != 0,
+        react_on_review: r.get::<_, i64>(5)? != 0,
+        last_event_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
+}
+
+fn map_routine(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRoutine> {
+    Ok(BotRoutine {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        name: r.get(2)?,
+        prompt: r.get(3)?,
+        interval_minutes: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+        last_run_at: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+fn map_reminder(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotReminder> {
+    Ok(BotReminder {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        note: r.get(2)?,
+        due_at: r.get(3)?,
+        status: r.get(4)?,
+        created_at: r.get(5)?,
+        fired_at: r.get(6)?,
+    })
+}
+
 const FIELDS: &str = "project_id,thread_id,provider_id,model,effort,auto_adopt,enabled,updated_at";
 const BOT_FIELDS: &str = "id,project_id,thread_id,name,role,avatar,mandate,provider_id,model,effort,cadence_minutes,auto_adopt,enabled,mood,last_checkin_at,created_at,updated_at";
 
@@ -270,6 +392,24 @@ impl Store {
             "SELECT {BOT_FIELDS} FROM project_bots WHERE project_id=?1 ORDER BY (role != 'manager'), (auto_adopt = 0), created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map(params![project_id], map_bot)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Lists every bot across all non-archived projects (migrating any legacy project_managers first).
+    pub fn list_all_bots(&self) -> Result<Vec<ProjectBot>> {
+        let project_ids: Vec<String> = {
+            let db = self.read_conn();
+            let mut stmt = db.prepare("SELECT DISTINCT project_id FROM project_managers")?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for pid in project_ids {
+            let _ = self.ensure_legacy_manager_migrated(&pid);
+        }
+        let db = self.read_conn();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {BOT_FIELDS} FROM project_bots ORDER BY (role != 'terry'), (role != 'manager'), updated_at DESC, id ASC"
+        ))?;
+        let rows = stmt.query_map([], map_bot)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -649,6 +789,212 @@ impl Store {
         ensure!(!self.quotes_strangers(&thread.id), "Threads with outside content cannot be assigned to a bot.");
         self.set_leader(&thread.id, Some(&bot.thread_id))?;
         Ok(bot)
+    }
+
+    pub fn bot_settings(&self, bot_id: &str) -> Result<BotSettings> {
+        let found = self
+            .read_conn()
+            .query_row(
+                "SELECT bot_id,fallback_provider_id,fallback_model,auto_rollover_percent,react_on_error,react_on_review,last_event_at,updated_at FROM bot_settings WHERE bot_id=?1",
+                params![bot_id],
+                map_settings,
+            )
+            .optional()?;
+        Ok(found.unwrap_or_else(|| BotSettings::default_for(bot_id)))
+    }
+
+    pub fn save_bot_settings(&self, settings: &BotSettings) -> Result<BotSettings> {
+        ensure!(!settings.bot_id.trim().is_empty(), "Missing bot ID.");
+        let pct = if settings.auto_rollover_percent <= 0 { 0 } else { settings.auto_rollover_percent.clamp(40, 90) };
+        let now = Utc::now().to_rfc3339();
+        let db = self.connection();
+        db.execute(
+            "INSERT INTO bot_settings(bot_id,fallback_provider_id,fallback_model,auto_rollover_percent,react_on_error,react_on_review,last_event_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(bot_id) DO UPDATE SET
+               fallback_provider_id=excluded.fallback_provider_id,
+               fallback_model=excluded.fallback_model,
+               auto_rollover_percent=excluded.auto_rollover_percent,
+               react_on_error=excluded.react_on_error,
+               react_on_review=excluded.react_on_review,
+               last_event_at=COALESCE(excluded.last_event_at, bot_settings.last_event_at),
+               updated_at=excluded.updated_at",
+            params![
+                settings.bot_id,
+                settings.fallback_provider_id.trim(),
+                settings.fallback_model.trim(),
+                pct,
+                i64::from(settings.react_on_error),
+                i64::from(settings.react_on_review),
+                settings.last_event_at,
+                now,
+            ],
+        )?;
+        drop(db);
+        self.bot_settings(&settings.bot_id)
+    }
+
+    /// Atomically claims the reactive-event wakeup slot for `bot_id` if no event fired within
+    /// `cooldown_mins`. Updates ONLY `last_event_at` so concurrent user settings edits are never clobbered.
+    pub fn claim_bot_event_slot(&self, bot_id: &str, now: DateTime<Utc>, cooldown_mins: i64) -> Result<bool> {
+        let db = self.connection();
+        let now_str = now.to_rfc3339();
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO bot_settings(bot_id,fallback_provider_id,fallback_model,auto_rollover_percent,react_on_error,react_on_review,last_event_at,updated_at)
+             VALUES (?1,'','',65,1,1,NULL,?2)",
+            params![bot_id, now_str],
+        );
+        let prev: Option<String> =
+            db.query_row("SELECT last_event_at FROM bot_settings WHERE bot_id=?1", params![bot_id], |r| r.get(0)).optional()?.flatten();
+        if let Some(prev_dt) = prev.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            && now.signed_duration_since(prev_dt.with_timezone(&Utc)) < Duration::minutes(cooldown_mins)
+        {
+            return Ok(false);
+        }
+        db.execute("UPDATE bot_settings SET last_event_at=?2 WHERE bot_id=?1", params![bot_id, now_str])?;
+        Ok(true)
+    }
+
+    pub fn list_bot_routines(&self, bot_id: &str) -> Result<Vec<BotRoutine>> {
+        let db = self.read_conn();
+        let mut stmt = db.prepare(
+            "SELECT id,bot_id,name,prompt,interval_minutes,enabled,last_run_at,created_at FROM bot_routines WHERE bot_id=?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![bot_id], map_routine)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_bot_routine(&self, bot_id: &str, name: &str, prompt: &str, interval_minutes: i64) -> Result<BotRoutine> {
+        let name = name.trim();
+        let prompt = prompt.trim();
+        ensure!(!name.is_empty() && name.chars().count() <= 80, "Routine name must be 1–80 characters.");
+        ensure!(!prompt.is_empty() && prompt.chars().count() <= 1500, "Routine instructions must be 1–1,500 characters.");
+        ensure!((5..=10080).contains(&interval_minutes), "Routine interval must be between 5 minutes and 7 days.");
+        let db = self.connection();
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM bot_routines WHERE bot_id=?1", params![bot_id], |r| r.get(0))?;
+        ensure!(count < 16, "Each bot can have up to 16 named routines.");
+        let id = new_id("rtn");
+        let now = Utc::now().to_rfc3339();
+        db.execute(
+            "INSERT INTO bot_routines(id,bot_id,name,prompt,interval_minutes,enabled,last_run_at,created_at) VALUES (?1,?2,?3,?4,?5,1,NULL,?6)",
+            params![id, bot_id, name, prompt, interval_minutes, now],
+        )?;
+        let row = db.query_row(
+            "SELECT id,bot_id,name,prompt,interval_minutes,enabled,last_run_at,created_at FROM bot_routines WHERE id=?1",
+            params![id],
+            map_routine,
+        )?;
+        Ok(row)
+    }
+
+    pub fn toggle_bot_routine(&self, bot_id: &str, routine_id: &str, enabled: bool) -> Result<bool> {
+        let n = self
+            .connection()
+            .execute("UPDATE bot_routines SET enabled=?3 WHERE id=?1 AND bot_id=?2", params![routine_id, bot_id, i64::from(enabled)])?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_bot_routine(&self, bot_id: &str, routine_id: &str) -> Result<bool> {
+        let n = self.connection().execute("DELETE FROM bot_routines WHERE id=?1 AND bot_id=?2", params![routine_id, bot_id])?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_bot_routine_ran(&self, routine_id: &str, now: DateTime<Utc>) -> Result<()> {
+        self.connection().execute("UPDATE bot_routines SET last_run_at=?2 WHERE id=?1", params![routine_id, now.to_rfc3339()])?;
+        Ok(())
+    }
+
+    pub fn due_bot_routines(&self, now: DateTime<Utc>) -> Result<Vec<(ProjectBot, BotRoutine)>> {
+        let db = self.read_conn();
+        let mut stmt = db.prepare(
+            "SELECT r.id,r.bot_id,r.name,r.prompt,r.interval_minutes,r.enabled,r.last_run_at,r.created_at
+             FROM bot_routines r JOIN project_bots b ON b.id = r.bot_id
+             WHERE r.enabled=1 AND b.enabled=1",
+        )?;
+        let routines = stmt.query_map([], map_routine)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(db);
+        let mut out = Vec::new();
+        for r in routines {
+            let reference = r
+                .last_run_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .or_else(|| DateTime::parse_from_rfc3339(&r.created_at).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let is_due = match reference {
+                Some(prev) => now.signed_duration_since(prev) >= Duration::minutes(r.interval_minutes),
+                None => true,
+            };
+            if is_due && let Some(bot) = self.project_bot(&r.bot_id)? {
+                out.push((bot, r));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_bot_reminders(&self, bot_id: &str) -> Result<Vec<BotReminder>> {
+        let db = self.read_conn();
+        let mut stmt = db.prepare(
+            "SELECT id,bot_id,note,due_at,status,created_at,fired_at FROM bot_reminders WHERE bot_id=?1 AND status='pending' ORDER BY due_at ASC LIMIT 24",
+        )?;
+        let rows = stmt.query_map(params![bot_id], map_reminder)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_bot_reminder(&self, bot_id: &str, note: &str, due_at: DateTime<Utc>) -> Result<BotReminder> {
+        let note = note.trim();
+        ensure!(!note.is_empty() && note.chars().count() <= 500, "Reminder note must be 1–500 characters.");
+        let db = self.connection();
+        let count: i64 =
+            db.query_row("SELECT COUNT(*) FROM bot_reminders WHERE bot_id=?1 AND status='pending'", params![bot_id], |r| r.get(0))?;
+        ensure!(count < 24, "Each bot can have up to 24 pending reminders.");
+        let id = new_id("rem");
+        let now = Utc::now().to_rfc3339();
+        db.execute(
+            "INSERT INTO bot_reminders(id,bot_id,note,due_at,status,created_at,fired_at) VALUES (?1,?2,?3,?4,'pending',?5,NULL)",
+            params![id, bot_id, note, due_at.to_rfc3339(), now],
+        )?;
+        let row = db.query_row(
+            "SELECT id,bot_id,note,due_at,status,created_at,fired_at FROM bot_reminders WHERE id=?1",
+            params![id],
+            map_reminder,
+        )?;
+        Ok(row)
+    }
+
+    pub fn cancel_bot_reminder(&self, bot_id: &str, reminder_id: &str) -> Result<bool> {
+        let n = self.connection().execute(
+            "UPDATE bot_reminders SET status='cancelled' WHERE id=?1 AND bot_id=?2 AND status='pending'",
+            params![reminder_id, bot_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_bot_reminder_fired(&self, reminder_id: &str, now: DateTime<Utc>) -> Result<()> {
+        self.connection()
+            .execute("UPDATE bot_reminders SET status='fired', fired_at=?2 WHERE id=?1", params![reminder_id, now.to_rfc3339()])?;
+        Ok(())
+    }
+
+    pub fn due_bot_reminders(&self, now: DateTime<Utc>) -> Result<Vec<(ProjectBot, BotReminder)>> {
+        let db = self.read_conn();
+        let mut stmt = db.prepare(
+            "SELECT r.id,r.bot_id,r.note,r.due_at,r.status,r.created_at,r.fired_at
+             FROM bot_reminders r JOIN project_bots b ON b.id = r.bot_id
+             WHERE r.status='pending' AND b.enabled=1",
+        )?;
+        let reminders = stmt.query_map([], map_reminder)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(db);
+        let mut out = Vec::new();
+        for rem in reminders {
+            let is_due = DateTime::parse_from_rfc3339(&rem.due_at).map(|dt| dt.with_timezone(&Utc) <= now).unwrap_or(true);
+            if is_due && let Some(bot) = self.project_bot(&rem.bot_id)? {
+                out.push((bot, rem));
+            }
+        }
+        Ok(out)
     }
 }
 

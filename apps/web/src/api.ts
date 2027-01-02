@@ -79,6 +79,8 @@ import type {
   DirectionSummary,
   DirectionView,
   ProjectDirection,
+  AllBotsSnapshot,
+  BotBrainSnapshot,
   ProjectManagerStatus,
   SystemStatusPayload,
   TeamEvent,
@@ -838,6 +840,34 @@ export const api = {
       | { action: "remember"; bot_id: string; key: string; value: string }
   ) =>
     jsonFetch<ProjectManagerStatus>(`/api/projects/${encodeURIComponent(projectId)}/manager`, {
+      method: "POST",
+      body: JSON.stringify(action),
+    }),
+  allBots: (signal?: AbortSignal) => jsonFetch<AllBotsSnapshot>("/api/bots", { signal, cache: "no-store" }),
+  botBrain: (botId: string, signal?: AbortSignal) =>
+    jsonFetch<BotBrainSnapshot>(`/api/bots/${encodeURIComponent(botId)}/brain`, { signal, cache: "no-store" }),
+  changeBotBrain: (
+    botId: string,
+    action:
+      | { action: "save_file"; file: "soul" | "heartbeat" | "memory"; content: string }
+      | {
+          action: "save_settings";
+          fallback_provider_id?: string;
+          fallback_model?: string;
+          auto_rollover_percent?: number;
+          react_on_error?: boolean;
+          react_on_review?: boolean;
+        }
+      | { action: "add_routine"; name: string; prompt: string; interval_minutes: number }
+      | { action: "toggle_routine"; routine_id: string; enabled: boolean }
+      | { action: "delete_routine"; routine_id: string }
+      | { action: "add_reminder"; note: string; in_minutes: number }
+      | { action: "cancel_reminder"; reminder_id: string }
+      | { action: "handoff"; target_bot_id: string; message: string }
+      | { action: "rollover_now" }
+      | { action: "send_prompt"; prompt: string },
+  ) =>
+    jsonFetch<BotBrainSnapshot>(`/api/bots/${encodeURIComponent(botId)}/brain`, {
       method: "POST",
       body: JSON.stringify(action),
     }),
