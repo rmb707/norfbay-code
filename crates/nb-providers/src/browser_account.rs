@@ -52,6 +52,10 @@ fn number_in(cookies: &[Value]) -> Option<u64> {
 impl Cookies {
     /// Saves them for as long as this Chrome runs. It gets those first that were `saved` and that it lacks.
     pub(crate) async fn keep(chrome: &Arc<Chrome>, profile_dir: &Path, saved: Saved) -> Result<Arc<Self>> {
+        let file = cookies_file(profile_dir);
+        if saved.moves {
+            keep_before_move(&file, &saved.cookies);
+        }
         let chrome = CdpClient::open(&chrome.whole()).await?;
         let has = cookies_of(&chrome).await?;
         let number = number_in(&has).max(number_in(&saved.cookies));
@@ -71,20 +75,18 @@ impl Cookies {
                 let _ = chrome.call("Storage.setCookies", json!({ "cookies": [cookie] })).await;
             }
         }
-        if saved.engine == Engine::NbBrowser {
+        if saved.engine == Engine::NbBrowser || saved.moves {
             // What it doesn't have now would be gone for good with the next save.
             let has = cookies_of(&chrome).await?;
             let is_over = |cookie: &Value| cookie["expires"].as_f64().is_some_and(|end| 0.0 < end && end <= Utc::now().timestamp() as f64);
-            let lost = lacks.iter().filter(|cookie| !is_over(cookie) && !has.iter().any(|own| is_same(own, cookie))).count();
+            let is_mark = |cookie: &Value| is_save_number(cookie) || cookie["name"] == AGENT_BROWSER_MARK;
+            let lost =
+                lacks.iter().filter(|cookie| !is_mark(cookie) && !is_over(cookie) && !has.iter().any(|own| is_same(own, cookie))).count();
             if lost > 0 {
                 bail!("it does not take {lost} of the cookies of this account");
             }
         }
-        let cookies = Arc::new(Self {
-            chrome,
-            file: cookies_file(profile_dir),
-            saved: Mutex::new(LastSave { number: number.unwrap_or(0), cookies: None }),
-        });
+        let cookies = Arc::new(Self { chrome, file, saved: Mutex::new(LastSave { number: number.unwrap_or(0), cookies: None }) });
         let kept = Arc::downgrade(&cookies);
         tokio::spawn(async move {
             while let Some(cookies) = kept.upgrade().filter(|cookies| !cookies.chrome.closed.load(Ordering::SeqCst)) {
@@ -179,6 +181,20 @@ fn last_file(profile_dir: &Path) -> PathBuf {
 
 fn cookies_file(profile_dir: &Path) -> PathBuf {
     browser_profile_meta_dir(profile_dir).join("cookies.json")
+}
+
+/// Keeps a private copy of the cookies that an account had just before moving to the other browser, so a site that clears
+/// them right after the move can't wipe the last good jar within five seconds.
+fn keep_before_move(file: &Path, saved: &[Value]) {
+    if !saved.iter().any(|cookie| !is_save_number(cookie) && cookie["name"] != AGENT_BROWSER_MARK) {
+        return;
+    }
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let backup = file.with_file_name("cookies.before-move.json");
+    let content = std::fs::read_to_string(file).unwrap_or_else(|_| json!(saved).to_string());
+    write_private(&backup, &content);
 }
 
 pub(crate) struct Saved {
@@ -406,20 +422,35 @@ mod tests {
         let end = Utc::now().timestamp() + 60;
         let cookie = |name: &str, end: i64| json!({ "name": name, "value": "1", "domain": "a.example", "path": "/", "expires": end });
         let over = cookie("over", end - 120);
-        for (engine, has, is_kept) in
-            [(Engine::NbBrowser, vec![cookie("id", end)], true), (Engine::NbBrowser, vec![], false), (Engine::Chrome, vec![], true)]
-        {
+        for (engine, moves, has, is_kept) in [
+            (Engine::NbBrowser, true, vec![cookie("id", end)], true),
+            (Engine::NbBrowser, true, vec![], false),
+            (Engine::Chrome, true, vec![cookie("id", end)], true),
+            (Engine::Chrome, true, vec![], false),
+            (Engine::Chrome, false, vec![], true),
+        ] {
             let chrome = test_chrome(move |_| json!({ "result": { "cookies": has } }));
             let saved = Saved {
-                cookies: vec![cookie("id", end), over.clone()],
+                cookies: vec![cookie("id", end), over.clone(), save_number(3)],
                 is_older: false,
-                is_whole: true,
-                moves: true,
+                is_whole: moves,
+                moves,
                 in_frames: vec![],
                 engine,
             };
-            let folder = std::env::temp_dir().join(new_id("keep")).join("chromium");
-            assert_eq!(Cookies::keep(&chrome, &folder, saved).await.is_ok(), is_kept, "{engine:?}");
+            let folder = std::env::temp_dir().join(new_id("keep"));
+            let profile = folder.join("chromium");
+            assert_eq!(Cookies::keep(&chrome, &profile, saved).await.is_ok(), is_kept, "{engine:?} moves={moves}");
+            let backup = cookies_file(&profile).with_file_name("cookies.before-move.json");
+            assert_eq!(backup.exists(), moves, "{engine:?} moves={moves} backup");
+            if backup.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&folder);
         }
     }
 
