@@ -42,8 +42,12 @@ pub(crate) type Stored = Vec<Site>;
 #[derive(Default)]
 pub(crate) struct Kept {
     pub(crate) sites: Stored,
-    /// The frames that have something of their own, as `<site> in <site around it>`. That can't leave Chrome.
+    /// The frames that have something of their own, as `<site> in <site around it>`. That can't leave Chrome unless moved.
     pub(crate) in_frames: Vec<String>,
+    /// Partitioned third-party iframe `localStorage` entries from Chrome, keyed by `<origin>/^0<top_site>`.
+    pub(crate) partitioned_local: Vec<(String, Vec<(String, String)>)>,
+    /// Frames (`<site> in <site around it>`) that have partitioned IndexedDB databases in Chrome.
+    pub(crate) frame_dbs: HashSet<String>,
 }
 
 /// The databases of each site, and why those of the others can't be read.
@@ -182,13 +186,20 @@ fn in_chrome(profile_dir: &Path) -> Result<Option<Kept>> {
         read = copy_of(folder, &copy.0).and_then(|()| entries_in(&copy.0));
     }
     let mut sites: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut in_frames = frames_with_databases(&of_frames);
+    let mut partitioned: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let frame_dbs_set = frames_with_databases(&of_frames);
+    let mut in_frames = frame_dbs_set.clone();
     for (key, text) in read? {
         let mut parts = key.strip_prefix(b"_").unwrap_or_default().splitn(2, |byte| *byte == 0);
         let (Some(site), Some(name)) = (parts.next(), parts.next()) else { continue };
         let Ok(site) = std::str::from_utf8(site) else { continue };
         if let Some(frame) = frame_of(site) {
             in_frames.insert(frame);
+            if is_plain_partitioned_key(site)
+                && let (Some(name), Some(val)) = (as_utf8(name), as_utf8(&text))
+            {
+                partitioned.entry(site.into()).or_default().insert(name, val);
+            }
         } else if let (Some(name), Some(text)) = (as_json(name), as_json(&text)) {
             sites.entry(site.into()).or_default().insert(name, text);
         }
@@ -207,11 +218,39 @@ fn in_chrome(profile_dir: &Path) -> Result<Option<Kept>> {
         let has_databases = with_databases.contains(&address);
         Site { address, entries: json_object(entries), has_databases, stays: false }
     };
-    Ok(Some(Kept { sites: sites.into_iter().map(site).collect(), in_frames: in_frames.into_iter().collect() }))
+    let partitioned_local = partitioned.into_iter().map(|(k, entries)| (k, entries.into_iter().collect())).collect();
+    Ok(Some(Kept {
+        sites: sites.into_iter().map(site).collect(),
+        in_frames: in_frames.into_iter().collect(),
+        partitioned_local,
+        frame_dbs: frame_dbs_set.into_iter().collect(),
+    }))
+}
+
+/// Whether `key` is a plain `<origin>/^0<top_site>` partitioned StorageKey without extra nonce/ancestor flags.
+fn is_plain_partitioned_key(key: &str) -> bool {
+    let Some((origin, rest)) = key.split_once("/^0") else { return false };
+    (origin.starts_with("http://") || origin.starts_with("https://"))
+        && (rest.starts_with("http://") || rest.starts_with("https://"))
+        && !rest.contains('^')
+}
+
+/// Decodes a Chrome LevelDB localStorage key/value into a plain UTF-8 string when valid Unicode.
+fn as_utf8(text: &[u8]) -> Option<String> {
+    match text.split_first()? {
+        (0, bytes) => {
+            if !bytes.len().is_multiple_of(2) {
+                return None;
+            }
+            String::from_utf16(&wide(bytes).collect::<Vec<_>>()).ok()
+        }
+        (1, bytes) => Some(bytes.iter().map(|&b| char::from(b)).collect()),
+        _ => None,
+    }
 }
 
 /// Of a frame inside another site: `https://frame.example/^0https://around.example`.
-fn frame_of(key: &str) -> Option<String> {
+pub(crate) fn frame_of(key: &str) -> Option<String> {
     let (site, around) = key.split_once("/^")?;
     let around = around.strip_prefix('0').and_then(|around| around.split('^').next()).unwrap_or("another site");
     Some(format!("{site}{IN}{around}"))
@@ -355,6 +394,46 @@ fn json_text(units: impl Iterator<Item = u16>) -> String {
 fn json_object(entries: BTreeMap<String, String>) -> String {
     let entries: Vec<String> = entries.into_iter().map(|(name, text)| format!("{name}:{text}")).collect();
     format!("{{{}}}", entries.join(","))
+}
+
+/// Migrates Chrome's partitioned third-party iframe `localStorage` entries into an NB Browser that supports partitioned
+/// `storageKey` in `DOMStorage.setDOMStorageItem`. Returns the display labels (`frame_of`) of frames that moved cleanly.
+pub(crate) async fn move_partitioned_local_storage(
+    chrome: &Arc<Chrome>,
+    whole: &CdpClient,
+    partitioned: &[(String, Vec<(String, String)>)],
+) -> Result<HashSet<String>> {
+    if partitioned.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let page = whole.call("Target.createTarget", json!({ "url": "about:blank", "background": true })).await?;
+    let page_id = page["targetId"].as_str().context("the browser opened no page")?;
+    let moved = tokio::time::timeout(MOVES_WITHIN, async {
+        let cdp = CdpClient::open(&chrome.page(page_id)).await?;
+        let mut ok_frames = HashSet::new();
+        for (storage_key, entries) in partitioned {
+            let mut all_ok = true;
+            for (key, value) in entries {
+                let res = cdp
+                    .call(
+                        "DOMStorage.setDOMStorageItem",
+                        json!({ "storageId": { "storageKey": storage_key, "isLocalStorage": true }, "key": key, "value": value }),
+                    )
+                    .await;
+                if res.is_err() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && let Some(label) = frame_of(storage_key) {
+                ok_frames.insert(label);
+            }
+        }
+        Ok::<HashSet<String>, anyhow::Error>(ok_frames)
+    })
+    .await;
+    chrome.close_page(page_id).await;
+    moved.context("moving partitioned iframe storage took too long")?
 }
 
 /// Gives it to a browser that has just started. `whole` is the connection to all of it. Returns the sites that did not take
@@ -612,5 +691,32 @@ pub(crate) mod tests {
     fn what_a_site_stored_can_not_end_the_script_around_it() {
         let page = page_that_stores("https://a.example", r#"{"a":"</script><script>alert(1)"}"#, r#"["</script>"]"#);
         assert_eq!((page.matches("<script>").count(), page.matches("</script>").count()), (1, 1), "{page}");
+    }
+
+    #[test]
+    fn partitioned_nb_browser_storage_reads_without_polluting_top_level_sites() {
+        let profile = std::env::temp_dir().join(new_id("part-nbb"));
+        let file = kept_by_nb_browser(&profile);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let top_sidecar = r#"{"origin":"https://a.example","storage":{"tok":"top"},"databases":[]}"#;
+        let part_sidecar = r#"{"storageKey":"https://c.example/^0https://a.example","origin":"https://c.example/^0https://a.example","storage":{"k":"v"},"databases":[]}"#;
+        std::fs::write(
+            file.with_file_name("blood-storage.json.0000000000000000000000000000000000000000000000000000000000000001.json"),
+            top_sidecar,
+        )
+        .unwrap();
+        std::fs::write(
+            file.with_file_name("blood-storage.json.0000000000000000000000000000000000000000000000000000000000000002.json"),
+            part_sidecar,
+        )
+        .unwrap();
+        std::fs::write(
+            &file,
+            r#"{"cookies":[],"sites":["https://a.example"],"partitionedSites":["https://c.example/^0https://a.example"],"incompleteDatabases":[]}"#,
+        )
+        .unwrap();
+        let kept = stored_in(Engine::NbBrowser, &profile).unwrap().unwrap();
+        assert_eq!(kept.sites, vec![site("https://a.example", r#"{"tok":"top"}"#, false)]);
+        std::fs::remove_dir_all(&profile).unwrap();
     }
 }

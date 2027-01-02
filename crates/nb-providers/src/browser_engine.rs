@@ -71,15 +71,21 @@ pub(crate) fn refusal(error: &Value) -> anyhow::Error {
 /// The programs of NB Browser with which NB Code's own checks passed, by the SHA-256 of their file, one for each system.
 /// What a program calls itself doesn't count: two different ones have had the same version. Signing changes the file.
 const PASSED: &[(&str, &str)] = &[
-    // Linux x64 engine 50c596ce2b3d (engine/beat-chrome: PDFs shown, canvases handed to workers, large scripts)
+    // Linux x64 engine 1acd5f6 (engine/beat-chrome: HTML5 video/audio & MSE, partitioned iframe storage, iframe budgets, PDFs, worker canvases, large scripts)
+    ("linux", "d1fdde089c42d47932cfaf2c8d92b1acdaed025aba43d361ede25c05977734f5"),
+    // Linux x64 engine 50c596ce2b3d, still installed on computers that update NB Code before their engine
     ("linux", "8c4f1822d294599f05da64967c47dbc5c49dfd450cd2608394cb3ff9755c8b53"),
     // Linux x64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("linux", "e9c94274aa62d7bc1a2b99ba3781de586db4ef95f7dae180af59fb040c85374d"),
-    // Mac arm64 engine 50c596ce2b3d (engine/beat-chrome: PDFs shown, canvases handed to workers, large scripts)
+    // Mac arm64 engine 1acd5f6 (engine/beat-chrome: HTML5 video/audio & MSE, partitioned iframe storage, iframe budgets, PDFs, worker canvases, large scripts)
+    ("macos", "590fbc99214556545dd80babf8b9c725bfc36058d7040ba781cad9b94b1c0f62"),
+    // Mac arm64 engine 50c596ce2b3d, still installed on computers that update NB Code before their engine
     ("macos", "f1a2419d4f8d4ded950375596f7a97e08706f69121e9e6d22d623809c8150766"),
     // Mac arm64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("macos", "b502bc9a60e4838b03ec14e4f121733862e73b6bb07557adf61030586e70c2bb"),
-    // Windows x64 engine 50c596ce2b3d (engine/beat-chrome: PDFs shown, canvases handed to workers, large scripts)
+    // Windows x64 engine 1acd5f6 (engine/beat-chrome: HTML5 video/audio & MSE, partitioned iframe storage, iframe budgets, PDFs, worker canvases, large scripts)
+    ("windows", "fd5137fa62d3187104a2729432211a6fe8a85d594d4f5daf83b63bcff9826b0d"),
+    // Windows x64 engine 50c596ce2b3d, still installed on computers that update NB Code before their engine
     ("windows", "8a8776d1248a74bf0ffd3782afda6852478cebb7a71852a7abe3178b62cd3b68"),
     // Windows x64 engine 3effeaa88ebb, still installed on computers that update NB Code before their engine
     ("windows", "bb3001611b8b6554fb4473b551d09a7a7e95e896e32743ad088dc8b1b4a144f7"),
@@ -121,12 +127,20 @@ fn checksum(bin: &Path) -> Result<String> {
     Ok(sum)
 }
 
+/// Optional capabilities that newer NB Browser engines report from `Browser.getVersion`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Capabilities {
+    pub(crate) plays_video: bool,
+    pub(crate) keeps_partitioned_storage: bool,
+}
+
 /// Refuses an engine in which a page could send what still waits for the person's yes. One that never does says so.
-pub(crate) async fn keeps_held_requests(whole: &CdpClient) -> Result<()> {
-    if whole.call("Browser.getVersion", json!({})).await?["heldRequests"] != "kept" {
+pub(crate) async fn keeps_held_requests(whole: &CdpClient) -> Result<Capabilities> {
+    let about = whole.call("Browser.getVersion", json!({})).await?;
+    if about["heldRequests"] != "kept" {
         bail!("this version can send a request before the person said yes to it");
     }
-    Ok(())
+    Ok(Capabilities { plays_video: about["video"] == "played", keeps_partitioned_storage: about["partitionedStorage"] == "kept" })
 }
 
 /// Whether a page shows a video, which NB Browser doesn't play. A small one is decoration.
@@ -402,16 +416,24 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_engine_that_says_it_keeps_held_requests_is_taken() {
-        for (version, is_taken) in [
-            (json!({ "product": "Chrome/151", "heldRequests": "kept" }), true),
-            (json!({ "product": "Chrome/151" }), false),
-            (json!({ "product": "Chrome/151", "heldRequests": true }), false),
-            (json!({ "product": "Chrome/151", "heldRequests": "kept for 500 ms" }), false),
+        for (version, expected) in [
+            (json!({ "product": "Chrome/151", "heldRequests": "kept" }), Some(Capabilities::default())),
+            (
+                json!({ "product": "Chrome/151", "heldRequests": "kept", "video": "played", "partitionedStorage": "kept" }),
+                Some(Capabilities { plays_video: true, keeps_partitioned_storage: true }),
+            ),
+            (
+                json!({ "product": "Chrome/151", "heldRequests": "kept", "video": true, "partitionedStorage": "partial" }),
+                Some(Capabilities::default()),
+            ),
+            (json!({ "product": "Chrome/151" }), None),
+            (json!({ "product": "Chrome/151", "heldRequests": true }), None),
+            (json!({ "product": "Chrome/151", "heldRequests": "kept for 500 ms" }), None),
         ] {
             let about = version.clone();
             let engine = test_chrome(move |_| json!({ "result": about }));
             let whole = CdpClient::open(&engine.whole()).await.unwrap();
-            assert_eq!(keeps_held_requests(&whole).await.is_ok(), is_taken, "{version}");
+            assert_eq!(keeps_held_requests(&whole).await.ok(), expected, "{version}");
         }
         let silent = test_chrome(|_| json!({ "error": { "code": -32601, "message": "'Browser.getVersion' wasn't found" } }));
         assert!(keeps_held_requests(&CdpClient::open(&silent.whole()).await.unwrap()).await.is_err());

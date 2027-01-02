@@ -207,6 +207,10 @@ pub(crate) struct Saved {
     pub(crate) moves: bool,
     /// The frames whose data stays in Chrome while NB Browser has the account.
     pub(crate) in_frames: Vec<String>,
+    /// Partitioned third-party iframe `localStorage` entries from Chrome that can move to a capable NB Browser.
+    pub(crate) partitioned_local: Vec<(String, Vec<(String, String)>)>,
+    /// Frames that have partitioned IndexedDB databases in Chrome (those still stay in Chrome).
+    pub(crate) frame_dbs: HashSet<String>,
     engine: Engine,
 }
 
@@ -248,9 +252,13 @@ impl Saved {
         let is_whole = moves || last.is_closed && cookies.is_some();
         let is_older = !is_whole && (engine == Engine::NbBrowser || its_own > written(&file));
         let mut in_frames: Vec<String> = last.left_behind.iter().filter(|left| !moves && left.contains(IN)).cloned().collect();
+        let mut partitioned_local = Vec::new();
+        let mut frame_dbs = HashSet::new();
         let mut differs = || {
             let Some(there) = stored_in(last.engine, profile_dir)? else { return Ok(Stored::new()) };
             in_frames = there.in_frames;
+            partitioned_local = there.partitioned_local;
+            frame_dbs = there.frame_dbs;
             let (mut stored, mut own) = (there.sites, stored_in(engine, profile_dir)?.unwrap_or_default().sites);
             let stays_here = |site: &&Site| last.left_behind.iter().any(|left| *left == site.address || left == ALL_SITES);
             let only_here: HashSet<String> = own.iter().filter(stays_here).map(|site| site.address.clone()).collect();
@@ -260,7 +268,10 @@ impl Saved {
             Ok(to_move(stored, &own))
         };
         let stored = if moves { differs() } else { Ok(Stored::new()) };
-        Ok((Self { cookies: cookies.unwrap_or_default(), is_older, is_whole, moves, in_frames, engine }, stored))
+        Ok((
+            Self { cookies: cookies.unwrap_or_default(), is_older, is_whole, moves, in_frames, partitioned_local, frame_dbs, engine },
+            stored,
+        ))
     }
 
     fn lacking(&self, has: &[Value], is_older: bool) -> Vec<&Value> {
@@ -436,6 +447,8 @@ mod tests {
                 is_whole: moves,
                 moves,
                 in_frames: vec![],
+                partitioned_local: vec![],
+                frame_dbs: HashSet::new(),
                 engine,
             };
             let folder = std::env::temp_dir().join(new_id("keep"));
@@ -498,6 +511,8 @@ mod tests {
                 is_whole: false,
                 moves: false,
                 in_frames: vec![],
+                partitioned_local: vec![],
+                frame_dbs: HashSet::new(),
                 engine: Engine::NbBrowser,
             };
             let cookies = Cookies::keep(&chrome, &profile, saved).await.unwrap();

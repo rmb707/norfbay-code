@@ -54,6 +54,10 @@ pub(crate) struct Chrome {
     pub(crate) stays: OnceLock<String>,
     /// Whether it stops a script at its first effect when it is told to, once that was tried.
     pub(crate) stops_effects: tokio::sync::OnceCell<bool>,
+    /// Whether NB Browser reports native HTML5 video playback (`Browser.getVersion()["video"] == "played"`).
+    pub(crate) plays_video: OnceLock<bool>,
+    /// Whether NB Browser reports partitioned third-party iframe storage (`Browser.getVersion()["partitionedStorage"] == "kept"`).
+    pub(crate) keeps_partitioned_storage: OnceLock<bool>,
     life: Arc<Mutex<Option<Life>>>,
     /// The one persistent browser-level request watcher for this Chrome, shared by all gates.
     pub(crate) watch: crate::browser_guard::ChromeWatch,
@@ -183,6 +187,8 @@ impl Chrome {
             lacks: OnceLock::new(),
             stays: OnceLock::new(),
             stops_effects: tokio::sync::OnceCell::new(),
+            plays_video: OnceLock::new(),
+            keeps_partitioned_storage: OnceLock::new(),
             life: Arc::new(Mutex::new(life)),
             watch: crate::browser_guard::ChromeWatch::default(),
         })

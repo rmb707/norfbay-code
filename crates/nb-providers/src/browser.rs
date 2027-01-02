@@ -13,7 +13,7 @@ use crate::browser_places::{Places, without_password};
 use crate::browser_save::{Download, Downloads, catch_downloads, keep, pdf};
 use crate::browser_sign_in::{AuthGate, GateKind, find_gate};
 use crate::browser_steps::Act;
-use crate::browser_storage::{Databases, Stored, databases_in, move_storage};
+use crate::browser_storage::{Databases, Stored, databases_in, move_partitioned_local_storage, move_storage};
 use crate::browser_typed::{TOOK_OUT, Typed, clear_typed};
 use crate::browser_window::{self, Held, acts, hold, ignores_input};
 use anyhow::{Context, Result, bail};
@@ -2640,7 +2640,8 @@ impl BrowserController {
         std::fs::create_dir_all(&folder)?;
         let account = profile_dir.to_path_buf();
         let (saved, stored) = off_thread(move || Saved::read(&account, engine)).await?;
-        let (moves, in_frames) = (saved.moves, saved.in_frames.clone());
+        let (moves, mut in_frames) = (saved.moves, saved.in_frames.clone());
+        let (partitioned_local, frame_dbs) = (saved.partitioned_local.clone(), saved.frame_dbs.clone());
         let (stored, is_readable) = match stored {
             Err(problem) if has_choice => return Err(problem),
             // Nothing else could open the account then.
@@ -2680,10 +2681,19 @@ impl BrowserController {
             let ready = async {
                 let id = first_page(&chrome, &mut child).await?;
                 if engine == Engine::NbBrowser {
-                    keeps_held_requests(&CdpClient::open(&chrome.whole()).await?).await?;
+                    let caps = keeps_held_requests(&CdpClient::open(&chrome.whole()).await?).await?;
+                    let _ = chrome.plays_video.set(caps.plays_video);
+                    let _ = chrome.keeps_partitioned_storage.set(caps.keeps_partitioned_storage);
                 }
                 let cookies = Cookies::keep(&chrome, &profile_dir, saved).await?;
                 let mut left = move_storage(&chrome, &cookies.chrome, &stored, &databases).await?;
+                if engine == Engine::NbBrowser
+                    && chrome.keeps_partitioned_storage.get() == Some(&true)
+                    && !partitioned_local.is_empty()
+                    && let Ok(moved_frames) = move_partitioned_local_storage(&chrome, &cookies.chrome, &partitioned_local).await
+                {
+                    in_frames.retain(|frame| !moved_frames.contains(frame) || frame_dbs.contains(frame));
+                }
                 if !is_readable {
                     left.push(ALL_SITES.into());
                 }
@@ -5409,7 +5419,10 @@ pub(crate) async fn capture_observation(s: &mut ManagedBrowserSession, with_scre
         looked = s.cdp.evaluate_isolated(EXTRACT_DOM_JS).await;
     }
     let mut val = looked?;
-    if s.chrome.engine == Engine::NbBrowser && s.cdp.evaluate_isolated(SHOWS_VIDEO).await.is_ok_and(|shows| shows == true) {
+    if s.chrome.engine == Engine::NbBrowser
+        && s.chrome.plays_video.get() != Some(&true)
+        && s.cdp.evaluate_isolated(SHOWS_VIDEO).await.is_ok_and(|shows| shows == true)
+    {
         s.chrome.can_not_show("videos");
     }
     if val["url"].as_str().is_some_and(is_file) {
