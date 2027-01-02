@@ -4,10 +4,12 @@ import { NorfBayMonogram } from "./NBCodeLogo";
 import type { ProjectChat } from "./ProjectTabs";
 import { MissionControl } from "./MissionControl";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { CheckCircle2, ListChecks, Lock, Megaphone, Plus, RefreshCw, StickyNote, X } from "lucide-react";
+import { BookOpen, Bot, CheckCircle2, LayoutDashboard, ListChecks, Lock, Megaphone, Plus, RefreshCw, StickyNote, X } from "lucide-react";
 import { api, errorText } from "../api";
 import type { SwarmReview, SwarmSnapshot } from "../types";
 import { Tooltip } from "./Tooltip";
+
+type StudioView = "overview" | "bots" | "direction";
 
 const STATUSES = [
   ["open", "Open"],
@@ -83,6 +85,19 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
   const [error, setError] = useState<string | null>(null);
   const [direction, setDirection] = useState("Loading…");
   const [fleet, setFleet] = useState("Loading…");
+  const [studioView, setStudioView] = useState<StudioView>("overview");
+  const [focusedBotId, setFocusedBotId] = useState("");
+  const [botCount, setBotCount] = useState(0);
+  const [directionCount, setDirectionCount] = useState(0);
+
+  useEffect(() => {
+    setStudioView("overview");
+    setFocusedBotId("");
+    setBotCount(0);
+    setDirectionCount(0);
+    setDirection("Loading…");
+    setFleet("Loading…");
+  }, [projectId]);
 
   // A worker return and a local action can both refresh the tracker.
   const request = useRef(0);
@@ -132,8 +147,12 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
 
   if (chat && openChat && board) {
     const m = board.mission;
+    const openBotsStudio = (botId?: string) => {
+      if (botId !== undefined) setFocusedBotId(botId);
+      setStudioView("bots");
+    };
     return (
-      <div className="nb-deck">
+      <div className="nb-deck" data-studio-view={studioView}>
         <header className="studio-head">
           <div className="studio-brand">
             <i aria-hidden>
@@ -144,36 +163,130 @@ export function SwarmBoardPanel({ projectId, chat, openChat }: { projectId: stri
               <h1>{chat.title}</h1>
             </div>
           </div>
-          <dl aria-label="Project overview">
+          <div className="studio-metrics" role="group" aria-label="Project overview">
             <div>
-              <dt>{m ? `Milestone ${m.revision}` : "Milestone"}</dt>
-              <dd>
-                {error
-                  ? "Refresh failed"
-                  : !m
-                    ? "Set vision"
-                    : m.accepted
-                      ? "Accepted"
-                      : `${m.done}/${m.tasks.length} verified`}
-              </dd>
+              <button
+                type="button"
+                className="studio-metric"
+                aria-pressed={studioView === "overview"}
+                onClick={() => setStudioView("overview")}
+              >
+                <span className="studio-metric-label">{m ? `Milestone ${m.revision}` : "Milestone"}</span>
+                <span className="studio-metric-value">
+                  {error
+                    ? "Refresh failed"
+                    : !m
+                      ? "Set vision"
+                      : m.accepted
+                        ? "Accepted"
+                        : `${m.done}/${m.tasks.length} verified`}
+                </span>
+              </button>
             </div>
             <div>
-              <dt>Direction</dt>
-              <dd>{direction}</dd>
+              <button
+                type="button"
+                className="studio-metric"
+                aria-pressed={studioView === "direction"}
+                onClick={() => setStudioView("direction")}
+              >
+                <span className="studio-metric-label">Direction</span>
+                <span className="studio-metric-value">{direction}</span>
+              </button>
             </div>
             <div>
-              <dt>Manager</dt>
-              <dd>{fleet}</dd>
+              <button
+                type="button"
+                className="studio-metric"
+                aria-pressed={studioView === "bots"}
+                onClick={() => setStudioView("bots")}
+              >
+                <span className="studio-metric-label">Bots</span>
+                <span className="studio-metric-value">{fleet}</span>
+              </button>
             </div>
-          </dl>
+          </div>
         </header>
-        <div className="studio-grid">
-          <aside className="studio-rail" aria-label="Project direction and management">
-            <ProjectDirections projectId={projectId} onReadout={setDirection} />
-            <ProjectManagerCard projectId={projectId} inspect={chat.inspect} onReadout={setFleet} />
-          </aside>
-          <MissionControl projectId={projectId} mission={m} reload={load} chat={chat} openChat={openChat} loadError={error} />
-        </div>
+
+        <nav className="studio-nav" aria-label="Studio workspace">
+          <button
+            type="button"
+            data-view="overview"
+            aria-current={studioView === "overview" ? "page" : undefined}
+            onClick={() => setStudioView("overview")}
+          >
+            <LayoutDashboard size={14} aria-hidden />
+            <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            data-view="bots"
+            aria-current={studioView === "bots" ? "page" : undefined}
+            onClick={() => setStudioView("bots")}
+          >
+            <Bot size={14} aria-hidden />
+            <span>Bots Studio</span>
+            {botCount > 0 && <small>{botCount}</small>}
+          </button>
+          <button
+            type="button"
+            data-view="direction"
+            aria-current={studioView === "direction" ? "page" : undefined}
+            onClick={() => setStudioView("direction")}
+          >
+            <BookOpen size={14} aria-hidden />
+            <span>Direction</span>
+            {directionCount > 0 && <small>{directionCount}</small>}
+          </button>
+        </nav>
+
+        {studioView === "overview" && (
+          <div className="studio-grid">
+            <aside className="studio-rail" aria-label="Project direction and management">
+              <ProjectDirections
+                projectId={projectId}
+                onReadout={setDirection}
+                onCount={setDirectionCount}
+                onOpenStudio={() => setStudioView("direction")}
+              />
+              <ProjectManagerCard
+                projectId={projectId}
+                inspect={chat.inspect}
+                onReadout={setFleet}
+                onCount={setBotCount}
+                selectedBotId={focusedBotId}
+                onSelectBotId={setFocusedBotId}
+                onOpenStudio={openBotsStudio}
+              />
+            </aside>
+            <MissionControl projectId={projectId} mission={m} reload={load} chat={chat} openChat={openChat} loadError={error} />
+          </div>
+        )}
+
+        {studioView === "bots" && (
+          <div className="studio-workspace studio-bots-workspace" aria-label="Project Bots Studio">
+            <ProjectManagerCard
+              projectId={projectId}
+              inspect={chat.inspect}
+              onReadout={setFleet}
+              onCount={setBotCount}
+              layout="studio"
+              selectedBotId={focusedBotId}
+              onSelectBotId={setFocusedBotId}
+            />
+          </div>
+        )}
+
+        {studioView === "direction" && (
+          <div className="studio-workspace studio-direction-workspace" aria-label="Project Direction Studio">
+            <ProjectDirections
+              projectId={projectId}
+              onReadout={setDirection}
+              onCount={setDirectionCount}
+              layout="studio"
+            />
+          </div>
+        )}
       </div>
     );
   }

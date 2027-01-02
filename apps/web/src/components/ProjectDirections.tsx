@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, ChevronRight, FileText, History, Pin, Plus, Search } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, FileText, History, Pin, Plus, Search } from "lucide-react";
 import { api, errorText } from "../api";
 import type { DirectionKind, DirectionSummary, DirectionView, ProjectDirection } from "../types";
 import "./ProjectDirections.css";
@@ -20,10 +20,18 @@ const date = (stamp: string) => new Date(stamp).toLocaleDateString(undefined, { 
 export function ProjectDirections({
   projectId,
   onReadout,
+  onCount,
+  layout = "rail",
+  onOpenStudio,
 }: {
   projectId: string;
   onReadout: (value: string) => void;
+  onCount?: (count: number) => void;
+  layout?: "rail" | "studio";
+  onOpenStudio?: () => void;
 }) {
+  const studio = layout === "studio";
+  const rootRef = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const returnTo = useRef("");
   const [feature, setFeature] = useState<ProjectDirection>();
@@ -40,7 +48,8 @@ export function ProjectDirections({
   const [retiring, setRetiring] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(studio);
+  const isOpen = studio || open;
   const [refresh, setRefresh] = useState(0);
   const ticket = useRef(0);
   const focus = useRef<HTMLHeadingElement>(null);
@@ -83,10 +92,11 @@ export function ProjectDirections({
           ? "Loading…"
           : `${summary.total} active · ${summary.pinned} pinned`,
     );
-  }, [summary, stale, onReadout]);
+    if (summary && !stale) onCount?.(summary.total);
+  }, [summary, stale, onReadout, onCount]);
 
   useEffect(() => {
-    if (!open || editing || selected) return;
+    if (!isOpen || editing || selected) return;
     const request = ++ticket.current;
     setBusy(true);
     setError("");
@@ -101,15 +111,16 @@ export function ProjectDirections({
         .finally(() => { if (request === ticket.current) setBusy(false); });
     }, query ? 180 : 0);
     return () => { ++ticket.current; window.clearTimeout(timer); };
-  }, [projectId, query, view, kindFilter, source, open, selected, editing, refresh]);
+  }, [projectId, query, view, kindFilter, source, isOpen, selected, editing, refresh]);
 
   useEffect(() => {
-    if (!open) return;
-    const root = toggle.current?.parentElement;
+    if (!isOpen) return;
+    const root = rootRef.current;
+    const fallback = toggle.current ?? root?.querySelector<HTMLButtonElement>(".direction-actions button");
     if (returnTo.current) {
       const button = root?.querySelector<HTMLButtonElement>(returnTo.current);
       returnTo.current = "";
-      (button ?? toggle.current)?.focus();
+      (button ?? fallback)?.focus();
     } else if (retiring) {
       root?.querySelector<HTMLButtonElement>(".cancel-retire")?.focus();
     } else if (editing) {
@@ -119,12 +130,12 @@ export function ProjectDirections({
     } else if (!busy && previous.current) {
       const frame = requestAnimationFrame(() => {
         const button = Array.from(results.current?.querySelectorAll("button") ?? []).find(b => b.dataset.id === previous.current);
-        (button ?? toggle.current)?.focus();
+        (button ?? fallback)?.focus();
         previous.current = null;
       });
       return () => cancelAnimationFrame(frame);
     }
-  }, [open, editing, selected, retiring, busy, items]);
+  }, [isOpen, editing, selected, retiring, busy, items]);
 
   const run = async (work: (request: number) => Promise<void>) => {
     if (busy) return;
@@ -200,35 +211,60 @@ export function ProjectDirections({
       ].filter(Boolean).join(" · ")
     : "Original messages, design & rules";
   return <div
-    className="nb-directions"
+    ref={rootRef}
+    className={`nb-directions${studio ? " is-studio" : ""}`}
+    data-layout={layout}
     onKeyDown={e => {
-      if (!open || e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
-      e.stopPropagation();
-      e.preventDefault();
+      if (!isOpen || e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
       if (editing || selected) {
+        e.stopPropagation();
+        e.preventDefault();
         back();
       } else if (replacing) {
+        e.stopPropagation();
+        e.preventDefault();
         reset();
-      } else {
+      } else if (!studio) {
+        e.stopPropagation();
+        e.preventDefault();
         setOpen(false);
         toggle.current?.focus();
       }
     }}
   >
-    <button ref={toggle} className="direction-toggle" aria-expanded={open} type="button" onClick={() => setOpen(!open)}>
-      <BookOpen size={18} aria-hidden /><strong>Project direction</strong>
-      <span>{stale ? "Refresh failed" : !summary ? "Loading…" : summaryText}</span><ChevronRight size={15} aria-hidden />
-      {!open && feature && !stale && (
-        <em className={`excerpt kind-${feature.kind ?? "general"}`}>
-          <b>
-            {feature.pinned ? "Pinned · " : ""}
-            {kindLabel(feature.kind)}
-          </b>
-          {feature.title}
-        </em>
-      )}
-    </button>
-    {(open || editing || selected) && <section hidden={!open} aria-label="Project direction" aria-busy={busy}>
+    {studio ? (
+      <header className="studio-panel-head">
+        <div className="studio-panel-title">
+          <BookOpen size={18} aria-hidden />
+          <div>
+            <h2>Project Direction</h2>
+            <p>{stale ? "Refresh failed" : !summary ? "Loading…" : summaryText}</p>
+          </div>
+        </div>
+      </header>
+    ) : (
+      <button ref={toggle} className="direction-toggle" aria-expanded={open} type="button" onClick={() => setOpen(!open)}>
+        <BookOpen size={18} aria-hidden /><strong>Project direction</strong>
+        <span>{stale ? "Refresh failed" : !summary ? "Loading…" : summaryText}</span><ChevronRight size={15} aria-hidden />
+        {!open && feature && !stale && (
+          <em className={`excerpt kind-${feature.kind ?? "general"}`}>
+            <b>
+              {feature.pinned ? "Pinned · " : ""}
+              {kindLabel(feature.kind)}
+            </b>
+            {feature.title}
+          </em>
+        )}
+      </button>
+    )}
+    {!studio && onOpenStudio && !open && (
+      <div className="rail-studio-link">
+        <button type="button" onClick={onOpenStudio}>
+          Open Direction Studio <ArrowUpRight size={13} aria-hidden />
+        </button>
+      </div>
+    )}
+    {(isOpen || editing || selected) && <section hidden={!isOpen} aria-label="Project direction" aria-busy={busy}>
       {error && <p role="alert">{error} {!editing && !selected && <button type="button" onClick={() => setRefresh(n => n + 1)}>Reload</button>}</p>}
       {editing || selected ? <>
         <button type="button" disabled={busy} onClick={back}><ArrowLeft size={14} /> Back</button>

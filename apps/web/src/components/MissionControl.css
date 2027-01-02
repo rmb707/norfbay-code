@@ -182,7 +182,7 @@
 }
 
 .nb-deck .studio-brand small,
-.nb-deck .studio-head dt,
+.nb-deck .studio-head .studio-metric-label,
 .nb-mission .canvas > header,
 .nb-mission .criterion strong,
 .nb-manager .fleet h3 {
@@ -208,37 +208,120 @@
   text-wrap: balance;
 }
 
-.nb-deck .studio-head dl {
+.nb-deck .studio-head .studio-metrics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   font-variant-numeric: tabular-nums;
 }
 
-.nb-deck .studio-head dl > div {
-  padding-inline: 14px;
+.nb-deck .studio-head .studio-metrics > div {
+  padding-inline: 10px;
   border-inline-start: 1px solid var(--border-strong);
 }
 
-.nb-deck .studio-head dl > div:first-child {
+.nb-deck .studio-head .studio-metrics > div:first-child {
   padding-inline-start: 0;
   border-inline-start: 0;
 }
 
-.nb-deck .studio-head dl > div:last-child {
+.nb-deck .studio-head .studio-metrics > div:last-child {
   padding-inline-end: 0;
 }
 
-.nb-deck .studio-head dt {
+.nb-deck .studio-head .studio-metric {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  width: 100%;
+  min-height: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  text-align: start;
+}
+
+.nb-deck .studio-head .studio-metric:enabled:hover {
+  transform: none;
+  background: var(--surface-hover);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.nb-deck .studio-head .studio-metric[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+}
+
+.nb-deck .studio-head .studio-metric-label {
   color: var(--fg-subtle);
   letter-spacing: .055em;
 }
 
-.nb-deck .studio-head dd {
-  margin-top: 5px;
+.nb-deck .studio-head .studio-metric-value {
   color: var(--fg);
   font-size: 12px;
   font-weight: 550;
   line-height: 1.45;
+}
+
+/* ==========================================================================
+   STUDIO WORKSPACE SWITCHER (OVERVIEW | BOTS STUDIO | DIRECTION)
+   ========================================================================== */
+
+.nb-deck .studio-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-inline: clamp(14px, 2.7cqi, 32px);
+  padding: 12px 0 4px;
+}
+
+.nb-deck .studio-nav button {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.nb-deck .studio-nav button:enabled:hover {
+  transform: none;
+  color: var(--fg);
+  background: var(--surface-hover);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.nb-deck .studio-nav button[aria-current="page"] {
+  color: var(--fg);
+  background: var(--glass-segmented-active, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  box-shadow: var(--studio-shadow);
+}
+
+.nb-deck .studio-nav button[aria-current="page"] svg {
+  color: var(--accent);
+}
+
+.nb-deck .studio-nav button small {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.nb-deck .studio-workspace {
+  padding: 18px clamp(14px, 2.7cqi, 32px) 0;
 }
 
 /* ==========================================================================
@@ -301,16 +384,16 @@
     padding-block: 19px 16px;
   }
 
-  .nb-deck .studio-head dl > div {
-    padding-inline: 8px;
+  .nb-deck .studio-head .studio-metrics > div {
+    padding-inline: 6px;
   }
 
-  .nb-deck .studio-head dt {
+  .nb-deck .studio-head .studio-metric-label {
     font-size: 10px;
     letter-spacing: .025em;
   }
 
-  .nb-deck .studio-head dd {
+  .nb-deck .studio-head .studio-metric-value {
     font-size: 11px;
   }
 

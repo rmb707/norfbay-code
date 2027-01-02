@@ -33,7 +33,7 @@ fn bot_presets() -> Value {
             "avatar": "bot",
             "cadence_minutes": 60,
             "auto_adopt": true,
-            "mandate": "Keep every project thread aligned with Vision & Tracker and Current Project Direction, unblock stalled lanes, prevent duplicate work, and escalate only real owner decisions."
+            "mandate": "Act as the project's Grok-Bot fleet orchestrator: inspect live threads & Vision & Tracker first, dispatch independent @review/@director checks on ready work, assign open tasks when slots are free, enforce Pinned Project Directions against drift, and escalate only real owner decisions."
         },
         {
             "id": "terry",
@@ -42,7 +42,7 @@ fn bot_presets() -> Value {
             "avatar": "terry",
             "cadence_minutes": 60,
             "auto_adopt": false,
-            "mandate": "Act like Terry (Batman Beyond steward): watch cluster hosts, disk headroom, build health, and bounded quick fixes. Verify every claim with a tool, keep facts/diary current, and report failures plainly."
+            "mandate": "Act like Terry (Batman Beyond autonomous operator) on whatever model is plugged in: verify every claim with real tools, watch cluster host health, disk headroom, build pipelines, and stalled lanes, ship bounded fixes cleanly, keep standing facts/diary current, and report failures bluntly with the exact recovery path."
         },
         {
             "id": "director",
@@ -51,7 +51,7 @@ fn bot_presets() -> Value {
             "avatar": "director",
             "cadence_minutes": 0,
             "auto_adopt": false,
-            "mandate": "Guard visual craft, lighting, materials, layout, and pinned Design Directions. Inspect real renders/screenshots before/after changes and reject anything below the owner's reference bar."
+            "mandate": "Guard visual craft, lighting, materials, layout, and pinned Design Directions. Inspect real before/after renders or screenshots and reject anything below the owner's reference bar."
         },
         {
             "id": "qa",
@@ -60,7 +60,7 @@ fn bot_presets() -> Value {
             "avatar": "sentinel",
             "cadence_minutes": 180,
             "auto_adopt": false,
-            "mandate": "Independently test finished work through the real user/player route, try negative failure cases, watch for regressions, and file verified pass/fail receipts on the swarm board."
+            "mandate": "Independently test finished work through the real user/player route plus a negative failure case, watch for regressions, and post verified pass/fail receipts on the swarm board."
         },
         {
             "id": "ops",
@@ -69,7 +69,7 @@ fn bot_presets() -> Value {
             "avatar": "ops",
             "cadence_minutes": 180,
             "auto_adopt": false,
-            "mandate": "Keep builds green, clean stale worktrees/caches safely, verify integration branches before merge, and surface broken checks early."
+            "mandate": "Keep builds green, clean stale worktrees/caches safely, verify integration branches before merge, and clear infra/disk/auth blockers before they stall workers."
         },
         {
             "id": "scout",
@@ -78,9 +78,48 @@ fn bot_presets() -> Value {
             "avatar": "spark",
             "cadence_minutes": 0,
             "auto_adopt": false,
-            "mandate": "Research architecture, references, primary docs, and codebase facts with cited paths/lines and save reusable findings on the swarm board."
+            "mandate": "Research architecture, references, primary docs, and codebase facts with cited paths/lines and save reusable findings on the swarm board so builders never re-search."
         }
     ])
+}
+
+/// Core Grok-Bot / Muse / Terry operating doctrine injected into every Project Bot regardless of
+/// which model is plugged in (Neon, Helium, Opus, Astra, Grok, Terry/Gemma, or custom).
+const GROK_BOT_CORE_DOCTRINE: &str = "\
+Grok-Bot Operating Doctrine (applies to every plugged-in model):\n\
+1. Ground truth first: inspect live state (`nb_thread_tree` with `scope: \"project\"`, `nb_swarm_read`, git/host checks) before acting. Never guess, fabricate status, or claim a failed command passed.\n\
+2. Push momentum proactively: trigger independent `@review` / `@director` verification on work awaiting review (never self-certify), assign unblocked open tasks when slots are free, and clear or reroute infra blockers (disk, auth, locks, stale worktrees) immediately.\n\
+3. Zero collision & zero noise: never interrupt a thread currently `working`, never duplicate work owned by a peer bot, steer drifting or stuck threads cleanly via `nb_thread_send`, and leave durable handoffs via `nb_swarm_note`.\n\
+4. Pinned Owner Direction is law: the owner's pinned directions and original messages override agent assumptions. Catch drift early and cite the direction title when steering.\n\
+5. Executive signal only: lead with the outcome plus verified proof (paths, commits, pass/fail counts). Escalate to the owner ONLY for real owner decisions (spending, publishing, credentials, or product direction).";
+
+fn role_doctrine(role: &str) -> &'static str {
+    match role {
+        "terry" => {
+            "Terry Playbook (Batman Beyond Operator): plug-and-play on any model. Treat every assertion as unverified until a tool confirms it; audit host health, disk headroom, failing checks, and stalled threads; ship clean, bounded fixes without over-scoping; keep standing facts accurate; report failures plainly with exact error + next recovery step."
+        }
+        "manager" => {
+            "Fleet Orchestrator Playbook: own milestone progression from end to end. Balance worker capacity, sequence dependencies, adopt orphaned project threads, keep parallel lanes disjoint, and verify every milestone task passes independent review before signaling owner acceptance."
+        }
+        "director" => {
+            "Visual & Design Authority Playbook: enforce pinned Design Directions and reference targets. Require real before/after screenshots or renders at desktop and compact sizes, reject generic or regressed visuals, and never approve from prose alone."
+        }
+        "qa" => {
+            "QA Sentinel Playbook: verify finished work through the real user/player entry point plus at least one negative/failure case. Re-verify after fixes and record reproducible pass/fail evidence on the swarm board."
+        }
+        "ops" => {
+            "Build & Release Playbook: protect green builds, prune stale caches/worktrees safely without touching active or dirty work, check disk headroom, and verify integration health before merges."
+        }
+        "scout" => {
+            "Research Scout Playbook: gather primary-source evidence with exact file paths, line ranges, or dated references and publish compact takeaways to `nb_swarm_note` so builders execute directly."
+        }
+        "builder" => {
+            "Autonomous Builder Playbook: implement assigned tasks cleanly end to end inside your worktree, run the project's real build/test checks plus a negative case, and leave clear verification evidence for independent review."
+        }
+        _ => {
+            "Autonomous Specialist Playbook: execute your standing mandate end to end with tool-verified evidence, clean board handoffs, and zero overlap with peer bots."
+        }
+    }
 }
 
 fn live_thread_state(state: &AppState, thread: &Thread) -> (&'static str, String) {
@@ -336,7 +375,7 @@ pub fn pulse_brief(state: &AppState, project_id: &str, bot_thread_id: &str) -> S
         "Project threads: {total} total ({managed} managed, {unled} unmanaged, {working} working, {waiting} needs input, {errored} errored)."
     );
 
-    let (bot_name, bot_role, bot_mandate, cadence_label, facts_block, diary_block) = if let Some(bot) = self_bot {
+    let (bot_name, bot_role, bot_model, bot_mandate, cadence_label, facts_block, diary_block) = if let Some(bot) = self_bot {
         let cadence = if bot.cadence_minutes > 0 { format!("every {}m", bot.cadence_minutes) } else { "manual / event-driven".into() };
         let facts = state
             .store
@@ -355,11 +394,13 @@ pub fn pulse_brief(state: &AppState, project_id: &str, bot_thread_id: &str) -> S
             .map(|d| format!("- [{}] {}", d.mood, d.content))
             .collect::<Vec<_>>()
             .join("\n");
-        (bot.name.clone(), bot.role.clone(), bot.mandate.clone(), cadence, facts, diary)
+        let model_label = if bot.model.is_empty() { bot.provider_id.clone() } else { format!("{}/{}", bot.provider_id, bot.model) };
+        (bot.name.clone(), bot.role.clone(), model_label, bot.mandate.clone(), cadence, facts, diary)
     } else {
         (
             "Project Manager".into(),
             "manager".into(),
+            "configured model".into(),
             "Keep every thread aligned with Vision & Tracker and Current Project Direction.".into(),
             "manual / event-driven".into(),
             String::new(),
@@ -373,12 +414,12 @@ pub fn pulse_brief(state: &AppState, project_id: &str, bot_thread_id: &str) -> S
         .map(|b| format!("{} ({}, {}, {})", b.name, b.role, b.model, if b.enabled { "active" } else { "paused" }))
         .collect();
 
+    let playbook = role_doctrine(&bot_role);
     let mut brief = format!(
-        "\n\n## Project Manager Pulse\nYou are **{bot_name}** (role: `{bot_role}`, cadence: {cadence_label}), an independent NB Code Project Bot.\n\
-         - Mandate: {bot_mandate}\n\
-         - Call `nb_thread_tree` with `scope: \"project\"` to inspect every active thread and pending inputs.\n\
-         - Use `nb_thread_send` to unblock or steer drifting threads against Current Project Direction (`nb_swarm_read`), `nb_swarm_note` for board handoffs, and `@director` / `@review` for visual or code verification.\n\
-         - Never contradict pinned owner directions or duplicate work owned by peer bots. Escalate only real owner decisions (spending, publishing, credentials, or product direction).\n"
+        "\n\n## Project Manager Pulse\nYou are **{bot_name}** (role: `{bot_role}`, plugged-in brain: `{bot_model}`, cadence: {cadence_label}), an independent NB Code Project Bot.\n\
+         - Standing mandate: {bot_mandate}\n\
+         - {playbook}\n\
+         {GROK_BOT_CORE_DOCTRINE}\n"
     );
     if !peers.is_empty() {
         brief.push_str(&format!("- Peer project bots: {}\n", peers.join("; ")));
@@ -454,9 +495,10 @@ pub fn spawn_bot_scheduler(state: Arc<AppState>) {
                     let _ = adopt_and_quiet(&state, &bot.project_id, &bot.thread_id);
                 }
                 let prompt = format!(
-                    "Scheduled autonomous check-in for **{}** (role: `{}`).\n\n\
-                     Review live project threads with `nb_thread_tree` (`scope: \"project\"`), check Current Project Direction (`nb_swarm_read`) and Vision & Tracker, \
-                     advance or unblock work within your mandate without duplicating peer bots or interrupting active workers, and leave a concise status pulse.",
+                    "Scheduled autonomous Grok-Bot check-in for **{}** (role: `{}`).\n\n\
+                     Follow your Grok-Bot Operating Doctrine: (1) inspect live state via `nb_thread_tree` (`scope: \"project\"`) and `nb_swarm_read`, \
+                     (2) push momentum on Vision & Tracker (trigger independent review on ready work, unblock/steer stalled or drifting threads, clear infra issues), \
+                     (3) never interrupt active workers or duplicate peer bots, and (4) leave an executive outcome-first status pulse.",
                     bot.name, bot.role
                 );
                 let req = MasterMessageReq {
@@ -468,7 +510,14 @@ pub fn spawn_bot_scheduler(state: Arc<AppState>) {
                     never_stop: false,
                     by_agent: false,
                 };
-                let _ = send_or_queue(&state, &bot.thread_id, req).await;
+                if let Err(err) = send_or_queue(&state, &bot.thread_id, req).await {
+                    let _ = state.store.record_bot_reflection(
+                        &bot.id,
+                        "alert",
+                        &format!("Scheduled check-in failed to start: {}", clip(&format!("{err:?}"), 180)),
+                        false,
+                    );
+                }
                 state.board_changed(&bot.project_id);
             }
         }
@@ -962,11 +1011,11 @@ async fn change_api(
             let extra = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let prompt = match extra {
                 Some(n) => format!(
-                    "Project check-in for **{}** ({}): {n}\n\nInspect every active thread with nb_thread_tree (scope: \"project\"), compare against Current Project Direction and Vision & Tracker, unblock or steer drifting threads within your mandate, and give a crisp status pulse.",
+                    "Grok-Bot check-in for **{}** ({}): {n}\n\nFollow your Grok-Bot Operating Doctrine: inspect live project state (`nb_thread_tree` with `scope: \"project\"`, `nb_swarm_read`), enforce Current Project Direction and Vision & Tracker, unblock/steer or trigger independent review within your mandate without interrupting active workers, and report an executive outcome-first pulse.",
                     bot.name, bot.role
                 ),
                 None => format!(
-                    "Project check-in for **{}** ({}): inspect every active thread with nb_thread_tree (scope: \"project\"), verify alignment with Current Project Direction and Vision & Tracker, unblock or steer any stalled/drifting thread within your mandate, and give a crisp status pulse.",
+                    "Grok-Bot check-in for **{}** ({}): inspect live project state (`nb_thread_tree` with `scope: \"project\"`, `nb_swarm_read`), enforce Current Project Direction and Vision & Tracker, unblock/steer or trigger independent review within your mandate without interrupting active workers, and report an executive outcome-first pulse.",
                     bot.name, bot.role
                 ),
             };
@@ -989,7 +1038,16 @@ async fn change_api(
                     body["bot_id"] = json!(bot.id);
                     Json(body).into_response()
                 }
-                Err(err) => err.into_response(),
+                Err(err) => {
+                    let _ = state.store.record_bot_reflection(
+                        &bot.id,
+                        "alert",
+                        &format!("Check-in failed to start: {}", clip(&format!("{err:?}"), 180)),
+                        false,
+                    );
+                    state.board_changed(&project_id);
+                    err.into_response()
+                }
             }
         }
 
@@ -1016,4 +1074,40 @@ fn adopt_and_quiet(state: &AppState, project_id: &str, bot_thread_id: &str) -> V
         }
     }
     adopted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grok_bot_doctrine_and_role_playbooks_cover_terry_and_fleet_roles() {
+        assert!(GROK_BOT_CORE_DOCTRINE.contains("Ground truth first"));
+        assert!(GROK_BOT_CORE_DOCTRINE.contains("Push momentum proactively"));
+        assert!(GROK_BOT_CORE_DOCTRINE.contains("Pinned Owner Direction is law"));
+        assert!(GROK_BOT_CORE_DOCTRINE.contains("Executive signal only"));
+
+        let terry = role_doctrine("terry");
+        assert!(terry.contains("Terry Playbook"));
+        assert!(terry.contains("plug-and-play on any model"));
+
+        let manager = role_doctrine("manager");
+        assert!(manager.contains("Fleet Orchestrator Playbook"));
+        assert_ne!(terry, manager);
+
+        let director = role_doctrine("director");
+        assert!(director.contains("Visual & Design Authority Playbook"));
+        assert_ne!(director, terry);
+    }
+
+    #[test]
+    fn presets_give_terry_plug_and_play_grok_bot_mandate() {
+        let presets = bot_presets();
+        let arr = presets.as_array().expect("presets array");
+        let terry = arr.iter().find(|p| p["id"] == "terry").expect("terry preset");
+        assert_eq!(terry["avatar"], "terry");
+        assert!(terry["mandate"].as_str().unwrap_or("").contains("whatever model is plugged in"));
+        let manager = arr.iter().find(|p| p["id"] == "manager").expect("manager preset");
+        assert!(manager["mandate"].as_str().unwrap_or("").contains("Grok-Bot"));
+    }
 }

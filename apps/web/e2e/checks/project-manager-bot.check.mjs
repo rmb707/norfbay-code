@@ -72,6 +72,8 @@ export default async function ({ sandbox, chrome, check }) {
       const text = JSON.stringify(r.messages ?? []);
       return (
         text.includes("## Project Manager Pulse") &&
+        text.includes("Grok-Bot Operating Doctrine") &&
+        text.includes("Fleet Orchestrator Playbook") &&
         text.includes("Shader polish pass") &&
         text.includes(threads[0].id) &&
         text.includes("Visual Craft Anchor") &&
@@ -79,7 +81,7 @@ export default async function ({ sandbox, chrome, check }) {
       );
     });
   }, 15000);
-  check("manager check-in receives live Project Manager Pulse with all project threads, direction, and milestone", heardPulse);
+  check("manager check-in receives live Project Manager Pulse with Grok-Bot doctrine, threads, direction, and milestone", heardPulse);
 
   if (process.env.PROJECT_MANAGER_CAPTURE) {
     await page.ev("document.querySelector('.nb-board-view')?.scrollTo({ top: 0 })");
@@ -178,26 +180,84 @@ export default async function ({ sandbox, chrome, check }) {
   check("can reassign a project thread to Terry cleanly", assigned.threads.some(t => t.id === fourth.id && t.bot_id === terryId));
   await assert.rejects(api("POST", `${root}/manager`, { action: "assign_thread", bot_id: terryId, thread_id: directorBot.thread_id }), /400/);
 
-  // Check in Terry and confirm Terry receives its own role, mandate, standing fact, and peer bots in Pulse.
+  // Check in Terry and confirm Terry receives its own role, Terry Playbook, Grok-Bot doctrine, standing fact, and peer bots in Pulse.
   await api("POST", `${root}/manager`, { action: "check_in", bot_id: terryId, note: "Audit host disk headroom" });
   const terryHeard = await poll(() => {
     return sandbox.model.requests.some(r => {
       const text = JSON.stringify(r.messages ?? []);
       return (
         text.includes("You are **Terry**") &&
+        text.includes("Terry Playbook") &&
+        text.includes("Grok-Bot Operating Doctrine") &&
         text.includes("gpu_host: BLD RTX 3080 Ti") &&
         text.includes("Peer project bots:") &&
         text.includes("Visual Director")
       );
     });
   }, 15000);
-  check("Terry check-in injects role, standing memory fact, and peer bots into Pulse", terryHeard);
+  check("Terry check-in injects Terry Playbook, Grok-Bot doctrine, standing memory fact, and peer bots into Pulse", terryHeard);
 
-  // UI renders all 3 bots in the roster including Terry's crimson emblem.
+  // UI renders all 3 bots in the Overview rail roster including Terry's crimson emblem.
   check(
     "Command Deck bot roster renders all 3 bots and Terry emblem",
     await page.until("document.querySelectorAll('.nb-manager .bot-row').length === 3 && !!document.querySelector('.nb-manager .bot-avatar-terry')"),
   );
+
+  // Switch into the dedicated full-width Bots Studio workspace and test Add-bot preset UI, plug-and-play doctrine, memory, and thread assignment UI.
+  await page.click(".studio-nav button[data-view='bots']");
+  check(
+    "Bots Studio opens full-width with roster, Grok-Bot doctrine banner, and thread fleet console",
+    await page.until("!!document.querySelector('.bots-studio-grid') && !!document.querySelector('.bot-doctrine-banner') && document.querySelectorAll('.fleet-studio-row').length >= 4"),
+  );
+
+  // Verify clicking "+ Add bot" stays in create mode (no state snap-back) and applies Terry preset cleanly.
+  await page.click(".bots-studio-roster .bot-add-btn");
+  check(
+    "Bots Studio + Add bot stays in create mode with Terry preset and Create bot CTA",
+    await page.until("document.querySelector('.bot-hero-title h3')?.textContent.includes('Deploy Terry') && document.querySelector('.bots-studio-canvas button.save')?.textContent.includes('Create bot')"),
+  );
+  // Cancel back to roster selection cleanly.
+  await page.ev(`[...document.querySelectorAll('.bots-studio-canvas .direction-actions button')].find(b => b.textContent.trim() === 'Cancel').click()`);
+  await page.until("!document.querySelector('.bot-hero-title h3')?.textContent.includes('Deploy')");
+
+  // Select Terry in Bots Studio, save a standing fact via UI, and reassign a thread to Terry via the UI dropdown.
+  await page.ev(`document.querySelector(".bot-row[data-bot-id='${terryId}'] .bot-row-main").click()`);
+  await page.until("document.querySelector('.bot-hero-title h3')?.textContent.includes('Terry')");
+  await page.ev(`(() => {
+    const k = document.querySelector("input[name='fact_key']");
+    const v = document.querySelector("input[name='fact_value']");
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(k, 'build_host');
+    k.dispatchEvent(new Event('input', { bubbles: true }));
+    setter.call(v, 'RMB-Station');
+    v.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await page.ev("document.querySelector('.bot-fact-form button[type=submit]').click()");
+  check(
+    "Bots Studio remembers a new standing fact for Terry through the UI",
+    await page.until("document.querySelector('.bot-facts')?.textContent.includes('RMB-Station')"),
+  );
+
+  await page.ev(`(() => {
+    const sel = document.querySelector(".fleet-studio-row[data-thread-id='${threads[0].id}'] select");
+    sel.value = '${terryId}';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  check(
+    "Bots Studio reassigns a project thread to Terry via the Thread Fleet dropdown",
+    await page.until(`document.querySelector(".fleet-studio-row[data-thread-id='${threads[0].id}'] em")?.textContent.includes('Terry')`),
+  );
+
+  // Switch into Direction Studio and confirm pinned direction is immediately visible without accordion click.
+  await page.click(".studio-nav button[data-view='direction']");
+  check(
+    "Direction Studio displays pinned project direction in full-width workspace",
+    await page.until("document.querySelector('.studio-direction-workspace .direction-results')?.textContent.includes('Visual Craft Anchor')"),
+  );
+
+  // Return to Overview.
+  await page.click(".studio-nav button[data-view='overview']");
+  await page.until("!!document.querySelector('.studio-grid')");
 
   // Removing Visual Director preserves remaining bots and threads (4 worker threads + 1 master = 5).
   const afterDelete = await api("POST", `${root}/manager`, { action: "delete_bot", bot_id: directorId });
@@ -206,7 +266,7 @@ export default async function ({ sandbox, chrome, check }) {
   check("no desktop errors", page.errors.length === 0, page.errors.join("; "));
   await page.close();
 
-  // Phone responsive check.
+  // Phone responsive check across Overview and Bots Studio.
   const phone = await chrome.page(sandbox.base, "phone");
   await phone.goto(`/?project=${project.id}&thread=${master.id}`);
   await phone.until("document.querySelector('.nb-project-tabs button:last-child')");
@@ -215,6 +275,9 @@ export default async function ({ sandbox, chrome, check }) {
   await phone.click(".nb-manager .direction-toggle");
   await phone.until("document.querySelector('.nb-manager button.save')");
   check("phone manager card has no horizontal overflow", await phone.ev("document.querySelector('.nb-manager').scrollWidth <= document.querySelector('.nb-manager').clientWidth + 1"));
+  await phone.click(".studio-nav button[data-view='bots']");
+  await phone.until("!!document.querySelector('.bots-studio-grid')");
+  check("phone Bots Studio has no horizontal overflow", await phone.ev("document.querySelector('.nb-deck').scrollWidth <= document.querySelector('.nb-deck').clientWidth + 1"));
   if (process.env.PROJECT_MANAGER_PHONE_CAPTURE) {
     await phone.shot(process.env.PROJECT_MANAGER_PHONE_CAPTURE);
   }
