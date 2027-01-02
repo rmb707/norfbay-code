@@ -187,6 +187,7 @@ async fn assign(state: &Arc<AppState>, master: &Thread, t: &Value, role: AgentRo
         gates,
         member.as_ref(),
         true,
+        None,
     )
     .await?;
     if let Some(tree) = candidate {
