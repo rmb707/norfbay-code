@@ -373,6 +373,9 @@ export function ControlPane({
           lastProfileId = restored;
           profileIdRef.current = restored;
           setProfileId(restored);
+          lastShowAllProfiles = prevShowAll;
+          setShowAllProfiles(prevShowAll);
+          void api.browserSetProfile(restored).catch(() => {});
         }
       }
     } catch (err) {
